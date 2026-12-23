@@ -182,6 +182,9 @@ impl H2V4Observer {
     /// everything else.
     fn classify(&self, event: TransportEvent) -> ObserverEvent {
         match event {
+            // An observer's transport holds nothing back; were one to, its
+            // message is judged like any other.
+            TransportEvent::Held { event, .. } => self.classify(*event),
             TransportEvent::Envelope { from, envelope } => {
                 if !matches!(envelope.message, H2Message::Decide(_)) {
                     return ObserverEvent::NonDecide { from };

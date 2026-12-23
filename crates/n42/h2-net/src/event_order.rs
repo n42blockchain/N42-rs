@@ -50,7 +50,8 @@ const HARD_BYTES: usize = REST_BYTES + (128 << 20);
 /// names every kind, so a new one needs a decision here.
 const fn goes_first(event: &TransportEvent) -> bool {
     match event {
-        TransportEvent::Envelope { .. }
+        TransportEvent::Held { .. }
+        | TransportEvent::Envelope { .. }
         | TransportEvent::Native { .. }
         | TransportEvent::DirectVote { .. }
         | TransportEvent::VoteHello { .. }

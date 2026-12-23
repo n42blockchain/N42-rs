@@ -100,6 +100,10 @@ pub enum PublishError {
     /// response, not an error to the operator.
     #[error("publish to mesh: {0}")]
     Gossipsub(#[from] gossipsub::PublishError),
+    /// The network task has too many messages waiting; gossipsub has not
+    /// seen this one.
+    #[error("the network task's publish queue is full")]
+    TaskBusy,
 }
 
 impl PublishError {
@@ -125,8 +129,16 @@ impl PublishError {
             Self::Gossipsub(
                 gossipsub::PublishError::NoPeersSubscribedToTopic
                     | gossipsub::PublishError::AllQueuesFull(_)
-            )
+            ) | Self::TaskBusy
         )
+    }
+
+    /// Whether every peer's send queue was full: nobody got the message, yet
+    /// gossipsub has noted it as published and answers `Duplicate` to the
+    /// same bytes for [`crate::config::SEEN_MESSAGES_TTL`]. A retry before
+    /// that looks like a success and is none.
+    pub const fn is_lost_to_full_queues(&self) -> bool {
+        matches!(self, Self::Gossipsub(gossipsub::PublishError::AllQueuesFull(_)))
     }
 }
 
@@ -183,6 +195,11 @@ pub struct TransportConfig {
     /// consensus message is forwarded once it decodes, a body, a transaction
     /// batch or a mobile message unread.
     pub profile1: Option<crate::validate::Profile1Gossip>,
+    /// Hands a gossiped consensus message on as [`TransportEvent::Held`] and
+    /// forwards it only on [`H2V4Transport::report_gossip`], after its
+    /// sender's signature was checked. Needs [`Self::profile1`]; off by
+    /// default: such a message is forwarded once the stateless checks pass.
+    pub hold_consensus_gossip: bool,
     /// Flood fix phase 1: hold connections only with the fleet's peer ids
     /// and [`crate::allowlist::AllowlistConfig::extra`] ones (a Profile-1
     /// validator). `None`: any peer may connect, as before.
@@ -202,6 +219,7 @@ impl TransportConfig {
             sync_v11_client: None,
             sync_v11_serve: true,
             profile1: None,
+            hold_consensus_gossip: false,
             connection_allowlist: None,
         }
     }
@@ -217,6 +235,13 @@ impl TransportConfig {
     /// (see [`Self::profile1`]).
     pub fn with_profile1(mut self, profile1: crate::validate::Profile1Gossip) -> Self {
         self.profile1 = Some(profile1);
+        self
+    }
+
+    /// Forwards a consensus message only once its sender's signature was
+    /// checked (see [`Self::hold_consensus_gossip`]).
+    pub const fn with_held_consensus_gossip(mut self) -> Self {
+        self.hold_consensus_gossip = true;
         self
     }
 
@@ -324,9 +349,84 @@ fn log_gossip_vote(
         "gossip vote received");
 }
 
+/// One gossiped consensus message handed on before GossipSub was told what to
+/// do with it: who delivered it and under which id. Answer it with
+/// [`H2V4Transport::report_gossip`]. One that is never answered is not
+/// forwarded; GossipSub forgets it with its message history.
+#[derive(Debug)]
+pub struct GossipDelivery {
+    peer: PeerId,
+    id: gossipsub::MessageId,
+    /// Not reported yet. A stale message was ignored at once: it is never
+    /// forwarded, whatever its signature says.
+    open: bool,
+    received: std::time::Instant,
+}
+
+/// How long after its arrival a held message can still be let through:
+/// gossipsub forgets it with its message history. One heartbeat is kept back,
+/// the report has a way to go.
+const REPORT_WITHIN: Duration = Duration::from_millis(
+    crate::config::GOSSIP_SUB_HEARTBEAT.as_millis() as u64 * (crate::config::GOSSIP_SUB_MCACHE_LEN as u64 - 1),
+);
+
+impl GossipDelivery {
+    /// A message `peer` brought just now, for the consumer's tests; a report
+    /// on it has no effect.
+    #[doc(hidden)]
+    pub fn for_tests(peer: PeerId) -> Self {
+        Self { peer, id: gossipsub::MessageId::from(Vec::new()), open: true, received: std::time::Instant::now() }
+    }
+
+    /// Whether a [`GossipCheck::Signed`] now lets the message through. False
+    /// for one that was ignored at once, or that gossipsub has forgotten: a
+    /// caller must not count such a message as sent on, or the next copy, the
+    /// genuine one perhaps, never is.
+    pub fn is_open(&self) -> bool {
+        self.open && self.received.elapsed() < REPORT_WITHIN
+    }
+
+    /// The peer whose connection carried the message. The message itself
+    /// names no author.
+    pub const fn peer(&self) -> PeerId {
+        self.peer
+    }
+}
+
+/// What the receiver found out about a held message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GossipCheck {
+    /// The sender's signature holds: forward it.
+    Signed,
+    /// The sender's signature is false: do not forward it, and count it
+    /// against the peer that delivered it.
+    Forged,
+    /// Not judged (no key for its view, say): do not forward it, no penalty.
+    Unjudged,
+}
+
+impl GossipCheck {
+    const fn acceptance(self) -> gossipsub::MessageAcceptance {
+        match self {
+            Self::Signed => gossipsub::MessageAcceptance::Accept,
+            Self::Forged => gossipsub::MessageAcceptance::Reject,
+            Self::Unjudged => gossipsub::MessageAcceptance::Ignore,
+        }
+    }
+}
+
 /// What the transport saw.
 #[derive(Debug)]
 pub enum TransportEvent {
+    /// A consensus message by gossip whose sender's signature nobody has
+    /// looked at yet, under [`TransportConfig::hold_consensus_gossip`]. It
+    /// passed the stateless checks.
+    Held {
+        /// Who delivered it, and what [`H2V4Transport::report_gossip`] takes.
+        delivery: GossipDelivery,
+        /// The message: [`Self::Native`] or [`Self::Envelope`].
+        event: Box<TransportEvent>,
+    },
     /// A chain-bound envelope that decoded cleanly. Not verified: the BLS
     /// signatures inside are checked by the consensus layer, which is also the
     /// only layer that knows the current validator set.
@@ -828,6 +928,13 @@ pub(crate) struct TransportCore {
     v11: crate::sync_v11::peers::V11State,
     /// Profile 1's validate-then-forward rules, when the chain is profile 1.
     profile1: Option<crate::validate::Profile1Gossip>,
+    /// See [`TransportConfig::hold_consensus_gossip`].
+    hold_consensus_gossip: bool,
+    /// Peers whose gossip is not read for now ([`Self::pause`]).
+    paused: HashSet<PeerId>,
+    /// Peers disconnected and not taken back before the given time
+    /// ([`Self::refuse_for`]).
+    refused: HashMap<PeerId, tokio::time::Instant>,
     /// v1.4 V14-1: the view-report nonces in flight.
     view_reports: crate::view_report::ViewReportState,
     /// The TC-gap rule: the views asked in flight.
@@ -1037,6 +1144,9 @@ impl TransportCore {
                 config.sync_v11_client.unwrap_or_else(crate::sync_v11::peers::client_enabled),
             ),
             profile1: config.profile1,
+            hold_consensus_gossip: config.hold_consensus_gossip,
+            paused: HashSet::new(),
+            refused: HashMap::new(),
             view_reports: crate::view_report::ViewReportState::default(),
             view_certs: crate::view_cert::ViewCertState::default(),
             allowlist,
@@ -1173,11 +1283,70 @@ impl TransportCore {
         self.swarm.connected_peers().copied().collect()
     }
 
+    /// Tells GossipSub what became of a held message; see
+    /// [`H2V4Transport::report_gossip`].
+    pub fn report_gossip(&mut self, delivery: GossipDelivery, check: GossipCheck) {
+        if !delivery.open {
+            return;
+        }
+        let known = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
+            &delivery.id,
+            &delivery.peer,
+            check.acceptance(),
+        );
+        if !known {
+            tracing::debug!(target: "n42.h2.net", message_id = %delivery.id, ?check, "a held message was judged after gossipsub forgot it; not forwarded");
+        }
+    }
+
     /// Closes every connection to `peer` (a peer on another chain, for
     /// one). gov5 says goodbye on a status mismatch itself; this is the same
     /// end from our side. A peer that is not connected is ignored.
     pub fn disconnect(&mut self, peer: PeerId) {
         let _ = self.swarm.disconnect_peer_id(peer);
+    }
+
+    /// Turns [`TransportConfig::hold_consensus_gossip`] on.
+    pub(crate) const fn hold_consensus_gossip(&mut self) {
+        self.hold_consensus_gossip = true;
+    }
+
+    /// Stops taking gossip `peer` delivers, before its ids are noted as seen:
+    /// another peer's copy of the same message still arrives, also of one
+    /// this peer wrote. The connection stays, and so do its requests.
+    pub(crate) fn pause(&mut self, peer: PeerId) {
+        if self.mesh_peers.contains(&peer) && self.paused.insert(peer) {
+            self.swarm.behaviour_mut().gossipsub.blacklist_peer(&peer);
+        }
+    }
+
+    /// Ends [`Self::pause`].
+    pub(crate) fn resume(&mut self, peer: PeerId) {
+        if self.paused.remove(&peer) && !self.refused.contains_key(&peer) {
+            self.swarm.behaviour_mut().gossipsub.remove_blacklisted_peer(&peer);
+        }
+    }
+
+    /// Closes every connection to `peer` and takes none before `time` has
+    /// passed. What it still has under way is refused before its ids are
+    /// noted as seen.
+    pub(crate) fn refuse_for(&mut self, peer: PeerId, time: Duration) {
+        self.end_refusals();
+        self.refused.insert(peer, tokio::time::Instant::now() + time);
+        self.swarm.behaviour_mut().gossipsub.blacklist_peer(&peer);
+        self.disconnect(peer);
+    }
+
+    /// Drops the refusals whose time is over.
+    fn end_refusals(&mut self) {
+        let now = tokio::time::Instant::now();
+        let over: Vec<PeerId> = self.refused.iter().filter(|(_, until)| **until <= now).map(|(peer, _)| *peer).collect();
+        for peer in over {
+            self.refused.remove(&peer);
+            if !self.paused.contains(&peer) {
+                self.swarm.behaviour_mut().gossipsub.remove_blacklisted_peer(&peer);
+            }
+        }
     }
 
     /// Asks `peer` for a block by hash. The answer arrives as
@@ -1629,29 +1798,41 @@ impl TransportCore {
             (verdict, Some(event))
         } else if *topic == self.native_topic.hash() {
             match decode_gov5_gossip_message(&message.data) {
-                Ok(decoded) => (
-                    profile1.consensus_verdict(&decoded),
-                    Some(TransportEvent::Native { from: message.source, message: Box::new(decoded) }),
-                ),
+                Ok(mut decoded) => {
+                    let verdict = profile1.consensus_verdict(&decoded);
+                    crate::validate::drop_bad_high_tc(&mut decoded);
+                    (verdict, Some(TransportEvent::Native { from: message.source, message: Box::new(decoded) }))
+                }
                 Err(err) => (GossipVerdict::Reject(format!("native message: {err}")), None),
             }
         } else if *topic == self.topic.hash() {
             match decode_gossip(&message.data, self.identity) {
-                Ok(envelope) => (
-                    profile1.consensus_verdict(&envelope.message),
-                    Some(TransportEvent::Envelope { from: message.source, envelope: Box::new(envelope) }),
-                ),
+                Ok(mut envelope) => {
+                    let verdict = profile1.consensus_verdict(&envelope.message);
+                    crate::validate::drop_bad_high_tc(&mut envelope.message);
+                    (verdict, Some(TransportEvent::Envelope { from: message.source, envelope: Box::new(envelope) }))
+                }
                 Err(err) => (crate::validate::envelope_error_verdict(&err), None),
             }
         } else {
             (GossipVerdict::Ignore("not a topic this node follows"), None)
         };
-        let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
-            &message_id,
-            &propagation_source,
-            verdict.acceptance(),
-        );
+        let consensus = matches!(event, Some(TransportEvent::Native { .. } | TransportEvent::Envelope { .. }));
+        let hold = self.hold_consensus_gossip && consensus && !matches!(verdict, GossipVerdict::Reject(_));
+        // Held and good so far: the verdict waits for the signature.
+        let open = hold && matches!(verdict, GossipVerdict::Accept);
+        if !open {
+            let _ = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(
+                &message_id,
+                &propagation_source,
+                verdict.acceptance(),
+            );
+        }
         log_gossip_vote(&message_id, topic, &propagation_source, event.as_ref(), verdict.acceptance());
+        if hold {
+            let delivery = GossipDelivery { peer: propagation_source, id: message_id, open, received: std::time::Instant::now() };
+            return event.map(|event| TransportEvent::Held { delivery, event: Box::new(event) });
+        }
         match verdict {
             GossipVerdict::Accept => event,
             GossipVerdict::Reject(reason) => Some(rejected(reason)),
@@ -1692,6 +1873,7 @@ impl TransportCore {
             let event = tokio::select! {
                 event = self.swarm.select_next_some() => event,
                 _ = self.redial.as_mut().expect("made above").tick() => {
+                    self.end_refusals();
                     self.redial_fleet();
                     continue;
                 }
@@ -2025,6 +2207,14 @@ impl TransportCore {
                     }
                 }
                 SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                    // GossipSub says no hello on a connection made while the
+                    // peer is on its blacklist, so one is never kept, also
+                    // when the time has just run out.
+                    if self.refused.contains_key(&peer_id) {
+                        self.end_refusals();
+                        self.disconnect(peer_id);
+                        continue;
+                    }
                     // Ask for their status as soon as we connect. gov5 also
                     // initiates, but asking makes the exchange symmetric and
                     // gives us their head without waiting to be asked.
@@ -2044,6 +2234,9 @@ impl TransportCore {
                 } => {
                     self.statused.remove(&peer_id);
                     self.v11.forget(&peer_id);
+                    // A connection made while the peer is on the blacklist
+                    // would get no subscriptions and stay deaf for good.
+                    self.resume(peer_id);
                     if self.mesh_peers.remove(&peer_id) {
                         return Some(TransportEvent::PeerDisconnected(peer_id));
                     }
@@ -2704,6 +2897,51 @@ impl H2V4Transport {
         self.v11_command(crate::sync_v11::peers::V11Command::RespondCommitQc(channel, reply));
     }
 
+    /// Answers a [`TransportEvent::Held`]: forwards the message when its
+    /// sender's signature holds, else not, with a penalty for the delivering
+    /// peer when the signature is false. A stale message was ignored on
+    /// arrival; for it this does nothing.
+    pub fn report_gossip(&mut self, delivery: GossipDelivery, check: GossipCheck) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.report_gossip(delivery, check),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::ReportGossip(delivery, check)),
+        }
+    }
+
+    /// Turns [`TransportConfig::hold_consensus_gossip`] on, for a caller that
+    /// answers every [`TransportEvent::Held`]. Before the first event is read.
+    pub fn hold_consensus_gossip(&mut self) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.hold_consensus_gossip(),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::HoldConsensusGossip),
+        }
+    }
+
+    /// Stops taking gossip `peer` delivers until [`Self::resume`] or until it
+    /// disconnects. What it writes still arrives by the others.
+    pub fn pause(&mut self, peer: PeerId) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.pause(peer),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::Pause(peer)),
+        }
+    }
+
+    /// Ends [`Self::pause`].
+    pub fn resume(&mut self, peer: PeerId) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.resume(peer),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::Resume(peer)),
+        }
+    }
+
+    /// Closes every connection to `peer` and refuses it for `time`.
+    pub fn refuse_for(&mut self, peer: PeerId, time: Duration) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.refuse_for(peer, time),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::RefuseFor(peer, time)),
+        }
+    }
+
     /// Closes every connection to `peer`; see [`TransportCore::disconnect`].
     /// The [`TransportEvent::PeerDisconnected`] follows as for any close.
     pub fn disconnect(&mut self, peer: PeerId) {
@@ -2824,6 +3062,13 @@ impl H2V4Transport {
         self.order.pop()
     }
 
+    /// Puts `event` behind what was read ahead, as if the network had brought
+    /// it. For the consumer's tests of its own loop.
+    #[doc(hidden)]
+    pub fn queue_event_for_tests(&mut self, event: TransportEvent) {
+        self.order.push(event);
+    }
+
     /// Decodes one gossip payload.
     ///
     /// Split out from the event loop so it can be tested without a network:
@@ -2856,6 +3101,23 @@ impl std::fmt::Debug for H2V4Transport {
 
 #[cfg(test)]
 mod tests {
+    /// Whatever its kind, a message gossipsub has forgotten cannot be let
+    /// through any more, nor one it was told to ignore.
+    #[test]
+    fn a_held_message_is_open_only_while_gossipsub_knows_it() {
+        use super::*;
+        let held = |open, age| GossipDelivery {
+            peer: PeerId::random(),
+            id: gossipsub::MessageId::from(vec![1]),
+            open,
+            received: std::time::Instant::now().checked_sub(age).expect("the host is up longer"),
+        };
+        assert!(held(true, Duration::ZERO).is_open());
+        assert!(!held(false, Duration::ZERO).is_open());
+        assert_eq!(REPORT_WITHIN, Duration::from_millis(3_500));
+        assert!(!held(true, REPORT_WITHIN).is_open());
+    }
+
     /// Audit 2026-10 round 3 (R3-N5): any peer could send any consensus
     /// message on the vote protocol, past gossip's de-duplication -- a
     /// proposal or a decide as often as it liked, each verified again. The

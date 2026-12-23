@@ -198,7 +198,33 @@ pub fn consensus_verdict_for(message: &H2Message, validator_count: usize, commit
     if is_stale(message, commit_view) {
         return GossipVerdict::Ignore("view below the latest commit QC");
     }
+    // The message stands without it, so it is used and not refused; but these
+    // bytes are not sent on, a client that refuses them would blame this node.
+    if high_tc(message).is_some_and(|tc| piggybacked_tc_in_range(tc).is_err()) {
+        return GossipVerdict::Ignore("piggybacked TC malformed or out of range");
+    }
     GossipVerdict::Accept
+}
+
+/// The TC a message carries beside what it says itself.
+const fn high_tc(message: &H2Message) -> Option<&H2TimeoutCertificate> {
+    match message {
+        H2Message::Vote(v) | H2Message::CommitVote(v) => v.high_tc.as_ref(),
+        H2Message::Timeout(t) => t.high_tc.as_ref(),
+        _ => None,
+    }
+}
+
+/// Takes a piggybacked TC that did not decode or names a view out of range
+/// off its message. Nobody signs it, so it says nothing about the sender.
+pub fn drop_bad_high_tc(message: &mut H2Message) {
+    if high_tc(message).is_some_and(|tc| piggybacked_tc_in_range(tc).is_err()) {
+        match message {
+            H2Message::Vote(v) | H2Message::CommitVote(v) => v.high_tc = None,
+            H2Message::Timeout(t) => t.high_tc = None,
+            _ => {}
+        }
+    }
 }
 
 /// The verdict on an H2-v4 payload that did not decode for this chain
@@ -289,10 +315,10 @@ fn tc_in_range(tc: &H2TimeoutCertificate, n: usize, what: &str) -> Result<(), St
 }
 
 /// A TC piggybacked as `high_tc` (gov5's `SyncInfo`): an honest node records
-/// a higher TC it cannot use yet without verifying it and sends it on, so
-/// only the view bound says something about the sender (gov5's rule).
-fn piggybacked_tc_in_range(tc: Option<&H2TimeoutCertificate>) -> Result<(), String> {
-    let Some(tc) = tc else { return Ok(()) };
+/// a higher TC it cannot use yet without verifying it and sends it on, and a
+/// relay can put any other in its place. One out of range (one that did not
+/// decode is given the view 2^64-1) is dropped alone.
+fn piggybacked_tc_in_range(tc: &H2TimeoutCertificate) -> Result<(), String> {
     view_in_range(tc.view, "piggybacked TC")?;
     view_in_range(tc.high_qc.view, "piggybacked TC high QC")
 }
@@ -319,11 +345,10 @@ pub fn check_stateless_fields(message: &H2Message) -> Result<(), String> {
                 view_in_range(qc.view, "prepare QC")?;
             }
         }
-        H2Message::Vote(v) | H2Message::CommitVote(v) => piggybacked_tc_in_range(v.high_tc.as_ref())?,
+        H2Message::Vote(_) | H2Message::CommitVote(_) => {}
         H2Message::PrepareQc(m) => view_in_range(m.qc.view, "prepare QC")?,
         H2Message::Timeout(t) => {
             view_in_range(t.high_qc.view, "timeout high QC")?;
-            piggybacked_tc_in_range(t.high_tc.as_ref())?;
         }
         H2Message::NewView(m) => {
             view_in_range(m.timeout_certificate.view, "new-view TC")?;
@@ -358,13 +383,11 @@ pub fn check_consensus_fields(message: &H2Message, n: usize) -> Result<(), Strin
         }
         H2Message::Vote(v) | H2Message::CommitVote(v) => {
             signer_in_range(v.voter, n, "voter")?;
-            piggybacked_tc_in_range(v.high_tc.as_ref())?;
         }
         H2Message::PrepareQc(m) => qc_in_range(&m.qc, n, "prepare QC")?,
         H2Message::Timeout(t) => {
             signer_in_range(t.sender, n, "timeout sender")?;
             qc_in_range(&t.high_qc, n, "timeout high QC")?;
-            piggybacked_tc_in_range(t.high_tc.as_ref())?;
         }
         H2Message::NewView(m) => {
             signer_in_range(m.leader, n, "new-view leader")?;
@@ -628,7 +651,15 @@ mod tests {
         };
         let with = |tc| H2Message::Vote(H2Vote { view: 3, block_hash: B256::ZERO, voter: 0, signature: signature(), high_tc: Some(tc) });
         assert_eq!(p.consensus_verdict(&with(tc(2))), GossipVerdict::Accept);
-        assert!(matches!(p.consensus_verdict(&with(tc(u64::MAX))), GossipVerdict::Reject(_)));
+        // Out of range: the vote is used, without it, and not sent on.
+        let mut bad = with(tc(u64::MAX));
+        assert!(matches!(p.consensus_verdict(&bad), GossipVerdict::Ignore(_)));
+        assert!(check_stateless_fields(&bad).is_ok());
+        drop_bad_high_tc(&mut bad);
+        assert!(matches!(&bad, H2Message::Vote(v) if v.high_tc.is_none()), "{bad:?}");
+        let mut good = with(tc(2));
+        drop_bad_high_tc(&mut good);
+        assert!(matches!(&good, H2Message::Vote(v) if v.high_tc.is_some()));
     }
 
     fn snappy(bytes: &[u8]) -> Vec<u8> {

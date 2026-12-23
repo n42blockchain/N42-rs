@@ -55,7 +55,7 @@ pub use observer::{H2V4Observer, ObserverConfig, ObserverError, ObserverEvent};
 pub use status::{Status, StatusError, STATUS_PROTOCOL};
 pub use topic::{h2_v4_topic, H2_V4_TOPIC, H2_V4_TOPIC_BASE};
 pub use transport::{
-    BlockRequestChannel, BlockTxnsChannel, H2V4Transport, RangeRequestChannel, PublishError, ServeGuard, TransportConfig,
+    BlockRequestChannel, BlockTxnsChannel, GossipCheck, GossipDelivery, H2V4Transport, RangeRequestChannel, PublishError, ServeGuard, TransportConfig,
     TransportError, TransportEvent, MAX_CONNECTIONS_PER_PEER, MobileTopic, MOBILEVERIFY_PACKET_KIND,
     MOBILEVERIFY_REGISTRATION_KIND,
 };

@@ -60,6 +60,19 @@ pub fn peek_kind_and_view(envelope: &[u8]) -> Option<(u8, u64)> {
     Some((kind, u64::from_le_bytes(view.try_into().ok()?)))
 }
 
+/// The signer a Timeout envelope names, read without decoding it: view, the
+/// length of the high QC, the QC, the signer. `None` when the length is above
+/// a QC's bound or the bytes do not hold it all: such bytes do not decode.
+pub fn peek_timeout_signer(envelope: &[u8]) -> Option<u32> {
+    let fields = envelope.get(ENVELOPE_HEADER_LEN + 1 + 4 + 8..)?;
+    let (qc_len, rest) = fields.split_first_chunk::<4>()?;
+    let qc_len = u32::from_le_bytes(*qc_len) as usize;
+    if qc_len > n42_h2_wire::h2_wire::MAX_QC {
+        return None;
+    }
+    rest.get(qc_len..)?.first_chunk::<4>().map(|signer| u32::from_le_bytes(*signer))
+}
+
 /// Where the answer to a [`crate::TransportEvent::ConsensusMsgRequest`] goes.
 #[derive(Debug)]
 pub struct ConsensusMsgChannel(pub(crate) ResponseChannel<u8>);
@@ -179,6 +192,26 @@ mod tests {
         // The sender refuses to write one above it.
         let mut wire = Vec::new();
         assert!(codec.write_request(&consensus_msg_protocol(), &mut wire, vec![0; MAX_ENVELOPE_LEN + 1]).await.is_err());
+    }
+
+    #[test]
+    fn the_signer_of_a_timeout_is_read_before_it_is_decoded() {
+        let v = vector();
+        let envelope = hex_bytes(&v["messages"]["timeout"]["envelope"]);
+        let identity = n42_h2_wire::h2_v4::H2V4ChainIdentity {
+            chain_id: v["chainId"].as_u64().expect("chain"),
+            genesis_hash: v["genesisHash"].as_str().expect("hash").parse().expect("hash"),
+        };
+        let decoded = n42_h2_wire::h2_v4::decode_envelope(&envelope, identity).expect("decodes");
+        let n42_h2_wire::h2_wire::H2Message::Timeout(timeout) = decoded.message else { panic!("a Timeout") };
+        assert_eq!(peek_timeout_signer(&envelope), Some(timeout.sender));
+        let at = ENVELOPE_HEADER_LEN + 13;
+        for length in [n42_h2_wire::h2_wire::MAX_QC as u32 + 1, u32::MAX, envelope.len() as u32] {
+            let mut bytes = envelope.clone();
+            bytes[at..at + 4].copy_from_slice(&length.to_le_bytes());
+            assert_eq!(peek_timeout_signer(&bytes), None, "{length}");
+        }
+        assert_eq!(peek_timeout_signer(&envelope[..at + 3]), None);
     }
 
     #[test]

@@ -55,6 +55,25 @@ pub const PUBLISH_CAPACITY: usize = 1024;
 /// Transiently refused publishes the task keeps for a retry.
 pub const RETRY_CAPACITY: usize = 1024;
 
+/// When a consensus message refused with every send queue full is tried again:
+/// after gossipsub's seen time, in which it takes the same bytes for a repeat.
+const LOST_RETRY_AFTER: Duration = crate::config::SEEN_MESSAGES_TTL.saturating_add(Duration::from_secs(1));
+
+/// When one that still met its own old id is tried again: gossipsub forgets an
+/// expired id only when it notes another.
+const LOST_AGAIN_AFTER: Duration = Duration::from_secs(2);
+
+/// How often such a message is tried.
+const LOST_TRIES: u8 = 16;
+
+/// A consensus message nobody got though gossipsub noted it as published.
+struct Lost {
+    due: tokio::time::Instant,
+    topic: PubTopic,
+    data: Vec<u8>,
+    tries: u8,
+}
+
 /// Which topic a queued publish goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PubTopic {
@@ -92,8 +111,18 @@ pub(crate) enum Command {
     PushBlock(PeerId, alloy_primitives::Bytes),
     /// A direct vote (or hello) for one peer; see [`crate::rpc::VOTE_PROTOCOL`].
     SendVote(PeerId, crate::rpc::VoteRequest),
+    /// What became of a held gossip message.
+    ReportGossip(crate::transport::GossipDelivery, crate::transport::GossipCheck),
     /// Close every connection to a peer.
     Disconnect(PeerId),
+    /// Hold consensus gossip for its receiver's verdict.
+    HoldConsensusGossip,
+    /// Take no gossip from a peer for now.
+    Pause(PeerId),
+    /// Take it again.
+    Resume(PeerId),
+    /// Disconnect a peer and refuse it for a time.
+    RefuseFor(PeerId, Duration),
     /// A sync v1.1 request or reply.
     SyncV11(crate::sync_v11::peers::V11Command),
     /// Ask a peer for its view report (v1.4 V14-1).
@@ -189,9 +218,7 @@ impl OffLoop {
     ) -> Result<gossipsub::MessageId, PublishError> {
         match self.publishes.try_send((topic, data)) {
             Ok(()) => Ok(gossipsub::MessageId::new(&[])),
-            Err(_) => Err(PublishError::Gossipsub(gossipsub::PublishError::AllQueuesFull(
-                PUBLISH_CAPACITY,
-            ))),
+            Err(_) => Err(PublishError::TaskBusy),
         }
     }
 
@@ -228,6 +255,7 @@ async fn pump(
     shared: Arc<Shared>,
 ) {
     let mut retry: VecDeque<(PubTopic, Vec<u8>)> = VecDeque::new();
+    let mut lost: VecDeque<Lost> = VecDeque::new();
     let mut connected: HashSet<PeerId> = HashSet::new();
     loop {
         tokio::select! {
@@ -237,7 +265,7 @@ async fn pump(
                 None => return,
             },
             publish = publishes.recv() => match publish {
-                Some((topic, data)) => publish_or_keep(&mut core, topic, data, &mut retry),
+                Some((topic, data)) => publish_or_keep(&mut core, topic, data, &mut retry, &mut lost),
                 None => return,
             },
             (event, spent) = Timed { inner: Box::pin(core.next_event()), spent: Duration::ZERO } => {
@@ -263,9 +291,14 @@ async fn pump(
                 }
                 let depth = inbound.max_capacity() - inbound.capacity();
                 shared.queue_max.fetch_max(depth, Ordering::Relaxed);
+                for _ in 0..lost.len() {
+                    if let Some(message) = lost.pop_front() {
+                        retry_lost(&mut core, message, &mut retry, &mut lost);
+                    }
+                }
                 for _ in 0..retry.len() {
                     if let Some((topic, data)) = retry.pop_front() {
-                        publish_or_keep(&mut core, topic, data, &mut retry);
+                        publish_or_keep(&mut core, topic, data, &mut retry, &mut lost);
                     }
                 }
             }
@@ -279,15 +312,57 @@ fn publish_connected(shared: &Shared, connected: &HashSet<PeerId>) {
     }
 }
 
+/// Tries a lost message again when it is due. The same bytes may still be a
+/// duplicate; that is no success here.
+fn retry_lost(
+    core: &mut TransportCore,
+    mut message: Lost,
+    retry: &mut VecDeque<(PubTopic, Vec<u8>)>,
+    lost: &mut VecDeque<Lost>,
+) {
+    let now = tokio::time::Instant::now();
+    if message.due > now {
+        lost.push_back(message);
+        return;
+    }
+    match core.publish_raw(message.topic, message.data.clone()) {
+        Err(err) if err.is_already_published() => {
+            message.tries += 1;
+            if message.tries < LOST_TRIES {
+                message.due = now + LOST_AGAIN_AFTER;
+                lost.push_back(message);
+            }
+        }
+        Err(err) if err.is_lost_to_full_queues() => {
+            message.due = now + LOST_RETRY_AFTER;
+            lost.push_back(message);
+        }
+        Err(err) if err.is_transient() => retry.push_back((message.topic, message.data)),
+        Ok(_) | Err(_) => {}
+    }
+}
+
 fn publish_or_keep(
     core: &mut TransportCore,
     topic: PubTopic,
     data: Vec<u8>,
     retry: &mut VecDeque<(PubTopic, Vec<u8>)>,
+    lost: &mut VecDeque<Lost>,
 ) {
     match core.publish_raw(topic, data.clone()) {
         Ok(_) => {}
         Err(err) if err.is_already_published() => {}
+        Err(err) if err.is_lost_to_full_queues() => {
+            // Bodies and transactions have other ways; a consensus message
+            // is held until gossipsub takes the same bytes again.
+            tracing::warn!(target: "n42.h2.net", ?topic, "every peer's send queue is full; nobody got the message");
+            if matches!(topic, PubTopic::V4 | PubTopic::Native) {
+                lost.push_back(Lost { due: tokio::time::Instant::now() + LOST_RETRY_AFTER, topic, data, tries: 0 });
+                while lost.len() > RETRY_CAPACITY {
+                    lost.pop_front();
+                }
+            }
+        }
         Err(err) if err.is_transient() => {
             retry.push_back((topic, data));
             while retry.len() > RETRY_CAPACITY {
@@ -320,7 +395,12 @@ fn apply(core: &mut TransportCore, command: Command) {
         Command::RespondTxnsHolding(channel, reply, guard) => core.respond_block_txns_holding(channel, reply, guard),
         Command::PushBlock(peer, rlp) => core.push_block(peer, rlp),
         Command::SendVote(peer, request) => core.send_vote(peer, request),
+        Command::ReportGossip(delivery, check) => core.report_gossip(delivery, check),
         Command::Disconnect(peer) => core.disconnect(peer),
+        Command::HoldConsensusGossip => core.hold_consensus_gossip(),
+        Command::Pause(peer) => core.pause(peer),
+        Command::Resume(peer) => core.resume(peer),
+        Command::RefuseFor(peer, time) => core.refuse_for(peer, time),
         Command::SyncV11(command) => core.apply_v11(command),
         Command::RequestViewReport(peer, nonce) => core.request_view_report(peer, nonce),
         Command::RespondViewReport(channel, body) => core.respond_view_report(channel, body),

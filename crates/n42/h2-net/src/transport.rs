@@ -2316,6 +2316,8 @@ impl std::fmt::Debug for TransportCore {
 /// wire and every GossipSub parameter are the same either way.
 pub struct H2V4Transport {
     inner: Inner,
+    /// What was read ahead of the caller, consensus first.
+    order: crate::event_order::EventOrder,
     identity: H2V4ChainIdentity,
     local_peer_id: PeerId,
     commit_qc_peers: crate::sync_v11::peers::CommitQcPeers,
@@ -2330,6 +2332,16 @@ pub struct H2V4Transport {
 enum Inner {
     Inline(Box<TransportCore>),
     OffLoop(crate::pump::OffLoop),
+}
+
+impl Inner {
+    /// The swarm's next event, in the swarm's order. Cancel-safe.
+    async fn next_event(&mut self) -> Option<TransportEvent> {
+        match self {
+            Self::Inline(core) => core.next_event().await,
+            Self::OffLoop(off) => off.next_event().await,
+        }
+    }
 }
 
 impl H2V4Transport {
@@ -2351,6 +2363,7 @@ impl H2V4Transport {
             commit_view,
             fleet_peers: core.fleet_peer_ids(),
             allowlist_stats: core.allowlist_stats(),
+            order: Default::default(),
             inner: Inner::Inline(Box::new(core)),
         })
     }
@@ -2361,8 +2374,8 @@ impl H2V4Transport {
     /// Must be called inside a tokio runtime; on a multi-thread runtime the
     /// task runs on a worker, so gossip decoding (envelopes, native messages,
     /// the G2 decompression of every vote signature) and GossipSub's own state
-    /// machine leave the thread that awaits [`Self::next_event`]. Events keep
-    /// the order the swarm produced them in.
+    /// machine leave the thread that awaits [`Self::next_event`]. Events of one
+    /// kind keep the order the swarm produced them in.
     pub fn with_keypair_off_loop(config: TransportConfig, keypair: Keypair) -> Result<Self, TransportError> {
         let commit_view = config.profile1.as_ref().map(|p| p.commit_view.clone());
         let core = TransportCore::with_keypair(config, keypair)?;
@@ -2373,6 +2386,7 @@ impl H2V4Transport {
             commit_view,
             fleet_peers: core.fleet_peer_ids(),
             allowlist_stats: core.allowlist_stats(),
+            order: Default::default(),
             inner: Inner::OffLoop(crate::pump::OffLoop::spawn(core)),
         })
     }
@@ -2782,15 +2796,32 @@ impl H2V4Transport {
     }
 
     /// The next event: polls the swarm inline, or takes what the transport's
-    /// own task forwarded.
+    /// own task forwarded. Reads a little ahead and hands out consensus
+    /// events before bodies, transactions and sync; events of one kind keep
+    /// their order.
     ///
-    /// Returns `None` only if the swarm stream (or its task) ends, which it
-    /// does not do in normal operation.
+    /// Cancel-safe: what was read stays here. Returns `None` only if the
+    /// swarm stream (or its task) ends, which it does not do in normal
+    /// operation.
     pub async fn next_event(&mut self) -> Option<TransportEvent> {
-        match &mut self.inner {
-            Inner::Inline(core) => core.next_event().await,
-            Inner::OffLoop(off) => off.next_event().await,
+        if self.order.is_empty() {
+            let event = self.inner.next_event().await?;
+            self.order.push(event);
         }
+        for _ in 0..crate::event_order::READ_AHEAD {
+            if !self.order.has_room() {
+                break;
+            }
+            let ready = tokio::select! {
+                biased;
+                event = self.inner.next_event() => event,
+                () = std::future::ready(()) => None,
+            };
+            // The end of the stream shows again once the queues are empty.
+            let Some(event) = ready else { break };
+            self.order.push(event);
+        }
+        self.order.pop()
     }
 
     /// Decodes one gossip payload.

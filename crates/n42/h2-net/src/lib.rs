@@ -22,6 +22,7 @@ pub mod block_gossip;
 pub mod tx_gossip;
 pub mod config;
 pub mod consensus_msg;
+mod event_order;
 pub mod message_id;
 pub mod observer;
 mod pump;

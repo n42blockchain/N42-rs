@@ -1615,6 +1615,8 @@ impl StandingRedrive {
 const MAX_BODY_REQUEST_TIMES: usize = 1024;
 /// Transport events handled per step beyond the one the select takes.
 const MAX_TRANSPORT_DRAIN: usize = 256;
+/// Transport events handled between two looks at the node's own reports.
+const OWN_REPORTS_EVERY: usize = 32;
 /// Pulled blocks imported per step. Importing a whole window of 1024 in one
 /// go kept the swarm unpolled for the fifty seconds it took; gov5's streams
 /// to this node timed out meanwhile and it dropped the connection. Between
@@ -4184,6 +4186,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         let mut handle = std::time::Duration::ZERO;
         let mut slowest = (std::time::Duration::ZERO, "");
         for _ in 0..MAX_TRANSPORT_DRAIN {
+            // This node's own reports do not wait behind the whole drain: a
+            // vote may hang on an import that has long been answered.
+            if drained > 0 && drained % OWN_REPORTS_EVERY == 0 {
+                self.drain_own_reports(events).await?;
+            }
             let at = std::time::Instant::now();
             let ready = tokio::select! {
                 biased;
@@ -4223,7 +4230,6 @@ impl<E: ExecutionLayer> H2Service<E> {
             handle += at.elapsed();
         }
         self.last_drain = (poll.as_millis() as u64, handle.as_millis() as u64, slowest.0.as_millis() as u64, slowest.1);
-        let _ = events;
         Ok(drained)
     }
 
@@ -5442,6 +5448,19 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         while let Some(end) = self.own_import_ends.as_mut().and_then(|rx| rx.try_recv().ok()) {
             self.on_own_import_end(end, events).await?;
+        }
+        Ok(())
+    }
+
+    /// Everything this node's own tasks have reported and the loop not yet
+    /// taken: commit forkchoices, own imports, follower imports.
+    async fn drain_own_reports(&mut self, events: &mut Vec<ServiceEvent>) -> Result<(), ServiceError> {
+        self.drain_commit_reports(events).await?;
+        self.drain_own_import_reports(events).await?;
+        while let Some(report) = self.foreign_imports.as_mut().and_then(|rx| rx.try_recv().ok()) {
+            for action in self.driver.finish_execute(report).await {
+                self.apply_driver_action(action, events)?;
+            }
         }
         Ok(())
     }

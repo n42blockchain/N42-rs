@@ -457,6 +457,37 @@ fn a_floor_set_after_an_answer_silences_the_next() {
     assert!(e.view_report(NONCE).is_none());
 }
 
+/// A member with a whole record answers from the higher of its last vote and
+/// its floor on, by whatever its certificates enter.
+#[test]
+fn the_higher_of_the_last_vote_and_the_floor_decides_on_a_report() {
+    // The floor is above the last vote.
+    let (mut e, sks, vs, _rx, _log) = engine_with_log(0);
+    tenure8(&mut e);
+    assert!(e.adopt_embedded_tc(&tc_by(&e, &sks, &vs, 1, &[1, 2, 3])).expect("TC(1)"));
+    e.on_timeout().expect("the timer");
+    assert_eq!((e.highest_signed_view(), e.journalled_enter()), (8, 8));
+    assert!(e.view_report(NONCE).is_some(), "the vote is covered");
+    e.set_vote_floor(17).expect("the floor");
+    assert_eq!(e.view_report_signed(), 17);
+    assert!(e.view_report(NONCE).is_none(), "enter 8 < 17");
+    assert!(e.adopt_embedded_tc(&tc_by(&e, &sks, &vs, 9, &[1, 2, 3])).expect("TC(9)"));
+    assert!(e.view_report(NONCE).is_none(), "enter 16 < 17, though above the vote");
+    assert!(e.adopt_embedded_tc(&tc_by(&e, &sks, &vs, 16, &[1, 2, 3])).expect("TC(16)"));
+    let (cert, v_m) = e.view_report_certificate().expect("answers");
+    assert!(v_m >= 17 && cert.enter(|view| e.view_after_tc(view)) >= 17);
+    assert!(e.view_report(NONCE).is_some());
+
+    // The last vote is above the floor.
+    let (mut e, sks, vs, _rx, _log) = recovered(0, 6, 6);
+    tenure8(&mut e);
+    e.set_vote_floor(1).expect("the floor");
+    assert_eq!((e.highest_signed_view(), e.view_report_signed(), e.journalled_enter()), (6, 6, 1));
+    assert!(e.view_report(NONCE).is_none(), "enter 1 covers the floor, not the vote");
+    assert!(e.adopt_embedded_tc(&tc_by(&e, &sks, &vs, 6, &[1, 2, 3])).expect("TC(6)"));
+    assert!(e.view_report(NONCE).is_some(), "enter 8");
+}
+
 /// An abstaining member answers nothing, whatever certificate it holds; the
 /// floor it takes ends the abstention, and the silence once an entry covers
 /// that floor.

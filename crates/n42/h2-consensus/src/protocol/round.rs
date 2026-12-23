@@ -631,4 +631,24 @@ mod tests {
         assert!(!state.may_commit_vote_in(6), "E7a: none in the timed-out view either");
         assert!(state.may_commit_vote_in(7));
     }
+
+    /// The wait for a QC ends when that very QC becomes the lock, by a commit
+    /// as by a raise, and by no other one.
+    #[test]
+    fn a_wait_for_the_lock_ends_with_that_qc_only() {
+        for by_commit in [false, true] {
+            let mut state = RoundState::new();
+            state.advance_view(9);
+            let set = |state: &mut RoundState, view: u64| {
+                if by_commit { state.commit(make_qc(view)) } else { state.update_locked_qc(&make_qc(view)) }
+            };
+            let awaited = make_qc(5);
+            state.await_lock(Some((5, awaited.block_hash)));
+            set(&mut state, 3);
+            assert!(state.awaits_lock(), "by commit {by_commit}: another QC");
+            set(&mut state, 5);
+            assert!(!state.awaits_lock(), "by commit {by_commit}");
+            assert_eq!(state.locked_qc().view, 5);
+        }
+    }
 }

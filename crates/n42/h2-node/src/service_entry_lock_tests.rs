@@ -753,6 +753,12 @@ async fn a_voting_halt_ends_the_work_on_a_withheld_certificate() {
     assert!(rig.svc.engine.withheld_entry());
 }
 
+/// Every pause is over: whatever may be asked for is asked for now.
+fn everything_is_due(rig: &mut Rig) {
+    rig.svc.body_requested_at.clear();
+    rig.svc.lock_wish_peer_up();
+}
+
 /// The execution layer calls the block INVALID: not asked for again. A
 /// forged body under its hash changes nothing.
 #[tokio::test]
@@ -762,13 +768,58 @@ async fn an_invalid_withheld_block_is_given_up() {
     let refused = rig.svc.decode_body(&body).expect("decodes");
     let mut forged = refused.clone();
     forged.transactions.push(vec![1, 2, 3].into());
+    within(rig.svc.recheck_withheld_entry()).await;
+    assert_eq!(withheld_asks(&rig), 1);
     rig.svc.note_refused_body(&forged, "bad", false);
     assert_eq!(rig.svc.withheld_entry.given_up, None, "a forgery");
+    everything_is_due(&mut rig);
+    within(rig.svc.recheck_withheld_entry()).await;
+    assert_eq!(withheld_asks(&rig), 2, "still wanted");
     rig.svc.note_refused_body(&refused, "bad", false);
     assert_eq!(rig.svc.withheld_entry.given_up, Some(b));
+    everything_is_due(&mut rig);
+    within(rig.svc.recheck_withheld_entry()).await;
+    assert_eq!(withheld_asks(&rig), 2, "not asked for again");
+    assert!(rig.svc.engine.withheld_entry());
+}
+
+/// Refused without having been executed, because its parent lost its height
+/// to a commit: not asked for again either.
+#[tokio::test]
+async fn a_withheld_block_on_a_dead_parent_is_given_up() {
+    let (mut rig, _peer, b) = Box::pin(withholding()).await;
+    let (_, _, body) = block(2, block(1, ID.genesis_hash).0);
+    rig.svc.remember_body(b, body);
+    let reason = "its parent lost its height to a committed block".to_owned();
+    rig.svc.apply_driver_action(DriverAction::Rejected { block_hash: b, reason }, &mut Vec::new()).expect("applied");
+    assert_eq!(rig.svc.withheld_entry.given_up, Some(b));
+    everything_is_due(&mut rig);
     within(rig.svc.recheck_withheld_entry()).await;
     assert_eq!(withheld_asks(&rig), 0);
-    assert!(rig.svc.engine.withheld_entry());
+}
+
+/// A pull brings the bodies itself: nothing is asked for beside it.
+#[tokio::test]
+async fn a_withheld_block_is_not_asked_for_during_a_pull() {
+    let (mut rig, peer, _) = Box::pin(withholding()).await;
+    rig.svc.catch_up = Some(CatchUp::new(*peer.svc.transport.local_peer_id(), 1, 9));
+    within(rig.svc.recheck_withheld_entry()).await;
+    assert_eq!(withheld_asks(&rig), 0);
+    rig.svc.catch_up = None;
+    within(rig.svc.recheck_withheld_entry()).await;
+    assert_eq!(withheld_asks(&rig), 1);
+}
+
+/// With no peer connected nobody is asked, and the pause does not grow.
+#[tokio::test]
+async fn an_ask_that_reaches_nobody_does_not_count() {
+    let (mut rig, b, _) = restart(Found { journalled: &[1], ..Found::default() }).await;
+    assert!(rig.svc.transport.connected_peer_ids().is_empty());
+    let start = std::time::Instant::now();
+    for second in 0..60 {
+        rig.svc.fetch_withheld_block(b, start + Duration::from_secs(second));
+    }
+    assert_eq!(rig.svc.withheld_entry.wish, Some(LockBlockWish::new(b)));
 }
 
 /// Refused at first, the block is imported by another road later: the proof

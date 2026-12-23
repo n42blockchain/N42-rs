@@ -75,7 +75,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             Err(reason) => warn!(target: "n42.h2.node", lock_view = self.engine.locked_qc().view, qc_view = qc.view,
                 block = %qc.block_hash, reason,
-                "the journalled entry certificate's QC is above the restored lock, but its block is not proven durable and verified here; the restored lock stands and the certificate is not sent on"),
+                "the journalled entry certificate's QC is above the restored lock, but its block is not proven durable and verified here; the restored lock stands"),
         }
     }
 

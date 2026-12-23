@@ -104,7 +104,8 @@ impl ConsensusEngine {
 
     /// Broadcasts the Timeouts wished for that are allowed now, as many as
     /// the interval has room for; the others stay wished for. One sent before
-    /// is the same message again.
+    /// is the same message again. A wish this node can show a certificate for
+    /// by now is answered by that one and ends.
     pub(super) fn time_out_views_behind(&mut self) -> ConsensusResult<()> {
         if self.entry.views_behind.is_empty() {
             return Ok(());
@@ -126,7 +127,6 @@ impl ConsensusEngine {
                     && **view <= gave_up
                     && self.round_state.vote_floor().permits(**view)
                     && self.is_local_validator_active_for_view(**view)
-                    && self.view_cert_reply(**view).is_none()
             })
             .map(|(view, wish)| (wish.sent.as_ref().map(|(_, sent)| *sent), *view))
             .collect();
@@ -134,7 +134,15 @@ impl ConsensusEngine {
         // One time for all sent here, so that the highest goes first again.
         let now = Instant::now();
         let mut out = Vec::new();
-        for (_, view) in next.into_iter().take(room) {
+        for (_, view) in next {
+            if out.len() == room {
+                break;
+            }
+            // A certificate answers it now: no wish any more.
+            if self.view_cert_reply(view).is_some() {
+                wished.remove(&view);
+                continue;
+            }
             let Some(wish) = wished.get_mut(&view) else { continue };
             let timeout = match wish.sent.take() {
                 Some((timeout, _)) => timeout,

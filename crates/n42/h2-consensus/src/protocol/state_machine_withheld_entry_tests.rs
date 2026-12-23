@@ -471,6 +471,37 @@ fn at_most_four_views_behind_an_interval() {
     assert_eq!(views(&timeouts(&mut r)), vec![(now, LOCK)], "nothing is wanted any more");
 }
 
+/// A certificate that comes to lead past the views wished for answers them:
+/// no Timeout goes out for them, and each wish is looked at once.
+#[test]
+fn a_certificate_answers_each_standing_wish_once() {
+    let mut r = restarted(0, false);
+    let now = LOCK + 50;
+    r.e.advance_to_view(now).expect("entered");
+    for view in LOCK + 1..now {
+        behind(&mut r, view, 1);
+    }
+    r.e.on_timeout().expect("the timer");
+    assert_eq!(timeouts(&mut r).len(), 5, "the own view's and four");
+    for sender in [1, 2] {
+        behind(&mut r, now, sender);
+    }
+    assert_eq!(r.e.current_view(), now + 1, "a TC of the own view");
+    r.e.on_timeout().expect("the timer");
+    an_interval_later(&mut r);
+    let _ = timeouts(&mut r);
+
+    let looked = |r: &Restarted| r.e.entry.replies_looked_for.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let _ = looked(&r);
+    behind(&mut r, LOCK + 1, 1);
+    assert_eq!(looked(&r), 45, "each of the wishes that still stood");
+    for sender in [1, 2, 3] {
+        behind(&mut r, LOCK + 1, sender);
+        assert_eq!(looked(&r), 1, "the view asked for alone");
+    }
+    assert!(timeouts(&mut r).is_empty(), "the certificate is the answer");
+}
+
 /// A halted member sends nothing, not even a message it sent before.
 #[test]
 fn a_halted_member_answers_no_view_behind() {

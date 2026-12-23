@@ -93,6 +93,8 @@ impl ConsensusEngine {
     /// E < S, and records nothing. A restored entry certificate that is held
     /// back ([`Self::withheld_entry`]) is not among those held.
     pub fn view_cert_reply(&self, view: ViewNumber) -> Option<ViewCertReply> {
+        #[cfg(test)]
+        self.entry.replies_looked_for.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let vat = self.vat();
         let mut held: Vec<EntryCertificate> =
             self.held_certificates().into_iter().filter(|cert| !matches!(cert, EntryCertificate::Jc(_))).collect();

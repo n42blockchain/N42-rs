@@ -268,6 +268,13 @@ fn valid(checked: bool) -> Heard {
 
 /// Files `header` as one of this node's own builds.
 fn file_build(header: &Header) -> B256 {
+    let hash = executed(header).recovered_block.hash();
+    file_build_under(header, hash)
+}
+
+/// The same with the build filed under `hash`, as a leader's own build whose
+/// sealed header has another hash than the builder's.
+fn file_build_under(header: &Header, hash: B256) -> B256 {
     let execution = executed(header);
     let built = n42_engine_types::built_executions::BuiltExecution {
         block: Arc::clone(&execution.recovered_block),
@@ -275,7 +282,6 @@ fn file_build(header: &Header) -> B256 {
         hashed_state: Arc::clone(&execution.hashed_state),
         trie_updates: Arc::clone(&execution.trie_updates),
     };
-    let hash = built.block.hash();
     n42_engine_types::built_executions::remember(hash, built);
     hash
 }
@@ -748,6 +754,44 @@ async fn own_block_answered_at_insert() {
     }
     let (status, _, _, _) = call.await.expect("task").expect("answered");
     assert_eq!(status.status, PayloadStatusEnum::Valid);
+}
+
+/// Depth 2: a header names its grandparent by the sealed hash. The own-block
+/// hand-off files the result under that hash itself, so the head's result
+/// does not hang on the sealed-to-built alias, of which only 16 are kept:
+/// builds that nothing commits push that one out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_own_heads_result_outlives_its_alias() {
+    use n42_engine_types::executed_fields::{built_of, get, note_built, remember, ExecutedFields};
+    let _builds = BUILDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reuse = instant_reuse();
+    let (engine, _engine_rx) = parked_engine();
+    let deferred = Arc::new(crate::answer_at_insert::Deferred::default());
+
+    let head = header(530, 0x5a);
+    let sealed = head.hash_slow();
+    // The builder's hash is another one than the sealed one.
+    let built = file_build_under(&head, B256::repeat_byte(0x5b));
+    let fields = ExecutedFields {
+        state_root: B256::repeat_byte(0x5c),
+        receipts_root: B256::repeat_byte(0x5d),
+        logs_bloom: Default::default(),
+        gas_used: 21_000,
+        requests_hash: B256::ZERO,
+    };
+    remember(built, fields);
+    note_built(sealed, built);
+    let (status, ..) = own_block_by_header_with(Some(&reuse), &engine, &alloy_rlp::encode(&head), None, Some(&deferred))
+        .await
+        .expect("handed off");
+    assert_eq!(status.status, PayloadStatusEnum::Valid);
+
+    // Seventeen own builds on own blocks, none of them committed.
+    for i in 0..17u8 {
+        note_built(B256::repeat_byte(0x60 + i), B256::repeat_byte(0x80 + i));
+    }
+    assert_eq!(built_of(&sealed), None, "the alias is gone");
+    assert_eq!(get(&sealed), Some(fields), "the result is not");
 }
 
 /// What a [`recording_reuse`] was handed: per executed insert, the block's

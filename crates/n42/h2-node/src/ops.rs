@@ -32,6 +32,10 @@ pub const METRIC_COMMITTED_VIEW: &str = "n42_committed_view";
 pub const METRIC_COMMITTED_NUMBER: &str = "n42_committed_number";
 /// J2: views this node's pacemaker timed out.
 pub const METRIC_VIEW_TIMEOUTS_TOTAL: &str = "n42_view_timeouts_total";
+/// Checks of consensus messages charged to the connection that brought the
+/// message: a signature or certificate that is false, or one message too many
+/// under one signature. Zero as long as every peer passes on true ones only.
+pub const METRIC_CHECK_CHARGED_TOTAL: &str = "n42_consensus_check_charged_total";
 /// Peers whose gossip was paused because their consensus messages wait for a
 /// check; one of a configured member is an alarm.
 pub const METRIC_CHECK_PAUSES_TOTAL: &str = "n42_consensus_check_pauses_total";
@@ -112,6 +116,7 @@ pub fn install_prometheus() -> Option<PrometheusHandle> {
     metrics::describe_gauge!(METRIC_COMMITTED_VIEW, "View of the last committed block");
     metrics::describe_gauge!(METRIC_COMMITTED_NUMBER, "Number of the last committed block");
     metrics::describe_counter!(METRIC_VIEW_TIMEOUTS_TOTAL, "Views this node timed out");
+    metrics::describe_counter!(METRIC_CHECK_CHARGED_TOTAL, "Consensus messages charged to the peer that brought them");
     metrics::describe_counter!(METRIC_CHECK_PAUSES_TOTAL, "Peers paused while their consensus messages wait for a check");
     metrics::describe_counter!(METRIC_CHECK_DISCONNECTS_TOTAL, "Strangers disconnected for false consensus messages");
     metrics::describe_counter!(METRIC_TC_FORMED_TOTAL, "Timeout certificates this node formed");
@@ -125,6 +130,7 @@ pub fn install_prometheus() -> Option<PrometheusHandle> {
     // Present from the first scrape, before anything happened.
     for name in [
         METRIC_VIEW_TIMEOUTS_TOTAL,
+        METRIC_CHECK_CHARGED_TOTAL,
         METRIC_CHECK_PAUSES_TOTAL,
         METRIC_CHECK_DISCONNECTS_TOTAL,
         METRIC_TC_FORMED_TOTAL,

@@ -3805,6 +3805,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         self.fill_committed_head_links().await;
         self.report_committed_head_wait(std::time::Instant::now());
+        self.report_checks(std::time::Instant::now());
         self.hold_view_clock_until_meshed();
 
         // Drain, then propose, then drain again — before waiting, not after.

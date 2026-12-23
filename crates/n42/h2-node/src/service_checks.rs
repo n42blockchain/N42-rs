@@ -40,7 +40,7 @@ use n42_h2_primitives::consensus::{ConsensusMessage, TimeoutCertificate};
 use n42_h2_wire::h2_v4::{encode_envelope, H2V4Envelope};
 use n42_h2_wire::h2_wire::{H2Message, H2MessageKind, H2TimeoutCertificate};
 use tokio::sync::mpsc;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use super::{report_engine_error, wire_bridge, H2Service};
 use crate::consensus_msgs::MAX_BLS_IN_FLIGHT;
@@ -114,6 +114,20 @@ pub(super) struct Checked {
     free: bool,
 }
 
+/// The time between two lines of [`H2Service::report_checks`].
+const REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// What the checks came to since the start.
+#[derive(Debug, Default)]
+pub(super) struct Totals {
+    checked: u64,
+    pub(super) charged: u64,
+    paused: u64,
+    disconnected: u64,
+    last_charged: Option<PeerId>,
+    told: Option<Instant>,
+}
+
 /// The state of the checks.
 #[derive(Debug)]
 pub(super) struct Checks {
@@ -127,6 +141,7 @@ pub(super) struct Checks {
     /// Requests of strangers in hand.
     pub(super) requests: usize,
     pub(super) back: (mpsc::UnboundedSender<Checked>, mpsc::UnboundedReceiver<Checked>),
+    pub(super) totals: Totals,
 }
 
 impl Checks {
@@ -144,6 +159,7 @@ impl Checks {
             at_once: checks_at_once(),
             requests: 0,
             back: mpsc::unbounded_channel(),
+            totals: Totals::default(),
         }
     }
 
@@ -269,6 +285,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     fn disconnect_stranger(&mut self, peer: PeerId) {
         warn!(target: "n42.h2.node", %peer, "the failed checks of a peer used up its budget; disconnected");
         metrics::counter!(crate::ops::METRIC_CHECK_DISCONNECTS_TOTAL).increment(1);
+        self.checks.totals.disconnected += 1;
         self.transport.refuse_for(peer, REFUSED_FOR);
     }
 
@@ -299,6 +316,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             error!(target: "n42.h2.node", %peer, member,
                 "a peer's consensus messages fail their checks or come faster than they are checked; its gossip is paused");
             metrics::counter!(crate::ops::METRIC_CHECK_PAUSES_TOTAL).increment(1);
+            self.checks.totals.paused += 1;
             self.transport.pause(peer);
         }
         for peer in self.checks.queue.take_disconnected() {
@@ -393,6 +411,14 @@ impl<E: ExecutionLayer> H2Service<E> {
             // copy of one gets here, so a member far behind pays one unit.
             let over = subject.view.saturating_add(n42_h2_consensus::FUTURE_VIEW_WINDOW) < self.engine.current_view();
             costs |= holds && over;
+        }
+        if !free {
+            self.checks.totals.checked += 1;
+            if costs {
+                self.checks.totals.charged += 1;
+                self.checks.totals.last_charged = Some(peer);
+                metrics::counter!(crate::ops::METRIC_CHECK_CHARGED_TOTAL).increment(1);
+            }
         }
         self.checks.queue.checked(&peer, free || !costs);
         if holds {
@@ -592,6 +618,20 @@ impl<E: ExecutionLayer> H2Service<E> {
                 peers = peers.len(), "a member's repeated Timeout is passed on");
             self.send_consensus_msg(&envelope, &peers);
         }
+    }
+
+    /// Says once a minute what the checks came to, also when that is nothing:
+    /// `charged=0 paused=0` on a node that checks is what shows that no peer
+    /// brings it false messages. `true` when it did.
+    pub(super) fn report_checks(&mut self, now: Instant) -> bool {
+        let totals = &mut self.checks.totals;
+        if !self.consensus_msg_on || totals.told.is_some_and(|at| now.saturating_duration_since(at) < REPORT_EVERY) {
+            return false;
+        }
+        totals.told = Some(now);
+        info!(target: "n42.h2.node", checked = totals.checked, charged = totals.charged, paused = totals.paused,
+            disconnected = totals.disconnected, last_charged = ?totals.last_charged, "consensus message checks since the start");
+        true
     }
 
     /// `peer` is connected anew. What was left of its last connection may

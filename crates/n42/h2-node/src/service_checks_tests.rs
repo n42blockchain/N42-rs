@@ -1589,3 +1589,22 @@ async fn a_refused_peer_stays_out_for_its_time_and_is_heard_after() {
     assert!(back.expect("comes back") >= TIME, "back after {back:?}");
     assert!(is_heard(&mut a, &mut b, Duration::from_secs(20)).await);
 }
+
+/// The operator's line comes once a minute, with nothing charged for true
+/// messages and one for a false one.
+#[tokio::test]
+async fn the_operators_line_counts_what_was_charged() {
+    let mut rig = p1_node(0).await;
+    let now = std::time::Instant::now();
+    assert!(rig.svc.report_checks(now), "at the start already");
+    let peer = member(&mut rig);
+    let real = timeout(&rig, 1, 1, 2, qc(&rig, 1, BLOCK));
+    arrives(&mut rig, peer, real).await;
+    assert_eq!(rig.svc.checks.totals.charged, 0);
+    let forged = timeout(&rig, 2, 1, 2, genesis_qc());
+    arrives(&mut rig, peer, forged.clone()).await;
+    arrives(&mut rig, peer, forged).await;
+    assert_eq!(rig.svc.checks.totals.charged, 1, "the second time it is known");
+    assert!(!rig.svc.report_checks(now + Duration::from_secs(59)));
+    assert!(rig.svc.report_checks(now + Duration::from_secs(60)));
+}

@@ -2385,6 +2385,7 @@ impl ConsensusEngine {
             if let ConsensusMessage::Timeout(ref timeout) = msg {
                 self.adopt_timeout_qc(timeout)?;
                 self.answer_stale_timeout(timeout)?;
+                self.note_view_behind(timeout)?;
             }
             tracing::trace!(target: "n42::cl::engine", current_view, msg_view = view, "discarding stale consensus message");
             return Ok(());
@@ -8966,6 +8967,10 @@ mod am46_tests;
 #[cfg(test)]
 #[path = "state_machine_withheld_entry_tests.rs"]
 mod withheld_entry_tests;
+
+#[cfg(test)]
+#[path = "state_machine_withheld_vector_tests.rs"]
+mod withheld_vector_tests;
 
 #[cfg(test)]
 #[path = "state_machine_view_cert_tests.rs"]

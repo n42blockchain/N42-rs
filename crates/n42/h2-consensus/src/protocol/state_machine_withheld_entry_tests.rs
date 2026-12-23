@@ -4,7 +4,8 @@
 //! Ruling 52: an entry certificate restored at start whose QC (a TC's
 //! HighQC) is above the restored lock leaves this node by no road, until the
 //! lock reaches that QC; then it is sent unchanged. One test per road, each
-//! for a QC entry and a TC entry.
+//! for a QC entry and a TC entry. Then the Timeouts for the views behind
+//! ([`super::super::views_behind`]), one test per condition.
 
 use super::profile1_tests::{key, outputs, prepare_qc, proposed_justify, timeout, Keys};
 use super::*;
@@ -252,5 +253,205 @@ fn a_commit_qc_is_not_withheld_whatever_the_record_says() {
                 assert_eq!(r.e.locked_qc().view, LOCK);
             }
         }
+    }
+}
+
+/// The Timeouts broadcast: (view, HighQC view, signature).
+fn timeouts(r: &mut Restarted) -> Vec<(u64, u64, Vec<u8>)> {
+    outputs(&mut r.rx)
+        .iter()
+        .filter_map(|o| match o {
+            EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(t)) => {
+                Some((t.view, t.high_qc.view, t.signature.to_bytes().to_vec()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn views(sent: &[(u64, u64, Vec<u8>)]) -> Vec<(u64, u64)> {
+    sent.iter().map(|(view, high, _)| (*view, *high)).collect()
+}
+
+fn behind(r: &mut Restarted, view: u64, sender: u32) {
+    let event = timeout(&r.e, &r.sks, view, sender, QuorumCertificate::genesis());
+    r.e.process_event(event).expect("a stale timeout");
+}
+
+/// A member restarted in [`NOW`] that has already timed it out.
+fn gave_up_now(by_tc: bool) -> Restarted {
+    let mut r = restarted(0, by_tc);
+    r.e.on_timeout().expect("the timer");
+    assert_eq!(views(&timeouts(&mut r)), vec![(NOW, LOCK)]);
+    r
+}
+
+/// One Timeout per view behind and base timeout, whoever asks and how often;
+/// asked again later, the same message; after a restart, the same signature.
+#[test]
+fn a_view_behind_gets_one_timeout_per_interval() {
+    for by_tc in [false, true] {
+        let mut r = gave_up_now(by_tc);
+        behind(&mut r, ENTRY, 1);
+        let first = timeouts(&mut r);
+        assert_eq!(views(&first), vec![(ENTRY, LOCK)], "by_tc {by_tc}");
+        behind(&mut r, ENTRY, 2);
+        behind(&mut r, ENTRY, 1);
+        assert!(timeouts(&mut r).is_empty(), "by_tc {by_tc}: once per interval");
+        let interval = r.e.pacemaker().timeout_duration(0);
+        let Some(Some((_, sent))) = r.e.entry.views_behind.get_mut(&ENTRY) else { panic!("signed") };
+        *sent = sent.checked_sub(interval).expect("the host is up longer than one timeout");
+        behind(&mut r, ENTRY, 2);
+        assert_eq!(timeouts(&mut r), first, "by_tc {by_tc}: the same message when asked again");
+        behind(&mut r, ENTRY, 3);
+        assert!(timeouts(&mut r).is_empty(), "by_tc {by_tc}: a new interval has begun");
+
+        let mut restarted = gave_up_now(by_tc);
+        behind(&mut restarted, ENTRY, 3);
+        assert_eq!(timeouts(&mut restarted), first, "by_tc {by_tc}: the same signature after a restart");
+    }
+}
+
+/// Only once both vote records cover the view: the wish waits for this
+/// node's own Timeout.
+#[test]
+fn a_view_behind_waits_for_the_vote_record() {
+    let mut r = restarted(0, false);
+    behind(&mut r, ENTRY, 1);
+    assert!(timeouts(&mut r).is_empty(), "a vote could still follow in that view");
+    // A Round-1 vote alone does not cover it: a commit vote could follow.
+    r.e.round_state.record_vote(NOW);
+    behind(&mut r, ENTRY - 1, 1);
+    assert!(timeouts(&mut r).is_empty(), "the commit-vote record is below");
+    r.e.on_timeout().expect("the timer");
+    assert_eq!(views(&timeouts(&mut r)), vec![(NOW, LOCK), (ENTRY - 1, LOCK), (ENTRY, LOCK)]);
+}
+
+/// Above the lock's view only, and at most fifty views back.
+#[test]
+fn a_view_behind_is_bounded_both_ways() {
+    let mut r = gave_up_now(false);
+    behind(&mut r, LOCK, 1);
+    assert!(timeouts(&mut r).is_empty(), "the lock's own view");
+    behind(&mut r, LOCK + 1, 1);
+    assert_eq!(views(&timeouts(&mut r)), vec![(LOCK + 1, LOCK)]);
+
+    let mut r = restarted(0, false);
+    r.e.advance_to_view(LOCK + 60).expect("entered");
+    assert!(r.e.withheld_entry());
+    r.e.on_timeout().expect("the timer");
+    let _ = timeouts(&mut r);
+    behind(&mut r, LOCK + 9, 1);
+    assert!(timeouts(&mut r).is_empty(), "51 views back");
+    behind(&mut r, LOCK + 10, 1);
+    assert_eq!(views(&timeouts(&mut r)), vec![(LOCK + 10, LOCK)], "50 views back");
+}
+
+/// Not while abstaining, and not at or below the vote floor: a forgotten
+/// `CommitVote` could be there.
+#[test]
+fn a_view_behind_needs_a_vote_record_that_is_whole() {
+    let mut r = restarted(0, false);
+    r.e.abstain_without_floor();
+    r.e.on_timeout().expect("an abstaining member times out");
+    let _ = timeouts(&mut r);
+    behind(&mut r, ENTRY, 1);
+    assert!(timeouts(&mut r).is_empty(), "abstaining");
+
+    let mut r = restarted(0, false);
+    r.e.set_vote_floor(ENTRY - 1).expect("a floor");
+    r.e.on_timeout().expect("the timer");
+    let _ = timeouts(&mut r);
+    behind(&mut r, ENTRY - 1, 1);
+    assert!(timeouts(&mut r).is_empty(), "at the floor");
+    behind(&mut r, ENTRY, 1);
+    assert_eq!(views(&timeouts(&mut r)), vec![(ENTRY, LOCK)], "above the floor");
+}
+
+/// A forged Timeout asks for nothing.
+#[test]
+fn a_view_behind_needs_a_valid_timeout() {
+    let mut r = gave_up_now(false);
+    let ConsensusEvent::Message(ConsensusMessage::Timeout(mut forged)) =
+        timeout(&r.e, &r.sks, ENTRY, 1, QuorumCertificate::genesis())
+    else {
+        panic!("a timeout")
+    };
+    forged.sender = 2;
+    let _ = r.e.process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(forged)));
+    assert!(timeouts(&mut r).is_empty());
+}
+
+/// The HighQC is the lock that is durable here, not one in memory only.
+#[test]
+fn a_timeout_for_a_view_behind_carries_the_durable_lock() {
+    let mut r = gave_up_now(false);
+    let in_memory = prepare_qc(&r.e, &r.sks, &r.vs, LOCK + 5, B256::repeat_byte(0x15));
+    assert!(r.e.adopt_qc(&in_memory));
+    assert_eq!((r.e.locked_qc().view, r.e.persistable_lock().view), (LOCK + 5, LOCK));
+    behind(&mut r, ENTRY, 1);
+    assert_eq!(views(&timeouts(&mut r)), vec![(ENTRY, LOCK)]);
+}
+
+/// What a healthy member does for late Timeouts is what it did before: its own
+/// last Timeout to each sender, its certificate to who asks, and nothing new
+/// signed or noted.
+#[test]
+fn a_healthy_member_answers_late_timeouts_as_before() {
+    let (mut e, sks, vs, mut rx) = super::profile1_tests::engine(0, true, VoteRules::PROFILE1);
+    e.advance_to_view(ENTRY).expect("entered");
+    let qc = prepare_qc(&e, &sks, &vs, ENTRY, B256::repeat_byte(0x21));
+    e.adopt_qc_by(&qc, crate::QcCarrier::AboveView).expect("entered");
+    e.on_timeout().expect("the timer");
+    let _ = outputs(&mut rx);
+    let marks = (e.round_state.last_voted_view(), e.round_state.last_commit_voted_view());
+    for _ in 0..3 {
+        for sender in 1..4u32 {
+            for view in [ENTRY, ENTRY - 1] {
+                e.process_event(timeout(&e, &sks, view, sender, QuorumCertificate::genesis())).expect("a late timeout");
+            }
+        }
+    }
+    let sent = outputs(&mut rx);
+    assert_eq!(sent.len(), 3, "one answer to each sender, no broadcast: {sent:?}");
+    for (output, sender) in sent.iter().zip(1..4u32) {
+        let EngineOutput::SendToValidator(to, ConsensusMessage::Timeout(t)) = output else { panic!("{output:?}") };
+        assert_eq!((*to, t.view, t.high_qc.view), (sender, NOW, ENTRY));
+    }
+    assert_eq!(replied(&e, ENTRY), Some(bytes(&EntryCertificate::Qc(qc))));
+    assert!(e.entry.views_behind.is_empty());
+    assert_eq!((e.round_state.last_voted_view(), e.round_state.last_commit_voted_view()), marks);
+}
+
+/// A certificate this node may send comes first where it is enough.
+#[test]
+fn a_certificate_that_may_be_sent_comes_first() {
+    let mut r = gave_up_now(false);
+    let low = r.e.locked_qc().clone();
+    r.e.high_tc = Some(tc_with(&r.e, &r.sks, &r.vs, &low));
+    behind(&mut r, ENTRY, 1);
+    assert!(timeouts(&mut r).is_empty(), "the TC of that view takes its members on");
+}
+
+/// The receiver's side of ruling 52 (e): a Timeout for the view this node is
+/// in counts beside one for a higher view of the same sender, whichever
+/// arrives first, and the higher one still counts for the join certificate.
+#[test]
+fn a_timeout_for_this_view_counts_beside_a_higher_one_of_its_sender() {
+    for higher_first in [false, true] {
+        let (mut e, sks, _vs, _rx) = super::profile1_tests::engine(0, true, VoteRules::PROFILE1);
+        e.advance_to_view(5).expect("view 5");
+        let order = if higher_first { [7, 5] } else { [5, 7] };
+        for view in order {
+            e.process_event(timeout(&e, &sks, view, 1, QuorumCertificate::genesis())).expect("a timeout");
+        }
+        assert_eq!(e.current_view(), 5, "higher first {higher_first}");
+        let counted = e.timeout_collector.as_ref().expect("a collector");
+        assert_eq!((counted.view(), counted.timeout_count()), (5, 1), "higher first {higher_first}");
+        // One more sender ahead makes f + 1 of them: joined by both.
+        e.process_event(timeout(&e, &sks, 6, 2, QuorumCertificate::genesis())).expect("a timeout");
+        assert_eq!(e.current_view(), 6, "higher first {higher_first}");
+        let Some(EntryCertificate::Jc(jc)) = e.journalled_entry() else { panic!("a join certificate") };
+        assert_eq!(jc.entries, vec![(1, 7), (2, 6)], "higher first {higher_first}");
     }
 }

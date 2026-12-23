@@ -46,7 +46,8 @@
 //! does not end it. Until then the V14-1 responder is silent, as
 //! under E < S: a report below the journalled entry would understate the
 //! views this member has been in, and a requester's vote floor is built on
-//! them (ruling 52 (f)). A QC that verifies in the Commit domain
+//! them (ruling 52 (f)). Members in the views behind are helped by Timeouts
+//! instead ([`super::views_behind`]). A QC that verifies in the Commit domain
 //! is not held back: f + 1 sound members at least hold its block durably
 //! (ruling 49 (b)). The domain is verified here, not read from the record.
 
@@ -65,6 +66,9 @@ pub struct EntryState {
     /// commit QC, and neither its block's proof nor an entry of this process
     /// has ended that yet ([`ConsensusEngine::withheld_entry`]).
     withheld: bool,
+    /// Ruling 52 (e): the views behind this one a valid Timeout arrived for
+    /// ([`super::views_behind`]).
+    pub(super) views_behind: std::collections::BTreeMap<ViewNumber, super::views_behind::Wish>,
     /// The certificate the view entry in progress was reached by, taken by
     /// `advance_to_view`.
     pending: Option<EntryCertificate>,

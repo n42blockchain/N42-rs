@@ -7160,6 +7160,12 @@ impl<E: ExecutionLayer> H2Service<E> {
             DuplicateTimeout::Drop => None,
             DuplicateTimeout::Validator(_) => Some(duplicate_timeout),
             DuplicateTimeout::AllPeers => {
+                // A Timeout for a view behind this node's last one (ruling
+                // 52 (e)): to every peer directly as well, and the record a
+                // re-send of the current view is told by stays.
+                if self.last_own_timeout_view.is_some_and(|last| last > timeout.view) {
+                    return Some(DuplicateTimeout::AllPeers);
+                }
                 let resend = self.last_own_timeout_view == Some(timeout.view);
                 let announce = self.announce_timeout_view == Some(timeout.view);
                 self.last_own_timeout_view = Some(timeout.view);

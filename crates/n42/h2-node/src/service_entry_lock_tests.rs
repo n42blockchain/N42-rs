@@ -265,6 +265,28 @@ async fn an_imported_block_that_cannot_be_journalled_stays_held_back() {
     assert_eq!(rig.svc.engine.locked_qc().view, LOCK);
 }
 
+/// The publish path: an own Timeout for a view behind goes to every peer
+/// directly as well as over gossip, and between two sends of the current
+/// view's it does not hide that the second is a re-send.
+#[tokio::test]
+async fn a_timeout_for_a_view_behind_leaves_directly_and_keeps_the_re_send_record() {
+    let (mut rig, _, _) = restart(Found { journalled: &[1], ..Found::default() }).await;
+    let own = |rig: &Rig, view: u64| {
+        n42_h2_primitives::consensus::ConsensusMessage::Timeout(n42_h2_primitives::consensus::TimeoutMessage {
+            view,
+            high_qc: rig.svc.engine.locked_qc().clone(),
+            sender: rig.svc.engine.my_index(),
+            signature: rig.keys[0].sign(b"any"),
+        })
+    };
+    let (now, behind) = (own(&rig, ENTRY + 1), own(&rig, ENTRY));
+    // As on profile 1 (the rig's transport does not speak it).
+    rig.svc.consensus_msg_on = true;
+    assert_eq!(rig.svc.consensus_msg_targets(&now, DuplicateTimeout::AllPeers), None, "the first send is gossip's");
+    assert_eq!(rig.svc.consensus_msg_targets(&behind, DuplicateTimeout::AllPeers), Some(DuplicateTimeout::AllPeers));
+    assert_eq!(rig.svc.consensus_msg_targets(&now, DuplicateTimeout::AllPeers), Some(DuplicateTimeout::AllPeers));
+}
+
 /// An entry QC below the restored lock never lowers it.
 #[tokio::test]
 async fn an_entry_below_the_restored_lock_never_lowers_it() {

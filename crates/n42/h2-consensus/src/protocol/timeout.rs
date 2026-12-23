@@ -311,7 +311,7 @@ impl ConsensusEngine {
     /// cached `changes_hash` for this QC's block; on cache miss it falls back
     /// to zero (acceptable: a TC's high_qc usually points at an already
     /// committed block whose proposal is no longer in the pending cache).
-    fn verify_embedded_qc(
+    pub(super) fn verify_embedded_qc(
         &self,
         qc: &n42_h2_primitives::consensus::QuorumCertificate,
     ) -> ConsensusResult<()> {
@@ -609,7 +609,9 @@ impl ConsensusEngine {
             timeout_msg.clone(),
         )))?;
 
-        self.process_timeout(timeout_msg)
+        self.process_timeout(timeout_msg)?;
+        // The record of this Timeout covers the views behind as well.
+        self.time_out_views_behind()
     }
 
     /// This node's Timeout for `view`, signed only after the vote log holds
@@ -628,7 +630,7 @@ impl ConsensusEngine {
         Ok(self.own_timeout_message(view))
     }
 
-    fn own_timeout_message(&self, view: u64) -> TimeoutMessage {
+    pub(super) fn own_timeout_message(&self, view: u64) -> TimeoutMessage {
         let message = self.signing_profile.timeout_message(view);
         let signature = self.signing_profile.sign(&self.secret_key, &message);
         TimeoutMessage {

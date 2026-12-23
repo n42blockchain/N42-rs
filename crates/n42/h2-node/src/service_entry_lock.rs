@@ -40,10 +40,10 @@
 //! with the pauses of `service_lock_fetch.rs`. Once the block is imported it
 //! is journalled as for a commit vote, and the same proof as at the start
 //! raises the lock, which ends the hold-back; the QC itself has to verify for
-//! that. A halted node does none of this, and neither the block nor the
-//! certificate is looked at again when the execution layer calls the block
-//! INVALID or the QC does not verify. A commit QC is never withheld
-//! (ruling 49 (b)).
+//! that, and when it does not the certificate is not looked at again. A
+//! halted node does none of this. Nobody is asked for the block once its
+//! import was refused (until it is imported after all) or a commit at or above
+//! its height is known. A commit QC is never withheld (ruling 49 (b)).
 //!
 //! [`ConsensusEngine::withheld_entry`]: n42_h2_consensus::ConsensusEngine::withheld_entry
 //! [`ConsensusEvent::BlockImported`]: n42_h2_consensus::ConsensusEvent::BlockImported
@@ -77,9 +77,11 @@ pub(super) struct WithheldEntry {
     pub(super) said: bool,
     /// The block, wanted from the peers.
     pub(super) wish: Option<LockBlockWish>,
-    /// A block no work is done for any more: INVALID, or its QC does not
-    /// verify.
+    /// A block not wanted from anybody any more: its import was refused.
+    /// Taken back when it is imported after all.
     pub(super) given_up: Option<B256>,
+    /// A block whose QC does not verify: no work is done for it.
+    pub(super) bad_qc: Option<B256>,
     /// When the proof was last tried.
     checked: Option<Instant>,
     /// When the execution layer was last asked for the block.
@@ -123,7 +125,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     fn release_withheld_entry(&mut self, block: B256) {
         lock_from_entry(&mut self.engine, block);
         if !self.engine.release_withheld_entry(block) {
-            self.withheld_entry.given_up = Some(block);
+            self.withheld_entry.bad_qc = Some(block);
         }
     }
 
@@ -135,7 +137,12 @@ impl<E: ExecutionLayer> H2Service<E> {
     pub(super) async fn recheck_withheld_entry(&mut self) {
         self.say_withheld_entry();
         let Some(block) = self.engine.withheld_entry_qc().map(|qc| qc.block_hash) else { return };
-        if self.block_journal.is_none() || self.is_halted() || self.withheld_entry.given_up == Some(block) {
+        if self.block_journal.is_none() || self.is_halted() || self.withheld_entry.bad_qc == Some(block) {
+            return;
+        }
+        if self.imported.contains(&block) {
+            self.withheld_entry.given_up = None;
+        } else if self.withheld_entry.given_up == Some(block) {
             return;
         }
         if !self.imported.contains(&block) && !self.take_withheld_block_from_layer(block).await {
@@ -200,7 +207,8 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// Imports the block of a withheld certificate when its body is here,
     /// else asks the peers for it by hash when the pause since the last time
-    /// is over.
+    /// is over. Not once a commit at or above its height is known: the pull
+    /// brings it, or it is a dead sibling.
     pub(super) fn fetch_withheld_block(&mut self, block: B256, now: Instant) {
         if self.imported_or_importing(&block) {
             return;
@@ -210,6 +218,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             if StandingRedrive::due(&mut self.withheld_entry.redrive, block, parent, now) {
                 self.ready_bodies.push(block);
             }
+            return;
+        }
+        if self.committed_reaches(&block) {
             return;
         }
         let mut wish = self.withheld_entry.wish.filter(|wish| wish.hash == block).unwrap_or_else(|| LockBlockWish::new(block));

@@ -132,7 +132,8 @@ height (pruned on every commit at `n42Engine_persistedBlock`), normally one or t
   came with a snapshot) and then asks its peers for it by hash, after pauses that double from 750 ms to 30 s and
   start again with a newly connected peer. It journals the block once it is imported, repeats the proof above at
   most twice a second and raises the lock. The certificate's QC has to verify for that. The work stops for good when
-  the QC does not verify or the execution layer calls the block INVALID, and while the node is halted.
+  the QC does not verify and while the node is halted. Nobody is asked any more once the block's import was refused
+  (until it is imported after all) or a commit at or above its height is known.
 - **Members behind one that has no certificate to show** (ruling 52 (e), `protocol/views_behind.rs`). With f
   members away the rest need every Timeout. A member that does not abstain answers a valid Timeout for a view `w`
   it has left with its own Timeout for `w` when it can show no QC or TC that leads past `w`: it withholds one, or

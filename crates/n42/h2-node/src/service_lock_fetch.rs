@@ -95,6 +95,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.safety_halt.is_some() || self.sync_safety.halt().is_some() || self.engine.voting_halted().is_some()
     }
 
+    /// Whether a commit at or above the height of `hash` is known, as far as
+    /// its header is.
+    pub(super) fn committed_reaches(&self, hash: &B256) -> bool {
+        self.block_headers
+            .get(hash)
+            .is_some_and(|header| self.committed_height.is_some_and(|committed| committed >= header.number))
+    }
+
     /// Why the wish for `hash` has no more use, if so.
     fn lock_wish_is_over(&self, hash: &B256) -> Option<&'static str> {
         if self.imported.contains(hash) {
@@ -103,9 +111,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             Some("this node is halted")
         } else if self.engine.locked_qc().block_hash != *hash {
             Some("the lock is on another block")
-        } else if let Some(header) = self.block_headers.get(hash)
-            && self.committed_height.is_some_and(|committed| committed >= header.number)
-        {
+        } else if self.committed_reaches(hash) {
             Some("a commit at or above its height is known: the pull brings it, or it is a dead sibling")
         } else {
             None

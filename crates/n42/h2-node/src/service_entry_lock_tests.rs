@@ -317,7 +317,7 @@ async fn a_certificate_whose_qc_does_not_verify_stays_held_back() {
         assert_eq!(rig.svc.engine.locked_qc().view, LOCK, "journalled {journalled:?}");
         assert!(rig.svc.engine.withheld_entry(), "journalled {journalled:?}");
         assert!(rig.svc.engine.view_cert_reply(LOCK + 1).is_none(), "journalled {journalled:?}");
-        assert_eq!(rig.svc.withheld_entry.given_up, Some(b), "journalled {journalled:?}");
+        assert_eq!(rig.svc.withheld_entry.bad_qc, Some(b), "journalled {journalled:?}");
     }
 }
 
@@ -745,5 +745,40 @@ async fn an_invalid_withheld_block_is_given_up() {
     assert_eq!(rig.svc.withheld_entry.given_up, Some(b));
     within(rig.svc.recheck_withheld_entry()).await;
     assert_eq!(withheld_asks(&rig), 0);
+    assert!(rig.svc.engine.withheld_entry());
+}
+
+/// Refused at first, the block is imported by another road later: the proof
+/// is tried as for any other.
+#[tokio::test]
+async fn a_refused_withheld_block_imported_after_all_ends_the_hold_back() {
+    let (mut rig, _peer, b) = Box::pin(withholding()).await;
+    let (_, header, body) = block(2, block(1, ID.genesis_hash).0);
+    let refused = rig.svc.decode_body(&body).expect("decodes");
+    rig.svc.note_refused_body(&refused, "bad", false);
+    within(rig.svc.recheck_withheld_entry()).await;
+    assert_eq!(rig.svc.withheld_entry.given_up, Some(b));
+    rig.svc.remember_block(b, &header);
+    rig.svc.remember_body(b, body);
+    rig.svc.remember_imported(b);
+    within(rig.svc.recheck_withheld_entry()).await;
+    assert_eq!(rig.svc.withheld_entry.given_up, None);
+    assert!(!rig.svc.engine.withheld_entry());
+    assert_eq!(rig.svc.engine.locked_qc().view, ENTRY);
+}
+
+/// A commit at or above its height ends the asking, one below does not.
+#[tokio::test]
+async fn a_commit_at_its_height_ends_the_asking_for_a_withheld_block() {
+    let (mut rig, _peer, b) = Box::pin(withholding()).await;
+    let header = block(2, block(1, ID.genesis_hash).0).1;
+    rig.svc.remember_block(b, &header);
+    let now = std::time::Instant::now();
+    rig.svc.committed_height = Some(1);
+    rig.svc.fetch_withheld_block(b, now);
+    assert_eq!(withheld_asks(&rig), 1, "committed below it only");
+    rig.svc.committed_height = Some(2);
+    rig.svc.fetch_withheld_block(b, now + Duration::from_secs(60));
+    assert_eq!(withheld_asks(&rig), 1);
     assert!(rig.svc.engine.withheld_entry());
 }

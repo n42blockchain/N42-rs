@@ -3826,6 +3826,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.fill_committed_head_links().await;
         self.report_committed_head_wait(std::time::Instant::now());
         self.hold_view_clock_until_meshed();
+        self.settle_collected_floor(&mut events).await?;
 
         // Drain, then propose, then drain again — before waiting, not after.
         //
@@ -9426,6 +9427,32 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.engine
             .leader_public_key_for_view(view)
             .is_some_and(|leader| n42_h2_consensus::verify_seal(header, &leader).is_ok())
+    }
+
+    /// Puts the floor of a completed round of view reports in force, after the
+    /// events that have already arrived: a certificate among them may enter a
+    /// view this member was in before it lost its record (rule 5e). Bounded,
+    /// so a peer that keeps sending cannot hold the floor back.
+    async fn settle_collected_floor(&mut self, events: &mut Vec<ServiceEvent>) -> Result<(), ServiceError> {
+        const MAX_EVENTS: usize = 1024;
+        if !self.view_reports.floor_due() {
+            return Ok(());
+        }
+        for _ in 0..MAX_EVENTS {
+            // Polled once: what is ready now, without waiting for more.
+            let polled = {
+                let mut next = std::pin::pin!(self.transport.next_event());
+                std::future::poll_fn(|cx| std::task::Poll::Ready(next.as_mut().poll(cx))).await
+            };
+            match polled {
+                std::task::Poll::Ready(Some(event)) => self.handle_transport_event(event)?,
+                std::task::Poll::Ready(None) => return Err(ServiceError::TransportEnded),
+                std::task::Poll::Pending => break,
+            }
+            self.drain_outputs(events).await?;
+        }
+        self.view_reports.settle(&mut self.engine);
+        Ok(())
     }
 
     /// AM35: makes `block_hash` and every ancestor durable here, then tells

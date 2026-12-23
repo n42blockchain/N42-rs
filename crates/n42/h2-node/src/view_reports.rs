@@ -72,8 +72,17 @@ pub struct ViewReports {
     collecting: Option<Collecting>,
     /// Forged replies per peer, each the weight of one gossip Reject.
     penalties: HashMap<PeerId, u32>,
-    /// The completed round, once there is one.
+    /// A completed round whose floor is not in force yet.
+    due: Option<DueFloor>,
+    /// The completed round, once its floor is in force.
     outcome: Option<W0Outcome>,
+}
+
+#[derive(Debug)]
+struct DueFloor {
+    outcome: W0Outcome,
+    responders: String,
+    round: u64,
 }
 
 impl Default for ViewReports {
@@ -83,6 +92,7 @@ impl Default for ViewReports {
             limit: PerPeerReplyLimit::for_members(std::iter::empty()),
             collecting: None,
             penalties: HashMap::new(),
+            due: None,
             outcome: None,
         }
     }
@@ -94,6 +104,8 @@ struct Collecting {
     next_round: Instant,
     /// The current round's counted members and the peers they answered on.
     responders: BTreeMap<u32, PeerId>,
+    /// The highest view a counted report's certificate enters, over all rounds.
+    reported_enter: u64,
 }
 
 impl ViewReports {
@@ -119,7 +131,7 @@ impl ViewReports {
     /// Collects W0 from the peers: the node abstains until a round completes.
     pub fn collect(&mut self, engine: &ConsensusEngine) {
         self.collecting =
-            Some(Collecting { w0: engine.w0_collector(), next_round: Instant::now(), responders: BTreeMap::new() });
+            Some(Collecting { w0: engine.w0_collector(), next_round: Instant::now(), responders: BTreeMap::new(), reported_enter: 0 });
     }
 
     /// Whether W0 is still being collected.
@@ -146,6 +158,9 @@ impl ViewReports {
     /// every connected peer (a non-member's reply fails check 2). Returns the
     /// requests to send.
     pub fn due_round(&mut self, now: Instant, peers: &[PeerId]) -> Vec<(PeerId, B256)> {
+        if self.due.is_some() {
+            return Vec::new();
+        }
         let Some(c) = self.collecting.as_mut().filter(|c| c.next_round <= now) else {
             return Vec::new();
         };
@@ -188,9 +203,9 @@ impl ViewReports {
         engine.view_report(nonce).ok_or(NoReply::NothingToReport)
     }
 
-    /// A reply arrived. Checks it, counts it, and when the round completes
-    /// sets the floor `VAT(N0)` on `engine` (persisted; never lowering one).
-    /// Returns the outcome when this reply completed a round.
+    /// A reply arrived. Checks it and counts it. Returns the outcome when this
+    /// reply completed a round; its floor `VAT(N0)` is put in force by
+    /// [`Self::settle`], once what else has arrived is handled.
     pub fn on_reply(
         &mut self,
         engine: &mut ConsensusEngine,
@@ -232,26 +247,39 @@ impl ViewReports {
             Err(err) => warn!(target: "n42.h2.node", %err, "a view report's QC jump failed"),
         }
         c.responders.insert(counted.member, peer);
+        c.reported_enter = c.reported_enter.max(counted.enter);
         debug!(target: "n42.h2.node", %peer, member = counted.member, cert_view = counted.cert_view,
             enter = counted.enter, counted = c.w0.counted() + 1, "view report counted");
         let outcome = engine.count_view_report(&mut c.w0, nonce, &counted)?;
         let responders: Vec<String> = c.responders.iter().map(|(member, peer)| format!("{member}@{peer}")).collect();
-        match engine.set_vote_floor(outcome.floor) {
-            Ok(()) => {
-                let floor = engine.vote_floor().floor().unwrap_or(outcome.floor);
-                info!(target: "n42.h2.node", w0 = outcome.w0, n0 = outcome.n0, floor, members = outcome.members.len(),
-                    responders = %responders.join(","), round = c.w0.rounds(),
+        self.due = Some(DueFloor { outcome: outcome.clone(), responders: responders.join(","), round: c.w0.rounds() as u64 });
+        Some(outcome)
+    }
+
+    /// Whether a completed round waits for [`Self::settle`].
+    pub const fn floor_due(&self) -> bool {
+        self.due.is_some()
+    }
+
+    /// Puts the floor of a completed round in force on `engine` (persisted;
+    /// never lowering one), raised to every view the engine could be in by
+    /// then (`ConsensusEngine::take_collected_floor`).
+    pub fn settle(&mut self, engine: &mut ConsensusEngine) {
+        let Some(DueFloor { outcome, responders, round }) = self.due.take() else { return };
+        let reported_enter = self.collecting.as_ref().map_or(0, |c| c.reported_enter);
+        match engine.take_collected_floor(outcome.floor, reported_enter) {
+            Ok(floor) => {
+                info!(target: "n42.h2.node", w0 = outcome.w0, n0 = outcome.n0, floor, collected = outcome.floor,
+                    members = outcome.members.len(), responders, round,
                     "journal missing, vote floor {floor} (W0 {}, N0 {} from {} members)",
                     outcome.w0, outcome.n0, outcome.members.len());
                 self.collecting = None;
-                self.outcome = Some(outcome.clone());
-                Some(outcome)
+                self.outcome = Some(outcome);
             }
+            // Not persisted, so not in force: the node keeps abstaining and
+            // the next round tries again.
             Err(err) => {
-                // Not persisted, so not in force: the node keeps abstaining
-                // and the next round tries again.
                 warn!(target: "n42.h2.node", %err, w0 = outcome.w0, "the V14-1 floor could not be persisted; still abstaining");
-                None
             }
         }
     }

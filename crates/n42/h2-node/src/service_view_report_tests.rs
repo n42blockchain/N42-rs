@@ -250,3 +250,109 @@ async fn the_safety_halt_silences_view_reports_and_an_invalid_commit_does_not() 
         assert!(ask_cert(&mut asker, &mut server).await, "{case:?}: view_cert answers");
     }
 }
+
+/// Rule 5e: a round is complete, and a certificate that enters a higher view
+/// has arrived and is not handled yet. The floor waits for it, and covers the
+/// view it enters.
+#[tokio::test]
+async fn a_collected_floor_covers_a_certificate_that_waits_in_the_queue() {
+    let (keys, set) = shared_keys();
+    let mut asker = node_in(&keys, &set, 0, None).await;
+    let mut server = node_in(&keys, &set, 1, None).await;
+    connect(&mut asker, &mut server).await;
+    asker.svc = asker.svc.with_view_reports(true, true);
+    server.svc = server.svc.with_view_reports(true, false);
+    asker.svc.engine.abstain_without_floor();
+
+    // The three other members report the genesis QC.
+    let peer = *server.svc.transport.local_peer_id();
+    let asked = asker.svc.view_reports.due_round(std::time::Instant::now(), &[peer; 3]);
+    let nonce = asked.first().expect("a round").1;
+    let mut outcome = None;
+    for i in 1..4 {
+        let mut member = node_in(&keys, &set, i, None).await;
+        let body = member.svc.engine.view_report(nonce).expect("a report");
+        outcome = asker.svc.view_reports.on_reply(&mut asker.svc.engine, peer, nonce, Ok(body));
+    }
+    let outcome = outcome.expect("2f+1 members");
+    assert!(outcome.floor < 16, "{outcome:?}");
+    assert!(asker.svc.engine.vote_floor().is_abstaining(), "not in force yet");
+
+    // Member 1 enters view 16 by TC(15) and answers once more.
+    let profile = server.svc.engine.signing_profile();
+    let sigs: Vec<_> = (1..4).map(|i| profile.sign(&keys[i], &profile.timeout_message(15))).collect();
+    let refs: Vec<_> = sigs.iter().collect();
+    let tc = n42_h2_primitives::consensus::TimeoutCertificate {
+        view: 15,
+        aggregate_signature: n42_h2_primitives::bls::AggregateSignature::aggregate(&refs).expect("aggregate"),
+        signers: [false, true, true, true].into_iter().collect(),
+        high_qc: QuorumCertificate::genesis(),
+    };
+    server.svc.engine.restore_entry_certificates(vec![EntryCertificate::Tc(tc)]);
+    asker.svc.transport.request_view_report(peer, nonce);
+    within(async {
+        loop {
+            tokio::select! {
+                event = server.svc.transport.next_event() => {
+                    let event = event.expect("server transport open");
+                    let asked = matches!(event, TransportEvent::ViewReportRequest { .. });
+                    server.svc.handle_transport_event(event).expect("handled");
+                    if asked { break }
+                }
+                event = asker.svc.transport.next_event() => {
+                    asker.svc.handle_transport_event(event.expect("asker transport open")).expect("handled");
+                }
+            }
+        }
+    })
+    .await;
+    // The reply crosses while the asker looks at nothing.
+    let quiet = tokio::time::Instant::now() + Duration::from_millis(500);
+    while let Ok(event) = tokio::time::timeout_at(quiet, server.svc.transport.next_event()).await {
+        server.svc.handle_transport_event(event.expect("server transport open")).expect("handled");
+    }
+    assert!(asker.svc.engine.vote_floor().is_abstaining());
+    asker.svc.settle_collected_floor(&mut Vec::new()).await.expect("settled");
+    // The round's own answer over the newer report: VAT(16) at tenure 1.
+    assert_eq!(asker.svc.engine.vote_floor().floor(), Some(17));
+    assert!(!asker.svc.view_reports.floor_due());
+}
+
+/// Rule 5e: a report counted in a round that did not complete still names a
+/// view its certificate enters; the floor of a later round covers it.
+#[tokio::test]
+async fn a_collected_floor_covers_a_report_of_an_earlier_round() {
+    let (keys, set) = shared_keys();
+    let mut asker = node_in(&keys, &set, 0, None).await;
+    asker.svc = asker.svc.with_view_reports(false, true);
+    asker.svc.engine.abstain_without_floor();
+    let peer = *asker.svc.transport.local_peer_id();
+    let now = std::time::Instant::now();
+
+    let nonce = asker.svc.view_reports.due_round(now, &[peer; 3]).first().expect("a round").1;
+    let mut member = node_in(&keys, &set, 1, None).await;
+    let profile = member.svc.engine.signing_profile();
+    let sigs: Vec<_> = (1..4).map(|i| profile.sign(&keys[i], &profile.timeout_message(15))).collect();
+    let refs: Vec<_> = sigs.iter().collect();
+    let tc = n42_h2_primitives::consensus::TimeoutCertificate {
+        view: 15,
+        aggregate_signature: n42_h2_primitives::bls::AggregateSignature::aggregate(&refs).expect("aggregate"),
+        signers: [false, true, true, true].into_iter().collect(),
+        high_qc: QuorumCertificate::genesis(),
+    };
+    member.svc.engine.restore_entry_certificates(vec![EntryCertificate::Tc(tc)]);
+    let body = member.svc.engine.view_report(nonce).expect("a report");
+    assert!(asker.svc.view_reports.on_reply(&mut asker.svc.engine, peer, nonce, Ok(body)).is_none(), "one of three");
+
+    let later = now + Duration::from_secs(3_600);
+    let nonce = asker.svc.view_reports.due_round(later, &[peer; 3]).first().expect("a second round").1;
+    let mut outcome = None;
+    for i in 1..4 {
+        let mut member = node_in(&keys, &set, i, None).await;
+        let body = member.svc.engine.view_report(nonce).expect("a report");
+        outcome = asker.svc.view_reports.on_reply(&mut asker.svc.engine, peer, nonce, Ok(body));
+    }
+    assert!(outcome.expect("2f+1 members").floor < 16);
+    asker.svc.settle_collected_floor(&mut Vec::new()).await.expect("settled");
+    assert_eq!(asker.svc.engine.vote_floor().floor(), Some(16));
+}

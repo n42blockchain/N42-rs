@@ -305,14 +305,13 @@ mod tests {
         let transport = Recovering { calls: Arc::clone(&calls), ok: Arc::clone(&ok), code: -32603 };
         let pusher = CommittedPusher::spawn_with(transport, PUSH_TIMEOUT, FAST);
         pusher.push(9, B256::repeat_byte(9));
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let failed = pusher.counters().failed.load(Ordering::Relaxed);
-        assert!(failed >= 3, "retried with backoff: {failed}");
-        // Backoff is bounded: 20, 40, 40, ... ms, so no more than ~6 in 150 ms.
-        assert!(failed <= 7, "{failed}");
+        let started = std::time::Instant::now();
+        until(|| pusher.counters().failed.load(Ordering::Relaxed) >= 4).await;
+        // It backs off: 20, 40 and 40 ms lie between four failures.
+        assert!(started.elapsed() >= Duration::from_millis(95), "{:?}", started.elapsed());
         ok.store(true, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(pusher.counters().sent.load(Ordering::Relaxed), 1, "the last commit landed with no new one");
+        // The last commit lands with no new one.
+        until(|| pusher.counters().sent.load(Ordering::Relaxed) == 1).await;
         assert!(calls.lock().unwrap().iter().all(|n| *n == 9));
         let after = calls.lock().unwrap().len();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -326,10 +325,12 @@ mod tests {
         let transport = Recovering { calls: Arc::clone(&calls), ok: Arc::clone(&ok), code: -32603 };
         let pusher = CommittedPusher::spawn_with(transport, PUSH_TIMEOUT, FAST);
         pusher.push(1, B256::repeat_byte(1));
-        settle().await;
+        until(|| pusher.counters().failed.load(Ordering::Relaxed) >= 1).await;
         pusher.push(2, B256::repeat_byte(2));
         ok.store(true, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        until(|| pusher.counters().sent.load(Ordering::Relaxed) >= 1).await;
+        // Time for a second call, which must not come.
+        settle().await;
         let seen = calls.lock().unwrap().clone();
         assert_eq!(seen.last(), Some(&2), "{seen:?}");
         assert_eq!(pusher.counters().sent.load(Ordering::Relaxed), 1, "1 was never sent again once 2 replaced it");
@@ -340,9 +341,10 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let transport = Recovering { calls: Arc::clone(&calls), ok: Arc::clone(&ok), code: METHOD_NOT_FOUND };
-        let pusher = CommittedPusher::spawn_with(transport, PUSH_TIMEOUT, FAST);
+        let retry = RetryPolicy { probe_every: Duration::from_secs(2), ..FAST };
+        let pusher = CommittedPusher::spawn_with(transport, PUSH_TIMEOUT, retry);
         pusher.push(3, B256::repeat_byte(3));
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        until(|| pusher.counters().not_found.load(Ordering::Relaxed) == 1).await;
         // A commit within the probe interval does not ask again.
         pusher.push(4, B256::repeat_byte(4));
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -350,12 +352,12 @@ mod tests {
         assert_eq!(pusher.counters().not_found.load(Ordering::Relaxed), 1);
         // The execution layer is upgraded under the running validator.
         ok.store(true, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        until(|| pusher.counters().sent.load(Ordering::Relaxed) >= 1).await;
+        settle().await;
         assert_eq!(calls.lock().unwrap().clone(), vec![3, 4], "the next probe delivers the newest");
         assert_eq!(pusher.counters().sent.load(Ordering::Relaxed), 1);
         pusher.push(5, B256::repeat_byte(5));
-        settle().await;
-        assert_eq!(calls.lock().unwrap().last(), Some(&5));
+        until(|| calls.lock().unwrap().last() == Some(&5)).await;
         assert_eq!(pusher.counters().failed.load(Ordering::Relaxed), 0);
     }
 

@@ -1,0 +1,24 @@
+[package]
+name = "n42-secp256k1-x8-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+n42-secp256k1-x8 = { path = ".." }
+secp256k1 = { version = "0.30", default-features = false, features = ["std", "recovery", "global-context"] }
+
+# Not a member of the repository workspace: cargo-fuzz builds it on its own.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "recover"
+path = "fuzz_targets/recover.rs"
+test = false
+doc = false
+bench = false

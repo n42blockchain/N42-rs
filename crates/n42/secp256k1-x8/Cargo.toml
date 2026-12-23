@@ -1,0 +1,26 @@
+[package]
+name = "n42-secp256k1-x8"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Batched secp256k1 public-key recovery with AVX-512 IFMA (gov5's recover_x8 kernel), libsecp256k1 fallback"
+
+[lints]
+workspace = true
+
+[dependencies]
+alloy-primitives = { workspace = true, features = ["std"] }
+# The same libsecp256k1 binding (0.30) that alloy-consensus's `secp256k1`
+# feature recovers transaction senders with; the fallback and the reference.
+secp256k1-030 = { package = "secp256k1", version = "0.30", default-features = false, features = ["std", "recovery", "global-context"] }
+
+[dev-dependencies]
+alloy-consensus = { workspace = true, features = ["std", "secp256k1"] }
+k256 = { workspace = true, features = ["arithmetic"] }
+proptest.workspace = true
+
+[build-dependencies]
+cc.workspace = true

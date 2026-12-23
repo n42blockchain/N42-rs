@@ -65,11 +65,11 @@ fn broken_alt_tx(seed: u8, nonce: u64) -> AltSigTx {
     AltSigTx::new(tx, Bytes::from(bad))
 }
 
-fn alt(seed: u8, nonce: u64) -> N42PooledTxEnvelope {
+pub(crate) fn alt(seed: u8, nonce: u64) -> N42PooledTxEnvelope {
     N42PooledTxEnvelope::AltSig(alt_tx(seed, nonce))
 }
 
-fn secp_key(index: u8) -> secp256k1::SecretKey {
+pub(crate) fn secp_key(index: u8) -> secp256k1::SecretKey {
     secp256k1::SecretKey::from_secret_bytes([index; 32]).expect("a valid key")
 }
 

@@ -1954,6 +1954,15 @@ std::thread_local! {
     static FRAME_LEN_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// Runs `f` with whole frames of `len` as the length seen last on this thread.
+#[cfg(test)]
+pub(crate) fn with_frame_len<R>(len: u32, f: impl FnOnce() -> R) -> R {
+    let before = FRAME_LEN_TEST.with(|slot| slot.replace(Some(len)));
+    let out = f();
+    FRAME_LEN_TEST.with(|slot| slot.set(before));
+    out
+}
+
 /// Bodies rooted by the uniform-length guess ([`root_for_body_counted`]).
 pub static UNIFORM_GUESSES: AtomicU64 = AtomicU64::new(0);
 

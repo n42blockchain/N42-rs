@@ -165,6 +165,14 @@ mod tests {
         rw.commit().expect("committed");
         assert!(runs(one.hash()).is_err_and(|err| err.contains("not the header's")));
         assert!(runs(B256::repeat_byte(9)).is_err());
+
+        // An unwind takes the layout with the block.
+        let rw = factory.provider_rw().expect("provider");
+        rw.remove_blocks_above(1).expect("unwound");
+        rw.commit().expect("committed");
+        let left = |hash| factory.provider().expect("provider").get_metadata(&n42_frame_layout::key(&hash)).expect("read");
+        assert_eq!(left(two.hash()), None);
+        assert!(left(one.hash()).is_some());
         drop(factory);
         let _ = std::fs::remove_dir_all(&datadir);
     }

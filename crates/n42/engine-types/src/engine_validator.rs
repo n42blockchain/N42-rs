@@ -2619,6 +2619,26 @@ mod tests {
         });
     }
 
+    /// A payload names no root: when the length guessed first (whole frames of
+    /// the length seen last) is wrong, the conversion tries the cut of a body
+    /// that is not made of frames, and never Ethereum's root.
+    #[test]
+    fn a_payload_guessed_wrong_converts_by_the_cut_of_a_frameless_committed_body() {
+        let body: Vec<TransactionSigned> = (0..5).map(|nonce| frame_transfer(nonce, 0x92)).collect();
+        let validator = validator(N42HeaderProfile::Gov5H2);
+        let mpt = alloy_consensus::proofs::calculate_transaction_root(&body);
+        crate::frame_blocks::with_layout_committed(|| {
+            crate::frame_blocks::with_frame_len(2, || {
+                let cut = crate::frame_blocks::root_of_hashes(&hashes_of(&body), &[5]).expect("covers");
+                let (hash, _, payload) = frame_block(&body, cut);
+                assert_eq!(convert(&validator, payload).expect("converts").hash(), hash);
+                assert!(crate::frame_blocks::committed_layout(&cut).is_some(), "filed, to be stored with the block");
+                let (_, _, payload) = frame_block(&body, mpt);
+                assert!(is_pending(convert(&validator, payload).map_err(CompactBodyError::Invalid)));
+            });
+        });
+    }
+
     /// B4 / O7: the payload attributes may share the head's timestamp on a
     /// profile-1 chain; reth's rule 7 (strictly later) holds everywhere else.
     #[test]

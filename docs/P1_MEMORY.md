@@ -395,12 +395,30 @@ the same order as the ~480 MiB of memtables in the heavy catch-up's heap profile
 
 **Change** (be474d0f0, additive, off by default): `N42_ROCKSDB_MEMTABLE_MB=<n>` sets the
 write buffer manager to n MiB, every column family's memtable to n/32 (1-128 MiB) and its
-history bound to one memtable (a positive `max_write_buffer_size_to_maintain`, which
-`OptimisticTransactionDB` keeps). The history of five column families then stays under half
-the budget, so a stalled write always ends with a flush. Builder methods
+history bound to the same size (a positive `max_write_buffer_size_to_maintain`, which
+`OptimisticTransactionDB` keeps). Builder methods
 `with_memtable_budget` / `with_write_buffer_manager_size`;
-`test_bounded_memtable_budget_does_not_stall` writes 256 MiB through a 32 MiB budget and
-checks the memtables stay under it. `N42_ROCKSDB_WRITE_BUFFER_MB` is unchanged.
+`test_bounded_memtable_budget_does_not_stall` writes 256 MiB in small batches through a
+32 MiB budget and checks the memtables stay under it. `N42_ROCKSDB_WRITE_BUFFER_MB` is
+unchanged.
+
+**A write doesn't wait on the bounded budget.** Both sizes are checked between batches, and
+a write batch goes into one memtable whatever its size. A flushed memtable of a large batch
+therefore stays in the history whole, and only a later write to its column family frees it;
+so the budget isn't used to make a write wait. With
+`N42_ROCKSDB_MEMTABLE_MB` set, the budget only starts flushes, and
+`N42_ROCKSDB_WRITE_BUFFER_STALL` has no effect. What still makes a write wait is RocksDB's
+own limits per column family (two unflushed memtables, level-0 files, pending compaction),
+and those waits end with a flush or a compaction.
+`test_batches_over_half_the_memtable_budget_return` covers it.
+
+**Memory bound.** The budget is no ceiling. With `L` the largest memtable image of one
+batch's part for a table (batch bytes for 4 KiB values, about 2.3 times that for 8-byte keys
+and values) plus up to about 4 MiB, a table holds at most `2 L` at rest and `3 L` during a
+write; the database holds the sum over its tables. Measured with 40 MiB batches on one
+table: 81 MiB at rest, 121 MiB at the peak. With small batches that is about 65 MiB for five
+tables. RocksDB's `size-all-mem-tables` property stops counting a memtable once it is full
+and reads too low for large batches; the write buffer manager's usage is right.
 
 ## Heap rounds and the profile-1 memtable default (2026-11-28)
 

@@ -190,10 +190,22 @@ fn write_buffer_manager_size() -> usize {
 /// budget only triggers flushes. With a 128 MiB budget a catch-up stopped
 /// for good right after a budget-triggered flush (`docs/P1_MEMORY.md`): the
 /// flushed memtable stayed in the memtable history `OptimisticTransactionDB`
-/// keeps, still charged to the budget, so the stall never ended (see
-/// [`memtable_budget`] for the bound that makes a small budget safe).
+/// keeps, still charged to the budget, so the stall never ended. Beside a
+/// bounded budget ([`memtable_budget`]) this knob has no effect: a write never
+/// waits there ([`write_waits_on_budget`]).
 fn write_buffer_manager_stall() -> bool {
     std::env::var("N42_ROCKSDB_WRITE_BUFFER_STALL").map_or(true, |v| !matches!(v.trim(), "0" | "false" | "off" | "no"))
+}
+
+/// Whether a write waits once the memtables exceed the write buffer manager's
+/// size: never with a bounded memtable budget, else [`write_buffer_manager_stall`].
+/// A batch goes into one memtable whatever its size, so a memtable can be far larger
+/// than `budget / 32`, and a waiting write can itself hold the flushed memtable whose
+/// memory it waits for. Unflushed memtables stay bounded in number (not in bytes) per
+/// column family by `RocksDB`'s `max_write_buffer_number` (2), whose wait ends with a
+/// flush.
+fn write_waits_on_budget(memtable_budget: Option<usize>) -> bool {
+    memtable_budget.is_none() && write_buffer_manager_stall()
 }
 
 /// The bounded memtable budget (`N42_ROCKSDB_MEMTABLE_MB`), unset by default.
@@ -212,11 +224,13 @@ fn write_buffer_manager_stall() -> bool {
 /// transaction conflicts (it writes `WriteBatch`es and reads snapshots), so the
 /// history is dead memory here.
 ///
-/// Set, the knob makes a small budget safe: the budget is the write buffer
-/// manager's size, every column family's memtable is `budget / 32` (at least
-/// 1 MiB, at most [`DEFAULT_WRITE_BUFFER_SIZE`]) and its history is bounded by one
-/// memtable, so the flushed-but-retained memory of five column families stays
-/// under half the budget and a stall always ends with a flush.
+/// Set, the budget is the write buffer manager's size, and every column family's
+/// memtable is switched at `budget / 32` (at least 1 MiB, at most
+/// [`DEFAULT_WRITE_BUFFER_SIZE`]) and keeps a history of the same size. Both are
+/// checked between batches, so one memtable of any size can stay in the history. The
+/// budget only triggers flushes and a write doesn't wait on it
+/// ([`write_waits_on_budget`]), so it is no ceiling: a column family holds up to two
+/// memtables of its largest batch at rest and three during a write.
 fn memtable_budget() -> Option<usize> {
     std::env::var("N42_ROCKSDB_MEMTABLE_MB")
         .ok()
@@ -225,8 +239,8 @@ fn memtable_budget() -> Option<usize> {
         .map(|mb| mb << 20)
 }
 
-/// The per-column-family memtable size and history bound for a bounded memtable
-/// budget (see [`memtable_budget`]).
+/// The size at which a column family's memtable is switched, and its history bound,
+/// for a bounded memtable budget (see [`memtable_budget`]).
 fn bounded_memtable_size(budget: usize) -> usize {
     (budget / 32).clamp(1 << 20, DEFAULT_WRITE_BUFFER_SIZE)
 }
@@ -260,8 +274,9 @@ const DEFAULT_COMPRESS_BUF_CAPACITY: usize = 4096;
 /// Default auto-commit threshold for batch writes (512 MiB).
 ///
 /// When a batch exceeds this size, it is automatically committed to prevent OOM
-/// during large bulk writes. Keep this below the `RocksDB` write buffer manager
-/// budget so stalls can recover without waiting on a single large flush.
+/// during large bulk writes. It is below the default `RocksDB` write buffer manager
+/// budget, so a stall there can recover without waiting on a single large flush; with
+/// a bounded budget ([`memtable_budget`]) a write doesn't stall on the budget at all.
 /// The consistency check on startup heals any crash that occurs between auto-commits.
 const DEFAULT_AUTO_COMMIT_THRESHOLD: usize = 512 * 1024 * 1024;
 
@@ -357,6 +372,7 @@ impl RocksDBBuilder {
         cache: &Cache,
         enable_statistics: bool,
         write_buffer_manager_size: usize,
+        write_waits: bool,
     ) -> Options {
         // Follow recommend tuning guide from RocksDB wiki, see https://github.com/facebook/rocksdb/wiki/Setup-Options-and-Basic-Tuning
         let table_options = Self::default_table_options(cache);
@@ -368,7 +384,7 @@ impl RocksDBBuilder {
         options.set_max_background_jobs(DEFAULT_MAX_BACKGROUND_JOBS);
         options.set_bytes_per_sync(DEFAULT_BYTES_PER_SYNC);
         let write_buffer_manager =
-            WriteBufferManager::new_write_buffer_manager(write_buffer_manager_size, write_buffer_manager_stall());
+            WriteBufferManager::new_write_buffer_manager(write_buffer_manager_size, write_waits);
         options.set_write_buffer_manager(&write_buffer_manager);
 
         options.set_bottommost_compression_type(DBCompressionType::Zstd);
@@ -540,6 +556,7 @@ impl RocksDBBuilder {
             &self.block_cache,
             self.enable_statistics,
             self.memtable_budget.unwrap_or(self.write_buffer_manager_size),
+            write_waits_on_budget(self.memtable_budget),
         );
 
         let mut cf_descriptors: Vec<ColumnFamilyDescriptor> = self
@@ -3681,6 +3698,59 @@ mod tests {
         assert_eq!(probe.get::<TestTable>(0).unwrap().map(|v| v.len()), Some(64 << 10));
     }
 
+    /// Batches of over half the budget each, one table: every one returns. They are
+    /// written on a thread with a time limit. After each batch the writer waits until no
+    /// full memtable is unflushed; a full memtable is switched only by the next write, so
+    /// that is the flush of the batch before.
+    #[test]
+    fn test_batches_over_half_the_memtable_budget_return() {
+        let temp_dir = TempDir::new().unwrap();
+        let provider = RocksDBBuilder::new(temp_dir.path())
+            .with_table::<TestTable>()
+            .with_memtable_budget(Some(32 << 20))
+            .build()
+            .unwrap();
+        let writer = provider.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writing = std::thread::spawn(move || {
+            let value = vec![7u8; 4 << 10];
+            for round in 0..4u64 {
+                writer
+                    .write_batch(|batch| {
+                        for i in 0..(18u64 << 20) / value.len() as u64 {
+                            batch.put::<TestTable>(round << 32 | i, &value)?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                done_tx.send(round).unwrap();
+                for _ in 0..100 {
+                    let db = writer.0.db_rw();
+                    let cf = db.cf_handle(TestTable::NAME).unwrap();
+                    let unflushed = db.property_int_value_cf(cf, "rocksdb.num-immutable-mem-table");
+                    if unflushed.unwrap() == Some(0) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        });
+        for round in 0..4u64 {
+            match done_rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // The writer is blocked for good: its provider and directory stay.
+                    std::mem::forget((provider, temp_dir));
+                    panic!("batch {round} did not return");
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        // The writer is done with the directory before it is deleted.
+        writing.join().unwrap();
+        assert_eq!(provider.get::<TestTable>(3 << 32).unwrap().map(|v| v.len()), Some(4 << 10));
+    }
+
     #[test]
     fn test_reopens_with_unknown_column_family() {
         let temp_dir = TempDir::new().unwrap();
@@ -3862,6 +3932,7 @@ mod tests {
             &cache,
             true,
             DEFAULT_WRITE_BUFFER_MANAGER_SIZE,
+            true,
         );
 
         let db = DB::open(&options, temp_dir.path()).unwrap();

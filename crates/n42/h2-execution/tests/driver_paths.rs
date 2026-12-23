@@ -1036,3 +1036,26 @@ async fn a_block_without_a_verdict_is_said_once_per_reason() {
         assert!(said[0].1.contains("asks for the hash of block 299") && said[1].1.contains("timed out"), "{said:?}");
     }
 }
+
+/// A fleet's mock builds on nothing it does not hold, as an engine: it answers
+/// SYNCING and starts no build.
+#[tokio::test]
+async fn a_mock_that_knows_its_genesis_builds_only_on_what_it_holds() {
+    let genesis = B256::repeat_byte(0x42);
+    let el = MockExecutionLayer::on_genesis(genesis);
+    let ask = |head| {
+        let el = el.clone();
+        async move {
+            let state = alloy_rpc_types_engine::ForkchoiceState { head_block_hash: head, ..Default::default() };
+            el.fork_choice_updated_with_attrs(state, attrs()).await.expect("an answer")
+        }
+    };
+    let unknown = ask(B256::repeat_byte(7)).await;
+    assert!(matches!(unknown.payload_status.status, PayloadStatusEnum::Syncing) && unknown.payload_id.is_none());
+    let id = ask(genesis).await.payload_id.expect("a build on genesis");
+    let built = el.resolve_payload(id, n42_h2_execution::ResolveKind::WaitForPending).await.expect("a job").expect("built");
+    assert_eq!(built.number, 1);
+    let id = ask(built.hash).await.payload_id.expect("a build on a block it holds");
+    let next = el.resolve_payload(id, n42_h2_execution::ResolveKind::WaitForPending).await.expect("a job").expect("built");
+    assert_eq!(next.number, 2);
+}

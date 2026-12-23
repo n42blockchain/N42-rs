@@ -226,6 +226,13 @@ impl MockExecutionLayer {
         }
     }
 
+    /// A mock that accepts everything and builds only on `genesis` or on a
+    /// block it holds ([`MockBehaviour::syncing_above`]): for a fleet, where a member
+    /// may be asked to build on a block it has only heard of.
+    pub fn on_genesis(genesis: B256) -> Self {
+        Self::with_behaviour(MockBehaviour { syncing_above: Some(genesis), ..Default::default() })
+    }
+
     /// A mock with specific behaviour.
     pub fn with_behaviour(behaviour: MockBehaviour) -> Self {
         Self {

@@ -20,20 +20,28 @@
 //! stateless checks (a well-formed message of a kind other than Timeout is
 //! dropped with `0` here), the committee lookup, AM36's checks against the
 //! set (for a Timeout, together the AM36 verdict gossip gives the same
-//! bytes), a verify slot,
-//! BLS verify, the delivered-to-engine set, engine. The BLS check runs off the event loop
-//! ([`ConsensusMsgs::admit_and_decode`] then [`ConsensusMsgs::finish`]).
-//! - The rate limit's key is `(transport peer, message kind, view)`, read
-//!   from the envelope header alone; the window is `base_eff / 2`, the live
+//! bytes), the queue of the connection, every signature, the
+//! delivered-to-engine set, engine. The signatures are checked off the event
+//! loop, on the road all consensus messages take (`service_checks.rs`),
+//! between [`ConsensusMsgs::admit_and_decode`] and [`ConsensusMsgs::finish`].
+//! - The rate limit's key is `(transport peer, message kind, view)`, for a
+//!   Timeout with its signer as well: a member passes the others' on, and
+//!   they must not use up what its own needs. It is read without decoding;
+//!   a Timeout whose signer cannot be read, or is not in the committee, is
+//!   answered `1` and leaves no entry. Without a known committee every signer
+//!   shares one entry. The window is `base_eff / 2`, the live
 //!   effective base timeout halved (6 s on chain 94). The entry is recorded
 //!   before decoding, so a request that fails decode or the signature check
 //!   still consumes the peer's budget. Each peer holds at most
-//!   [`PER_PEER_KEYS`] live keys (a full peer is answered `2`, others are
+//!   [`PER_PEER_KEYS`] live keys for each member of the committee (a full peer is answered `2`, others are
 //!   not affected). There is no view bound either way: a stale message goes
 //!   through the same order (its AM36 Ignore still reaches the engine, which
 //!   answers a member's stale Timeout, AM42 item 6). A backstop over all peers is sized from the transport's
 //!   connection limits ([`ConsensusMsgs::with_peer_limit`]), so the peers
-//!   one node can be connected to cannot fill it. A
+//!   one node can be connected to cannot fill it. A request dropped because
+//!   its connection ended while it waited gives its entry back
+//!   ([`ConsensusMsgs::release`]); one that a later request of the same
+//!   connection replaced, or that found its queue full, does not.
 //! - Delivery over rpc never suppresses gossip forwarding (n42-52, amended
 //!   2026-12-08): gossip validation and its verdict are the transport's own
 //!   and never read anything this path fills. A separate delivered-to-engine
@@ -53,7 +61,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use n42_h2_net::consensus_msg::{peek_kind_and_view, RESULT_INVALID, RESULT_RATE_LIMITED, RESULT_TAKEN};
+use n42_h2_net::consensus_msg::{peek_kind_and_view, peek_timeout_signer, RESULT_INVALID, RESULT_RATE_LIMITED, RESULT_TAKEN};
 use n42_h2_net::validate::{check_stateless_fields, consensus_verdict_for, envelope_error_verdict};
 use n42_h2_net::{GossipVerdict, PeerId};
 use n42_h2_wire::h2_v4::{decode_envelope, encode_envelope, H2V4ChainIdentity, H2V4Envelope};
@@ -61,16 +69,17 @@ use n42_h2_wire::h2_wire::H2MessageKind;
 #[cfg(test)]
 use n42_h2_wire::h2_wire::H2Message;
 
-/// Live rate-limit keys one transport peer may hold within a window; a new
-/// key above it is answered `2` for that peer only (an honest member needs
-/// two or three: its Timeout of the view, perhaps the next view's).
+/// Live rate-limit keys one transport peer may hold within a window, for each
+/// member of the committee; a new key above it is answered `2` for that peer
+/// only (an honest member needs two or three of each signer: the Timeout of
+/// the view, perhaps the next view's).
 pub const PER_PEER_KEYS: usize = 16;
 /// Consecutive sends without an answer after which a peer is treated as not
 /// speaking the protocol until it reconnects (an observer, a stuck peer).
 pub const MAX_SEND_FAILURES: u32 = 3;
-/// BLS checks of the rpc path in flight at once on the blocking pool
-/// (shared with the body fills a follower's vote waits on); a request that
-/// finds none free is answered `2`, its budget entry kept.
+/// Requests of all peers that are no configured members in hand at once, from
+/// the decode to the answer; one more is answered `2`, its budget entry kept.
+/// A member's request waits instead: strangers must not take its place.
 pub const MAX_BLS_IN_FLIGHT: usize = 32;
 /// Delivered-to-engine entries held at most (oldest dropped first).
 pub const DELIVERED_CAP: usize = 8192;
@@ -91,6 +100,12 @@ pub fn envelope_id(genesis_hash: alloy_primitives::B256, envelope_bytes: &[u8]) 
 pub fn rate_limit_window(base_eff: Duration) -> Duration {
     base_eff / 2
 }
+
+/// The signer in the key of a message that has none there.
+const ANY_SIGNER: u32 = u32::MAX;
+
+/// What the rate limit counts per transport peer: kind, view, signer.
+type Key = (u8, u64, u32);
 
 /// What the receiver decided for one request.
 #[derive(Debug)]
@@ -160,8 +175,10 @@ pub enum Admitted {
 pub struct ConsensusMsgs {
     /// Rate-limit entries held at most over all peers.
     rate_limit_cap: usize,
-    /// Per transport peer: `(kind, view)` -> when it was taken.
-    limits: HashMap<PeerId, HashMap<(u8, u64), Instant>>,
+    /// And by one peer.
+    per_peer: usize,
+    /// Per transport peer: the key -> when it was taken.
+    limits: HashMap<PeerId, HashMap<Key, Instant>>,
     /// Entries in `limits`, over every peer.
     entries: usize,
     /// Peers that disconnected while holding entries, and when: their
@@ -211,11 +228,19 @@ impl ConsensusMsgs {
     /// `max_peers` peers: the transport's inbound plus its outbound
     /// connection cap ([`n42_h2_net::H2V4Transport::max_connected_peers`]).
     pub fn with_peer_limit(max_peers: usize) -> Self {
+        Self::sized(max_peers, 1)
+    }
+
+    /// The same for a committee of `members`: each peer may pass on the
+    /// Timeouts of all.
+    pub fn sized(max_peers: usize, members: usize) -> Self {
+        let per_peer = PER_PEER_KEYS.saturating_mul(members.max(1));
         Self {
             // A 2x margin for churn, as gov5 sizes it: a departed peer's
             // entries are evicted first when it is full, so connected peers
             // always fit.
-            rate_limit_cap: PER_PEER_KEYS.saturating_mul(max_peers.max(1)).saturating_mul(2),
+            rate_limit_cap: per_peer.saturating_mul(max_peers.max(1)).saturating_mul(2),
+            per_peer,
             limits: HashMap::new(),
             entries: 0,
             departed: HashMap::new(),
@@ -240,22 +265,23 @@ impl ConsensusMsgs {
         self.rate_limit_cap
     }
 
-    /// The rate limit: whether `(kind, view)` may be taken from `peer` at
+    /// The rate limit: whether `key` may be taken from `peer` at
     /// `now`; records the entry when it may. Each peer has its own budget of
-    /// [`PER_PEER_KEYS`] live keys, and nothing live is evicted to make room,
+    /// live keys, and nothing live is evicted to make room,
     /// so a peer cannot cycle views to buy more decodes and BLS checks.
-    fn admit(&mut self, peer: PeerId, key: (u8, u64), now: Instant, window: Duration) -> bool {
+    fn admit(&mut self, peer: PeerId, key: Key, now: Instant, window: Duration) -> bool {
         let live = |at: &Instant| now.saturating_duration_since(*at) < window;
         let held = self.limits.get(&peer).map_or(0, HashMap::len);
         if let Some(keys) = self.limits.get_mut(&peer) {
-            if keys.get(&key).is_some_and(live) {
+            // What counted without a committee counts for every signer.
+            if keys.get(&key).is_some_and(live) || keys.get(&(key.0, key.1, ANY_SIGNER)).is_some_and(live) {
                 return false;
             }
             keys.retain(|_, at| live(at));
         }
         let now_held = self.limits.get(&peer).map_or(0, HashMap::len);
         self.entries -= held - now_held;
-        if now_held >= PER_PEER_KEYS {
+        if now_held >= self.per_peer {
             return false;
         }
         // A request means the peer is connected again: its entries are its
@@ -410,11 +436,33 @@ impl ConsensusMsgs {
         judged
     }
 
-    /// A request that passed decode and AM36 but found no BLS check slot
-    /// free: answered `2`, counted, its rate-limit entry kept.
+    /// A request that passed decode and AM36 but found no room in its
+    /// connection's queue: answered `2`, counted, its rate-limit entry kept.
     pub fn busy(&mut self) -> u8 {
         self.count(RESULT_RATE_LIMITED);
         RESULT_RATE_LIMITED
+    }
+
+    /// Takes back the entry of a request that was dropped while it waited:
+    /// nothing of it was looked at, so its next copy is a first one.
+    pub fn release(&mut self, peer: &PeerId, view: u64, signer: u32) {
+        if let Some(keys) = self.limits.get_mut(peer)
+            && keys.remove(&(H2MessageKind::Timeout as u8, view, signer)).is_some()
+        {
+            self.entries -= 1;
+        }
+    }
+
+    /// A Timeout that says nothing new: answered `0`, counted.
+    pub fn known(&mut self) -> u8 {
+        self.count(RESULT_TAKEN);
+        RESULT_TAKEN
+    }
+
+    /// A request whose message failed its check: answered `1`, counted.
+    pub fn invalid(&mut self) -> u8 {
+        self.count(RESULT_INVALID);
+        RESULT_INVALID
     }
 
     fn count(&mut self, code: u8) {
@@ -440,7 +488,15 @@ impl ConsensusMsgs {
         let Some((kind, view)) = peek_kind_and_view(bytes) else {
             return Admitted::Answer(RESULT_INVALID);
         };
-        if !self.admit(peer, (kind, view), now, ctx.window) {
+        let signer = if kind == H2MessageKind::Timeout as u8 && ctx.committee_known {
+            match peek_timeout_signer(bytes) {
+                Some(signer) if (signer as usize) < ctx.validator_count => signer,
+                _ => return Admitted::Answer(RESULT_INVALID),
+            }
+        } else {
+            ANY_SIGNER
+        };
+        if !self.admit(peer, (kind, view, signer), now, ctx.window) {
             return Admitted::Answer(RESULT_RATE_LIMITED);
         }
         self.decoded += 1;
@@ -900,7 +956,7 @@ mod tests {
         for _ in 0..8 {
             let peer = PeerId::random();
             for view in 0..PER_PEER_KEYS as u64 {
-                assert!(msgs.admit(peer, (5, view), now, window));
+                assert!(msgs.admit(peer, (5, view, ANY_SIGNER), now, window));
             }
         }
         assert_eq!(msgs.rate_limit_entries(), msgs.rate_limit_cap());
@@ -930,7 +986,7 @@ mod tests {
         for _ in 0..64 {
             let peer = PeerId::random();
             for view in 0..PER_PEER_KEYS as u64 {
-                assert!(msgs.admit(peer, (5, view), now, window));
+                assert!(msgs.admit(peer, (5, view, ANY_SIGNER), now, window));
             }
         }
         let judged = msgs.receive(PeerId::random(), &bytes, now, ctx(identity, &engine), verifier(&engine));
@@ -953,7 +1009,7 @@ mod tests {
         for round in 0..200u64 {
             let peer = PeerId::random();
             for view in 0..PER_PEER_KEYS as u64 {
-                assert!(msgs.admit(peer, (5, view), now, window));
+                assert!(msgs.admit(peer, (5, view, ANY_SIGNER), now, window));
             }
             msgs.forget_peer_at(&peer, now);
             let judged = msgs.receive(honest, &bytes, now, ctx(identity, &engine), verifier(&engine));
@@ -979,7 +1035,7 @@ mod tests {
         let window = Duration::from_secs(6);
         let peer = PeerId::random();
         for view in 0..PER_PEER_KEYS as u64 {
-            assert!(msgs.admit(peer, (5, view), now, window));
+            assert!(msgs.admit(peer, (5, view, ANY_SIGNER), now, window));
         }
         msgs.forget_peer_at(&peer, now);
         assert_eq!(msgs.rate_limit_entries(), PER_PEER_KEYS, "kept after the disconnect");
@@ -1009,7 +1065,7 @@ mod tests {
             let peer = PeerId::random();
             first.get_or_insert(peer);
             for view in 0..PER_PEER_KEYS as u64 {
-                assert!(msgs.admit(peer, (5, view), at, window), "round {round}");
+                assert!(msgs.admit(peer, (5, view, ANY_SIGNER), at, window), "round {round}");
             }
             msgs.forget_peer_at(&peer, at);
             assert!(msgs.rate_limit_entries() <= msgs.rate_limit_cap());
@@ -1030,24 +1086,73 @@ mod tests {
         let connected = PeerId::random();
         let departed = PeerId::random();
         for view in 0..PER_PEER_KEYS as u64 {
-            assert!(msgs.admit(connected, (5, view), now, window));
-            assert!(msgs.admit(departed, (5, view), now, window));
+            assert!(msgs.admit(connected, (5, view, ANY_SIGNER), now, window));
+            assert!(msgs.admit(departed, (5, view, ANY_SIGNER), now, window));
         }
         assert_eq!(msgs.rate_limit_entries(), msgs.rate_limit_cap());
         msgs.forget_peer_at(&departed, now);
         // The departed peer makes room; the connected one keeps everything.
-        assert!(msgs.admit(PeerId::random(), (5, 0), now, window));
+        assert!(msgs.admit(PeerId::random(), (5, 0, ANY_SIGNER), now, window));
         assert_eq!(msgs.limits.get(&connected).map(HashMap::len), Some(PER_PEER_KEYS));
         assert!(!msgs.limits.contains_key(&departed));
         // Fill the rest with connected peers: a newcomer is now refused,
         // and no connected entry is evicted.
         let other = PeerId::random();
         for view in 0..(PER_PEER_KEYS - 1) as u64 {
-            assert!(msgs.admit(other, (5, view), now, window));
+            assert!(msgs.admit(other, (5, view, ANY_SIGNER), now, window));
         }
         assert_eq!(msgs.rate_limit_entries(), msgs.rate_limit_cap());
-        assert!(!msgs.admit(PeerId::random(), (5, 0), now, window));
+        assert!(!msgs.admit(PeerId::random(), (5, 0, ANY_SIGNER), now, window));
         assert_eq!(msgs.limits.get(&connected).map(HashMap::len), Some(PER_PEER_KEYS));
+    }
+
+    /// A member passes the others' Timeouts on beside its own, so
+    /// each signer has a key of its own. One outside the committee has none,
+    /// and without a committee all signers share one.
+    #[test]
+    fn signers_are_counted_apart_only_within_a_known_committee() {
+        let v = v13();
+        let identity = chain94(&v);
+        let keys = test_keys();
+        let engine = engine(identity);
+        let peer = PeerId::random();
+        let now = Instant::now();
+        let of = |signer: u32| {
+            let key = &keys[signer as usize % keys.len()].0;
+            let timeout = ConsensusMessage::Timeout(n42_h2_primitives::consensus::TimeoutMessage {
+                view: 5,
+                high_qc: n42_h2_primitives::consensus::QuorumCertificate::genesis(),
+                sender: signer,
+                signature: key.sign_h2_v4(&n42_h2_wire::h2_v4::timeout_signing_message(identity, 5)),
+            });
+            encode_envelope(&wire_bridge::to_wire(&timeout, identity, B256::ZERO).expect("wire")).expect("encode")
+        };
+        let mut msgs = ConsensusMsgs::sized(7, 4);
+        // Made-up signers first: they fill no cap.
+        for signer in 4..500 {
+            let judged = msgs.receive(peer, &of(signer), now, ctx(identity, &engine), |_| panic!("no signature is looked at"));
+            assert_eq!(judged.code, RESULT_INVALID, "{signer}");
+        }
+        assert_eq!((msgs.rate_limit_entries(), msgs.decoded), (0, 0));
+        for signer in 0..4 {
+            let judged = msgs.receive(peer, &of(signer), now, ctx(identity, &engine), verifier(&engine));
+            assert_eq!(judged.code, RESULT_TAKEN, "{signer}");
+            let again = msgs.receive(peer, &of(signer), now, ctx(identity, &engine), verifier(&engine));
+            assert_eq!(again.code, RESULT_RATE_LIMITED, "{signer}");
+        }
+        assert_eq!(msgs.rate_limit_entries(), 4);
+        // One dropped while it waited is a first one when it comes again.
+        msgs.release(&peer, 5, 2);
+        assert_eq!(msgs.receive(peer, &of(2), now, ctx(identity, &engine), verifier(&engine)).code, RESULT_TAKEN);
+
+        let mut msgs = ConsensusMsgs::sized(7, 4);
+        let mut unknown = ctx(identity, &engine);
+        unknown.committee_known = false;
+        for signer in 0..100 {
+            let judged = msgs.receive(peer, &of(signer), now, unknown, |_| panic!("no signature is looked at"));
+            assert_eq!(judged.code, RESULT_RATE_LIMITED, "{signer}");
+        }
+        assert_eq!((msgs.rate_limit_entries(), msgs.decoded), (1, 1));
     }
 
     /// Review #1: one peer's junk at a thousand views costs at most its own

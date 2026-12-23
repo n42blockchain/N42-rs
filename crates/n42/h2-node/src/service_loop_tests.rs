@@ -1706,7 +1706,9 @@ async fn a_restarted_member_gets_its_tc_within_one_base_eff_from_three_re_sender
     let joiner_id = *joiner.svc.transport.local_peer_id();
     let mut rigs = senders;
     rigs.push(joiner);
-    let consensus = |event: &TransportEvent| matches!(event, TransportEvent::Envelope { .. } | TransportEvent::Native { .. });
+    let consensus = |event: &TransportEvent| {
+        matches!(event, TransportEvent::Held { .. } | TransportEvent::Envelope { .. } | TransportEvent::Native { .. })
+    };
     // The re-senders stay in the stalled view: none of them takes another's
     // Timeout (by either path), so no TC or NewView of theirs can carry the
     // joiner out -- only the three Timeouts can.
@@ -1782,7 +1784,13 @@ async fn off_profile1_consensus_msg_is_neither_sent_nor_served_and_the_vote_fall
     let mut rigs = vec![p1, plain];
     // Nothing consensus reaches the engines: only the transport paths count.
     let quiet = |_: usize, event: &TransportEvent| {
-        !matches!(event, TransportEvent::Envelope { .. } | TransportEvent::Native { .. } | TransportEvent::DirectVote { .. })
+        !matches!(
+            event,
+            TransportEvent::Held { .. }
+                | TransportEvent::Envelope { .. }
+                | TransportEvent::Native { .. }
+                | TransportEvent::DirectVote { .. }
+        )
     };
     pump_rigs("mesh", &mut rigs, 30, quiet, |rigs| {
         rigs.iter().all(|r| r.svc.transport.mesh_size() > 0)

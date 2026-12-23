@@ -368,6 +368,38 @@ async fn a_timeout_for_a_view_behind_leaves_directly_and_keeps_the_re_send_recor
     assert_eq!(rig.svc.consensus_msg_targets(&now, DuplicateTimeout::AllPeers), Some(DuplicateTimeout::AllPeers));
 }
 
+/// The same through the message checks: a relay's copy of member 1's Timeout,
+/// with a higher true QC in it, comes first and is answered. The member's own
+/// copy is then an older one; asked again an interval later it is answered
+/// again, though its view was over here from the start.
+#[tokio::test]
+async fn a_member_behind_is_answered_again_after_an_altered_copy() {
+    set_profile1(true);
+    let (mut rig, _, _) = restart(Found { journalled: &[1], ..Found::default() }).await;
+    set_profile1(false);
+    let peer = checks_tests::member(&mut rig);
+    let interval = rig.svc.engine.pacemaker().timeout_duration(0);
+    let answers = |rig: &mut Rig| {
+        std::iter::from_fn(|| rig.svc.next_output())
+            .filter(|o| {
+                matches!(o, EngineOutput::BroadcastMessage(n42_h2_primitives::consensus::ConsensusMessage::Timeout(t))
+                    if (t.view, t.sender) == (ENTRY, 0))
+            })
+            .count()
+    };
+    rig.svc.engine.on_timeout().expect("the timer");
+    assert_eq!(answers(&mut rig), 0, "nobody asked yet");
+    let altered = checks_tests::timeout(&rig, 1, 1, ENTRY, checks_tests::qc(&rig, LOCK + 1, B256::repeat_byte(0x51)));
+    let genuine = checks_tests::timeout(&rig, 1, 1, ENTRY, checks_tests::genesis_qc());
+    checks_tests::arrives(&mut rig, peer, altered).await;
+    assert_eq!(answers(&mut rig), 1);
+    checks_tests::arrives(&mut rig, peer, genuine.clone()).await;
+    assert_eq!(answers(&mut rig), 0, "once in an interval");
+    tokio::time::sleep(interval + Duration::from_millis(50)).await;
+    checks_tests::arrives(&mut rig, peer, genuine).await;
+    assert_eq!(answers(&mut rig), 1, "and again in the next");
+}
+
 /// Ruling 52 (e) over real transports: three members are in view w, one of
 /// them asks, and the member ahead answers all three directly, for the view
 /// below its own and for one more than eight views below. No gossip reaches
@@ -405,7 +437,9 @@ async fn one_member_asks_and_every_member_of_that_view_gets_the_timeout() {
             rigs.push(rig);
         }
         set_profile1(false);
-        let gossip = |event: &TransportEvent| matches!(event, TransportEvent::Envelope { .. } | TransportEvent::Native { .. });
+        let gossip = |event: &TransportEvent| {
+            matches!(event, TransportEvent::Held { .. } | TransportEvent::Envelope { .. } | TransportEvent::Native { .. })
+        };
         // Who got a Timeout of member 0 for w directly.
         let got = std::cell::RefCell::new(std::collections::BTreeSet::new());
         let deliver = |i: usize, event: &TransportEvent| {
@@ -491,28 +525,34 @@ async fn an_entry_commit_qc_is_the_lock_and_its_absent_block_is_fetched() {
 
 /// A restarted node locked on B by its entry `CommitQC`, connected to a peer
 /// that holds nothing, the wish for B not asked yet. Returns B's hash too.
-async fn wanting() -> (Rig, Rig, B256) {
-    let (mut rig, peer, b) = connected(true).await;
+async fn wanting() -> Box<(Rig, Rig, B256)> {
+    let mut nodes = connected(true).await;
+    let (rig, _, b) = &mut *nodes;
     assert_eq!(rig.svc.engine.locked_qc().view, ENTRY);
-    rig.svc.restored_lock_block = Some(LockBlockWish::new(b));
-    (rig, peer, b)
+    rig.svc.restored_lock_block = Some(LockBlockWish::new(*b));
+    nodes
 }
 
 /// The same with a withheld entry `PrepareQC`: the lock stays, B is wanted
 /// for the release.
-async fn withholding() -> (Rig, Rig, B256) {
-    let (mut rig, peer, b) = connected(false).await;
+async fn withholding() -> Box<(Rig, Rig, B256)> {
+    let mut nodes = connected(false).await;
+    let (rig, ..) = &mut *nodes;
     assert!(rig.svc.engine.withheld_entry());
     rig.svc.withheld_entry.wish = None;
     rig.svc.catch_up = None;
-    (rig, peer, b)
+    nodes
 }
 
 /// The restarted node, connected to a peer that holds nothing.
-async fn connected(commit: bool) -> (Rig, Rig, B256) {
-    let mut peer = node(4, 1, None).await;
-    let (mut rig, b, _) =
-        restart(Found { journalled: &[1], commit, dial: Some(peer.addr.clone()), ..Found::default() }).await;
+async fn connected(commit: bool) -> Box<(Rig, Rig, B256)> {
+    // The nodes stay in one box: a debug build copies them at every move, and
+    // these helpers under a test fill the 2 MB stack of its thread.
+    let mut peer = Box::new(Box::pin(node(4, 1, None)).await);
+    let found = Found { journalled: &[1], commit, dial: Some(peer.addr.clone()), ..Found::default() };
+    let mut restarted = Box::new(Box::pin(restart(found)).await);
+    let (rig, b, _) = &mut *restarted;
+    let b = *b;
     // Nothing is asked for while connecting: an answer still under way would
     // be a second body for the test.
     rig.svc.restored_lock_block = None;
@@ -531,7 +571,8 @@ async fn connected(commit: bool) -> (Rig, Rig, B256) {
     })
     .await;
     rig.svc.withheld_entry.given_up = None;
-    (rig, peer, b)
+    let (rig, ..) = *restarted;
+    Box::new((rig, *peer, b))
 }
 
 fn asks(rig: &Rig) -> Option<u64> {
@@ -543,7 +584,7 @@ fn asks(rig: &Rig) -> Option<u64> {
 /// once and the pauses start again.
 #[tokio::test]
 async fn a_lock_block_nobody_has_is_asked_for_less_and_less() {
-    let (mut rig, peer, _) = Box::pin(wanting()).await;
+    let (mut rig, peer, _) = *Box::pin(wanting()).await;
     let start = std::time::Instant::now();
     let mut at = Vec::new();
     for tick in 0..=(3_600 * 4) {
@@ -571,7 +612,7 @@ async fn a_lock_block_nobody_has_is_asked_for_less_and_less() {
 /// height is known; a pull only suspends it.
 #[tokio::test]
 async fn the_wish_for_the_lock_block_ends_and_waits_for_a_pull() {
-    let (mut rig, peer, b) = Box::pin(wanting()).await;
+    let (mut rig, peer, b) = *Box::pin(wanting()).await;
     let now = std::time::Instant::now();
     let peer_id = *peer.svc.transport.local_peer_id();
 
@@ -604,7 +645,7 @@ async fn the_wish_for_the_lock_block_ends_and_waits_for_a_pull() {
 /// A node halted on a conflicting commit asks for nothing.
 #[tokio::test]
 async fn a_halt_ends_the_wish_for_the_lock_block() {
-    let (mut rig, _peer, b) = Box::pin(wanting()).await;
+    let (mut rig, _peer, b) = *Box::pin(wanting()).await;
     let one = crate::sync_safety::Certified {
         hash: b,
         number: Some(2),
@@ -622,7 +663,7 @@ async fn a_halt_ends_the_wish_for_the_lock_block() {
 /// a forgery and leaves the wish.
 #[tokio::test]
 async fn an_invalid_lock_block_is_fetched_once() {
-    let (mut rig, mut peer, b) = Box::pin(wanting()).await;
+    let (mut rig, mut peer, b) = *Box::pin(wanting()).await;
     let (_, header, body) = block(2, block(1, ID.genesis_hash).0);
     let mut forged = rig.svc.decode_body(&body).expect("decodes");
     forged.transactions.push(vec![1, 2, 3].into());
@@ -674,7 +715,7 @@ impl std::io::Write for Log {
 /// say that the layer called it INVALID.
 #[tokio::test]
 async fn the_end_of_the_wish_names_the_refusal() {
-    let (mut rig, _peer, b) = Box::pin(wanting()).await;
+    let (mut rig, _peer, b) = *Box::pin(wanting()).await;
     rig.svc.request_restored_lock_block(std::time::Instant::now());
     assert_eq!(asks(&rig), Some(1));
     let (_, _, body) = block(2, block(1, ID.genesis_hash).0);
@@ -711,7 +752,7 @@ fn withheld_asks(rig: &Rig) -> u64 {
 /// the restored lock's, and a newly connected peer is asked at once.
 #[tokio::test]
 async fn a_withheld_block_nobody_has_is_asked_for_less_and_less() {
-    let (mut rig, peer, b) = Box::pin(withholding()).await;
+    let (mut rig, peer, b) = *Box::pin(withholding()).await;
     let start = std::time::Instant::now();
     let mut at = Vec::new();
     for tick in 0..=(3_600 * 4) {
@@ -736,7 +777,7 @@ async fn a_withheld_block_nobody_has_is_asked_for_less_and_less() {
 /// A node that votes no more neither asks for the block nor proves it.
 #[tokio::test]
 async fn a_voting_halt_ends_the_work_on_a_withheld_certificate() {
-    let (mut rig, _peer, b) = Box::pin(withholding()).await;
+    let (mut rig, _peer, b) = *Box::pin(withholding()).await;
     within(rig.svc.recheck_withheld_entry()).await;
     assert_eq!(withheld_asks(&rig), 1, "asked for before the halt");
     rig.svc.engine.halt_voting("test");
@@ -763,7 +804,7 @@ fn everything_is_due(rig: &mut Rig) {
 /// forged body under its hash changes nothing.
 #[tokio::test]
 async fn an_invalid_withheld_block_is_given_up() {
-    let (mut rig, _peer, b) = Box::pin(withholding()).await;
+    let (mut rig, _peer, b) = *Box::pin(withholding()).await;
     let (_, _, body) = block(2, block(1, ID.genesis_hash).0);
     let refused = rig.svc.decode_body(&body).expect("decodes");
     let mut forged = refused.clone();
@@ -787,7 +828,7 @@ async fn an_invalid_withheld_block_is_given_up() {
 /// to a commit: not asked for again either.
 #[tokio::test]
 async fn a_withheld_block_on_a_dead_parent_is_given_up() {
-    let (mut rig, _peer, b) = Box::pin(withholding()).await;
+    let (mut rig, _peer, b) = *Box::pin(withholding()).await;
     let (_, _, body) = block(2, block(1, ID.genesis_hash).0);
     rig.svc.remember_body(b, body);
     let reason = "its parent lost its height to a committed block".to_owned();
@@ -801,7 +842,7 @@ async fn a_withheld_block_on_a_dead_parent_is_given_up() {
 /// A pull brings the bodies itself: nothing is asked for beside it.
 #[tokio::test]
 async fn a_withheld_block_is_not_asked_for_during_a_pull() {
-    let (mut rig, peer, _) = Box::pin(withholding()).await;
+    let (mut rig, peer, _) = *Box::pin(withholding()).await;
     rig.svc.catch_up = Some(CatchUp::new(*peer.svc.transport.local_peer_id(), 1, 9));
     within(rig.svc.recheck_withheld_entry()).await;
     assert_eq!(withheld_asks(&rig), 0);
@@ -826,7 +867,7 @@ async fn an_ask_that_reaches_nobody_does_not_count() {
 /// is tried as for any other.
 #[tokio::test]
 async fn a_refused_withheld_block_imported_after_all_ends_the_hold_back() {
-    let (mut rig, _peer, b) = Box::pin(withholding()).await;
+    let (mut rig, _peer, b) = *Box::pin(withholding()).await;
     let (_, header, body) = block(2, block(1, ID.genesis_hash).0);
     let refused = rig.svc.decode_body(&body).expect("decodes");
     rig.svc.note_refused_body(&refused, "bad", false);
@@ -844,7 +885,7 @@ async fn a_refused_withheld_block_imported_after_all_ends_the_hold_back() {
 /// A commit at or above its height ends the asking, one below does not.
 #[tokio::test]
 async fn a_commit_at_its_height_ends_the_asking_for_a_withheld_block() {
-    let (mut rig, _peer, b) = Box::pin(withholding()).await;
+    let (mut rig, _peer, b) = *Box::pin(withholding()).await;
     let header = block(2, block(1, ID.genesis_hash).0).1;
     rig.svc.remember_block(b, &header);
     let now = std::time::Instant::now();

@@ -1,0 +1,619 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The way of a consensus message from the network to the engine on a
+//! Profile-1 node: nothing of it is used, noted or sent on before its
+//! signatures were checked, and the checks run beside the event loop.
+//!
+//! Every road ends here: gossip ([`TransportEvent::Held`]), the vote protocol
+//! and `/rpc/consensus_msg/1`. In order:
+//!
+//! 1. what costs nothing: the fields ([`consensus_verdict_for`]), bytes
+//!    checked before, a copy whose certificates are no higher than those of
+//!    one that held, a third block under one member's signatures;
+//! 2. a view too far ahead, or one whose set is not known, waits in the
+//!    [`FarLane`];
+//! 3. the queue of the connection that brought it ([`CheckQueue`]); one above
+//!    its budget is paused, so that `GossipSub` takes what it has from others;
+//! 4. the sender's signature, then the certificates, then the TC beside the
+//!    message, on the blocking pool;
+//! 5. the verdict to `GossipSub`, then the engine. It makes the same checks
+//!    again and finds their results (`n42_h2_consensus`'s `verified`).
+//!
+//! The TC a vote or a timeout carries beside it (`high_tc`) is signed by
+//! nobody and stands by itself: false, it alone is dropped, and paid for by
+//! the connection that brought it.
+//!
+//! What only waits is not known, not counted and not noted. A member's
+//! unchanged Timeout that comes again is passed on again, by
+//! `/rpc/consensus_msg/1` ([`H2Service::pass_on_repeats`]).
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use alloy_primitives::B256;
+use n42_h2_consensus::protocol::message_check::MessageVerdict;
+use n42_h2_execution::ExecutionLayer;
+use n42_h2_net::validate::{consensus_verdict_for, drop_bad_high_tc};
+use n42_h2_net::{ConsensusMsgChannel, GossipCheck, GossipDelivery, GossipVerdict, PeerId};
+use n42_h2_primitives::consensus::{ConsensusMessage, TimeoutCertificate};
+use n42_h2_wire::h2_v4::{encode_envelope, H2V4Envelope};
+use n42_h2_wire::h2_wire::{H2Message, H2MessageKind, H2TimeoutCertificate};
+use tokio::sync::mpsc;
+use tracing::{debug, error, warn};
+
+use super::{report_engine_error, wire_bridge, H2Service};
+use crate::consensus_msgs::MAX_BLS_IN_FLIGHT;
+use crate::check_queue::{CheckQueue, Limits, Taken};
+use crate::message_ledger::{subject_of, justify_of, FarLane, Ledger, Rank, Repeats, Subject};
+
+/// Checks beside the loop at once, at most; see [`checks_at_once`].
+const MAX_CHECKS: usize = 16;
+
+/// Results settled in one go. Each may start the next check, so without a
+/// bound one call could work off whole queues while the node's own events wait;
+/// the loop comes back for the rest.
+const MAX_SETTLED: usize = 32;
+
+/// Copies that may wait for the check of the same bytes under way.
+const MAX_JOINED: usize = 64;
+
+/// How long a stranger whose failed checks used up its budget is refused.
+const REFUSED_FOR: Duration = Duration::from_secs(60);
+
+/// One core is left to the loop.
+fn checks_at_once() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1)).clamp(1, MAX_CHECKS)
+}
+
+/// How a message came, and with it who is to be told the outcome.
+#[derive(Debug)]
+pub(super) enum Road {
+    /// By gossip; it is sent on or not.
+    Gossip(GossipDelivery),
+    /// Over the vote protocol.
+    Direct,
+    /// Over `/rpc/consensus_msg/1`; it is answered. By a stranger: it holds
+    /// one of the [`MAX_BLS_IN_FLIGHT`] places.
+    Request { channel: ConsensusMsgChannel, stranger: bool },
+}
+
+/// A message on its way through the checks.
+#[derive(Debug)]
+pub(super) struct Arrived {
+    peer: PeerId,
+    road: Road,
+    /// Without the TC beside the message.
+    envelope: H2V4Envelope,
+    high_tc: Option<H2TimeoutCertificate>,
+    /// The TC that was beside it and leads nowhere here.
+    idle_tc: Option<H2TimeoutCertificate>,
+    /// The TC beside it cannot be read: the message is used without it.
+    malformed_tc: bool,
+    /// The hash of `envelope`.
+    id: B256,
+    subject: Subject,
+    block: B256,
+    rank: Rank,
+    /// Too far ahead, or of a view whose set is not known.
+    far: bool,
+}
+
+/// A message back from its checks.
+#[derive(Debug)]
+pub(super) struct Checked {
+    arrived: Arrived,
+    message: ConsensusMessage,
+    /// `None`: the message was known to hold, only its TC was checked.
+    verdict: Option<MessageVerdict>,
+    /// The sender's set is known, so the verdict is on the whole message.
+    whole: bool,
+    /// The TC beside it and whether it holds.
+    high_tc: Option<(TimeoutCertificate, bool)>,
+    /// No signature was looked at.
+    free: bool,
+}
+
+/// The state of the checks.
+#[derive(Debug)]
+pub(super) struct Checks {
+    pub(super) queue: CheckQueue<Arrived>,
+    pub(super) far: FarLane<Arrived>,
+    pub(super) ledger: Ledger,
+    pub(super) repeats: Repeats<H2V4Envelope>,
+    /// The bytes being checked, and the copies that came meanwhile.
+    pub(super) under_way: HashMap<B256, Vec<Arrived>>,
+    pub(super) at_once: usize,
+    /// Requests of strangers in hand.
+    pub(super) requests: usize,
+    pub(super) back: (mpsc::UnboundedSender<Checked>, mpsc::UnboundedReceiver<Checked>),
+}
+
+impl Checks {
+    pub(super) fn new() -> Self {
+        Self::with_limits(Limits::default())
+    }
+
+    pub(super) fn with_limits(limits: Limits) -> Self {
+        Self {
+            queue: CheckQueue::new(limits, Instant::now()),
+            far: FarLane::default(),
+            ledger: Ledger::default(),
+            repeats: Repeats::default(),
+            under_way: HashMap::new(),
+            at_once: checks_at_once(),
+            requests: 0,
+            back: mpsc::unbounded_channel(),
+        }
+    }
+
+    /// When something waits for time to pass alone.
+    pub(super) fn wake_at(&self, now: Instant) -> Option<Instant> {
+        // With every slot taken the next result starts the next check.
+        let queue = (self.under_way.len() < self.at_once).then(|| self.queue.wake_at(now)).flatten();
+        queue.into_iter().chain(self.far.wake_at(now)).min()
+    }
+}
+
+/// Takes the TC beside the message off it.
+fn take_high_tc(message: &mut H2Message) -> Option<H2TimeoutCertificate> {
+    drop_bad_high_tc(message);
+    match message {
+        H2Message::Vote(v) | H2Message::CommitVote(v) => v.high_tc.take(),
+        H2Message::Timeout(t) => t.high_tc.take(),
+        _ => None,
+    }
+}
+
+impl<E: ExecutionLayer> H2Service<E> {
+    /// A request that passed the receiver's cheap steps.
+    pub(super) fn request_arrived(&mut self, peer: PeerId, channel: ConsensusMsgChannel, envelope: H2V4Envelope) {
+        let stranger = !self.is_member_peer(&peer);
+        if stranger && self.checks.requests >= MAX_BLS_IN_FLIGHT {
+            debug!(target: "n42.h2.node", %peer, "consensus_msg: every place for a stranger's request is taken; answered 2");
+            let code = self.consensus_msgs.busy();
+            self.transport.respond_consensus_msg(channel, code);
+            return;
+        }
+        self.checks.requests += usize::from(stranger);
+        self.message_arrived(peer, Road::Request { channel, stranger }, envelope);
+    }
+
+    /// A consensus message `peer` brought by `road`.
+    pub(super) fn message_arrived(&mut self, peer: PeerId, road: Road, mut envelope: H2V4Envelope) {
+        // Gossip and requests had this look already.
+        if matches!(road, Road::Direct)
+            && let Some(commit_view) = self.commit_view_hint.as_ref().map(n42_h2_net::CommitViewHint::get)
+            && let GossipVerdict::Reject(reason) = consensus_verdict_for(&envelope.message, self.validator_count, commit_view)
+        {
+            debug!(target: "n42.h2.node", %peer, reason, "direct message refused");
+            return;
+        }
+        let high_tc = take_high_tc(&mut envelope.message);
+        let bytes = encode_envelope(&envelope);
+        let id = alloy_primitives::keccak256(bytes.as_deref().unwrap_or_default());
+        let (subject, block, rank) = subject_of(&envelope.message);
+        let far = self.is_far(&subject);
+        let arrived = Arrived { peer, road, envelope, high_tc, idle_tc: None, malformed_tc: false, id, subject, block, rank, far };
+        // The changes hash of the envelope is signed by nobody and zero on this
+        // profile. A copy with another must not go on in the true one's place.
+        // Bytes that do not encode are not possible for what was just decoded.
+        if bytes.is_err() || arrived.envelope.changes_hash != B256::ZERO {
+            return self.refuse_message(arrived, GossipCheck::Unjudged);
+        }
+        self.route_message(arrived);
+        self.start_checks();
+    }
+
+    /// Too far ahead to be used, or of a view whose set is not known.
+    fn is_far(&self, subject: &Subject) -> bool {
+        subject.view > self.engine.current_view().saturating_add(n42_h2_consensus::FUTURE_VIEW_WINDOW)
+            || self.engine.epoch_manager().known_validator_set_for_view(subject.view).is_none()
+    }
+
+    /// Settles a message that needs no check, else puts it where it waits.
+    fn route_message(&mut self, mut arrived: Arrived) {
+        // One that leads nowhere is not looked at by the engine either.
+        if arrived
+            .high_tc
+            .as_ref()
+            .is_some_and(|tc| tc.view == 0 || self.engine.view_after_tc(tc.view) <= self.engine.current_view())
+        {
+            arrived.idle_tc = arrived.high_tc.take();
+        }
+        match self.checks.ledger.verdict(&arrived.id) {
+            Some(false) => return self.refuse_message(arrived, GossipCheck::Forged),
+            Some(true) if arrived.high_tc.is_none() => return self.take_known_message(arrived),
+            Some(true) => {}
+            None => {
+                if self.checks.ledger.is_third_block(&arrived.subject, &arrived.block) {
+                    return self.refuse_message(arrived, GossipCheck::Unjudged);
+                }
+                let lock = self.engine.locked_qc().view;
+                let justify = justify_of(&arrived.envelope.message);
+                let to_send = !arrived.far && matches!(&arrived.road, Road::Gossip(delivery) if delivery.is_open());
+                if self.checks.ledger.is_older_copy(&arrived.subject, &arrived.block, arrived.rank, &justify, lock, to_send) {
+                    return self.take_older_copy(arrived);
+                }
+            }
+        }
+        if arrived.far {
+            let (peer, subject) = (arrived.peer, arrived.subject);
+            if let Some(dropped) = self.checks.far.put(peer, subject, arrived) {
+                self.refuse_message(dropped, GossipCheck::Unjudged);
+            }
+            return;
+        }
+        self.queue_message(arrived);
+    }
+
+    fn queue_message(&mut self, arrived: Arrived) {
+        let peer = arrived.peer;
+        let member = self.is_member_peer(&peer);
+        let gossip = matches!(arrived.road, Road::Gossip(_));
+        let taken = self.checks.queue.push(peer, member, gossip, arrived, Instant::now());
+        let dropped = match taken {
+            Taken::Queued => return,
+            Taken::Refused(dropped) => {
+                error!(target: "n42.h2.node", %peer, member, "a paused peer's queue is full; a consensus message is lost");
+                dropped
+            }
+            Taken::Disconnect(dropped) => {
+                self.disconnect_stranger(peer);
+                dropped
+            }
+        };
+        self.refuse_message(dropped, GossipCheck::Unjudged);
+    }
+
+    fn disconnect_stranger(&mut self, peer: PeerId) {
+        warn!(target: "n42.h2.node", %peer, "the failed checks of a peer used up its budget; disconnected");
+        metrics::counter!(crate::ops::METRIC_CHECK_DISCONNECTS_TOTAL).increment(1);
+        self.transport.refuse_for(peer, REFUSED_FOR);
+    }
+
+    /// A configured fleet member, a member the set names a peer for, or one
+    /// that proved its key on this connection.
+    fn is_member_peer(&self, peer: &PeerId) -> bool {
+        self.transport.fleet_peer_ids().contains(peer)
+            || self.view_certs.is_member(peer)
+            || self.engine.epoch_manager().current_validator_set().names_peer(&peer.to_string())
+    }
+
+    /// Starts what the budgets and the free slots allow, and lets go on what
+    /// is worked off.
+    pub(super) fn start_checks(&mut self) {
+        let now = Instant::now();
+        let near = self.engine.current_view().saturating_add(n42_h2_consensus::FUTURE_VIEW_WINDOW);
+        for (_, mut arrived) in self.checks.far.due(now, |view| view > near) {
+            arrived.far = self.is_far(&arrived.subject);
+            self.queue_message(arrived);
+        }
+        while self.checks.under_way.len() < self.checks.at_once
+            && let Some((peer, arrived)) = self.checks.queue.pop(now)
+        {
+            self.start_check(peer, arrived);
+        }
+        for peer in self.checks.queue.take_paused() {
+            let member = self.is_member_peer(&peer);
+            error!(target: "n42.h2.node", %peer, member,
+                "a peer's consensus messages fail their checks or come faster than they are checked; its gossip is paused");
+            metrics::counter!(crate::ops::METRIC_CHECK_PAUSES_TOTAL).increment(1);
+            self.transport.pause(peer);
+        }
+        for peer in self.checks.queue.take_disconnected() {
+            self.disconnect_stranger(peer);
+        }
+        for peer in self.checks.queue.take_resumed(now) {
+            warn!(target: "n42.h2.node", %peer, "the paused peer's gossip is taken again");
+            self.transport.resume(peer);
+        }
+    }
+
+    fn start_check(&mut self, peer: PeerId, mut arrived: Arrived) {
+        let known = self.checks.ledger.verdict(&arrived.id);
+        if known == Some(false) {
+            self.checks.queue.checked(&peer, true);
+            return self.refuse_message(arrived, GossipCheck::Forged);
+        }
+        // The same bytes are being checked: this copy goes by their verdict.
+        // Only a check under way is waited for, never a queue: that is how
+        // long another connection's budget lets it be.
+        if let Some(joined) = self.checks.under_way.get_mut(&arrived.id) {
+            if joined.len() < MAX_JOINED {
+                joined.push(arrived);
+                self.checks.queue.checked(&peer, true);
+            } else {
+                self.checks.queue.checked(&peer, true);
+                self.refuse_message(arrived, GossipCheck::Unjudged);
+            }
+            return;
+        }
+        let message = match wire_bridge::to_engine(&arrived.envelope, self.validator_count) {
+            Ok(message) => message,
+            Err(err) => {
+                self.checks.queue.checked(&peer, true);
+                self.say_untranslatable(&err);
+                return self.refuse_message(arrived, GossipCheck::Unjudged);
+            }
+        };
+        let high_tc = arrived.high_tc.as_ref().and_then(|tc| wire_bridge::tc_to_engine(tc, self.validator_count).ok());
+        arrived.malformed_tc = arrived.high_tc.is_some() && high_tc.is_none();
+        let tc_check = high_tc.as_ref().and_then(|tc| self.engine.high_tc_check(tc));
+        let (check, whole) = match known {
+            Some(_) => (None, true),
+            None => match self.engine.message_check(&message) {
+                Some(check) => (Some(check), true),
+                // The certificates alone may still say something.
+                None => (self.engine.certificates_check(&message), false),
+            },
+        };
+        let refused = check.as_ref().and_then(|check| check.refused());
+        self.checks.under_way.insert(arrived.id, Vec::new());
+        let back = self.checks.back.0.clone();
+        if refused.is_some() || (check.is_none() && tc_check.is_none()) {
+            let verdict = refused.or_else(|| (known.is_none()).then_some(MessageVerdict::Holds));
+            let _ = back.send(Checked { arrived, message, verdict, whole, high_tc: None, free: true });
+            return;
+        }
+        tokio::task::spawn_blocking(move || {
+            let verdict = check.map(|check| check.verify());
+            let used = verdict.is_none_or(|verdict| verdict == MessageVerdict::Holds);
+            let high_tc = high_tc
+                .zip(tc_check.filter(|_| used))
+                .map(|(tc, check)| (tc, check.verify() == MessageVerdict::Holds));
+            // A closed channel (shutdown) just ends it.
+            let _ = back.send(Checked { arrived, message, verdict, whole, high_tc, free: false });
+        });
+    }
+
+    /// Settles checks that are done, [`MAX_SETTLED`] at most, without waiting.
+    pub(super) fn drain_checks(&mut self) {
+        for _ in 0..MAX_SETTLED {
+            let Ok(checked) = self.checks.back.1.try_recv() else { break };
+            self.settle_check(checked);
+        }
+    }
+
+    pub(super) fn settle_check(&mut self, checked: Checked) {
+        let Checked { arrived, message, verdict, whole, high_tc, free } = checked;
+        let (peer, id, subject) = (arrived.peer, arrived.id, arrived.subject);
+        let holds = verdict.is_none_or(|verdict| verdict == MessageVerdict::Holds);
+        // A false or malformed TC beside a true message: the message counts,
+        // these bytes are not sent on. The next copy without it is.
+        let false_tc = high_tc.as_ref().is_some_and(|(_, holds)| !holds);
+        let clean = !false_tc && !arrived.malformed_tc;
+        let mut costs = !holds || false_tc;
+        if whole && verdict.is_some() {
+            let justify = justify_of(&arrived.envelope.message);
+            let lock = self.engine.locked_qc().view;
+            self.checks.ledger.note(id, subject, arrived.block, arrived.rank, justify, lock, holds);
+            costs |= holds && self.checks.ledger.costs(peer, subject);
+            // True messages out of history hold without end; only the first
+            // copy of one gets here, so a member far behind pays one unit.
+            let over = subject.view.saturating_add(n42_h2_consensus::FUTURE_VIEW_WINDOW) < self.engine.current_view();
+            costs |= holds && over;
+        }
+        self.checks.queue.checked(&peer, free || !costs);
+        if holds {
+            let high_tc = high_tc.and_then(|(tc, holds)| holds.then_some(tc));
+            self.take_message(arrived, message, high_tc, clean, whole.then_some(verdict.is_some()));
+        } else {
+            debug!(target: "n42.h2.node", %peer, ?subject, ?verdict, "a consensus message failed its check");
+            self.refuse_message(arrived, GossipCheck::Forged);
+        }
+        for copy in self.checks.under_way.remove(&id).unwrap_or_default() {
+            if whole {
+                self.route_message(copy);
+            } else {
+                self.give_back(copy);
+            }
+        }
+        self.start_checks();
+    }
+
+    /// A message that only waited, for a connection that is gone or for a check
+    /// that says nothing of it. Its sender may ask again at once.
+    fn give_back(&mut self, arrived: Arrived) {
+        if matches!(arrived.road, Road::Request { .. }) {
+            self.consensus_msgs.release(&arrived.peer, arrived.subject.view, arrived.subject.sender);
+        }
+        self.refuse_message(arrived, GossipCheck::Unjudged);
+    }
+
+    /// A message of which nothing is used. A request keeps its rate-limit
+    /// entry: it was decoded, and a peer that has its messages dropped, by
+    /// ever higher views or a full queue, must not have more decoded for it.
+    fn refuse_message(&mut self, arrived: Arrived, check: GossipCheck) {
+        match arrived.road {
+            Road::Gossip(delivery) => self.transport.report_gossip(delivery, check),
+            Road::Direct => {}
+            Road::Request { channel, stranger } => {
+                self.checks.requests -= usize::from(stranger);
+                let code = match check {
+                    GossipCheck::Forged => self.consensus_msgs.invalid(),
+                    _ => self.consensus_msgs.busy(),
+                };
+                self.transport.respond_consensus_msg(channel, code);
+            }
+        }
+    }
+
+    /// Bytes that held before, with nothing new beside them.
+    fn take_known_message(&mut self, arrived: Arrived) {
+        match wire_bridge::to_engine(&arrived.envelope, self.validator_count) {
+            Ok(message) => self.take_message(arrived, message, None, true, Some(false)),
+            Err(_) => self.refuse_message(arrived, GossipCheck::Unjudged),
+        }
+    }
+
+    /// Another copy of a signed part that held, with no higher certificate in
+    /// it. It is not checked, so nothing of it is used. But a member that is
+    /// timed out sends its Timeout again, perhaps in the very bytes a relay
+    /// put a newer certificate into on their first way here; what is done for
+    /// a repeat is done with the copy that was checked. Also for a view that
+    /// is over here: that is how a member behind asks for the way on.
+    fn take_older_copy(&mut self, arrived: Arrived) {
+        let Arrived { peer, road, subject, envelope, .. } = arrived;
+        match road {
+            Road::Gossip(delivery) => self.transport.report_gossip(delivery, GossipCheck::Unjudged),
+            Road::Direct => {}
+            Road::Request { channel, stranger } => {
+                self.checks.requests -= usize::from(stranger);
+                let code = self.consensus_msgs.known();
+                self.transport.respond_consensus_msg(channel, code);
+            }
+        }
+        let H2Message::Timeout(timeout) = &envelope.message else { return };
+        let now = Instant::now();
+        let window = crate::consensus_msgs::rate_limit_window(self.engine.pacemaker().timeout_duration(0));
+        // Anyone can write the member's index. Only its own signature sets off
+        // the passing-on, which the next copy then has to wait for.
+        if self.checks.ledger.has_timeout(&subject, &timeout.signature) {
+            self.checks.repeats.came_again(subject.view, subject.sender, peer, now);
+        }
+        let given = (self.engine.current_view(), now);
+        if let Some(checked) = self.checks.ledger.timeout_to_give(&subject, &timeout.signature, given, window)
+            && let Ok(message) = wire_bridge::to_engine(&checked, self.validator_count)
+        {
+            self.accept_message(message);
+        }
+        self.pass_on_repeats();
+    }
+
+    /// A message that holds: sent on when it is due, answered, and given to
+    /// the engine after the TC beside it, as gov5 orders them. `clean`: nothing
+    /// false stands beside it. `checked`: `None` when its sender's set is not
+    /// known, else whether these bytes were not known before.
+    fn take_message(
+        &mut self,
+        arrived: Arrived,
+        message: ConsensusMessage,
+        high_tc: Option<TimeoutCertificate>,
+        clean: bool,
+        checked: Option<bool>,
+    ) {
+        let (whole, first) = (checked.is_some(), checked == Some(true));
+        let Arrived { peer, road, envelope, id, subject, block, rank, far, idle_tc, .. } = arrived;
+        let now = Instant::now();
+        let window = crate::consensus_msgs::rate_limit_window(self.engine.pacemaker().timeout_duration(0));
+        self.consensus_msgs.set_delivered_ttl(window);
+        // The Timeout of another member, of a view that is not over.
+        let repeats = subject.kind == H2MessageKind::Timeout
+            && whole
+            && !far
+            && subject.view >= self.engine.current_view()
+            && subject.sender != self.engine.my_index();
+        if repeats {
+            self.checks.repeats.keep(subject.view, subject.sender, rank, &envelope);
+        }
+        // A justify that cannot be the block's: nobody votes on this copy, so
+        // it takes no place among those sent on. The engine gets it: its QC
+        // is true and lifts the lock like any other.
+        let misfit = match &message {
+            ConsensusMessage::Proposal(p) => self.engine.justify_cannot_fit(p.block_hash, &p.justify_qc),
+            _ => false,
+        };
+        let direct = matches!(road, Road::Direct);
+        let mut answered = None;
+        match road {
+            Road::Gossip(delivery) => {
+                // Marked as sent on only when gossipsub still lets it through.
+                let sends_on = whole
+                    && clean
+                    && delivery.is_open()
+                    && !far
+                    && !misfit
+                    && idle_tc.is_none_or(|tc| wire_bridge::tc_to_engine(&tc, self.validator_count).is_ok())
+                    && self.checks.ledger.sends_on(id, subject, block, rank, justify_of(&envelope.message));
+                self.transport.report_gossip(delivery, if sends_on { GossipCheck::Signed } else { GossipCheck::Unjudged });
+                if sends_on {
+                    self.gossiped_timeouts.note(&envelope.message);
+                    self.checks.repeats.passed(subject.view, subject.sender, now);
+                }
+            }
+            Road::Direct => self.direct_votes.note_direct(),
+            Road::Request { channel, stranger } => {
+                self.checks.requests -= usize::from(stranger);
+                let judged = self.consensus_msgs.finish(envelope.clone(), true, self.identity.genesis_hash, now);
+                self.transport.respond_consensus_msg(channel, judged.code);
+                answered = Some(judged.envelope.is_some());
+            }
+        }
+        if repeats && !first {
+            self.checks.repeats.came_again(subject.view, subject.sender, peer, now);
+        }
+        if let Some(tc) = high_tc
+            && let Err(err) = self.engine.adopt_embedded_tc(&tc)
+        {
+            report_engine_error(&err, "piggybacked TC", &mut self.fatal);
+        }
+        // The engine may have had no use for an earlier copy (a view it had
+        // not reached), so a repeat is given to it again, but not each one.
+        let fresh = match answered {
+            Some(fresh) => fresh,
+            None if subject.kind == H2MessageKind::Timeout => {
+                !self.consensus_msgs.gossip_timeout(self.identity.genesis_hash, &envelope, now)
+            }
+            None => self.checks.ledger.give(id, now, window),
+        };
+        if subject.kind == H2MessageKind::Timeout && whole {
+            let given = fresh.then(|| (self.engine.current_view(), now));
+            self.checks.ledger.keep_timeout(subject, rank, &envelope, given);
+        }
+        if fresh {
+            self.arriving_direct = direct;
+            self.accept_message(message);
+            self.arriving_direct = false;
+        }
+        self.pass_on_repeats();
+    }
+
+    /// Passes the other members' Timeouts that came again to every peer but
+    /// the one that brought them, by request: gossip does not take the same
+    /// bytes twice.
+    ///
+    /// This node's own repeat goes first. A receiver that counts a peer's
+    /// Timeouts of a view as one would refuse it after another's, so nothing
+    /// is passed on within one window before it is due; it then goes when the
+    /// own one was sent (`drain_outputs`).
+    pub(super) fn pass_on_repeats(&mut self) {
+        self.checks.repeats.forget_below(self.engine.current_view());
+        let pacemaker = self.engine.pacemaker();
+        let (own, window) =
+            (pacemaker.remaining(), crate::consensus_msgs::rate_limit_window(pacemaker.timeout_duration(0)));
+        if self.safety_halt.is_some() || (!own.is_zero() && own <= window) {
+            return;
+        }
+        for (from, envelope) in self.checks.repeats.take_due(Instant::now()) {
+            let mut peers = self.transport.connected_peer_ids();
+            peers.retain(|peer| *peer != from);
+            debug!(target: "n42.h2.node", view = subject_of(&envelope.message).0.view, sender = subject_of(&envelope.message).0.sender,
+                peers = peers.len(), "a member's repeated Timeout is passed on");
+            self.send_consensus_msg(&envelope, &peers);
+        }
+    }
+
+    /// `peer` is connected anew. What was left of its last connection may
+    /// have put it in debt while it was away, and the transport cannot pause a
+    /// peer that is not there: without this the queue took it for paused and
+    /// would not pause it again.
+    pub(super) fn checks_of_connected(&mut self, peer: &PeerId) {
+        self.checks.queue.pause_ended(peer);
+        self.transport.resume(*peer);
+    }
+
+    /// `peer` is gone. The transport ended its pause with the connection, but
+    /// it may be back already, and a check of its older messages that failed
+    /// since then paused the new connection. The queue forgets that pause
+    /// here, so it ends at the transport too; [`Self::checks_of_connected`]
+    /// does the same when the new connection is read of. No pause earned on
+    /// that one is lost: its messages are read after both.
+    pub(super) fn forget_checks_of(&mut self, peer: &PeerId) {
+        self.transport.resume(*peer);
+        let far = self.checks.far.forget(peer);
+        for arrived in self.checks.queue.disconnected(peer, Instant::now()).into_iter().chain(far) {
+            self.give_back(arrived);
+        }
+    }
+}

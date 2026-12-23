@@ -59,6 +59,12 @@ fn attributes(context: ProposalContext) -> Option<PayloadAttributes> {
     })
 }
 
+thread_local! {
+    /// Whether the members built next on this thread run a Profile-1
+    /// transport: consensus gossip is held until its signatures were checked.
+    static PROFILE1_TRANSPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct Node {
     service: H2Service<MockExecutionLayer>,
     /// The member's execution layer: a handle on the record of every Engine
@@ -215,6 +221,10 @@ async fn build_node_prepared(
         .with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().unwrap());
     if let Some(addr) = peer {
         config = config.with_peer(addr);
+    }
+    if PROFILE1_TRANSPORT.with(std::cell::Cell::get) {
+        let profile = if gov5_profile { n42_h2_net::HeaderProfile::Gov5H2 } else { n42_h2_net::HeaderProfile::default() };
+        config = config.with_profile1(n42_h2_net::Profile1Gossip::new(VALIDATORS, profile));
     }
     // `N42_GOSSIP_OFF_LOOP=1` runs the same fleet with every swarm on its
     // own task (the service reads `N42_VOTE_AGGREGATE_VERIFY` itself).
@@ -498,6 +508,22 @@ async fn the_fleet_commits_under_gov5s_header_profile() {
         panic!("no follower committed a gov5-profile block within the budget");
     };
     assert!(bodies_at.contains(&index), "follower {index} committed without a body");
+}
+
+/// The same with every consensus message held until its signatures were
+/// checked beside the loop: each member commits, view after view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fleet_commits_with_every_message_checked_before_it_is_used() {
+    PROFILE1_TRANSPORT.with(|on| on.set(true));
+    let nodes = build_fleet_with(&[0, 1, 2, 3], true).await;
+    PROFILE1_TRANSPORT.with(|on| on.set(false));
+    let mut commits = [0u32; VALIDATORS];
+    let done = run_until(nodes, Duration::from_secs(60), |index, event| {
+        commits[index] += u32::from(matches!(event, ServiceEvent::Committed { .. }));
+        commits.iter().all(|count| *count >= 8)
+    })
+    .await;
+    assert!(done.is_some(), "commits by member: {commits:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

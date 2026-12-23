@@ -94,6 +94,13 @@ pub trait N42EngineApi {
     #[method(name = "committed")]
     async fn committed(&self, hash: alloy_primitives::B256, number: u64) -> RpcResult<Option<u64>>;
 
+    /// The block the validator is locked on, by the certificate of `view`:
+    /// its execution result is kept until the lock is on another block. The
+    /// block need not be executed or known here. Answers whether its result
+    /// is here now.
+    #[method(name = "locked")]
+    async fn locked(&self, hash: alloy_primitives::B256, view: u64) -> RpcResult<bool>;
+
     /// Profile 1's includability verdict on a block this node executed
     /// (`n42_engine_types::p1_includability`), read by the validator's
     /// Round-1 gate; `null` for a block this node has not executed or
@@ -262,6 +269,13 @@ where
         tokio::task::spawn_blocking(move || advance(number, hash))
             .await
             .map_err(|err| ErrorObject::owned(INTERNAL_ERROR_CODE, err.to_string(), Option::<()>::None))
+    }
+
+    async fn locked(&self, hash: alloy_primitives::B256, view: u64) -> RpcResult<bool> {
+        n42_engine_types::executed_fields::set_locked(hash);
+        let here = n42_engine_types::executed_fields::missing_half(&hash) == "none";
+        tracing::debug!(target: "rpc::n42::engine", view, %hash, here, "locked block");
+        Ok(here)
     }
 
     async fn includability(&self, block_hash: alloy_primitives::B256) -> RpcResult<Option<IncludabilityVerdict>> {

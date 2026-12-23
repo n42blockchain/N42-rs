@@ -32,13 +32,15 @@
 //! The registry holds the last [`KEEP`] results, and a block's children are
 //! results too: a parent that gets more than that many of them (views that
 //! end without a commit each build another) must not lose its own. A result
-//! that is read is therefore as recent as one just recorded. Beside that two
+//! that is read is therefore as recent as one just recorded. Beside that three
 //! blocks have a place of their own, which only their successor in the same
-//! role takes: the applied head ([`set_applied_head`]) and the last committed
-//! block ([`set_last_committed`]). Two places and not a shared window: while
-//! execution stalls and commits go on, the commits must not push out the
-//! head that execution has to go on from. Neither role is about an entry: a
-//! place given to a block not executed yet holds its result once it is filed.
+//! role takes: the applied head ([`set_applied_head`]), the last committed
+//! block ([`set_last_committed`]) and the block consensus is locked on
+//! ([`set_locked`]), which nothing reads while proposals on a lower parent
+//! are executed. Places and not a shared window: while execution stalls and
+//! commits go on, the commits must not push out the head that execution has
+//! to go on from. No role is about an entry: a place given to a block not
+//! executed yet holds its result once it is filed.
 
 use alloy_primitives::{Bloom, B256};
 use std::collections::{HashMap, VecDeque};
@@ -134,6 +136,9 @@ struct Registry {
     /// The last block consensus committed, executed here or not; its result
     /// is never dropped either.
     committed: Option<(u64, B256)>,
+    /// The block consensus is locked on, committed or not, executed here or
+    /// not; its result is never dropped either.
+    locked: Option<B256>,
     /// `(sealed, built)`, oldest first: a leader's own block is filed under
     /// the hash its builder gave it and is known to its descendants by the
     /// hash consensus sealed.
@@ -142,7 +147,7 @@ struct Registry {
 
 impl Registry {
     fn new() -> Self {
-        Self { by_hash: HashMap::new(), order: VecDeque::new(), applied: None, committed: None, aliases: VecDeque::new() }
+        Self { by_hash: HashMap::new(), order: VecDeque::new(), applied: None, committed: None, locked: None, aliases: VecDeque::new() }
     }
 
     /// The builder hash `hash` is an alias of, if it is one.
@@ -170,9 +175,10 @@ impl Registry {
         }
     }
 
-    /// Whether `hash` is the applied head or the last committed block.
+    /// Whether `hash` is the applied head, the last committed block or the
+    /// locked one.
     fn has_place(&self, hash: &B256) -> bool {
-        self.applied.as_ref() == Some(hash) || self.committed.is_some_and(|(_, committed)| committed == *hash)
+        [self.applied, self.locked].contains(&Some(*hash)) || self.committed.is_some_and(|(_, committed)| committed == *hash)
     }
 
     /// Whether the entry filed under `hash` is the result of a block with a
@@ -181,7 +187,7 @@ impl Registry {
         self.has_place(hash) || self.aliases.iter().any(|(sealed, built)| built == hash && self.has_place(sealed))
     }
 
-    /// Drops the oldest entries over [`KEEP`], passing over the two with a place.
+    /// Drops the oldest entries over [`KEEP`], passing over those with a place.
     fn evict(&mut self) {
         while self.order.len() > KEEP {
             let Some(at) = self.order.iter().position(|hash| !self.is_kept(hash)) else { return };
@@ -392,6 +398,17 @@ pub fn set_last_committed(number: u64, block_hash: B256) {
             registry.committed = Some((number, block_hash));
             registry.evict();
         }
+    });
+}
+
+/// Consensus is locked on `block_hash`: its result stays until the lock is on
+/// another block, and does so from the moment it is filed when the block is
+/// not executed, or not even held, here. The validator is the one writer and
+/// its last word counts. Never touches the other places.
+pub fn set_locked(block_hash: B256) {
+    with_registry(|registry| {
+        registry.locked = Some(block_hash);
+        registry.evict();
     });
 }
 
@@ -651,9 +668,9 @@ pub(crate) mod tests {
         with_registry(|registry| (registry.by_hash.len(), registry.order.len(), registry.aliases.len()))
     }
 
-    /// Empties the two places: the committed one only moves forward.
+    /// Empties the places: the committed one only moves forward.
     fn no_places() {
-        with_registry(|registry| (registry.applied, registry.committed) = (None, None));
+        with_registry(|registry| (registry.applied, registry.committed, registry.locked) = (None, None, None));
     }
 
     /// 257 children of a parent nobody reads: others' proposals (one entry
@@ -758,6 +775,48 @@ pub(crate) mod tests {
         assert_eq!(get(&chain(1)), Some(some_fields(1)), "the last commit");
         assert_eq!(get(&chain(2 * KEEP)), Some(some_fields(1)), "the head");
         assert_eq!(get(&chain(2 * KEEP - 1)), None);
+        no_places();
+    }
+
+    /// Locked on J while others' proposals on J's parent P are executed: J is
+    /// read by nobody, and a child of it must still be checked. Its place is
+    /// taken before J is executed, holds a result filed under the builder's
+    /// hash through any number of later aliases, and is freed by the next lock.
+    #[test]
+    fn the_locked_blocks_result_outlives_the_children_of_its_parent() {
+        let _serial = serialized();
+        for under_alias in [false, true] {
+            no_places();
+            let block = |n: usize| numbered(0x86 + u8::from(under_alias), n);
+            let (commit, head, lock, next) = (block(0), block(1), block(2), block(3));
+            for hash in [commit, head] {
+                remember(hash, some_fields(1));
+            }
+            set_last_committed(1, commit);
+            set_applied_head(head);
+            set_locked(lock);
+            many_children(0x88);
+            assert_eq!(missing_half(&lock), "both", "locked before it is executed");
+            if under_alias {
+                note_built(lock, block(4));
+                remember(block(4), some_fields(2));
+            } else {
+                remember(lock, some_fields(2));
+            }
+            many_children(0x89);
+            assert_eq!(get(&lock), Some(some_fields(2)), "a child of the lock has a verdict, alias {under_alias}");
+            // The lock moves on; the others keep theirs.
+            remember(next, some_fields(3));
+            set_locked(next);
+            many_children(0x8a);
+            assert_eq!(get(&lock), None, "alias {under_alias}");
+            assert_eq!(get(&next), Some(some_fields(3)));
+            assert_eq!((get(&commit), get(&head)), (Some(some_fields(1)), Some(some_fields(1))));
+            // A lock on a block with a place already costs nobody anything.
+            set_locked(head);
+            many_children(0x8b);
+            assert_eq!((get(&commit), get(&head)), (Some(some_fields(1)), Some(some_fields(1))));
+        }
         no_places();
     }
 

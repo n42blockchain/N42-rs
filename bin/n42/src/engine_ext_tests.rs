@@ -150,6 +150,29 @@ async fn the_committed_marker_moves_forward_only_and_only_to_a_canonical_block()
     assert_eq!(n42_engine_types::executed_fields::last_committed(), Some((ahead, hash(ahead))));
 }
 
+/// The lock's place is taken before the block is executed, and its result
+/// stays although nobody reads it.
+#[tokio::test]
+async fn the_locked_blocks_result_is_kept_from_the_moment_it_is_filed() {
+    use alloy_primitives::{keccak256, B256};
+    use n42_engine_types::executed_fields;
+    let ext = ext(Script::Unknown, None);
+    let hash = keccak256(b"a locked block");
+    assert!(!ext.locked(hash, 7).await.unwrap(), "not executed here yet");
+    let fields = executed_fields::ExecutedFields {
+        state_root: hash,
+        receipts_root: hash,
+        logs_bloom: Default::default(),
+        gas_used: 1,
+        requests_hash: B256::ZERO,
+    };
+    executed_fields::remember(hash, fields);
+    for n in 0..600u64 {
+        executed_fields::remember(keccak256([&b"other"[..], &n.to_be_bytes()].concat()), fields);
+    }
+    assert!(ext.locked(hash, 7).await.unwrap());
+}
+
 #[tokio::test]
 async fn blocks_by_range_is_served_capped_when_the_node_reads_it() {
     let mut ext = ext(Script::Unknown, None);

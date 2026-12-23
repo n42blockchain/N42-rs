@@ -114,6 +114,27 @@ pub fn frame_blocks_enabled(genesis: &Genesis) -> bool {
         .unwrap_or(false)
 }
 
+/// Genesis `config` key that makes the transactions root commit the block's
+/// frame layout (`n42_tx_types::frame_layout`; research): every block's root
+/// is `keccak256("N42FRAMES1" || frame tree || keccak256(layout))`, an empty
+/// block's Ethereum's empty root. Valid only beside [`FRAME_BLOCKS_KEY`].
+pub const FRAME_LAYOUT_COMMITTED_KEY: &str = "frameLayoutCommitted";
+
+/// Whether a genesis commits the frame layout. Absent or `false` is off. An
+/// error, on which a node must not start, is a value that is not a boolean
+/// or `true` on a chain without frame blocks: the root's rule is the
+/// genesis's alone and is never guessed from a block.
+pub fn frame_layout_committed(genesis: &Genesis) -> Result<bool, String> {
+    match genesis.config.extra_fields.get_deserialized::<bool>(FRAME_LAYOUT_COMMITTED_KEY) {
+        None | Some(Ok(false)) => Ok(false),
+        Some(Ok(true)) if frame_blocks_enabled(genesis) => Ok(true),
+        Some(Ok(true)) => {
+            Err(format!("genesis sets `{FRAME_LAYOUT_COMMITTED_KEY}: true` without `{FRAME_BLOCKS_KEY}: true`"))
+        }
+        Some(Err(err)) => Err(format!("genesis `{FRAME_LAYOUT_COMMITTED_KEY}` is not a boolean: {err}")),
+    }
+}
+
 /// Genesis `config` key: the timestamp from which headers carry the
 /// execution of their *parent* -- deferred execution
 /// (`docs/PHASE_D_DEFERRED_EXECUTION.md`). Absent means never.
@@ -635,5 +656,25 @@ mod frame_blocks_tests {
         ] {
             assert!(!frame_blocks_enabled(&genesis(other)));
         }
+    }
+
+    #[test]
+    fn the_layout_is_committed_only_beside_frame_blocks() {
+        let bench = genesis(include_str!("../res/genesis/n42_fleet7_bench.json"));
+        let plain = genesis(include_str!("../res/genesis/n42_devnet.json"));
+        let with = |base: &Genesis, value: serde_json::Value| {
+            let mut genesis = base.clone();
+            genesis.config.extra_fields.insert(FRAME_LAYOUT_COMMITTED_KEY.to_owned(), value);
+            frame_layout_committed(&genesis)
+        };
+        // No bundled genesis sets it.
+        assert_eq!(frame_layout_committed(&bench), Ok(false));
+        assert_eq!(frame_layout_committed(&plain), Ok(false));
+        assert_eq!(with(&bench, true.into()), Ok(true));
+        assert_eq!(with(&bench, false.into()), Ok(false));
+        assert_eq!(with(&plain, false.into()), Ok(false));
+        assert!(with(&plain, true.into()).is_err());
+        assert!(with(&bench, "true".into()).is_err());
+        assert!(with(&bench, 1.into()).is_err());
     }
 }

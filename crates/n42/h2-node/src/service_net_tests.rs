@@ -2155,6 +2155,75 @@ async fn a_proposal_taken_during_catch_up_is_voted_for_once_the_pull_ends() {
     assert_eq!(a.svc.engine.current_view(), 1);
 }
 
+/// Two connected members and a proposal for view 1 that A has taken while
+/// nothing of its block is here: `(a, b, block, its body)`.
+async fn standing_without_a_body() -> (Rig, Rig, B256, alloy_primitives::Bytes) {
+    use n42_h2_primitives::consensus::{ConsensusMessage, Proposal, h2_v4_proposal_signing_message};
+    let (keys, set) = keys(4);
+    let mut b = node_in(&keys, &set, 0, None).await;
+    let leader = b.svc.engine.current_leader_index() as usize;
+    let me = (1..4).find(|i| *i != leader).expect("a follower");
+    let mut a = node_in(&keys, &set, me, Some(b.addr.clone())).await;
+    pump(&mut a, &mut b, (false, false), &mut Vec::new(), |a, b, _| {
+        !a.svc.transport.connected_peer_ids().is_empty() && !b.svc.transport.connected_peer_ids().is_empty()
+    })
+    .await;
+    let (hash, _, body) = block(1, ID.genesis_hash);
+    let signature = keys[leader].sign_h2_v4(&h2_v4_proposal_signing_message(ID, 1, hash, B256::ZERO));
+    let proposal = Proposal {
+        view: 1,
+        block_hash: hash,
+        justify_qc: n42_h2_primitives::consensus::QuorumCertificate::genesis(),
+        proposer: leader as u32,
+        signature,
+        prepare_qc: None,
+        tx_root_hash: None,
+        validator_changes: None,
+    };
+    a.svc.engine.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(proposal))).expect("the proposal");
+    while a.svc.next_output().is_some() {}
+    assert_eq!(a.svc.engine.standing_proposal_block(), Some(hash));
+    (a, b, hash, body)
+}
+
+/// A body a few milliseconds behind its proposal is not lost: nobody is
+/// asked for it, at once or later.
+#[tokio::test]
+async fn a_body_just_behind_its_proposal_is_not_asked_for() {
+    let (mut a, _b, hash, body) = standing_without_a_body().await;
+    let mut events = Vec::new();
+    a.svc.redrive_standing_proposal(&mut events);
+    assert!(!a.svc.body_requested_at.contains_key(&hash), "not asked for at once");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    a.svc.remember_body(hash, body);
+    let grace = a.svc.body_grace;
+    tokio::time::sleep(grace + Duration::from_millis(20)).await;
+    a.svc.redrive_standing_proposal(&mut events);
+    a.svc.request_overdue_bodies(&mut events);
+    assert!(!a.svc.body_requested_at.contains_key(&hash), "it came by itself");
+    assert!(a.svc.ready_bodies.contains(&hash), "and is imported");
+    assert!(!events.contains(&ServiceEvent::PayloadMissing { block_hash: hash }));
+}
+
+/// A body that never comes is asked for once the grace has passed, not
+/// before, and again only at the usual interval.
+#[tokio::test]
+async fn a_body_that_never_comes_is_asked_for_after_the_grace() {
+    let (mut a, _b, hash, _) = standing_without_a_body().await;
+    let grace = a.svc.body_grace;
+    assert!(!grace.is_zero(), "the test needs the default grace");
+    let mut events = Vec::new();
+    a.svc.redrive_standing_proposal(&mut events);
+    assert!(events.is_empty(), "inside the grace");
+    let begun = *a.svc.body_wait.get(&hash).expect("waited for");
+    a.svc.body_wait.insert(hash, begun.checked_sub(grace).expect("clock"));
+    a.svc.redrive_standing_proposal(&mut events);
+    assert_eq!(events, vec![ServiceEvent::PayloadMissing { block_hash: hash }]);
+    assert!(a.svc.awaiting_bodies.contains(&hash));
+    a.svc.redrive_standing_proposal(&mut events);
+    assert_eq!(events.len(), 1, "not asked again inside the interval");
+}
+
 /// A standing proposal whose block is here but whose parent the execution
 /// layer lacks (R18 run A, member 3: 5,000 imports a second): many passes
 /// start few imports, and the parent's landing starts one at once. Another
@@ -2738,4 +2807,60 @@ async fn the_head_is_not_moved_back_to_a_skipped_pulled_block() {
         assert_eq!(b.el.calls().len() > calls, moves, "a forkchoice");
         assert_eq!(b.svc.driver.head(), if moves { blocks[2].0 } else { head.0 });
     }
+}
+
+/// The loop asks by itself: nothing but `step` runs on A, no proposal, vote or
+/// body comes, and B, which holds the block, is asked after the grace. A takes
+/// the body from B's answer.
+#[tokio::test]
+async fn the_loop_asks_for_a_missing_body_by_itself_and_takes_the_answer() {
+    let (mut a, mut b, hash, body) = standing_without_a_body().await;
+    b.svc.remember_body(hash, body);
+    let begun = std::time::Instant::now();
+    let mut asked_after = None;
+    let taken = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            tokio::select! {
+                events = a.svc.step() => {
+                    let events = events.expect("a steps");
+                    if asked_after.is_none() && events.contains(&ServiceEvent::PayloadMissing { block_hash: hash }) {
+                        asked_after = Some(begun.elapsed());
+                    }
+                }
+                event = b.svc.transport.next_event() => {
+                    b.svc.handle_transport_event(event.expect("transport b open")).expect("b handles it");
+                }
+            }
+            if a.svc.body_store.contains_key(&hash) || a.svc.imported.contains(&hash) {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(taken.is_ok(), "the body never came (asked after {asked_after:?})");
+    assert!(asked_after.expect("asked for") >= a.svc.body_grace, "not before the grace: {asked_after:?}");
+}
+
+/// With no peer connected nobody can be asked, so nothing is waited for or
+/// recorded that would hold back the ask to the first peer that connects.
+#[tokio::test]
+async fn without_a_peer_a_standing_proposal_uses_up_no_ask() {
+    let (mut a, b, hash, _) = standing_without_a_body().await;
+    drop(b);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !a.svc.transport.connected_peer_ids().is_empty() {
+            let event = a.svc.transport.next_event().await.expect("transport a open");
+            a.svc.handle_transport_event(event).expect("a handles it");
+        }
+    })
+    .await
+    .expect("b is gone");
+    a.svc.body_wait.clear();
+    a.svc.body_requested_at.clear();
+    let mut events = Vec::new();
+    a.svc.redrive_standing_proposal(&mut events);
+    assert!(a.svc.body_wait.is_empty(), "no wait begun");
+    assert!(!a.svc.body_requested_at.contains_key(&hash), "no ask recorded");
+    assert!(events.is_empty());
+    assert_eq!(a.svc.engine.standing_proposal_block(), Some(hash), "still standing");
 }

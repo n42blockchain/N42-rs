@@ -147,16 +147,26 @@ impl CommittedPusher {
         let mut backoff = retry.backoff_start;
         let mut said_not_found = false;
         loop {
-            match due.take() {
+            let repeat = match due.take() {
                 // A push arriving meanwhile only replaces the kept value.
-                Some(at) => tokio::time::sleep_until(at).await,
-                None if landed.is_some() => {
-                    // Either way the value is chosen below: a push, else the repeat.
-                    let _ = tokio::time::timeout(retry.repeat_every, self.wake.notified()).await;
+                Some(at) => {
+                    tokio::time::sleep_until(at).await;
+                    None
                 }
-                None => self.wake.notified().await,
-            }
-            let next = self.slot.lock().ok().and_then(|mut slot| slot.next.take()).or(landed);
+                // Only the time gone by repeats a value: a wake-up can be left
+                // over from a push that a retry has delivered.
+                None if landed.is_some() => {
+                    match tokio::time::timeout(retry.repeat_every, self.wake.notified()).await {
+                        Ok(()) => None,
+                        Err(_) => landed,
+                    }
+                }
+                None => {
+                    self.wake.notified().await;
+                    None
+                }
+            };
+            let next = self.slot.lock().ok().and_then(|mut slot| slot.next.take()).or(repeat);
             let Some((number, hash)) = next else { continue };
             let call = transport.call(COMMITTED_METHOD, vec![json!(hash), json!(number)]);
             match tokio::time::timeout(timeout, call).await {

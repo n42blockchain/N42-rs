@@ -83,7 +83,12 @@ impl Rig {
         }
         let spec = Arc::new(n42_qmdb_reth::chainspec::with_declared_state_scheme(genesis.into()).expect("qmdb chain"));
         let chain = Arc::new(n42_header::N42ChainSpec::from((*spec).clone()));
-        let genesis = SealedHeader::seal_slow(n42_header::N42Header::from(alloy_consensus::Header::default()));
+        let genesis = SealedHeader::seal_slow(n42_header::N42Header::from(alloy_consensus::Header {
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(0),
+            withdrawals_root: Some(alloy_consensus::constants::EMPTY_WITHDRAWALS),
+            ..Default::default()
+        }));
         let dir = std::env::temp_dir().join(format!("n42-qmdb-catchup-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let qmdb = n42_qmdb_reth::QmdbNodeState::new(spec, &dir);
@@ -472,4 +477,213 @@ fn a_refused_run_keeps_the_half_the_engine_recorded() {
     assert_eq!(rig.qmdb.root_of(&hash), None);
     assert_eq!(executed_fields::missing_half(&hash), "state_root");
     rig.assert_no_trace_of(&blocks[1..]);
+}
+
+/// At depth 2 a block's result is carried two headers on: the run leaves its
+/// last two blocks to the caller, and one of two blocks has nothing to check.
+#[test]
+fn at_depth_two_the_last_two_blocks_are_left_to_the_caller() {
+    let rig = Rig::at_depth("depth2", 2);
+    let blocks = chain(rig.genesis.hash(), 31, 5, |_| None);
+    let (out, handed) = rig.import(rig.genesis.hash(), &blocks);
+    assert_eq!((out.refused, out.unavailable), (None, None));
+    assert_eq!((out.imported, out.head), (3, Some(blocks[2].hash())));
+    assert_eq!(handed.len(), 3);
+    for block in &blocks[..3] {
+        assert!(rig.qmdb.root_of(&block.hash()).is_some(), "block {}", block.number);
+    }
+    rig.assert_no_trace_of(&blocks[3..]);
+
+    let rig = Rig::at_depth("depth2short", 2);
+    let blocks = chain(rig.genesis.hash(), 32, 2, |_| None);
+    let (out, handed) = rig.import(rig.genesis.hash(), &blocks);
+    assert!(out.unavailable.is_some() && handed.is_empty(), "{out:?}");
+    rig.assert_no_trace_of(&blocks);
+}
+
+/// Under the chain's own rules the unexecuted last blocks are still judged by
+/// what their headers carry: the result of a block the run executed. A wrong
+/// one refuses the run, at either depth.
+#[test]
+fn the_header_of_the_last_block_is_checked_by_the_chains_rules() {
+    for depth in [1u64, 2] {
+        for wrong in [false, true] {
+            let what = format!("depth {depth}, wrong {wrong}");
+            let salt = 40 + 2 * depth as u8 + u8::from(wrong);
+            let rig = Rig::at_depth(&format!("rules{salt}"), depth);
+            let rules = n42_engine_types::hotstuff_consensus::HotStuffConsensus::new(Arc::clone(&rig.chain)).expect("rules");
+            let count = depth + 2;
+            // Empty blocks: every header carries the genesis's root and the
+            // receipts root of no receipts, but for the first ones, which
+            // carry the genesis header's own fields.
+            let root = rig.qmdb.root_of(&rig.genesis.hash()).expect("genesis");
+            let (no_receipts, _) = n42_engine_types::hotstuff_consensus::gov5_receipt_root_bloom(&[]);
+            let mut parent = rig.genesis.hash();
+            let blocks: Vec<_> = chain(parent, salt, count, |_| None)
+                .into_iter()
+                .map(|block| {
+                    let mut block = block.into_block();
+                    block.header.parent_hash = parent;
+                    block.header.extra_data = n42_h2_consensus::HeaderExtra::for_view(u64::from(salt) * 1_000 + block.header.number).encode();
+                    let executed = block.header.number > depth;
+                    block.header.state_root = if executed { root } else { rig.genesis.state_root };
+                    block.header.receipts_root = if executed { no_receipts } else { rig.genesis.receipts_root };
+                    if wrong && block.header.number == count {
+                        block.header.state_root = B256::repeat_byte(0xbd);
+                    }
+                    let block = block.seal_slow();
+                    parent = block.hash();
+                    block
+                })
+                .collect();
+            let (out, handed) = rig.import_checked(rig.genesis.hash(), &blocks, &rules);
+            if wrong {
+                let why = out.refused.unwrap_or_else(|| panic!("{what}: taken"));
+                assert!(why.contains(&format!("block {count} ")) && why.contains("header against parent"), "{what}: {why}");
+                assert_eq!((out.imported, handed.len()), (0, 0), "{what}");
+                rig.assert_no_trace_of(&blocks);
+            } else {
+                assert_eq!((out.refused, out.unavailable), (None, None), "{what}");
+                assert_eq!((out.imported, handed.len()), (2, 2), "{what}");
+            }
+        }
+    }
+}
+
+/// A block of the run that was imported before the run began keeps its record
+/// and its fields when the run is refused.
+#[test]
+fn a_refused_run_keeps_a_block_held_before_it() {
+    let rig = Rig::new("before");
+    let blocks = chain(rig.genesis.hash(), 50, 5, |number| (number == 3).then_some((1, 7)));
+    let root = rig.import_as_the_engine(&blocks[0]);
+    let (out, _) = rig.import(rig.genesis.hash(), &blocks);
+    assert!(out.refused.is_some(), "{out:?}");
+    assert_eq!(rig.qmdb.root_of(&blocks[0].hash()), Some(root));
+    assert_eq!(executed_fields::missing_half(&blocks[0].hash()), "none");
+    rig.assert_no_trace_of(&blocks[1..]);
+}
+
+/// At or below the canonical head a block executed again to other operations
+/// keeps its filed root (the tree does not leave the head for it); above the
+/// head it is an error.
+#[test]
+fn other_operations_at_or_below_the_head_keep_the_filed_root() {
+    let rig = Rig::new("canonical");
+    let ops = |value: u8| {
+        let mut ops = n42_twig_core::qmdb_compat::QmdbOps::default();
+        ops.push([7; 32], Some(&[value]));
+        ops
+    };
+    let hash = |number: u8| if number == 0 { rig.genesis.hash() } else { B256::repeat_byte(number) };
+    let file = |number: u8, value: u8| rig.qmdb.insert_block_operations(hash(number - 1), hash(number), u64::from(number), ops(value));
+    let roots: Vec<_> = (1..=4).map(|number| file(number, number).expect("filed")).collect();
+    for number in 1..=3 {
+        rig.qmdb.on_canonical(hash(number)).expect("canonical");
+    }
+    for number in 1..=3 {
+        assert_eq!(file(number, 99).expect("kept"), roots[usize::from(number) - 1], "block {number}");
+    }
+    file(4, 99).expect_err("above the head");
+    assert_eq!(rig.qmdb.head().map(|(_, head)| head), Some(hash(3)), "the head has not moved");
+    for (number, root) in (1..=4).zip(&roots) {
+        assert_eq!(rig.qmdb.root_of(&hash(number)), Some(*root), "block {number}");
+    }
+    assert_eq!(file(4, 4).expect("the same again"), roots[3]);
+    rig.qmdb.on_canonical(hash(4)).expect("the chain goes on");
+}
+
+impl Rig {
+    fn rules() -> RunRules {
+        RunRules { lean: NoopConsensus::arc(), full: NoopConsensus::arc(), prefetch: Arc::new(|_| {}) }
+    }
+
+    fn evm_config(&self) -> n42_engine_types::N42EvmConfig<n42_header::N42ChainSpec> {
+        n42_engine_types::N42EvmConfig::new(Arc::clone(&self.chain))
+    }
+}
+
+/// What the node registers as `n42Engine_importRange`: nothing on a chain with
+/// deferred execution, at either depth, nor without QMDB or HotStuff rules.
+#[test]
+fn the_method_is_registered_only_where_it_is_offered() {
+    for depth in [0, 1, 2] {
+        let rig = Rig::at_depth(&format!("method{depth}"), depth);
+        let method = |qmdb, rules| method(rig.provider.clone(), rig.evm_config(), qmdb, rules, Arc::clone(&rig.chain));
+        assert_eq!(method(Some(rig.qmdb.clone()), Some(Rig::rules())).is_some(), depth == 0, "depth {depth}");
+        assert!(method(None, Some(Rig::rules())).is_none(), "depth {depth}: no QMDB");
+        assert!(method(Some(rig.qmdb.clone()), None).is_none(), "depth {depth}: no rules");
+    }
+}
+
+/// A whole call, from the payloads to the head: all blocks are asked of the
+/// run but the ones it leaves to the caller, the engine takes each in order,
+/// and the head moves to the last one taken. One the engine does not take
+/// makes the call unavailable and moves nothing.
+#[tokio::test]
+async fn a_call_takes_every_block_but_those_left_to_the_caller() {
+    use reth_payload_primitives::PayloadTypes as _;
+    for (depth, salt) in [(1u64, 61u8), (2, 62), (0, 63)] {
+        for refused_insert in [None, Some(1usize)] {
+            let what = format!("depth {depth}, insert refused {refused_insert:?}");
+            let salt = salt + if refused_insert.is_some() { 10 } else { 0 };
+            let rig = Rig::at_depth(&format!("call{salt}"), depth);
+            let mut blocks = chain(rig.genesis.hash(), salt, 5, |_| None);
+            if depth == 0 {
+                // Without deferred execution each header carries its own root,
+                // the genesis's for an empty block.
+                let root = rig.qmdb.root_of(&rig.genesis.hash()).expect("genesis");
+                let mut parent = rig.genesis.hash();
+                for block in &mut blocks {
+                    let mut own = block.clone().into_block();
+                    own.header.parent_hash = parent;
+                    own.header.state_root = root;
+                    *block = own.seal_slow();
+                    parent = block.hash();
+                }
+            }
+            let (inserts, mut taken) = tokio::sync::mpsc::unbounded_channel::<reth_node_builder::executed_inserts::ExecutedInsert>();
+            let engine = tokio::spawn(async move {
+                let mut hashes = Vec::new();
+                while let Some(insert) = taken.recv().await {
+                    let executed = insert.block.downcast::<Executed>().expect("an executed block");
+                    let _ = insert.done.send(refused_insert != Some(hashes.len()));
+                    hashes.push(executed.recovered_block.hash());
+                }
+                hashes
+            });
+            let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let moved = Arc::clone(&heads);
+            let forkchoice: Forkchoice = Arc::new(move |head| {
+                moved.lock().expect("heads").push(head);
+                Box::pin(async { Ok(()) })
+            });
+            let call = serve(
+                rig.provider.clone(),
+                rig.evm_config(),
+                rig.qmdb.clone(),
+                Rig::rules(),
+                Arc::clone(&rig.chain),
+                inserts,
+                move || Some(forkchoice.clone()),
+            );
+            let payloads = blocks.iter().map(|block| n42_engine_types::N42EngineTypes::block_to_payload(block.clone(), None)).collect();
+            let out = call(payloads).await;
+            drop(call);
+            let taken = engine.await.expect("the engine");
+            let count = blocks.len() - depth as usize;
+            assert_eq!(taken, blocks[..count].iter().map(|block| block.hash()).collect::<Vec<_>>(), "{what}");
+            assert_eq!(out.refused, None, "{what}");
+            if refused_insert.is_some() {
+                assert!(out.unavailable.is_some_and(|why| why.contains("did not take")), "{what}");
+                assert_eq!((out.imported, out.head), (0, None), "{what}");
+                assert!(heads.lock().expect("heads").is_empty(), "{what}: the head stays");
+            } else {
+                assert_eq!(out.unavailable, None, "{what}");
+                let head = blocks[count - 1].hash();
+                assert_eq!((out.imported, out.head), (count as u64, Some(head)), "{what}");
+                assert_eq!(*heads.lock().expect("heads"), [head], "{what}");
+            }
+        }
+    }
 }

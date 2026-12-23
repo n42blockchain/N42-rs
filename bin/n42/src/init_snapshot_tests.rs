@@ -1823,8 +1823,35 @@ fn a_snapshot_needs_every_header_blockhash_reads() {
     assert!(check_ancestors(head, &below[1..], genesis_hash).is_err(), "block 1 is readable from block 257");
 }
 
-/// `anchor` refuses a bundle whose snapshot is not the state the next header
-/// carries: the exporter's own state is wrong.
+/// `anchor` itself refuses a bundle whose snapshot and dump agree with each
+/// other but are not the state the next header carries, and leaves it without
+/// an anchor.
+#[test]
+fn anchor_refuses_a_bundle_of_another_state() {
+    let scratch = Scratch::new();
+    let genesis = scratch.path("genesis.json");
+    let keys = own_profile1_genesis(&genesis);
+    let bundle_dir = scratch.path("bundle");
+    own_profile1_bundle(&genesis, &keys, &bundle_dir, &[EMPTY]);
+    let headers = bundle_dir.with_extension("headers.hex");
+    let other = scratch.path("other");
+    own_profile1_bundle(&genesis, &keys, &other, &[Address::repeat_byte(0xED)]);
+    let right: Vec<_> = [bundle::QMDB, bundle::STATE].map(|name| (name, fs::read(bundle_dir.join(name)).unwrap())).into();
+    for (name, _) in &right {
+        fs::copy(other.join(name), bundle_dir.join(name)).unwrap();
+    }
+    let err = anchor_dir(&genesis, &bundle_dir, &headers).expect_err("another state");
+    assert!(err.to_string().contains("this node's state is not the chain's"), "{err}");
+    for name in [bundle::NEXT_HEADER, bundle::COMMIT_QC, bundle::MANIFEST] {
+        assert!(!bundle_dir.join(name).exists(), "{name} is not written");
+    }
+    for (name, bytes) in right {
+        fs::write(bundle_dir.join(name), bytes).unwrap();
+    }
+    anchor_dir(&genesis, &bundle_dir, &headers).expect("the chain's own state");
+}
+
+/// [`check_exported_root`] on the two roots.
 #[test]
 fn an_exported_snapshot_must_have_the_root_in_the_next_header() {
     let scratch = Scratch::new();

@@ -592,20 +592,66 @@ pub fn set_forkchoice(forkchoice: Forkchoice) {
     let _ = FORKCHOICE.set(forkchoice);
 }
 
+/// The consensus rules a run is checked with.
+pub struct RunRules {
+    /// The node's rules without the profile-1 header signatures, for every
+    /// block of a run but its last.
+    pub lean: Arc<dyn FullConsensus<N42Primitives> + Send + Sync>,
+    /// The node's rules, for a run's last block.
+    pub full: Arc<dyn FullConsensus<N42Primitives> + Send + Sync>,
+    /// Computes committee links ahead of the checks.
+    pub prefetch: Arc<PrefetchLinks>,
+}
+
+impl std::fmt::Debug for RunRules {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunRules").finish_non_exhaustive()
+    }
+}
+
+/// `n42Engine_importRange` of this node, or `None` where it is not offered:
+/// off HotStuff (`rules`) or QMDB (`qmdb`), and as [`offered`] says for the
+/// chain and [`CATCHUP_IMPORT_ENV`]. The only way to the method: [`serve`]
+/// itself does not ask.
+pub fn method<Provider, Evm>(
+    provider: Provider,
+    evm_config: Evm,
+    qmdb: Option<n42_qmdb_reth::QmdbNodeState>,
+    rules: Option<RunRules>,
+    chain_spec: Arc<n42_header::N42ChainSpec>,
+) -> Option<crate::engine_ext::ImportRange>
+where
+    Provider: StateProviderFactory
+        + HeaderProvider<Header = n42_header::N42Header>
+        + reth_provider::BlockNumReader
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    Evm: ConfigureEvm<Primitives = N42Primitives> + Clone + Send + Sync + 'static,
+{
+    let asked = n42_env::flag(CATCHUP_IMPORT_ENV, true);
+    if !offered_at_start(reth_chainspec::EthChainSpec::genesis(&*chain_spec), asked) {
+        return None;
+    }
+    let (qmdb, rules) = qmdb.zip(rules)?;
+    let inserts = reth_node_builder::executed_inserts::sender();
+    Some(serve(provider, evm_config, qmdb, rules, chain_spec, inserts, || FORKCHOICE.get().cloned()))
+}
+
 /// `n42Engine_importRange` on this node: converts the payloads as the engine
 /// would, runs [`import_range`] on a blocking thread, hands each executed
 /// block to the engine's executed-insert stream in order, and moves the head
-/// to the last one. One call runs at a time.
-#[allow(clippy::too_many_arguments)]
-pub fn serve<Provider, Evm>(
+/// to the last one. One call runs at a time. `inserts` is that stream and
+/// `forkchoice` the head move, once the engine runs.
+fn serve<Provider, Evm>(
     provider: Provider,
     evm_config: Evm,
     qmdb: n42_qmdb_reth::QmdbNodeState,
-    lean: Arc<dyn FullConsensus<N42Primitives> + Send + Sync>,
-    full: Arc<dyn FullConsensus<N42Primitives> + Send + Sync>,
-    prefetch: Arc<PrefetchLinks>,
+    rules: RunRules,
     chain_spec: Arc<n42_header::N42ChainSpec>,
-    validator: Arc<n42_engine_types::engine_validator::N42EngineValidator<n42_header::N42ChainSpec>>,
+    inserts: tokio::sync::mpsc::UnboundedSender<reth_node_builder::executed_inserts::ExecutedInsert>,
+    forkchoice: impl Fn() -> Option<Forkchoice> + Send + Sync + 'static,
 ) -> crate::engine_ext::ImportRange
 where
     Provider: StateProviderFactory
@@ -617,15 +663,19 @@ where
         + 'static,
     Evm: ConfigureEvm<Primitives = N42Primitives> + Clone + Send + Sync + 'static,
 {
+    let RunRules { lean, full, prefetch } = rules;
+    let profile = n42_engine_types::engine_validator::header_profile_for(&chain_spec);
+    let validator = Arc::new(n42_engine_types::engine_validator::N42EngineValidator::new(chain_spec.clone(), profile));
+    let forkchoice = Arc::new(forkchoice);
     let one_at_a_time = Arc::new(tokio::sync::Mutex::new(()));
     Arc::new(move |payloads: Vec<alloy_rpc_types_engine::ExecutionData>| {
         let (provider, evm_config, qmdb) = (provider.clone(), evm_config.clone(), qmdb.clone());
         let (lean, full, chain_spec, validator) = (lean.clone(), full.clone(), chain_spec.clone(), validator.clone());
-        let prefetch = prefetch.clone();
+        let (prefetch, inserts, forkchoice) = (prefetch.clone(), inserts.clone(), forkchoice.clone());
         let one_at_a_time = one_at_a_time.clone();
         Box::pin(async move {
             let _one = one_at_a_time.lock().await;
-            let Some(forkchoice) = FORKCHOICE.get().cloned() else {
+            let Some(forkchoice) = forkchoice() else {
                 return RangeImport { unavailable: Some("the engine is not running yet".to_string()), ..Default::default() };
             };
             // The run's first parent is the caller's last imported block, which
@@ -684,7 +734,6 @@ where
                         return RangeImport { unavailable: Some(format!("canonical head: {err}")), ..Default::default() };
                     }
                 };
-                let inserts = reth_node_builder::executed_inserts::sender();
                 let mut handed = Vec::with_capacity(blocks.len());
                 let mut hand_off = |executed: Executed| {
                     let hash = executed.recovered_block.hash();

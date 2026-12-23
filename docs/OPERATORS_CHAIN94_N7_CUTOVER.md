@@ -1,3 +1,6 @@
+> **Superseded. Do not use this document for the cutover: the operators have the manual in force from the coordinator.**
+> **本手册已作废，不得用于切换上线：现行手册由协调方交给运维。**
+
 # 链 94（7 个验证者）上线：运维手册
 
 > 状态：待运维填写和负责人决定的版本，写于 2026-12-09，依据 mxrp 路径 2 上线演练（2026-12-09 通过）和三个正式启动脚本的完整空跑（mxam46 cell L，2026-12-09，修掉 26 个问题后通过）。

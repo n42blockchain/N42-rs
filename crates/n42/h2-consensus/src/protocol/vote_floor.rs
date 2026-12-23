@@ -9,19 +9,17 @@
 //! it already signed. It votes (either phase) and proposes only above a vote
 //! floor, persisted before it takes effect.
 //!
-//! **Interim rule 1 (this build).** The only floor source is the operator's
-//! (`--consensus.vote-floor <view>`, "this key signed nothing above this
-//! view"; 0 only for a key that never signed, Timeouts included). A journal-less node without one
-//! abstains: it never votes and never proposes, and still sends its Timeouts
-//! (a Timeout does not affect safety, and without it a fleet that needs this
-//! node for quorum could not form a TC). Gossip and `consensus_msg` are not
-//! W0 carriers: a replay of a member's own old Timeout makes even a message
-//! delivered by that member's peer untrustworthy.
+//! A floor comes from the operator (`--consensus.vote-floor <view>`, "this key
+//! signed nothing above this view"), where the start table of `n42-h2-node`
+//! (`start_rules`) takes one, or on profile 1 from the view reports of 2f + 1
+//! other members (V14-1, [`super::view_report`]). Until then the node
+//! abstains: no vote, no commit vote, no proposal, no view report.
 //!
-//! TODO(AM43 rule 1, vector V14): collect W0 from the status extension (a
-//! nonce in the request; a reply with `v_m`, a certificate `>= v_m - 1` and
-//! m's BLS signature over a fresh-nonce message) from `2f + 1` other members,
-//! then [`ConsensusEngine::set_vote_floor`]`(W0 + 2)`.
+//! **Not built: ruling 52 (h).** An abstaining node still signs Timeouts, and
+//! a collected floor ends the abstention at once, not only with a durable
+//! commit QC above it. A lock lost with the record is therefore not made up
+//! for: a node must not be restarted between a collected floor and its first
+//! commit above it.
 
 use n42_h2_primitives::consensus::ViewNumber;
 

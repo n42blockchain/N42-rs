@@ -76,8 +76,8 @@ pub struct StartPoint {
 /// to be held by the execution layer (`None` when the journal has no commit
 /// QC or the execution layer lacks its block); `el_head` is the execution
 /// layer's head as `(number, hash)`; `bundle_pivot` is the pivot of a first
-/// start from a bundle (set only when the anchor seeded the engine or raised
-/// its lock, which happens only without a journal).
+/// start from a bundle (set when the anchor seeded the engine or raised its
+/// lock); it counts only without a journal.
 pub fn settlement_start(
     recovered_head: Option<B256>,
     journal_present: bool,

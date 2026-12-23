@@ -32,7 +32,7 @@ pub(super) fn chunks(blocks: &[(B256, Header, alloy_primitives::Bytes)]) -> Vec<
 /// them: block `n` at view `n` embeds the commit QC of its parent (view
 /// `n - 1`), signed by every key of `rig`'s set; the first embeds none. Each
 /// block but the last is anchored by the header above it (depth 1).
-fn anchored_chain(rig: &Rig, count: u64) -> Vec<(B256, Header, alloy_primitives::Bytes)> {
+pub(super) fn anchored_chain(rig: &Rig, count: u64) -> Vec<(B256, Header, alloy_primitives::Bytes)> {
     anchored_chain_at(rig, count, 0)
 }
 

@@ -3873,6 +3873,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             return Ok(events);
         }
 
+        // A fault raised above ends the step here, not after the next event.
+        self.check_local_faults()?;
+
         // Arm from the pacemaker every iteration rather than holding one sleep
         // across views: a commit resets the deadline, and a sleep armed for the
         // old view would fire late or not at all.
@@ -4204,15 +4207,22 @@ impl<E: ExecutionLayer> H2Service<E> {
         let poll_us = if self.transport.is_off_loop() { task_poll_us } else { poll.as_micros() as u64 };
         self.engine.note_transport(queue_max, poll_us);
         // The drain boundary: the votes it queued are verified as batches.
-        if self.engine.vote_aggregate() {
-            let at = std::time::Instant::now();
-            if let Err(err) = self.engine.flush_votes() {
-                report_engine_error(&err, "vote batch", &mut self.fatal);
-            }
-            handle += at.elapsed();
-        }
+        let at = std::time::Instant::now();
+        self.flush_vote_batch();
+        handle += at.elapsed();
         self.last_drain = (poll.as_millis() as u64, handle.as_millis() as u64, slowest.0.as_millis() as u64, slowest.1);
         Ok(drained)
+    }
+
+    /// Verifies the queued votes that make a quorum. Whether one left the queue.
+    fn flush_vote_batch(&mut self) -> bool {
+        let queued = self.engine.queued_votes();
+        if queued > 0
+            && let Err(err) = self.engine.flush_votes()
+        {
+            report_engine_error(&err, "vote batch", &mut self.fatal);
+        }
+        self.engine.queued_votes() < queued
     }
 
     /// Passes gossiped transactions to the forwarder, without waiting for it.
@@ -5289,30 +5299,64 @@ impl<E: ExecutionLayer> H2Service<E> {
         // way.
         self.refresh_layer_for_held().await;
         self.age_out_body_bookkeeping();
+        for block_hash in self.held_bodies.clone() {
+            if self.holds_far_ahead(block_hash) {
+                self.say_held(block_hash);
+            }
+        }
+        let mut tried = HashSet::new();
+        while self.drain_unwoken(&mut tried, events).await? {}
+        self.loop_spend.note("driver_outputs", drain_at);
+        // After this node's own messages.
+        self.pass_on_repeats();
+        Ok(())
+    }
+
+    /// One round over everything only this loop moves on: no channel and no
+    /// timer wakes it for these, so it must not wait while one of them can go.
+    /// A queue like that has its place here and nowhere else. Whether something
+    /// moved, which may be what another was waiting for.
+    ///
+    /// A block runs once in a drain (`tried`): what is asked again for one that
+    /// just ran waits for the next, or a refused one would hold the loop.
+    async fn drain_unwoken(
+        &mut self,
+        tried: &mut HashSet<B256>,
+        events: &mut Vec<ServiceEvent>,
+    ) -> Result<bool, ServiceError> {
+        // A commit may have come by a pull while a VALID was still unjudged:
+        // an INVALID that stands after all halts here, not at the next output.
+        self.judge_own_blocks().await;
+        // Messages of views that came near; their results come by a channel.
+        self.start_checks();
+        // Votes that make a quorum, perhaps with this node's own of the last round.
+        let mut moved = self.flush_vote_batch();
+        // Blocks held back that now have room.
         for block_hash in std::mem::take(&mut self.held_bodies) {
             if self.holds_far_ahead(block_hash) {
                 self.held_bodies.push(block_hash);
-                self.say_held(block_hash);
             } else {
                 self.held_since.remove(&block_hash);
                 self.held_warned.remove(&block_hash);
                 self.ready_bodies.push(block_hash);
             }
         }
+        // Blocks to execute.
         for block_hash in std::mem::take(&mut self.ready_bodies) {
-            self.handle_output(EngineOutput::ExecuteBlock(block_hash), events)
-                .await?;
+            // One too far ahead does not run: it goes to those held back.
+            let runs = !self.holds_far_ahead(block_hash);
+            if !runs || tried.insert(block_hash) {
+                moved |= runs;
+                self.handle_output(EngineOutput::ExecuteBlock(block_hash), events).await?;
+            } else if !self.ready_bodies.contains(&block_hash) {
+                self.ready_bodies.push(block_hash);
+            }
         }
         while let Some(output) = self.next_output() {
+            moved = true;
             self.handle_output(output, events).await?;
         }
-        // A commit may have come by a pull while a VALID was still unjudged:
-        // an INVALID that stands after all halts here, not at the next output.
-        self.judge_own_blocks().await;
-        self.loop_spend.note("driver_outputs", drain_at);
-        // After this node's own messages.
-        self.pass_on_repeats();
-        Ok(())
+        Ok(moved)
     }
 
     /// Applies every commit forkchoice the driver has already been answered

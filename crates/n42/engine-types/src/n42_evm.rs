@@ -22,7 +22,7 @@ use alloy_rpc_types_engine::ExecutionData;
 use evm2::{env::BlockEnvExt, SpecId};
 use n42_header::N42Header as Header;
 use n42_tx_types::{AltSigSenderCache, N42Primitives, N42TxEnvelope, N42TxType, Receipt};
-use reth_chainspec::{ChainSpec, EthChainSpec, EthereumHardforks, Hardforks};
+use reth_chainspec::{ChainSpec, EthChainSpec, EthereumHardfork, EthereumHardforks, ForkCondition, Hardforks};
 use reth_evm::{
     execute::BlockBuilder, BlockExecutorFor, ConfigureEngineEvm, ConfigureEvm, EvmEnvFor, EvmFor, ExecutableTxIterator, ExecutionCtxFor, NextBlockEnvAttributes,
     ReceiptBuilder, ReceiptBuilderCtx, SenderRecoveryCache,
@@ -497,6 +497,36 @@ impl<C, EvmF> N42EvmConfig<C, EvmF> {
         }
     }
 
+    /// The rules a block at `timestamp` / `number` executes under, and the
+    /// next change the chain has scheduled, for the line at start.
+    pub fn execution_rules(&self, timestamp: u64, number: u64) -> ExecutionRules
+    where
+        C: EthChainSpec + EthereumHardforks,
+    {
+        let chain_spec = self.chain_spec();
+        let current = self.spec_at(timestamp, number);
+        // Only a time in the chain spec can change the rules after the merge.
+        let next = [
+            EthereumHardfork::Shanghai,
+            EthereumHardfork::Cancun,
+            EthereumHardfork::Prague,
+            EthereumHardfork::Osaka,
+            EthereumHardfork::Amsterdam,
+        ]
+        .into_iter()
+        .filter_map(|fork| match chain_spec.ethereum_fork_activation(fork) {
+            ForkCondition::Timestamp(at) => Some(at),
+            _ => None,
+        })
+        .chain(glamsterdam_execution_time(chain_spec.genesis()))
+        .filter(|at| *at > timestamp)
+        .map(|at| (at, self.spec_at(at, number)))
+        .filter(|(_, spec)| *spec != current)
+        .min_by_key(|(at, _)| *at)
+        .map(|(at, spec)| (at, spec_name(spec)));
+        ExecutionRules { current: spec_name(current), native: reth_chainspec::qmdb::is_n42_native(chain_spec.genesis()), next }
+    }
+
     /// Uses `cache` for sender recovery on import.
     pub fn with_sender_recovery_cache(mut self, cache: SenderRecoveryCache) -> Self {
         self.sender_recovery_cache = Some(cache);
@@ -750,6 +780,41 @@ where
     }
 }
 
+/// The execution rules of one block ([`N42EvmConfig::execution_rules`]).
+///
+/// Its text is `Amsterdam (N42 native)` or `Osaka (Ethereum)`: the EVM rule
+/// set, and whether the chain is N42-native. Runbooks search the start log for
+/// `execution rules: ` and this text, so neither changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionRules {
+    /// The EVM rule set, e.g. `Amsterdam`.
+    current: String,
+    /// Whether the chain is N42-native.
+    native: bool,
+    /// The next scheduled change: from which block time, to which rule set.
+    next: Option<(u64, String)>,
+}
+
+impl ExecutionRules {
+    /// The next scheduled change of the rule set, as `Amsterdam from block
+    /// time 100`, or `none`.
+    pub fn next_change(&self) -> String {
+        self.next.as_ref().map_or_else(|| "none".to_owned(), |(at, name)| format!("{name} from block time {at}"))
+    }
+}
+
+impl std::fmt::Display for ExecutionRules {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.current, if self.native { "N42 native" } else { "Ethereum" })
+    }
+}
+
+/// `SpecId::AMSTERDAM` as `Amsterdam`.
+fn spec_name(spec: SpecId) -> String {
+    let name = format!("{spec:?}");
+    name.chars().enumerate().map(|(at, c)| if at == 0 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect()
+}
+
 /// From when a chain with `genesis` executes under gov5's Amsterdam rules:
 /// its `glamsterdamTime` on an N42-native chain, `None` otherwise (the time
 /// [`reth_chainspec::qmdb::glamsterdam_execution_active_at`] compares with).
@@ -874,6 +939,35 @@ mod glamsterdam_execution_tests {
         let factory = c.block_executor_factory();
         let imported = reth_evm::execute::BlockExecutorFactory::create_executor(factory, c.evm_with_env(db, env), ctx);
         assert!(!imported.quiet);
+    }
+
+    /// The start line's text, before and after a scheduled fork: a runbook
+    /// searches for it, so it is compared as a whole.
+    #[test]
+    fn the_execution_rules_of_the_head_are_named() {
+        let said = |c: &Config, timestamp: u64| {
+            let rules = c.execution_rules(timestamp, 5);
+            (rules.to_string(), rules.next_change())
+        };
+        let text = |rules: &str, next: &str| (rules.to_owned(), next.to_owned());
+
+        let native = config_with(r#","consensus":"hotstuff","glamsterdamTime":100"#);
+        assert_eq!(said(&native, 99), text("Osaka (N42 native)", "Amsterdam from block time 100"));
+        assert_eq!(said(&native, 100), text("Amsterdam (N42 native)", "none"));
+        // Never scheduled; and `glamsterdamTime` on a chain that is not native.
+        assert_eq!(said(&config_with(r#","consensus":"hotstuff""#), 100), text("Osaka (N42 native)", "none"));
+        assert_eq!(said(&config_with(r#","glamsterdamTime":0"#), 100), text("Osaka (Ethereum)", "none"));
+        // reth's own Amsterdam.
+        let ethereum = config_with(r#","amsterdamTime":100"#);
+        assert_eq!(said(&ethereum, 99), text("Osaka (Ethereum)", "Amsterdam from block time 100"));
+        assert_eq!(said(&ethereum, 100), text("Amsterdam (Ethereum)", "none"));
+        // Profile 1 spells it `amsterdamTime: 0`.
+        let profile1 = config_for(include_str!("../../../chainspec/res/genesis/n42_profile1_draft.json"));
+        assert_eq!(said(&profile1, 0), text("Amsterdam (N42 native)", "none"));
+        // The rules named are the ones the EVM runs.
+        for (c, at) in [(&native, 99), (&native, 100), (&ethereum, 100), (&profile1, 0)] {
+            assert_eq!(spec_name(c.evm_env(&header_at(at)).expect("env").spec), c.execution_rules(at, 5).current);
+        }
     }
 
     #[test]

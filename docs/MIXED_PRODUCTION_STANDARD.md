@@ -427,7 +427,7 @@ NOT propose block N+k before it has executed N. — all OK (n42-26 with A10).
 
 ### (g) Networking
 
-**G1.** (draft: AP) libp2p, secp256k1 identities, Noise, yamux, identify. — all OK.
+**G1.** libp2p, secp256k1 or ed25519 identities (a member MUST accept peers of both), Noise, yamux, identify. — rs, gov5 secp256k1; 26 ed25519; rs, gov5 and 26 accept both (rehearsal C); ra accepts secp256k1 only so far.
 **G2. Topics.** (draft: AP) consensus, block, `transaction_v2`, `/n42/h2/4`, `mobileverify_{packet,registration}`.
 — n42-26 CHANGE (mobileverify topics) + REMOVE (`/n42/consensus/1`, `/n42/blocks/1`, … on Profile 1).
 **G3. Message id.** (draft: AP) `keccak(genesisHash ‖ topic ‖ data)[:20]`. — all OK.

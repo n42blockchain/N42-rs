@@ -509,6 +509,19 @@ fn main() {
                             info!(target: "reth::cli", hash = %stored.hash(), "AM39: genesis header 0 checked, its extraData is the configDigest");
                         }
                     }
+                    // The rules the head executes under, from the EVM
+                    // configuration the node runs; on every start. A fork
+                    // crossed while the node runs is not said again.
+                    {
+                        use reth_provider::HeaderProvider;
+                        let number = node.provider.chain_info()?.best_number;
+                        if let Some(head) = node.provider.sealed_header(number)? {
+                            let rules = node.evm_config().execution_rules(head.timestamp, number);
+                            info!(target: "reth::cli", head = number, head_time = head.timestamp, next_change = rules.next_change(), "execution rules: {rules}");
+                        } else {
+                            warn!(target: "reth::cli", head = number, "execution rules: unknown, the head has no header here");
+                        }
+                    }
                     if let Some(qmdb) = &qmdb_before_launch {
                         let durable_provider = node.provider.clone();
                         qmdb.set_durable_head_reader(move || {

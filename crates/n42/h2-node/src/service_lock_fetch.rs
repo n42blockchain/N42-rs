@@ -12,9 +12,19 @@
 //! parent missing below it is asked for by `request_missing_held_parent`.
 //!
 //! The wish ends when the block is imported, when the lock is on another
-//! block, when a commit at or above its height is known, when the execution
-//! layer calls it INVALID, and when this node halts. While a pull runs, or
-//! while the body is here and held, nothing is asked for.
+//! block, when a commit at or above its height is known (its own commit
+//! included: the pull brings it then), when its import is refused, and when
+//! this node halts. While a pull runs, or while the body is here and held,
+//! nothing is asked for.
+//!
+//! After a refusal the leader does not ask for a block that came by gossip or
+//! by hash either: it asks only while the header is unknown, and by then it
+//! is known. The header of a block refused in a pull is not remembered, so
+//! there the leader may still ask. A held child of the block and the pull
+//! still bring it if the refusal was wrong.
+//!
+//! A pause that ends does not wake the loop: the ask goes out with the loop's
+//! next pass, on a quiet node as late as the view timer.
 
 use std::time::{Duration, Instant};
 
@@ -105,13 +115,13 @@ impl<E: ExecutionLayer> H2Service<E> {
         } else if let Some(header) = self.block_headers.get(hash)
             && self.committed_height.is_some_and(|committed| committed >= header.number)
         {
-            Some("a commit at or above its height is known")
+            Some("a commit at or above its height is known: the pull brings it, or it is a dead sibling")
         } else {
             None
         }
     }
 
-    fn end_lock_wish(&mut self, reason: &'static str) {
+    fn end_lock_wish(&mut self, reason: &str) {
         // Said only when the asking was.
         if let Some(wish) = self.restored_lock_block.take()
             && wish.asks > 0
@@ -121,14 +131,16 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
-    /// The execution layer called `block` INVALID: another copy of it would
-    /// be too, when these are its header's own transactions (the hash names
-    /// the header alone, and a forged body must not end the wish).
-    pub(super) fn lock_wish_refused(&mut self, block: &n42_h2_net::RawGossipBlock) {
+    /// The import of `block` was refused for `refusal`: the execution layer
+    /// called it INVALID, or it was never sent there (its parent lost its
+    /// height to a commit). Another copy of it would be refused too, when
+    /// these are its header's own transactions (the hash names the header
+    /// alone, and a forged body must not end the wish).
+    pub(super) fn lock_wish_refused(&mut self, block: &n42_h2_net::RawGossipBlock, refusal: &str) {
         if self.restored_lock_block.is_some_and(|wish| wish.hash == block.block_hash)
             && alloy_consensus::proofs::ordered_trie_root_encoded(&block.transactions) == block.header.transactions_root
         {
-            self.end_lock_wish("the execution layer called it INVALID");
+            self.end_lock_wish(&format!("its import was refused: {refusal}"));
         }
     }
 

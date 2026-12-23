@@ -288,6 +288,9 @@ async fn wanting() -> (Rig, Rig, B256) {
     let (mut rig, b, lock) =
         restart(Found { journalled: &[1], commit: true, dial: Some(peer.addr.clone()), ..Found::default() }).await;
     assert_eq!(lock, ENTRY);
+    // Nothing is asked for while connecting: an answer still under way would
+    // be a second body for the test.
+    rig.svc.restored_lock_block = None;
     within(async {
         let connect = async {
             while rig.svc.transport.connected_peer_ids().is_empty() {

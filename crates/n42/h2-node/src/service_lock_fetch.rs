@@ -91,7 +91,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     /// Whether this node stopped for good, or votes no more.
-    pub(super) fn is_halted(&self) -> bool {
+    pub(super) const fn is_halted(&self) -> bool {
         self.safety_halt.is_some() || self.sync_safety.halt().is_some() || self.engine.voting_halted().is_some()
     }
 

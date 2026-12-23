@@ -212,7 +212,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             return;
         }
-        let mut wish = self.withheld_entry.wish.filter(|wish| wish.hash == block).unwrap_or(LockBlockWish::new(block));
+        let mut wish = self.withheld_entry.wish.filter(|wish| wish.hash == block).unwrap_or_else(|| LockBlockWish::new(block));
         if wish.is_due(now) && self.ask_all_peers_by_hash(block, now) {
             wish.asked(now);
             debug!(target: "n42.h2.node", %block, asks = wish.asks, "asking peers for the block of the withheld entry certificate");

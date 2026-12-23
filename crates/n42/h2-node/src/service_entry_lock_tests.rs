@@ -108,12 +108,16 @@ async fn restart(found: Found) -> (Rig, B256, u64) {
     );
     engine.enable_h2_v4_signing(ID);
     let cert = if found.by_tc {
-        EntryCertificate::Tc(TimeoutCertificate {
-            view: ENTRY,
-            aggregate_signature: entry.aggregate_signature.clone(),
-            signers: entry.signers.clone(),
-            high_qc: entry,
-        })
+        // A restart verifies the certificate, so this one is signed.
+        let (view, profile) = (found.entry_view + 1, rig.svc.engine.signing_profile());
+        let mut timeouts = n42_h2_consensus::TimeoutCollector::new(view, 4);
+        for i in [1u32, 2, 3] {
+            let signature = profile.sign(&rig.keys[i as usize], &profile.timeout_message(view));
+            timeouts.add_timeout(i, signature, QuorumCertificate::genesis()).expect("a timeout");
+        }
+        let set = rig.svc.engine.epoch_manager().current_validator_set();
+        let tc = timeouts.build_tc_with_profile(set, profile).expect("a TC");
+        EntryCertificate::Tc(TimeoutCertificate { high_qc: entry, ..tc })
     } else {
         EntryCertificate::Qc(entry)
     };

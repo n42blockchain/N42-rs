@@ -554,6 +554,9 @@ pub struct H2Service<E> {
     /// ms of every step's transport phase, and the `PrepareQC` behind it).
     body_wait: std::collections::HashMap<B256, std::time::Instant>,
     body_grace: Duration,
+    /// How often a body was hashed against its header.
+    #[cfg(test)]
+    bodies_hashed: std::cell::Cell<usize>,
     /// When each block's body was last asked of every peer, so a body that
     /// arrives and still does not let the block execute cannot start the
     /// request over immediately. Bounded; insertion order in
@@ -665,6 +668,8 @@ pub struct H2Service<E> {
     ready_bodies: Vec<B256>,
     /// Set where an `ExecuteBlock` is answered from an earlier import.
     answered_imported: bool,
+    /// Blocks no message has named yet (`service_unnamed.rs`, Profile 1).
+    unnamed: crate::unnamed_gate::UnnamedGate,
     /// The standing proposal's last re-driven import, for its pause.
     standing_redrive: Option<StandingRedrive>,
     /// Every body that arrived since the last drain, for reporting.
@@ -2472,6 +2477,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             checks,
             body_wait: std::collections::HashMap::new(),
             body_grace: body_request_grace(),
+            #[cfg(test)]
+            bodies_hashed: std::cell::Cell::new(0),
             direct_push: false,
             build_on_seal: n42_env::flag("N42_BUILD_ON_SEAL", false),
             view_reports: crate::view_reports::ViewReports::default(),
@@ -2512,6 +2519,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             imported_order: std::collections::VecDeque::new(),
             ready_bodies: Vec::new(),
             answered_imported: false,
+            unnamed: Default::default(),
             standing_redrive: None,
             received_bodies: Vec::new(),
             body_outbox: Vec::new(),
@@ -2868,6 +2876,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.body_outbox.clear();
         self.ready_bodies.clear();
         self.held_bodies.clear();
+        self.unnamed.halt();
         self.unchecked_commits.clear();
         self.proposal_deferred = false;
         if self.catch_up.take().is_some() {
@@ -3338,6 +3347,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         // (none when `blockIntervalMs` is 0: the timer is then armed at
         // entry, which is the rule's `anchor = entry`).
         self.engine.pacemaker_mut().set_slot_grid(if rules.is_profile1() { rules.slot_grid } else { None });
+        // A pull's answer names its blocks only as far as a certificate
+        // covers them: on Profile 1 no other block of it is executed.
+        if rules.is_profile1() && self.sync_anchor_mode != SyncAnchorMode::Enforce {
+            warn!(target: "n42.h2.node", mode = ?self.sync_anchor_mode, "N42_SYNC_ANCHOR is enforced on a profile-1 chain");
+            self.sync_anchor_mode = SyncAnchorMode::Enforce;
+        }
         self.header_rules = rules;
         self
     }
@@ -4511,6 +4526,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                         self.note_block_refused(block.block_hash, &reason);
                         debug!(target: "n42.h2.node", block_hash = ?block.block_hash, %reason, "dropped a block body refused by profile 1");
                     }
+                    Ok((block, rlp)) if !self.takes_body(block.block_hash, &block.header, &rlp, from) => {
+                        if let Some(peer) = from {
+                            self.note_peer_height(peer, block.header.number);
+                        }
+                    }
                     Ok((block, rlp)) => {
                         let block_hash = block.block_hash;
                         if let Some(peer) = from {
@@ -4766,6 +4786,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                             self.note_block_refused(hash, &reason);
                             debug!(target: "n42.h2.node", %peer, ?hash, %reason, "peer answered a block request with a block profile 1 refuses");
                         }
+                        Ok(block) if block.block_hash == hash && !self.takes_body(hash, &block.header, &chunk.rlp, Some(peer)) => {
+                            self.note_peer_height(peer, block.header.number);
+                        }
                         Ok(block) if block.block_hash == hash => {
                             self.note_peer_height(peer, block.header.number);
                             self.remember_block(hash, &block.header);
@@ -4813,6 +4836,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                     Ok(block) if let Some(reason) = self.profile1_import_refusal(&block.header, Some(chunk.rlp.len())) => {
                         self.note_block_refused(block.block_hash, &reason);
                         debug!(target: "n42.h2.node", %peer, hash = ?block.block_hash, %reason, "a pushed body profile 1 refuses");
+                    }
+                    Ok(block) if !self.takes_body(block.block_hash, &block.header, &chunk.rlp, Some(peer)) => {
+                        self.note_peer_height(peer, block.header.number);
                     }
                     Ok(block) => {
                         self.note_peer_height(peer, block.header.number);
@@ -5287,6 +5313,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.make_durable(block_hash).await;
         }
         self.drain_pulled_imports(events, None).await;
+        // Before anything below asks for a body that only waited for its name.
+        self.settle_unnamed(events).await;
         self.consider_catch_up(events).await;
         self.import_ranges(events).await;
         // Only blocks taken elided are queued. The first request for one
@@ -5395,6 +5423,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                 moved = true;
             }
         }
+        // What was named, or has room now.
+        moved |= self.settle_unnamed(events).await;
         while let Some(output) = self.next_output() {
             moved = true;
             self.handle_output(output, events).await?;
@@ -5662,6 +5692,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             return Ok(());
         }
         if let EngineOutput::ExecuteBlock(block_hash) = &output
+            && !self.may_execute(*block_hash)
+        {
+            return Ok(());
+        }
+        if let EngineOutput::ExecuteBlock(block_hash) = &output
             && self.holds_far_ahead(*block_hash)
         {
             if !self.held_bodies.contains(block_hash) {
@@ -5682,6 +5717,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             if self.body_arrived.len() > 256 {
                 self.body_arrived.clear();
             }
+        }
+        if let EngineOutput::ExecuteBlock(block_hash) = &output {
+            self.unnamed.note_started(block_hash);
         }
         let action = self.driver.handle_output(&output).await;
         self.apply_driver_action(action, events)?;
@@ -6908,7 +6946,12 @@ impl<E: ExecutionLayer> H2Service<E> {
                     n42_h2_net::BlockTxnsRequest { hash: block_hash, indices },
                 );
             }
+            // Nothing is fetched for a block nobody has named.
+            DriverAction::PayloadMissing { block_hash } if !self.may_fetch(&block_hash) => {
+                debug!(target: "n42.h2.node", ?block_hash, "an unnamed block's body is gone; not asked for");
+            }
             DriverAction::PayloadMissing { block_hash } => {
+                self.keep_asking(block_hash);
                 // The body may still be in flight on the block topic; ask
                 // for it too, as gov5 does, from everyone connected. An
                 // answer that arrives after the gossip copy is a duplicate
@@ -6960,7 +7003,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // hash. Forgotten, so the next copy is taken and imported
                 // rather than dropped as a duplicate, and the forgery is not
                 // served on (audit 2026-10 round 2, R2-I3).
+                let body = self.body_store.get(&block_hash).map(|body| body.to_shared());
                 self.forget_rejected_body(block_hash);
+                // A dropped import is no verdict on the block.
+                let verdict = reason != n42_h2_execution::HELD_IMPORT_DROPPED;
+                self.named_block_rejected(block_hash, body.as_ref(), verdict);
                 if let Err(err) = self.engine.process_event(ConsensusEvent::BlockRejected(block_hash)) {
                     debug!(target: "n42.h2.node", ?block_hash, "engine refused the withdrawal of import evidence");
                     report_engine_error(&err, "import withdrawal", &mut self.fatal);
@@ -8731,6 +8778,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             return Ok(None);
         };
         if let Some(qc) = self.verified_header_qcs.borrow().get(&key) {
+            // An answer from memory names its block as the check did.
+            self.engine.name_certified(&qc);
             return Ok(Some(qc));
         }
         let Some(qc) = self.engine.verify_header_qc(&wire).map_err(|err| err.to_string())? else {
@@ -9489,6 +9538,11 @@ impl<E: ExecutionLayer> H2Service<E> {
     fn import_unsolicited(&mut self, block_hash: B256, number: u64) {
         /// Heights remembered; far more than the window a body is useful in.
         const REMEMBERED_HEIGHTS: usize = 256;
+        // On Profile 1 `takes_body` has judged it, by its view.
+        if self.header_rules.is_profile1() {
+            self.import_eagerly(block_hash);
+            return;
+        }
         if !self.awaiting_bodies.contains(&block_hash) {
             let in_window = self.imported_tip().is_none_or(|tip| {
                 number > tip && number <= tip.saturating_add(far_ahead_limit()).saturating_add(1)
@@ -9815,6 +9869,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             if committed {
                 self.note_imported(entry.number);
             }
+            // What this node wrote down itself is named.
+            self.unnamed.name_by_lineage(entry.hash);
             self.remember_block(entry.hash, &block.header);
             self.remember_body(entry.hash, entry.body.clone());
             self.engine.remember_parent(entry.hash, entry.parent);
@@ -9869,7 +9925,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             .as_ref()
             .filter(|last| self.standing_block_to_import() == Some(last.block) && self.body_is_here(&last.block))
             .map(|last| last.at + last.pause);
-        redrive.into_iter().chain(self.driver.next_import_retry()).min()
+        redrive.into_iter().chain(self.driver.next_import_retry()).chain(self.next_unnamed_wake()).min()
     }
 
     /// The standing proposal's block, unless it is imported or on its way, or
@@ -10053,17 +10109,27 @@ impl<E: ExecutionLayer> H2Service<E> {
         let Some(parent) = self.held_bodies.iter()
             .filter_map(|hash| self.block_headers.get(hash))
             .filter(|header| header.number > tip.saturating_add(1) || !self.imported.contains(&header.parent_hash))
+            // A child only a proposal names does not name its parent.
+            .filter(|header| self.may_fetch_parent(&header.parent_hash))
             .min_by_key(|header| header.number)
             .map(|header| header.parent_hash) else { return };
         if self.imported.contains(&parent) || self.driver.importing().any(|hash| *hash == parent) {
             return;
         }
         if self.body_store.contains_key(&parent) || self.driver.has_body(&parent) || self.driver.has_payload(&parent) {
-            self.import_unimported_ancestor(parent);
+            self.start_at_a_pause(parent);
             return;
         }
         let peers = self.transport.connected_peer_ids();
-        if peers.is_empty() || !self.body_request_due(parent) { return };
+        // A parent refused with its own body is executed again with every
+        // copy: at a growing pause, not never, for the refusal may have been
+        // the layer's fault and nothing else asks for the block again.
+        if peers.is_empty()
+            || (self.unnamed.is_refused(&parent) && !self.unnamed.start_due(parent, std::time::Instant::now()))
+            || !self.body_request_due(parent)
+        {
+            return;
+        }
         self.await_body(parent);
         for peer in peers {
             self.transport.request_block(peer, parent);
@@ -10086,6 +10152,19 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// 167 times in a second. Only the block to start is: one above it may be
     /// waiting for exactly this import.
     fn import_unimported_ancestor(&mut self, start: B256) -> bool {
+        if self.is_certified(&start) {
+            self.name_ancestors(start);
+        }
+        let Some(ancestor) = self.importable_ancestor(start) else { return false };
+        info!(target: "n42.h2.node", block_hash = ?ancestor, from = ?start,
+              "a named block's unimported ancestor has its parent imported; importing it");
+        self.release_held(ancestor);
+        self.import_eagerly(ancestor);
+        true
+    }
+
+    /// The block [`Self::import_unimported_ancestor`] would import.
+    fn importable_ancestor(&self, start: B256) -> Option<B256> {
         const ANCESTOR_WALK: usize = 16;
         let mut cursor = start;
         for _ in 0..ANCESTOR_WALK {
@@ -10096,24 +10175,15 @@ impl<E: ExecutionLayer> H2Service<E> {
                     || self.driver.has_body(&cursor)
                     || self.driver.has_payload(&cursor))
             {
-                return false;
+                return None;
             }
-            let Some(parent) = self.block_headers.get(&cursor).map(|header| header.parent_hash) else {
-                return false;
-            };
+            let parent = self.block_headers.get(&cursor)?.parent_hash;
             if self.imported.contains(&parent) {
-                if self.driver.import_retry_pending(&cursor) {
-                    return false;
-                }
-                info!(target: "n42.h2.node", block_hash = ?cursor, ?parent, from = ?start,
-                      "a named block's unimported ancestor has its parent imported; importing it");
-                self.release_held(cursor);
-                self.import_eagerly(cursor);
-                return true;
+                return (!self.driver.import_retry_pending(&cursor)).then_some(cursor);
             }
             cursor = parent;
         }
-        false
+        None
     }
 
     fn note_peer_height(&mut self, peer: PeerId, height: u64) {
@@ -10136,8 +10206,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     fn remember_body(&mut self, block_hash: B256, rlp: impl Into<crate::body_channel::BodyBuf>) {
         if self.body_store.insert(block_hash, rlp.into()).is_none() {
             self.body_store_order.push(block_hash);
-            while self.body_store_order.len() > remembered_bodies() {
-                let oldest = self.body_store_order.remove(0);
+            for oldest in n42_h2_execution::spare::evict(&mut self.body_store_order, self.unnamed.spare(), remembered_bodies()) {
                 self.body_store.remove(&oldest);
                 self.forget_evicted_body(oldest);
             }
@@ -10275,6 +10344,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             // block must not be imported a second time.
             self.remember_block(block_hash, &header);
             self.remember_body(block_hash, rlp);
+            return Ok((block_hash, header, false));
+        }
+        if !self.takes_body(block_hash, &header, &rlp, None) {
             return Ok((block_hash, header, false));
         }
         self.remember_block(block_hash, &header);
@@ -10779,6 +10851,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.block_headers.remove(&oldest);
                 self.block_seen.remove(&oldest);
             }
+            self.header_came(block_hash);
         }
     }
 
@@ -11180,6 +11253,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             Ok(block) if let Some(reason) = self.profile1_import_refusal(&block.header, Some(rlp.len())) => {
                 debug!(target: "n42.h2.node", block_hash = ?block.block_hash, %reason, "a channel body profile 1 refuses");
             }
+            Ok(block) if !self.takes_body(block.block_hash, &block.header, &rlp[..], from) => {}
             Ok(block) => {
                 let hash = block.block_hash;
                 if !self.body_store.contains_key(&hash) {
@@ -12011,6 +12085,9 @@ mod entry_lock;
 
 #[path = "service_lock_fetch.rs"]
 mod lock_fetch;
+
+#[path = "service_unnamed.rs"]
+mod unnamed;
 
 /// Whether a build that came back as a JSON `getPayload` envelope (no
 /// header: the execution layer does not answer `n42Engine_getPayloadRaw`)

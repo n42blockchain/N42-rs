@@ -1321,6 +1321,9 @@ mod restore_tests;
 #[path = "service_entry_lock_tests.rs"]
 mod entry_lock_tests;
 
+#[path = "service_unnamed_tests.rs"]
+mod unnamed_tests;
+
 #[path = "service_view_report_tests.rs"]
 mod view_report_tests;
 

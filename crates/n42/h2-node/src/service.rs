@@ -4719,7 +4719,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // Shared, not copied: a 26 MB `to_vec()` per request sat on
                 // this loop, and loop196 asked for whole bodies 230-330
                 // times a leg because every fill was refused.
-                match self.body_store.get(&hash).map(|body| body.to_shared()) {
+                //
+                // One that waits for its name is served too: by hash nothing is
+                // said of a block but its bytes, and the asker judges them.
+                let held = self.body_store.get(&hash).map(|body| body.to_shared());
+                match held.or_else(|| self.unnamed.waiting_body(&hash)) {
                     Some(body) => {
                         debug!(target: "n42.h2.node", %peer, ?hash, "peer asked for a block; served from the store");
                         self.respond_block_within_budget(peer, channel, Some(body));

@@ -1683,3 +1683,36 @@ async fn a_journalled_block_of_number_zero_is_skipped() {
     assert_eq!(stage.executed(), [real.0]);
     assert!(!holds(&stage, &fake.0));
 }
+
+/// A peer that asks by hash for a block that waits here is served its bytes,
+/// and the block waits on.
+#[tokio::test]
+async fn a_waiting_block_is_served_by_hash() {
+    let mut holder = Box::pin(Stage::at_view_2(8)).await;
+    let blocks = holder.siblings(2, 2);
+    for block in &blocks {
+        holder.deliver(block).await;
+    }
+    assert!(holder.waits(&blocks[1]));
+    let mut asker = server(&mut holder, &[]).await;
+    let from = *holder.rig.svc.transport.local_peer_id();
+    asker.svc.transport.request_block(from, blocks[1].0);
+    let mut reply = None;
+    Box::pin(within(async {
+        while reply.is_none() {
+            tokio::select! {
+                event = asker.svc.transport.next_event() => {
+                    if let Some(TransportEvent::BlockFetched { reply: got, .. }) = event {
+                        reply = Some(got);
+                    }
+                }
+                event = holder.rig.svc.transport.next_event() => {
+                    holder.rig.svc.handle_transport_event(event.expect("open")).expect("handled");
+                }
+            }
+        }
+    }))
+    .await;
+    assert_eq!(reply.expect("a reply").expect("served").rlp, blocks[1].2);
+    assert!(holder.waits(&blocks[1]) && !holder.executed().contains(&blocks[1].0));
+}

@@ -2804,10 +2804,40 @@ async fn test_altsig_transfer__is_mined_and_typed_0x50() -> eyre::Result<()> {
     Ok(())
 }
 
+/// Whether this is the process `test` of `module` has to itself; the caller
+/// goes on only then. Otherwise runs the test alone in a new process and
+/// checks that it passed. For a test that floods the registry of execution
+/// results: that is global to the process, and a flood would drop what the
+/// tests beside it have just filed.
+#[cfg(test)]
+fn in_a_process_of_its_own(module: &str, test: &str) -> bool {
+    const MARK: &str = "N42_TEST_OWN_PROCESS";
+    if std::env::var_os(MARK).is_some() {
+        return true;
+    }
+    let (_, module) = module.split_once("::").expect("the module path starts with the crate");
+    let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([&format!("{module}::{test}"), "--exact", "--nocapture"])
+        .env(MARK, "1")
+        .output()
+        .expect("the test binary runs");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "{test} on its own: {}\n{text}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
 /// Views that end without a commit: this node builds child after child of the
 /// same head, and the head's result, which each of them carries, must stay.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_deferred_execution__a_heads_result_outlives_257_own_builds() -> eyre::Result<()> {
+    if !in_a_process_of_its_own(module_path!(), "test_deferred_execution__a_heads_result_outlives_257_own_builds") {
+        return Ok(());
+    }
     deferred_chain(DeferredChainRun {
         depth: Some(1), fork_block: 0, last: 3, carries: &[2], fork: false, tag: "own-children",
         own_children: Some(257),

@@ -360,6 +360,16 @@ per-block verdict), `import_range_is_null_when_not_offered_*`,
 `an_import_range_answer_is_read`; end to end, the catch-up legs below, which
 check the joiner's head hash against the servers'.
 
+Since 2026-12-22 the method is not offered on any chain with deferred execution
+(profile 1 included), whatever the variable says: `catchup_import::offered`,
+one log line at start. A run executed over its first parent's provider read
+zero for the `BLOCKHASH` of a block inside the run, and a run's last block has
+no header in the run that carries its result (chain 1210, block 192677). The
+road itself is repaired -- the run's own hashes are read, a run refused before
+its hand-off leaves neither roots nor filed fields, and the last block (at
+depth 2, the last two) is checked but left to the caller -- and stays off there
+until it is decided otherwise.
+
 **Only small blocks go in runs** (`BATCH_BLOCK_MAX_BYTES`, 16 KiB of
 transactions). Per block, `newPayload` was as fast as or faster than the run
 on small, medium and large blocks: the engine overlaps execution with its

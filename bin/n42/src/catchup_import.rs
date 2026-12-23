@@ -32,8 +32,10 @@
 //! ancestor's execution: each block's header is checked against the results
 //! this node filed for its parent (the previous block of the run, or the
 //! engine's last import), and its own results are filed for its child, as
-//! the engine's import does. The run's last block's own results are checked
-//! by the header that follows it, in the next run or on the live path.
+//! the engine's import does. The results of the run's last block (at depth 2,
+//! of its last two) are carried by no header of the run, so it is checked but
+//! neither executed nor handed over: the caller imports it on its own. (The
+//! method is not offered on such a chain: [`offered`].)
 //!
 //! The run is refused as a whole -- `unavailable`, and the caller imports it
 //! block by block as before -- when its first block's parent cannot be made
@@ -41,14 +43,14 @@
 
 use std::sync::Arc;
 
-use alloy_primitives::B256;
+use alloy_primitives::{Address, BlockNumber, StorageKey, StorageValue, B256};
 use n42_tx_types::{Block, N42Primitives};
 use reth_consensus::FullConsensus;
 use reth_evm::{database::StateProviderDatabase, execute::Executor as _, ConfigureEvm};
 use reth_execution_types::BundleSource;
 use reth_payload_primitives::BuiltPayloadExecutedBlock;
-use reth_primitives_traits::SealedBlock;
-use reth_provider::{HashedPostStateProvider as _, HeaderProvider, StateProviderFactory};
+use reth_primitives_traits::{Account, Bytecode, SealedBlock};
+use reth_provider::{EvmStateProvider, HashedPostStateProvider as _, HeaderProvider, ProviderResult, StateProviderFactory};
 use reth_trie::updates::TrieUpdates;
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +98,8 @@ pub fn offered_at_start(genesis: &alloy_genesis::Genesis, asked: bool) -> bool {
 pub struct RangeImport {
     /// How many of the given blocks were executed, checked and made the
     /// engine's chain: all of them, or none ([`serve`] is all or nothing).
+    /// Under deferred execution all but the last (`deferredExecutionDepth`),
+    /// which the caller imports on their own.
     pub imported: u64,
     /// The head after the call: the run's last block, when it was imported.
     pub head: Option<B256>,
@@ -131,9 +135,64 @@ fn us(at: std::time::Instant) -> u64 {
     at.elapsed().as_micros() as u64
 }
 
+/// The state a run executes on: the state after its first parent, and the
+/// hashes of the run's own blocks, which that parent's provider cannot know.
+/// `BLOCKHASH` in a block of the run names any of the 256 blocks below it.
+struct RunState<P> {
+    parent: P,
+    /// The run's block hashes, the first at number `first`.
+    first: u64,
+    hashes: Vec<B256>,
+}
+
+impl<P: EvmStateProvider> EvmStateProvider for RunState<P> {
+    fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
+        self.parent.basic_account(address)
+    }
+
+    fn block_hash(&self, number: BlockNumber) -> ProviderResult<Option<B256>> {
+        let own = number.checked_sub(self.first).and_then(|index| self.hashes.get(usize::try_from(index).ok()?));
+        match own {
+            Some(hash) => Ok(Some(*hash)),
+            // An unknown one is an error there, never zero.
+            None => self.parent.block_hash(number),
+        }
+    }
+
+    fn bytecode_by_hash(&self, code_hash: &B256) -> ProviderResult<Option<Bytecode>> {
+        self.parent.bytecode_by_hash(code_hash)
+    }
+
+    fn storage(&self, account: Address, storage_key: StorageKey) -> ProviderResult<Option<StorageValue>> {
+        self.parent.storage(account, storage_key)
+    }
+
+    fn n42_prefetch_account(&self, address: &Address) -> bool {
+        self.parent.n42_prefetch_account(address)
+    }
+}
+
+/// How many of a run's last blocks are checked but neither executed nor
+/// handed over: under deferred execution a block's own result is carried by
+/// the header `depth` blocks on, so the results of the last `depth` blocks
+/// have nothing in the run to be compared with. The caller imports them on
+/// their own.
+fn left_to_the_caller(genesis: &alloy_genesis::Genesis, last_timestamp: u64) -> usize {
+    if !reth_chainspec::qmdb::deferred_execution_active_at(genesis, last_timestamp) {
+        return 0;
+    }
+    usize::try_from(reth_chainspec::qmdb::deferred_execution_depth_at(genesis, last_timestamp)).unwrap_or(usize::MAX).max(1)
+}
+
 /// Executes `blocks` (consecutive, the first on `blocks[0].parent_hash`) on
 /// the parent's state and, once every block has passed, hands the executed
-/// blocks to `hand_off` in order; a refused run hands over nothing.
+/// blocks to `hand_off` in order; a refused run hands over nothing, and
+/// nothing it filed (roots in the forest, fields for the next header) stays:
+/// the import that follows computes its own. Once the hand-off has begun they
+/// stay, as the engine then holds blocks they belong to.
+///
+/// Under deferred execution the last blocks are checked only
+/// ([`left_to_the_caller`]).
 ///
 /// `lean` checks every block but the last without the profile-1 signatures;
 /// `full` checks the last with them (both are the node's consensus rules
@@ -151,6 +210,55 @@ pub fn import_range<Provider, Evm, ChainSpec>(
     chain_spec: &ChainSpec,
     times_us: &mut [u64; 7],
     prefetch: &(dyn Fn(&[ParentKey]) + Sync),
+    hand_off: &mut dyn FnMut(Executed) -> Result<(), String>,
+) -> RangeImport
+where
+    Provider: StateProviderFactory + HeaderProvider<Header = n42_header::N42Header>,
+    Evm: ConfigureEvm<Primitives = N42Primitives>,
+    ChainSpec: reth_chainspec::EthereumHardforks + reth_chainspec::EthChainSpec,
+{
+    // What this run would file, as it stands before the run.
+    let before: Vec<_> = blocks
+        .iter()
+        .map(|block| {
+            let hash = block.hash();
+            (hash, qmdb.root_of(&hash).is_some(), n42_engine_types::executed_fields::recorded(&hash))
+        })
+        .collect();
+    let mut handing_off = false;
+    let mut out = run_blocks(
+        blocks, head, provider, evm_config, qmdb, lean, full, chain_spec, times_us, prefetch, &mut handing_off, hand_off,
+    );
+    if !handing_off {
+        out.imported = 0;
+        out.head = None;
+        // The root worker has ended with the run: nothing files after this.
+        let own: Vec<B256> = before.iter().filter(|(_, held, _)| !held).map(|(hash, ..)| *hash).collect();
+        if let Err(err) = qmdb.discard(&own) {
+            tracing::error!(target: "n42.catchup", %err, "the roots of a refused run could not be removed");
+        }
+        for (hash, _, fields) in before {
+            n42_engine_types::executed_fields::restore(hash, fields);
+        }
+    }
+    out
+}
+
+/// [`import_range`]'s run; `handing_off` is set before the first block goes to
+/// `hand_off`.
+#[allow(clippy::too_many_arguments)]
+fn run_blocks<Provider, Evm, ChainSpec>(
+    blocks: Vec<SealedBlock<Block>>,
+    head: B256,
+    provider: &Provider,
+    evm_config: &Evm,
+    qmdb: &n42_qmdb_reth::QmdbNodeState,
+    lean: &(dyn FullConsensus<N42Primitives> + Send + Sync),
+    full: &(dyn FullConsensus<N42Primitives> + Send + Sync),
+    chain_spec: &ChainSpec,
+    times_us: &mut [u64; 7],
+    prefetch: &(dyn Fn(&[ParentKey]) + Sync),
+    handing_off: &mut bool,
     hand_off: &mut dyn FnMut(Executed) -> Result<(), String>,
 ) -> RangeImport
 where
@@ -178,9 +286,11 @@ where
     };
     // One cache over the parent's state for the whole run: each block's
     // post-state is committed into it, so the next block reads it from here.
-    let mut db = evm2::evm::CacheDB::new(evm2::evm::Db::new(StateProviderDatabase::new(
-        reth_provider::StateProvider::into_evm_state_provider(&state),
-    )));
+    let mut db = evm2::evm::CacheDB::new(evm2::evm::Db::new(StateProviderDatabase::new(RunState {
+        parent: reth_provider::StateProvider::into_evm_state_provider(&state),
+        first: first.number,
+        hashes: blocks.iter().map(|block| block.hash()).collect(),
+    })));
     // Every block's header check links it to its parent's committee
     // evidence, a pure function of the parent header that takes ~0.5 ms to
     // compute: the run's are computed on the worker pool beside the run, in
@@ -191,6 +301,10 @@ where
         .collect();
     let stop_prefetch = std::sync::atomic::AtomicBool::new(false);
     let last = blocks.len() - 1;
+    let unexecuted = left_to_the_caller(genesis, blocks[last].timestamp);
+    let Some(executed_blocks) = blocks.len().checked_sub(unexecuted).filter(|count| *count > 0) else {
+        return unavailable(format!("a run of {} blocks has none whose result the run checks", blocks.len()));
+    };
     let mut ready: Vec<Executed> = Vec::with_capacity(blocks.len());
     // The QMDB roots are computed on a worker, in block order, beside the
     // execution: block `n`'s root while block `n + 1` executes. The roots
@@ -282,6 +396,21 @@ where
                 refuse(&mut out, why);
                 return out;
             }
+            if index >= executed_blocks {
+                // Its own result has nothing here to be checked with: only its
+                // header, which carries the result of an executed block.
+                if !wait_root(&mut out, times_us, &mut in_flight) {
+                    return out;
+                }
+                let at = std::time::Instant::now();
+                if let Err(err) = rules.validate_header_against_parent(sealed.sealed_header(), &parent) {
+                    refuse(&mut out, format!("header against parent: {err}"));
+                    return out;
+                }
+                times_us[T_CHECKS] += us(at);
+                parent = sealed.clone_sealed_header();
+                continue;
+            }
             let at = std::time::Instant::now();
             let recovered = match sealed.try_recover() {
                 Ok(recovered) => recovered,
@@ -292,6 +421,11 @@ where
             };
             let output = match evm_config.executor(&mut db).execute(&recovered) {
                 Ok(output) => output,
+                Err(reth_evm::execute::BlockExecutionError::Internal(err)) => {
+                    // This node could not execute it: nothing about the block.
+                    out.unavailable = Some(format!("block {number} ({hash}): execution: {err}"));
+                    return out;
+                }
                 Err(err) => {
                     refuse(&mut out, format!("execution: {err}"));
                     return out;
@@ -370,8 +504,8 @@ where
         }
         // Every block passed, the last with the profile-1 signatures: only now
         // does anything reach the engine. A run refused above leaves nothing in
-        // the tree (its matching QMDB roots are non-canonical forest entries,
-        // as a fork block's are, never persisted).
+        // the tree, and `import_range` removes the roots and fields it filed.
+        *handing_off = true;
         let at = std::time::Instant::now();
         for executed in ready {
             if let Err(why) = hand_off(executed) {
@@ -518,7 +652,7 @@ where
             let run = tokio::task::spawn_blocking(move || {
                 let mut times = [0u64; 7];
                 let at = std::time::Instant::now();
-                let given = payloads.len() as u64;
+                let given = payloads.len();
                 // Each payload on its own (its hash and transactions root), in
                 // parallel; the first malformed one in block order ends the run.
                 let converted: Vec<Result<SealedBlock<Block>, String>> = {
@@ -544,6 +678,10 @@ where
                     }
                 }
                 times[T_DECODE] = us(at);
+                // All but the ones the run leaves to the caller; the rest of
+                // the payloads, imported block by block, follow them.
+                let left = blocks.last().map_or(0, |last| left_to_the_caller(reth_chainspec::EthChainSpec::genesis(&*chain_spec), last.timestamp));
+                let expected = given.saturating_sub(left) as u64;
                 let head = match provider.chain_info() {
                     Ok(info) => info.best_hash,
                     Err(err) => {
@@ -574,8 +712,8 @@ where
                         out.refused = Some(why);
                     } else if !landed_all {
                         out.unavailable = Some("the engine did not take an executed block".to_string());
-                    } else if out.imported != given {
-                        out.unavailable = Some(format!("{} of {given} blocks imported", out.imported));
+                    } else if out.imported != expected {
+                        out.unavailable = Some(format!("{} of {expected} blocks imported", out.imported));
                     }
                 }
                 // All or nothing: the head only moves to the run's last block,

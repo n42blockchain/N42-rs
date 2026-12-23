@@ -1115,3 +1115,26 @@ async fn hdr_rules_only_an_entry_qc_that_verifies_as_a_commit_raises_the_lock() 
         }
     }
 }
+
+/// A bundle's init writes the committed-head marker from its anchor before
+/// the member ever runs: that marker is no trace of an earlier life, any
+/// other one is.
+#[test]
+fn the_bundles_own_marker_is_no_trace_of_an_earlier_life() {
+    use n42_h2_consensus::committed_head_marker::{marker_path, write, Marker};
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let (payload, _) = anchor(&probe, &keys, &set);
+    for own in [true, false] {
+        let dir = tempfile::tempdir().expect("a dir");
+        std::fs::write(dir.path().join(ANCHOR_QC_FILE), &payload).expect("anchor");
+        let hash = if own { anchor_block(dir.path()).expect("the anchor's block") } else { B256::repeat_byte(9) };
+        write(&marker_path(dir.path()), &Marker { hash, height: Some(PIVOT + 1), qc: vec![1] }).expect("marker");
+        let store = crate::persistence::ConsensusStore::open(dir.path()).expect("open");
+        let start = store.floor_start(Some(V + 8), crate::start_rules::ElHead::GENESIS);
+        match start {
+            Ok(start) => assert!(own && start == crate::FloorStart::Floor(V + 8), "{start:?}"),
+            Err(err) => assert!(!own && matches!(err, crate::StoreError::FloorAfterLoss { .. }), "{err}"),
+        }
+    }
+}

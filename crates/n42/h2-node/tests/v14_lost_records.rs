@@ -1033,6 +1033,7 @@ fn a_higher_floor_stops_what_is_on_its_way() {
                 let prepared = PrepareQC { view: 16, block_hash: b, qc: fleet.prepare_qc(16, b) };
                 node.engine.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(prepared))).expect("PrepareQC(16)");
                 assert!(node.engine.holds_vote_for_durable(&b), "waits for the block to be durable");
+                assert_eq!(node.engine.least_vote_floor(), 17, "the certificate that waits enters 17");
             }
             node.engine.set_vote_floor(at).expect("the right floor");
             for event in [ConsensusEvent::BlockImported(b), ConsensusEvent::BlockDurable(b)] {
@@ -1052,4 +1053,29 @@ fn a_higher_floor_stops_what_is_on_its_way() {
         let _ = node.engine.process_event(ConsensusEvent::BlockReady(block("B"), None));
         assert!(!node.sent().iter().any(|out| matches!(out, EngineOutput::BroadcastMessage(ConsensusMessage::Proposal(_)))));
     }
+}
+
+/// A member that resumes in view 20 and holds no certificate for it: its view
+/// alone bounds a collected floor.
+#[test]
+fn a_collected_floor_is_not_below_the_own_view() {
+    let fleet = Fleet::new("own-view", Loss::Deleted);
+    let (tx, _rx) = mpsc::channel(64);
+    let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
+        1,
+        fleet.keys[1].clone(),
+        EpochManager::new(fleet.set.clone()),
+        1_000,
+        4_000,
+        tx,
+        20,
+        QuorumCertificate::genesis(),
+        QuorumCertificate::genesis(),
+        0,
+        0,
+        0,
+        Arc::new(n42_h2_consensus::NoopVoteLog),
+    );
+    engine.abstain_without_floor();
+    assert_eq!(engine.take_collected_floor(3, 0).expect("a floor"), 20);
 }

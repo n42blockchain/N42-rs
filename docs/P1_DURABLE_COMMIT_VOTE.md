@@ -125,16 +125,23 @@ height (pruned on every commit at `n42Engine_persistedBlock`), normally one or t
   inside it leaves the node, from process start on (so the replay is covered): the `view_cert/1` reply offers the
   next best certificate, no signed view report is sent, and a Timeout, a `NewView` and a proposal carry the lock.
   A TC is held back whole and never altered. The member still enters the view with it. Exempt is a QC that
-  verifies in the commit domain: it is the lock (above). The withholding ends when a peer's message makes that very QC the lock, when the next view entry replaces the
-  certificate, or when the block arrives after all; a higher lock on another block does not end it. For the last
-  one the service (`recheck_withheld_entry`, on its drains) asks its peers for the block by hash, journals it once
-  it is imported, repeats the proof above at most twice a second and raises the lock.
+  verifies in the commit domain: it is the lock (above). The withholding ends when a peer's message makes that very
+  QC the lock, when the next view entry replaces the certificate, or when the block is found here after all; a
+  higher lock on another block does not end it. Once ended it stays ended for this certificate. For the last one
+  the service (`recheck_withheld_entry`, on its drains) looks for the block in its own execution layer (not one that
+  came with a snapshot) and then asks its peers for it by hash, after pauses that double from 750 ms to 30 s and
+  start again with a newly connected peer. It journals the block once it is imported, repeats the proof above at
+  most twice a second and raises the lock. The certificate's QC has to verify for that. The work stops for good when
+  the QC does not verify or the execution layer calls the block INVALID, and while the node is halted.
 - **Members behind one that has no certificate to show** (ruling 52 (e), `protocol/views_behind.rs`). With f
   members away the rest need every Timeout. A member that does not abstain answers a valid Timeout for a view `w`
   it has left with its own Timeout for `w` when it can show no QC or TC that leads past `w`: it withholds one, or
   it joined f + 1 Timeouts (a join certificate is not sent as a `view_cert/1`). `w` is above its lock (and so
   above its last commit vote) and its vote floor, at most 50 views back, and covered by both vote watermarks. The
-  HighQC is the durable lock; the same message goes out again when asked again, at most once per base timeout. It
+  HighQC is the durable lock; the same message goes out again when asked again, at most once per base timeout. At
+  most four views an interval (one base timeout), so the own view always has room in a receiver's budget: the own
+  view's Timeout goes first and is not counted, then the views not answered yet, the highest first; the others wait
+  for a later interval. It
   goes to every connected peer over `consensus_msg` as well as over gossip, so one asking member is enough for all
   of `w`, and a client that drops far lower views from gossip still gets it. A receiver counts
   it beside a Timeout for a higher view from the same sender. A member with a certificate to show answers as before

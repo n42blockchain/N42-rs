@@ -788,13 +788,9 @@ pub struct H2Service<E> {
     durability_retry: Option<(std::time::Instant, Duration)>,
     /// Whether the "no journal" warning was written.
     durability_warned: bool,
-    /// When the block of a held-back entry certificate was last re-checked
+    /// The work on a held-back entry certificate's block
     /// (`Self::recheck_withheld_entry`).
-    withheld_entry_checked: Option<std::time::Instant>,
-    /// Whether the operator was told that an entry certificate is held back.
-    withheld_entry_said: bool,
-    /// The pause between two imports of that block started from the body store.
-    withheld_entry_redrive: Option<StandingRedrive>,
+    withheld_entry: entry_lock::WithheldEntry,
     /// Commits decided before this node held their block's header: checked
     /// against the committed chain once the header arrives (bounded).
     unchecked_commits: std::collections::HashMap<B256, QuorumCertificate>,
@@ -2561,9 +2557,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             durability_pending: Vec::new(),
             durability_retry: None,
             durability_warned: false,
-            withheld_entry_checked: None,
-            withheld_entry_said: false,
-            withheld_entry_redrive: None,
+            withheld_entry: Default::default(),
             unchecked_commits: std::collections::HashMap::new(),
             committed_head_file: None,
             committed_head_started: false,
@@ -9845,7 +9839,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.ready_bodies.push(block_hash);
             return;
         }
-        if self.ask_all_peers_by_hash(block_hash) {
+        if self.ask_all_peers_by_hash(block_hash, std::time::Instant::now()) {
             info!(target: "n42.h2.node", ?block_hash, view = self.engine.current_view(),
                   "standing proposal: its body is gone; asking peers by hash (AM42 item 3)");
             events.push(ServiceEvent::PayloadMissing { block_hash });
@@ -9854,9 +9848,9 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// Asks every connected peer for a body by hash, once per
     /// [`BODY_REQUEST_INTERVAL`]. Returns whether they were asked now.
-    fn ask_all_peers_by_hash(&mut self, block_hash: B256) -> bool {
+    fn ask_all_peers_by_hash(&mut self, block_hash: B256, now: std::time::Instant) -> bool {
         let peers = self.transport.connected_peer_ids();
-        if peers.is_empty() || !self.body_request_due(block_hash) {
+        if peers.is_empty() || !self.body_request_due_at(block_hash, now) {
             return false;
         }
         self.await_body(block_hash);

@@ -46,13 +46,18 @@ impl LockBlockWish {
         Self { hash, asks: 0, pause: BODY_REQUEST_INTERVAL, next: None, said_bound: false }
     }
 
-    fn asked(&mut self, now: Instant) {
+    /// Whether the pause since the last ask is over.
+    pub(super) fn is_due(&self, now: Instant) -> bool {
+        self.next.is_none_or(|next| now >= next)
+    }
+
+    pub(super) fn asked(&mut self, now: Instant) {
         self.asks += 1;
         self.next = Some(now + self.pause);
         self.pause = (self.pause * 2).min(MAX_PAUSE);
     }
 
-    const fn start_again(&mut self) {
+    pub(super) const fn start_again(&mut self) {
         self.pause = BODY_REQUEST_INTERVAL;
         self.next = None;
     }
@@ -75,11 +80,16 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.imported.contains(hash) || self.body_is_here(hash) || self.driver.importing().any(|importing| importing == hash)
     }
 
+    /// Whether this node stopped for good, or votes no more.
+    pub(super) fn is_halted(&self) -> bool {
+        self.safety_halt.is_some() || self.sync_safety.halt().is_some() || self.engine.voting_halted().is_some()
+    }
+
     /// Why the wish for `hash` has no more use, if so.
     fn lock_wish_is_over(&self, hash: &B256) -> Option<&'static str> {
         if self.imported.contains(hash) {
             Some("it is imported")
-        } else if self.safety_halt.is_some() || self.sync_safety.halt().is_some() || self.engine.voting_halted().is_some() {
+        } else if self.is_halted() {
             Some("this node is halted")
         } else if self.engine.locked_qc().block_hash != *hash {
             Some("the lock is on another block")
@@ -104,18 +114,30 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// The execution layer called `block` INVALID: another copy of it would
     /// be too, when these are its header's own transactions (the hash names
-    /// the header alone, and a forged body must not end the wish).
+    /// the header alone, and a forged body must not end the wish). The same
+    /// for the block of a withheld entry certificate.
     pub(super) fn lock_wish_refused(&mut self, block: &n42_h2_net::RawGossipBlock) {
-        if self.restored_lock_block.is_some_and(|wish| wish.hash == block.block_hash)
-            && alloy_consensus::proofs::ordered_trie_root_encoded(&block.transactions) == block.header.transactions_root
+        let lock = self.restored_lock_block.is_some_and(|wish| wish.hash == block.block_hash);
+        let withheld = self.engine.withheld_entry_qc().is_some_and(|qc| qc.block_hash == block.block_hash);
+        if !(lock || withheld)
+            || alloy_consensus::proofs::ordered_trie_root_encoded(&block.transactions) != block.header.transactions_root
         {
+            return;
+        }
+        if lock {
             self.end_lock_wish("the execution layer called it INVALID");
+        }
+        if withheld {
+            self.withheld_entry.given_up = Some(block.block_hash);
         }
     }
 
     /// A peer connected: it may have the block.
     pub(super) const fn lock_wish_peer_up(&mut self) {
         if let Some(wish) = self.restored_lock_block.as_mut() {
+            wish.start_again();
+        }
+        if let Some(wish) = self.withheld_entry.wish.as_mut() {
             wish.start_again();
         }
     }
@@ -127,7 +149,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.end_lock_wish(reason);
             return;
         }
-        if wish.next.is_some_and(|next| now < next) || self.catch_up.is_some() || self.lock_block_is_here(&wish.hash) {
+        if !wish.is_due(now) || self.catch_up.is_some() || self.lock_block_is_here(&wish.hash) {
             return;
         }
         let peers = self.transport.connected_peer_ids();

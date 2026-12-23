@@ -34,6 +34,8 @@ struct Found {
     by_tc: bool,
     /// The entry QC is a `CommitQC`.
     commit: bool,
+    /// The entry QC's signature is not over its block.
+    forged: bool,
     /// Whom the restarted node dials.
     dial: Option<libp2p::Multiaddr>,
 }
@@ -49,6 +51,7 @@ impl Default for Found {
             entry_view: ENTRY,
             by_tc: false,
             commit: false,
+            forged: false,
             dial: None,
         }
     }
@@ -82,13 +85,14 @@ async fn restart(found: Found) -> (Rig, B256, u64) {
     }
 
     let low = commit_qc_for(&rig, &[1, 2, 3], LOCK, B256::repeat_byte(0x10));
-    let entry = if found.commit {
+    let mut entry = if found.commit {
         commit_qc_for(&rig, &[1, 2, 3], found.entry_view, b)
     } else {
-        let wire = prepare_qc(&rig.svc, &rig.keys, &[1, 2, 3], found.entry_view, b);
+        let wire = prepare_qc(&rig.svc, &rig.keys, &[1, 2, 3], found.entry_view, if found.forged { a } else { b });
         let wire = n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC");
         wire_bridge::qc_to_engine(&wire, 4, "test").expect("an engine QC")
     };
+    entry.block_hash = b;
     let (tx, rx) = mpsc::channel(256);
     rig.svc.outputs = rx;
     let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
@@ -241,7 +245,7 @@ async fn a_body_that_arrives_later_ends_the_hold_back() {
         // Not here: a re-check does nothing.
         within(rig.svc.recheck_withheld_entry()).await;
         assert!(rig.svc.engine.withheld_entry(), "by_tc {by_tc}");
-        assert!(rig.svc.withheld_entry_said, "by_tc {by_tc}: the operator is told");
+        assert!(rig.svc.withheld_entry.said, "by_tc {by_tc}: the operator is told");
 
         // Here and executed, refused by the includability check.
         let (a, _, _) = block(1, ID.genesis_hash);
@@ -264,7 +268,7 @@ async fn a_body_that_arrives_later_ends_the_hold_back() {
         assert!(!rig.svc.engine.withheld_entry(), "by_tc {by_tc}");
         assert!(rig.svc.engine.view_cert_reply(LOCK + 1).is_some(), "by_tc {by_tc}: sent again");
         assert!(rig.svc.engine.view_report(B256::repeat_byte(1)).is_some(), "by_tc {by_tc}: view reports again");
-        assert!(!rig.svc.withheld_entry_said, "by_tc {by_tc}: and told of the release");
+        assert!(!rig.svc.withheld_entry.said, "by_tc {by_tc}: and told of the release");
     }
 }
 
@@ -276,6 +280,45 @@ async fn an_imported_block_that_cannot_be_journalled_stays_held_back() {
     within(rig.svc.recheck_withheld_entry()).await;
     assert!(rig.svc.engine.withheld_entry());
     assert_eq!(rig.svc.engine.locked_qc().view, LOCK);
+}
+
+/// The execution layer still holds the block, above its persisted one and
+/// without a copy in the journal: it is taken from there, with no peer. Not
+/// one that came with a snapshot, and not one without a verdict.
+#[tokio::test]
+async fn a_block_the_own_layer_holds_ends_the_hold_back() {
+    let unverified = MockBehaviour { includability: None, ..Default::default() };
+    let snapshot = MockBehaviour { lowest_available: 3, ..Default::default() };
+    for (behaviour, released) in [(MockBehaviour::default(), true), (unverified, false), (snapshot, false)] {
+        let found = Found { journalled: &[1], in_layer: &[2], persisted: PersistedHeight::Known(1), behaviour, ..Found::default() };
+        let (mut rig, b, lock) = restart(found).await;
+        assert_eq!(lock, LOCK);
+        assert!(rig.svc.engine.withheld_entry());
+        assert!(rig.svc.transport.connected_peer_ids().is_empty());
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+        assert_eq!(rig.svc.engine.withheld_entry(), !released);
+        assert_eq!(rig.svc.engine.locked_qc().view, if released { ENTRY } else { LOCK });
+        assert_eq!(rig.svc.engine.has_imported_block(&b), released);
+        if released {
+            assert!(rig.svc.block_journal().expect("journal").contains(&b), "durable");
+            assert!(rig.svc.withheld_entry.wish.is_none(), "no peer was asked");
+        }
+    }
+}
+
+/// Every block is here, but the QC does not verify: it is neither the lock
+/// nor sent on, and it is not looked at again.
+#[tokio::test]
+async fn a_certificate_whose_qc_does_not_verify_stays_held_back() {
+    for journalled in [&[1u64, 2] as &[u64], &[1]] {
+        let (mut rig, b, lock) = restart(Found { journalled, in_layer: &[2], forged: true, ..Found::default() }).await;
+        assert_eq!(lock, LOCK, "journalled {journalled:?}");
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+        assert_eq!(rig.svc.engine.locked_qc().view, LOCK, "journalled {journalled:?}");
+        assert!(rig.svc.engine.withheld_entry(), "journalled {journalled:?}");
+        assert!(rig.svc.engine.view_cert_reply(LOCK + 1).is_none(), "journalled {journalled:?}");
+        assert_eq!(rig.svc.withheld_entry.given_up, Some(b), "journalled {journalled:?}");
+    }
 }
 
 /// The publish path: an own Timeout for a view behind goes to every peer
@@ -426,10 +469,27 @@ async fn an_entry_commit_qc_is_the_lock_and_its_absent_block_is_fetched() {
 /// A restarted node locked on B by its entry `CommitQC`, connected to a peer
 /// that holds nothing, the wish for B not asked yet. Returns B's hash too.
 async fn wanting() -> (Rig, Rig, B256) {
+    let (mut rig, peer, b) = connected(true).await;
+    assert_eq!(rig.svc.engine.locked_qc().view, ENTRY);
+    rig.svc.restored_lock_block = Some(LockBlockWish::new(b));
+    (rig, peer, b)
+}
+
+/// The same with a withheld entry `PrepareQC`: the lock stays, B is wanted
+/// for the release.
+async fn withholding() -> (Rig, Rig, B256) {
+    let (mut rig, peer, b) = connected(false).await;
+    assert!(rig.svc.engine.withheld_entry());
+    rig.svc.withheld_entry.wish = None;
+    rig.svc.catch_up = None;
+    (rig, peer, b)
+}
+
+/// The restarted node, connected to a peer that holds nothing.
+async fn connected(commit: bool) -> (Rig, Rig, B256) {
     let mut peer = node(4, 1, None).await;
-    let (mut rig, b, lock) =
-        restart(Found { journalled: &[1], commit: true, dial: Some(peer.addr.clone()), ..Found::default() }).await;
-    assert_eq!(lock, ENTRY);
+    let (mut rig, b, _) =
+        restart(Found { journalled: &[1], commit, dial: Some(peer.addr.clone()), ..Found::default() }).await;
     within(async {
         let connect = async {
             while rig.svc.transport.connected_peer_ids().is_empty() {
@@ -443,7 +503,6 @@ async fn wanting() -> (Rig, Rig, B256) {
         }
     })
     .await;
-    rig.svc.restored_lock_block = Some(LockBlockWish::new(b));
     rig.svc.body_requested_at.clear();
     (rig, peer, b)
 }
@@ -570,4 +629,72 @@ async fn an_invalid_lock_block_is_fetched_once() {
 
 fn new_payloads(rig: &Rig) -> usize {
     rig.el.calls().iter().filter(|call| format!("{call:?}").starts_with("NewPayload")).count()
+}
+
+fn withheld_asks(rig: &Rig) -> u64 {
+    rig.svc.withheld_entry.wish.map_or(0, |wish| wish.asks)
+}
+
+/// The block of a withheld certificate is asked for with the same pauses as
+/// the restored lock's, and a newly connected peer is asked at once.
+#[tokio::test]
+async fn a_withheld_block_nobody_has_is_asked_for_less_and_less() {
+    let (mut rig, peer, b) = Box::pin(withholding()).await;
+    let start = std::time::Instant::now();
+    let mut at = Vec::new();
+    for tick in 0..=(3_600 * 4) {
+        let before = withheld_asks(&rig);
+        rig.svc.fetch_withheld_block(b, start + Duration::from_millis(250) * tick);
+        if withheld_asks(&rig) != before {
+            at.push(tick * 250);
+        }
+    }
+    assert_eq!(at[..9], [0, 750, 2_250, 5_250, 11_250, 23_250, 47_250, 77_250, 107_250]);
+    assert_eq!(at.len(), 125);
+
+    let later = start + Duration::from_secs(3_601);
+    rig.svc.fetch_withheld_block(b, later);
+    assert_eq!(withheld_asks(&rig), 125, "not due");
+    let connected = TransportEvent::PeerConnected(*peer.svc.transport.local_peer_id());
+    rig.svc.handle_transport_event(connected).expect("handled");
+    rig.svc.fetch_withheld_block(b, later);
+    assert_eq!(withheld_asks(&rig), 126, "a peer connected");
+}
+
+/// A node that votes no more neither asks for the block nor proves it.
+#[tokio::test]
+async fn a_voting_halt_ends_the_work_on_a_withheld_certificate() {
+    let (mut rig, _peer, b) = Box::pin(withholding()).await;
+    within(rig.svc.recheck_withheld_entry()).await;
+    assert_eq!(withheld_asks(&rig), 1, "asked for before the halt");
+    rig.svc.engine.halt_voting("test");
+    rig.svc.withheld_entry = Default::default();
+    rig.svc.body_requested_at.clear();
+    within(rig.svc.recheck_withheld_entry()).await;
+    assert_eq!(withheld_asks(&rig), 0);
+    let (_, header, body) = block(2, block(1, ID.genesis_hash).0);
+    rig.svc.remember_block(b, &header);
+    rig.svc.remember_body(b, body);
+    rig.svc.remember_imported(b);
+    within(rig.svc.recheck_withheld_entry()).await;
+    assert!(!rig.svc.block_journal().expect("journal").contains(&b));
+    assert!(rig.svc.engine.withheld_entry());
+}
+
+/// The execution layer calls the block INVALID: not asked for again. A
+/// forged body under its hash changes nothing.
+#[tokio::test]
+async fn an_invalid_withheld_block_is_given_up() {
+    let (mut rig, _peer, b) = Box::pin(withholding()).await;
+    let (_, _, body) = block(2, block(1, ID.genesis_hash).0);
+    let refused = rig.svc.decode_body(&body).expect("decodes");
+    let mut forged = refused.clone();
+    forged.transactions.push(vec![1, 2, 3].into());
+    rig.svc.note_refused_body(&forged, "bad", false);
+    assert_eq!(rig.svc.withheld_entry.given_up, None, "a forgery");
+    rig.svc.note_refused_body(&refused, "bad", false);
+    assert_eq!(rig.svc.withheld_entry.given_up, Some(b));
+    within(rig.svc.recheck_withheld_entry()).await;
+    assert_eq!(withheld_asks(&rig), 0);
+    assert!(rig.svc.engine.withheld_entry());
 }

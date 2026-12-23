@@ -33,25 +33,32 @@
 //! engine keeps the whole certificate, a QC or a TC with that `HighQC`, to
 //! itself (ruling 52, [`ConsensusEngine::withheld_entry`]) until a peer's
 //! message makes that very QC the lock (AM38 item 1), a later view entry
-//! replaces the certificate, or this node comes to hold the block after all. For the last the service, while a certificate is held
-//! back (`H2Service::recheck_withheld_entry`), asks its peers for the block
-//! by hash (ruling 52 (e) 1); once the block is imported it is journalled as
-//! for a commit vote, and the same proof as at the start raises the lock,
-//! which ends the hold-back. A commit QC is never withheld (ruling 49 (b)).
+//! replaces the certificate, or this node comes to hold the block after all.
+//! For the last the service, while a certificate is held back
+//! (`H2Service::recheck_withheld_entry`), looks for the block in its own
+//! execution layer and then asks its peers for it by hash (ruling 52 (e) 1),
+//! with the pauses of `service_lock_fetch.rs`. Once the block is imported it
+//! is journalled as for a commit vote, and the same proof as at the start
+//! raises the lock, which ends the hold-back; the QC itself has to verify for
+//! that. A halted node does none of this, and neither the block nor the
+//! certificate is looked at again when the execution layer calls the block
+//! INVALID or the QC does not verify. A commit QC is never withheld
+//! (ruling 49 (b)).
 //!
 //! [`ConsensusEngine::withheld_entry`]: n42_h2_consensus::ConsensusEngine::withheld_entry
 //! [`ConsensusEvent::BlockImported`]: n42_h2_consensus::ConsensusEvent::BlockImported
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alloy_primitives::B256;
 use n42_h2_consensus::ConsensusEvent;
 use n42_h2_execution::{ExecutionLayer, PersistedHeight};
 use tracing::{debug, warn};
 
-use super::{H2Service, StandingRedrive};
+use super::lock_fetch::LockBlockWish;
+use super::{report_engine_error, H2Service, StandingRedrive};
 use crate::cp1_anchor::lock_from_entry;
 
 /// How long, and how often, the execution layer's persisted block is waited
@@ -62,6 +69,33 @@ const PERSISTED_POLL: Duration = Duration::from_millis(20);
 /// The least time between two re-checks of a held-back certificate's block:
 /// each asks the execution layer, and the drain that calls it runs often.
 const RECHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The service's work on the block of a held-back entry certificate.
+#[derive(Debug, Default)]
+pub(super) struct WithheldEntry {
+    /// Whether the operator was told that a certificate is held back.
+    pub(super) said: bool,
+    /// The block, wanted from the peers.
+    pub(super) wish: Option<LockBlockWish>,
+    /// A block no work is done for any more: INVALID, or its QC does not
+    /// verify.
+    pub(super) given_up: Option<B256>,
+    /// When the proof was last tried.
+    checked: Option<Instant>,
+    /// When the execution layer was last asked for the block.
+    layer_asked: Option<Instant>,
+    /// The pause between two imports started from the body store.
+    redrive: Option<StandingRedrive>,
+}
+
+/// Whether [`RECHECK_INTERVAL`] is over since `last`, which is now if so.
+fn recheck_due(last: &mut Option<Instant>) -> bool {
+    if last.is_some_and(|at| at.elapsed() < RECHECK_INTERVAL) {
+        return false;
+    }
+    *last = Some(Instant::now());
+    true
+}
 
 impl<E: ExecutionLayer> H2Service<E> {
     /// Raises the lock to the journalled entry certificate's QC when its
@@ -75,12 +109,21 @@ impl<E: ExecutionLayer> H2Service<E> {
         let persisted = self.wait_for_persisted_height().await;
         match Self::held_durably_and_verified(self.driver.execution_layer_arc(), self.identity.genesis_hash, qc.block_hash, verified, persisted).await {
             Ok(()) => {
-                lock_from_entry(&mut self.engine, qc.block_hash);
-                self.engine.release_withheld_entry(qc.block_hash);
+                self.release_withheld_entry(qc.block_hash);
             }
             Err(reason) => warn!(target: "n42.h2.node", lock_view = self.engine.locked_qc().view, qc_view = qc.view,
                 block = %qc.block_hash, reason,
                 "the journalled entry certificate's QC is above the restored lock, but its block is not proven durable and verified here; the restored lock stands"),
+        }
+    }
+
+    /// `block`, the block of the journalled certificate's QC, is durable and
+    /// verified here: raises the lock to the QC and ends the hold-back, both
+    /// only when the QC verifies. When it does not, that will not change.
+    fn release_withheld_entry(&mut self, block: B256) {
+        lock_from_entry(&mut self.engine, block);
+        if !self.engine.release_withheld_entry(block) {
+            self.withheld_entry.given_up = Some(block);
         }
     }
 
@@ -92,21 +135,20 @@ impl<E: ExecutionLayer> H2Service<E> {
     pub(super) async fn recheck_withheld_entry(&mut self) {
         self.say_withheld_entry();
         let Some(block) = self.engine.withheld_entry_qc().map(|qc| qc.block_hash) else { return };
-        if self.block_journal.is_none() {
+        if self.block_journal.is_none() || self.is_halted() || self.withheld_entry.given_up == Some(block) {
             return;
         }
-        if !self.imported.contains(&block) {
+        if !self.imported.contains(&block) && !self.take_withheld_block_from_layer(block).await {
             // Nobody may have it; asked for again until the hold-back ends.
             // A running catch-up fetches bodies itself.
             if self.catch_up.is_none() {
-                self.fetch_withheld_block(block);
+                self.fetch_withheld_block(block, Instant::now());
             }
             return;
         }
-        if self.withheld_entry_checked.is_some_and(|at| at.elapsed() < RECHECK_INTERVAL) {
+        if !recheck_due(&mut self.withheld_entry.checked) {
             return;
         }
-        self.withheld_entry_checked = Some(std::time::Instant::now());
         self.make_durable(block).await;
         // The journalled run below the block, each with this node's verdict.
         let mut verified = HashMap::new();
@@ -126,38 +168,66 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         match Self::held_durably_and_verified(self.driver.execution_layer_arc(), self.identity.genesis_hash, block, &verified, persisted).await {
             Ok(()) => {
-                lock_from_entry(&mut self.engine, block);
-                self.engine.release_withheld_entry(block);
+                self.release_withheld_entry(block);
             }
             Err(reason) => debug!(target: "n42.h2.node", %block, reason, "the entry certificate stays held back"),
         }
         self.say_withheld_entry();
     }
 
+    /// The block may be in the execution layer without this service knowing:
+    /// a restart that lost the journal's copy, or a block above the persisted
+    /// one. It is then imported as far as this service is concerned, as a
+    /// restored lock's block is. Not a block that came with a snapshot: it
+    /// was not executed here. Returns whether it was taken.
+    async fn take_withheld_block_from_layer(&mut self, block: B256) -> bool {
+        // An import under way reports itself.
+        if self.driver.importing().any(|importing| *importing == block) || !recheck_due(&mut self.withheld_entry.layer_asked) {
+            return false;
+        }
+        let el = self.driver.execution_layer_arc();
+        let Ok(Some(held)) = el.block_by_hash(block).await else { return false };
+        if !matches!(el.lowest_available_block().await, Ok(lowest) if held.header.number >= lowest) {
+            return false;
+        }
+        self.remember_imported(block);
+        let event = self.driver.imported_event(block).await;
+        if let Err(err) = self.engine.process_event(event) {
+            report_engine_error(&err, "the withheld entry certificate's block", &mut self.fatal);
+        }
+        true
+    }
+
     /// Imports the block of a withheld certificate when its body is here,
-    /// else asks the peers for it by hash.
-    fn fetch_withheld_block(&mut self, block: B256) {
+    /// else asks the peers for it by hash when the pause since the last time
+    /// is over.
+    pub(super) fn fetch_withheld_block(&mut self, block: B256, now: Instant) {
         if self.imported_or_importing(&block) {
             return;
         }
         if self.body_is_here(&block) {
             let parent = self.block_headers.get(&block).map(|header| header.parent_hash);
-            if StandingRedrive::due(&mut self.withheld_entry_redrive, block, parent, std::time::Instant::now()) {
+            if StandingRedrive::due(&mut self.withheld_entry.redrive, block, parent, now) {
                 self.ready_bodies.push(block);
             }
-        } else if self.ask_all_peers_by_hash(block) {
-            debug!(target: "n42.h2.node", %block, "asking peers for the block of the withheld entry certificate");
+            return;
         }
+        let mut wish = self.withheld_entry.wish.filter(|wish| wish.hash == block).unwrap_or(LockBlockWish::new(block));
+        if wish.is_due(now) && self.ask_all_peers_by_hash(block, now) {
+            wish.asked(now);
+            debug!(target: "n42.h2.node", %block, asks = wish.asks, "asking peers for the block of the withheld entry certificate");
+        }
+        self.withheld_entry.wish = Some(wish);
     }
 
     /// Tells the operator once that a certificate is held back, with what
     /// follows from it, and once that it no longer is (ruling 52 (f)).
     fn say_withheld_entry(&mut self) {
         let withheld = self.engine.withheld_entry_qc();
-        if withheld.is_some() == self.withheld_entry_said {
+        if withheld.is_some() == self.withheld_entry.said {
             return;
         }
-        self.withheld_entry_said = withheld.is_some();
+        self.withheld_entry.said = withheld.is_some();
         let lock_view = self.engine.locked_qc().view;
         if let Some(qc) = withheld {
             warn!(target: "n42.h2.node", lock_view, qc_view = qc.view, block = %qc.block_hash,

@@ -208,6 +208,23 @@ same command line, `--consensus.vote-floor` included. No new import is needed:
 the anchor file is still there and the next start takes it, as a first start or
 as section 6's restart.
 
+## 8. A restored entry certificate is withheld (not a fault)
+
+After a restart a validator may log the warning `withholding the restored entry
+certificate: its block is not proven durable and verified here; it is not sent
+on and this member sends no view reports until it is released`. It entered its
+view by a certificate for a block that it cannot prove to hold (typically a
+power cut before the body reached the disk). It votes and times out as usual on
+its restored lock. It looks for the block in its execution layer and at its
+peers, and logs `the restored entry certificate is no longer withheld; view
+reports are sent again` when the block is proven, when its lock reaches the
+certificate, or when it enters a later view by a new certificate.
+
+Operator: nothing to do while the chain moves; the next view entry ends it. When
+several validators log it and no view is entered, check that they are connected
+to each other and bring the absent members back. Do not delete the vote log or
+the block journal to get rid of it.
+
 ## Exit codes
 
 | Code | Meaning | Restart |

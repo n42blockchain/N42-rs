@@ -33,12 +33,12 @@
 //! ([`ConsensusEngine::persistable_lock`]). Asked again, it sends the same
 //! message again, at most once per base timeout and `w`.
 //!
-//! At most four views an interval (counted over any one base
-//! timeout), so the own view always has room in a receiver's budget. The own
-//! view's Timeout is not counted and goes first. A view not answered yet goes
-//! before one answered already, of those the one answered longest ago goes
-//! first, and then the highest: no wish is lost, and views asked for again
-//! and again do not keep the others waiting.
+//! At most four views an interval (counted over any one base timeout), so the
+//! own view always has room in a receiver's budget. The own view's Timeout is
+//! not counted and goes first. A view not answered yet goes before one
+//! answered already, of those the one answered longest ago goes first, and
+//! then the highest: no wish is lost, and views asked for again and again do
+//! not keep the others waiting.
 //!
 //! **Across a restart** this needs no record of its own. A Timeout's
 //! signature covers the view alone and BLS signatures are deterministic, so

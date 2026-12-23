@@ -2816,29 +2816,35 @@ async fn the_head_is_not_moved_back_to_a_skipped_pulled_block() {
 async fn the_loop_asks_for_a_missing_body_by_itself_and_takes_the_answer() {
     let (mut a, mut b, hash, body) = standing_without_a_body().await;
     b.svc.remember_body(hash, body);
+    let grace = a.svc.body_grace;
     let begun = std::time::Instant::now();
-    let mut asked_after = None;
-    let taken = tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            tokio::select! {
-                events = a.svc.step() => {
-                    let events = events.expect("a steps");
-                    if asked_after.is_none() && events.contains(&ServiceEvent::PayloadMissing { block_hash: hash }) {
-                        asked_after = Some(begun.elapsed());
-                    }
-                }
-                event = b.svc.transport.next_event() => {
-                    b.svc.handle_transport_event(event.expect("transport b open")).expect("b handles it");
-                }
-            }
-            if a.svc.body_store.contains_key(&hash) || a.svc.imported.contains(&hash) {
-                return;
+    // Two loops side by side: an event on B must not cut a step of A short.
+    let asks = async {
+        let mut asked_after = None;
+        while !a.svc.body_store.contains_key(&hash) && !a.svc.imported.contains(&hash) {
+            let events = a.svc.step().await.expect("a steps");
+            if asked_after.is_none() && events.contains(&ServiceEvent::PayloadMissing { block_hash: hash }) {
+                asked_after = Some(begun.elapsed());
             }
         }
+        asked_after
+    };
+    let answers = async {
+        loop {
+            let event = b.svc.transport.next_event().await.expect("transport b open");
+            b.svc.handle_transport_event(event).expect("b handles it");
+        }
+    };
+    let asked_after = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            asked_after = asks => asked_after,
+            () = answers => unreachable!("B's loop has no end"),
+        }
     })
-    .await;
-    assert!(taken.is_ok(), "the body never came (asked after {asked_after:?})");
-    assert!(asked_after.expect("asked for") >= a.svc.body_grace, "not before the grace: {asked_after:?}");
+    .await
+    .expect("the body came")
+    .expect("it was asked for");
+    assert!(asked_after >= grace, "not before the grace: {asked_after:?}");
 }
 
 /// With no peer connected nobody can be asked, so nothing is waited for or

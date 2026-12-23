@@ -610,7 +610,7 @@ impl std::fmt::Debug for RunRules {
 }
 
 /// `n42Engine_importRange` of this node, or `None` where it is not offered:
-/// off HotStuff (`rules`) or QMDB (`qmdb`), and as [`offered`] says for the
+/// off `HotStuff` (`rules`) or QMDB (`qmdb`), and as [`offered`] says for the
 /// chain and [`CATCHUP_IMPORT_ENV`]. The only way to the method: [`serve`]
 /// itself does not ask.
 pub fn method<Provider, Evm>(

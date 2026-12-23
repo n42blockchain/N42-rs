@@ -171,6 +171,25 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.say_withheld_entry();
     }
 
+    /// When [`Self::recheck_withheld_entry`] looks again though nothing
+    /// arrives. Every look sets the time this is taken from, so a time already
+    /// past wakes the loop once.
+    pub(super) fn withheld_wake(&self) -> Option<Instant> {
+        let withheld = &self.withheld_entry;
+        let block = self.engine.withheld_entry_qc()?.block_hash;
+        if self.block_journal.is_none() || self.is_halted() || withheld.bad_qc == Some(block) {
+            return None;
+        }
+        let last = if self.imported.contains(&block) {
+            withheld.checked
+        } else if withheld.given_up == Some(block) {
+            return None;
+        } else {
+            withheld.layer_asked
+        };
+        Some(last.map_or_else(Instant::now, |at| at + RECHECK_INTERVAL))
+    }
+
     /// Whether `block` and every ancestor are durable here with this node's
     /// verdict, looked up now: journalled and verified down to a block that the
     /// execution layer has persisted on its canonical chain, or to genesis.

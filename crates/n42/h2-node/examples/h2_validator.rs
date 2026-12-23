@@ -50,9 +50,9 @@
 //! one) does not know which views the key signed. Such a node votes and
 //! proposes only above `--consensus.vote-floor <view>` ("this key signed
 //! nothing above this view"; 0 only for a key that never signed anything on
-//! this genesis, Timeouts included). Without the flag it abstains: Timeouts
-//! only, no vote, no proposal, on profile 1 until the view reports of 2f+1
-//! other members give a floor (V14-1). The floor is persisted before anything
+//! this genesis, Timeouts included). Without the flag it abstains: it signs
+//! nothing, on profile 1 until the view reports of 2f+1 other members give a
+//! floor (V14-1) and a commit above that floor is durable here. The floor is persisted before anything
 //! is signed and never lowers one a journal already holds. It has to be above
 //! every view that the disk and the execution layer's head name, and a
 //! directory that lost its vote record takes none
@@ -750,9 +750,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             && !observer
         {
             if hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some()) {
-                println!("vote record  : LOST: abstaining, no vote, commit vote or proposal, no view report, until 2f+1 other members' reports give a floor; no --consensus.vote-floor is accepted here. Timeouts are still signed");
+                println!("vote record  : LOST: abstaining, nothing is signed until 2f+1 other members' reports give a floor and a commit above it is durable here; no --consensus.vote-floor is accepted here");
             } else {
-                println!("vote record  : LOST: abstaining for good, no vote, commit vote or proposal: this chain collects no view reports and no --consensus.vote-floor is accepted here. The way out: docs/OPERATOR_FAULTS.md, section 10");
+                println!("vote record  : LOST: abstaining for good, nothing is signed: this chain collects no view reports and no --consensus.vote-floor is accepted here. The way out: docs/OPERATOR_FAULTS.md, section 10");
             }
         }
         match (floor_start, floor_start.floor_in_force(operator_vote_floor, store.is_some())) {
@@ -768,9 +768,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (n42_h2_node::FloorStart::Abstain | n42_h2_node::FloorStart::AbstainAfterLoss(_), _) => {
                 engine.abstain_without_floor();
                 if hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some()) {
-                    println!("vote floor   : journal missing, no floor source, abstaining until 2f+1 signed view reports give N0 (V14-1; or pass --consensus.vote-floor). Timeouts are still signed");
+                    println!("vote floor   : journal missing, no floor source, abstaining, nothing is signed until 2f+1 signed view reports give N0 and a commit above the floor is durable here (V14-1; or pass --consensus.vote-floor)");
                 } else {
-                    println!("vote floor   : journal missing, no floor source, abstaining (Timeouts only; pass --consensus.vote-floor)");
+                    println!("vote floor   : journal missing, no floor source, abstaining, nothing is signed (pass --consensus.vote-floor)");
                 }
             }
             _ => {}
@@ -1534,8 +1534,8 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             propose only above it. 0 only for a key that never
                             signed anything on this genesis, Timeouts included;
                             remove it after the first start. A validator without
-                            its consensus journal otherwise abstains (Timeouts
-                            only). Refused when the disk or the execution layer's
+                            its consensus journal otherwise abstains (signs
+                            nothing). Refused when the disk or the execution layer's
                             head names a view from <view> on, and always when the
                             vote record of <datadir> is lost. Never lowers a floor
                             the journal already holds

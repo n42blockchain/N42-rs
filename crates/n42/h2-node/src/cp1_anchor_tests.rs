@@ -1062,6 +1062,8 @@ async fn hdr_rules_a_restart_without_a_usable_anchor_file_is_locked_on_the_ancho
         assert_eq!(lines.len(), begins.len(), "{file:?}: {lines:?}");
         assert!(lines.iter().zip(begins).all(|(line, begin)| line.starts_with(begin)), "{file:?}: {lines:?}");
         assert_eq!(report.refusal, None);
+        // Without a floor it abstains and signs no Timeout.
+        again.set_vote_floor(V + 1).expect("the operator's floor");
         again.on_timeout().expect("the view timer");
         let high_qc = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|out| match out {
             EngineOutput::BroadcastMessage(n42_h2_primitives::consensus::ConsensusMessage::Timeout(t)) => Some(t.high_qc.view),

@@ -1825,3 +1825,33 @@ async fn a_block_on_an_ancestor_the_floors_proof_found_starts_in_that_drain() {
     assert!(stage.rig.svc.imported.contains(&a.0), "by a proof that found the parent");
     assert!(stage.executed().contains(&next.0), "started in the same drain");
 }
+
+/// The try that ends an abstention is due again after its pause.
+/// Nothing arrives meanwhile: it wakes the loop by itself.
+#[tokio::test]
+async fn the_collected_floor_is_secured_on_a_chain_that_stands_still() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut stage = Stage::at_view_2(1).await;
+    let journal = crate::block_journal::BlockJournal::open(dir.path()).expect("journal");
+    stage.rig.svc = stage.rig.svc.with_block_journal(journal).with_checkpoint(|_| Ok(()));
+    stage.rig.svc.engine.abstain_without_floor();
+    let floor = stage.rig.svc.engine.take_collected_floor(4, 0).expect("a floor");
+    let (hash, header, body) = stage.block_on(&stage.base.1, 2, 0);
+    stage.rig.svc.remember_body(stage.base.0, stage.base.2.clone());
+    stage.rig.svc.remember_block(hash, &header);
+    stage.rig.svc.remember_body(hash, body);
+    stage.rig.svc.engine.remember_parent(hash, header.parent_hash);
+    stage.rig.svc.remember_imported(hash);
+    stage.rig.el.hold_block(n42_h2_execution::ChainBlock { header, transactions: Vec::new(), withdrawals: None });
+    stage.rig.svc.make_durable_under(hash, floor + 1).await;
+    let mut commit_qc = stage.qc(floor + 1, hash);
+    commit_qc.aggregate_signature = stage.quorum(&commit_signing_message(ID, floor + 1, hash, B256::ZERO));
+    stage
+        .checked_message(H2Message::Decide(n42_h2_wire::h2_wire::H2Decide { view: floor + 1, block_hash: hash, commit_qc }))
+        .await;
+    stage.rig.svc.floor_tried = Some(Instant::now());
+    stage.drain().await;
+    assert_eq!(stage.rig.svc.engine.collected_floor(), Some(floor), "tried just now");
+    super::vote_floor_tests::steps_for(&mut stage.rig, Duration::from_millis(900), |rig| rig.svc.engine.collected_floor().is_none()).await;
+    assert_eq!(stage.rig.svc.engine.collected_floor(), None, "tried again");
+}

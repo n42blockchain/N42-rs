@@ -103,9 +103,9 @@ fn no_proposal(out: &[EngineOutput]) -> bool {
 }
 
 /// Test (a): no journal and no floor. The node abstains: no vote, no
-/// proposal even as the leader, in any view -- and its Timeouts go out.
+/// proposal even as the leader, and no Timeout, in any view.
 #[test]
-fn no_journal_and_no_floor_abstains_and_sends_timeouts_only() {
+fn no_journal_and_no_floor_abstains_and_signs_nothing() {
     let me = follower_of(&[1, 7]);
     let others: Vec<u32> = (0..4).filter(|i| *i != me).collect();
     let x = B256::repeat_byte(0xA1);
@@ -114,13 +114,14 @@ fn no_journal_and_no_floor_abstains_and_sends_timeouts_only() {
     assert!(e.vote_floor().is_abstaining());
     assert_eq!(vote_count(&mut e, &mut rx, &sks, 1, B256::repeat_byte(0xA2), B256::ZERO, QuorumCertificate::genesis()), 0, "no vote in view 1");
     e.on_timeout().expect("the timer");
-    assert_eq!(timeouts_sent(&outputs(&mut rx), 1), 1, "the Timeout goes out");
+    assert!(outputs(&mut rx).is_empty(), "nothing goes out");
+    assert!(!e.pacemaker().remaining().is_zero(), "the timer is armed again");
 
     let qc6 = qc_by(&e, &sks, &vs, 6, x, &others);
     e.advance_to_view(7).expect("view 7");
     assert_eq!(vote_count(&mut e, &mut rx, &sks, 7, B256::repeat_byte(0xA3), x, qc6), 0, "nor at a high view");
     e.on_timeout().expect("the timer");
-    assert_eq!(timeouts_sent(&outputs(&mut rx), 7), 1);
+    assert!(outputs(&mut rx).is_empty());
     assert!(log.floors.lock().expect("floors").is_empty(), "no floor recorded");
 
     // As the leader: no proposal.
@@ -214,11 +215,11 @@ fn a_higher_floor_wins_and_composes_with_the_watermarks() {
 }
 
 /// n = 4 with this node needed for quorum: one member is down, so the
-/// fleet is two journalled members and this one. Abstaining (or under its
-/// floor) it casts no vote, but its Timeout completes the TC, so the fleet
-/// is not stuck in the view.
+/// fleet is two journalled members and this one. While it abstains no TC forms,
+/// collected floor or not. An operator's floor is the way out: under it the
+/// node casts no vote, and its Timeout completes the TC.
 #[test]
-fn an_abstaining_node_s_timeout_completes_a_tc() {
+fn more_than_f_abstaining_or_stopped_members_form_no_tc_until_an_operators_floor() {
     let (probe, ..) = engine(0, true, VoteRules::TODAY);
     let view = 5u64;
     let (w_idx, d_idx) = (0..4u32)
@@ -244,9 +245,60 @@ fn an_abstaining_node_s_timeout_completes_a_tc() {
 
     let _ = outputs(&mut wrx);
     w.on_timeout().expect("W's timer");
-    let w_timeout = sent_timeout(&outputs(&mut wrx)).expect("W's Timeout goes out while abstaining");
+    assert!(sent_timeout(&outputs(&mut wrx)).is_none(), "abstaining");
+    w.set_vote_floor(view + 1).expect("the operator's floor");
+    w.on_timeout().expect("W's timer");
+    let w_timeout = sent_timeout(&outputs(&mut wrx)).expect("W's Timeout");
     a.process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(w_timeout))).expect("W's timeout");
     assert_eq!(a.current_view(), view + 1, "the TC formed with W's Timeout");
+}
+
+/// Every other road a member signs by without being asked for a vote: the
+/// leader of the next view on a TC it formed, the announcement of its view, and
+/// the answer to a Timeout of a view that is over.
+#[test]
+fn an_abstaining_member_signs_on_no_road() {
+    let (probe, ..) = engine(0, true, VoteRules::TODAY);
+    let me = probe.leader_index_for_view(2);
+    let others: Vec<u32> = (0..4).filter(|i| *i != me).collect();
+    let own = |out: &[EngineOutput]| {
+        out.iter()
+            .filter(|out| match out {
+                EngineOutput::BroadcastMessage(message) | EngineOutput::SendToValidator(_, message) => match message {
+                    ConsensusMessage::Timeout(m) => m.sender == me,
+                    ConsensusMessage::NewView(m) => m.leader == me,
+                    ConsensusMessage::Vote(m) => m.voter == me,
+                    ConsensusMessage::CommitVote(m) => m.voter == me,
+                    ConsensusMessage::Proposal(m) => m.proposer == me,
+                    _ => false,
+                },
+                _ => false,
+            })
+            .count()
+    };
+    for abstaining in [false, true] {
+        let (mut e, sks, _, mut rx, _) = engine_with_log(me);
+        if abstaining {
+            e.abstain_without_floor();
+        }
+        for i in &others {
+            e.process_event(timeout(&e, &sks, 1, *i, QuorumCertificate::genesis())).expect("a Timeout");
+        }
+        assert_eq!(e.current_view(), 2, "by the others' TC");
+        assert_eq!(own(&outputs(&mut rx)) > 0, !abstaining, "as the leader of view 2");
+        assert_eq!(e.announce_view().expect("announced"), !abstaining);
+        assert_eq!(own(&outputs(&mut rx)) > 0, !abstaining, "its view");
+        e.process_event(timeout(&e, &sks, 1, others[0], QuorumCertificate::genesis())).expect("a late one");
+        e.on_timeout().expect("the timer");
+        assert_eq!(own(&outputs(&mut rx)) > 0, !abstaining, "a late Timeout and the timer");
+    }
+    // A view it timed out in before: its Timeout does not go out again.
+    let (mut e, _, _, mut rx, _) = engine_with_log(me);
+    e.on_timeout().expect("the timer");
+    assert_eq!(own(&outputs(&mut rx)), 1, "its Timeout");
+    e.abstain_without_floor();
+    assert!(!e.announce_view().expect("announced"));
+    assert_eq!(own(&outputs(&mut rx)), 0, "nothing again");
 }
 
 /// A vote log that does not know collected floors keeps its member abstaining.

@@ -653,6 +653,19 @@ impl ConsensusEngine {
             return Ok(());
         }
 
+        // An abstaining member signs nothing: its timer only looks again. The
+        // view ends by a certificate of the others. Its lock goes on the disk
+        // here, where another member's goes with what it signs.
+        if self.vote_floor().is_abstaining() {
+            let lock = self.lock_for_log();
+            if let Err(error) = self.vote_log.record_lock(&lock) {
+                tracing::warn!(target: "n42::cl::timeout", view, %error, "abstaining: the lock is not on the disk");
+            }
+            tracing::debug!(target: "n42::cl::timeout", view, "abstaining: no Timeout");
+            self.arm_rebroadcast_timer(view);
+            return Ok(());
+        }
+
         if self.round_state.phase() == Phase::TimedOut {
             // Already timed out in this view: reset pacemaker and re-broadcast timeout.
             // Re-broadcasting ensures validators who missed the first message (network
@@ -777,7 +790,7 @@ impl ConsensusEngine {
     /// most one entry per validator. The answer is a signature this
     /// node already gave, so it commits to nothing new.
     pub(super) fn answer_stale_timeout(&mut self, timeout: &TimeoutMessage) -> ConsensusResult<()> {
-        let Some(own) = self.last_own_timeout_view else {
+        let Some(own) = self.last_own_timeout_view.filter(|_| !self.vote_floor().is_abstaining()) else {
             return Ok(());
         };
         let current = self.round_state.current_view();
@@ -847,6 +860,9 @@ impl ConsensusEngine {
             self.arm_restart_timer();
         } else {
             self.arm_rebroadcast_timer(view);
+        }
+        if self.vote_floor().is_abstaining() {
+            return Ok(false);
         }
         if timed_out {
             tracing::info!(target: "n42::cl::timeout", view, "AM42: on entry, this view is already timed out; waiting for its TC");
@@ -1025,14 +1041,15 @@ impl ConsensusEngine {
             self.adopt_verified_qc_by(&qc, QcCarrier::AtOrBelowView)?;
         } else if timeout_count >= weak_sync_threshold
             && self.round_state.phase() != Phase::TimedOut
+            && !self.vote_floor().is_abstaining()
             && self.is_local_validator_active_for_view(view)
         {
             // AM33 clarification (b): a member holding f+1 valid Timeouts for
             // its current view (at least one honest) times the view out at
             // once, however it entered it, instead of waiting for its own
             // timer. `on_timeout` counts it as a timer timeout would (c += 1),
-            // journals the Timeout first (E7a: no vote follows in this view)
-            // and is open to an abstaining member (AM43: Timeouts only).
+            // and journals the Timeout first (E7a: no vote follows in this
+            // view). An abstaining member signs none.
             tracing::info!(target: "n42::cl::timeout", view, count = timeout_count,
                 "weak-sync: f+1 timeouts for current view, timing out view={view}");
             self.on_timeout()?;
@@ -1242,7 +1259,7 @@ impl ConsensusEngine {
         // VAT still signs and sends NewView(VAT), after T is journalled
         // (exempt from journal-before-sign: it signs no vote, F5).
         let entered_tc = tc.clone();
-        let new_view = if self.is_leader_for_view(next_view) {
+        let new_view = if self.is_leader_for_view(next_view) && !self.vote_floor().is_abstaining() {
             let nv_message = self.signing_profile.new_view_message(next_view);
             let nv_sig = self.signing_profile.sign(&self.secret_key, &nv_message);
 

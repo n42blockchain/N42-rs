@@ -38,13 +38,14 @@
 //! this client creates on open) does not know which views its key signed, so
 //! it votes only above a vote floor. The floor comes from the operator
 //! (`--consensus.vote-floor`, 0 only for a key that never signed anything on
-//! this genesis, Timeouts included); without one the node abstains (Timeouts
-//! only), on profile 1 until the view reports of 2f+1 other members give a
-//! floor (see `n42_h2_consensus::protocol::vote_floor`).
+//! this genesis, Timeouts included); without one the node abstains (it
+//! signs nothing), on profile 1 until the view reports of 2f+1 other members
+//! give a floor and a commit above it is durable
+//! (see `n42_h2_consensus::protocol::vote_floor`).
 //! The floor lives in its own small file, `vote-floor.bin`, written before the
 //! engine can sign anything: "no floor" when the node starts journal-less
-//! without one (so a restart, whose vote log may by then hold its Timeouts,
-//! still knows it has no floor), then the floor itself. The abstention is also
+//! without one (so a restart, whose vote log may by then hold the views it
+//! entered, still knows it has no floor), then the floor itself. The abstention is also
 //! kept in `vote-abstain.bin` (rule 5e (v)): a floor file that is missing, or
 //! an older copy put back, does not end it. The floor that ends it is kept
 //! there as well, so a lost or older floor file does not lower it. An
@@ -420,7 +421,7 @@ pub enum VoteFloorRecord {
     /// No file: this store never started without its journal.
     Absent,
     /// Started without a journal and without a floor: it abstained, and
-    /// signed no vote under this record.
+    /// signed nothing under this record.
     NoFloor,
     /// No vote of either phase at or below this view.
     Set(u64),
@@ -459,7 +460,7 @@ impl VoteFloorRecord {
 pub enum FloorStart {
     /// The journal is present and no floor applies beyond its watermarks.
     None,
-    /// No journal and no known floor: abstain, Timeouts only
+    /// No journal and no known floor: abstain, sign nothing
     /// (`ConsensusEngine::abstain_without_floor`).
     Abstain,
     /// The vote record is lost: abstain, and take no operator floor. The
@@ -1706,6 +1707,10 @@ impl VoteLogWriter for FileVoteLog {
         self.advance(view, view, 0, 0, Some(locked_qc), None).inspect_err(|error| {
             warn!(target: "n42.h2.store", %error, view, "could not record a timeout; the timeout is not sent");
         })
+    }
+
+    fn record_lock(&self, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+        self.advance(0, 0, 0, 0, Some(locked_qc), None)
     }
 
     fn record_view(&self, view: u64) -> ConsensusResult<()> {

@@ -23,11 +23,11 @@
 //! a committed block (`commit_invalid`) silences nothing: the certificates are
 //! valid and S still holds.
 //!
-//! **Collecting.** Until a round completes the node keeps the v1.3
-//! behaviour (Timeouts only). The floor goes through
-//! `ConsensusEngine::set_vote_floor`, which persists it before it takes
-//! effect and never lowers a floor in force; once set it is final for this
-//! datadir (no later round runs). A reply that fails a forged check (1, 3,
+//! **Collecting.** The node signs nothing until a round completes, and goes on
+//! so under the collected floor until a commit above it is durable here
+//! (`n42_h2_consensus::protocol::vote_floor`). The floor goes through
+//! `ConsensusEngine::take_collected_floor`, which persists it and never lowers
+//! one; no later round runs. A reply that fails a forged check (1, 3,
 //! 4) counts against the peer with the weight of one gossip Reject; this
 //! build keeps that as a per-peer penalty count (logged,
 //! [`ViewReports::penalty`]), since its `GossipSub` runs without peer scoring.
@@ -72,17 +72,8 @@ pub struct ViewReports {
     collecting: Option<Collecting>,
     /// Forged replies per peer, each the weight of one gossip Reject.
     penalties: HashMap<PeerId, u32>,
-    /// A completed round whose floor is not in force yet.
-    due: Option<DueFloor>,
-    /// The completed round, once its floor is in force.
+    /// The completed round, once its floor is recorded.
     outcome: Option<W0Outcome>,
-}
-
-#[derive(Debug)]
-struct DueFloor {
-    outcome: W0Outcome,
-    responders: String,
-    round: u64,
 }
 
 impl Default for ViewReports {
@@ -92,7 +83,6 @@ impl Default for ViewReports {
             limit: PerPeerReplyLimit::for_members(std::iter::empty()),
             collecting: None,
             penalties: HashMap::new(),
-            due: None,
             outcome: None,
         }
     }
@@ -158,9 +148,6 @@ impl ViewReports {
     /// every connected peer (a non-member's reply fails check 2). Returns the
     /// requests to send.
     pub fn due_round(&mut self, now: Instant, peers: &[PeerId]) -> Vec<(PeerId, B256)> {
-        if self.due.is_some() {
-            return Vec::new();
-        }
         let Some(c) = self.collecting.as_mut().filter(|c| c.next_round <= now) else {
             return Vec::new();
         };
@@ -204,8 +191,7 @@ impl ViewReports {
     }
 
     /// A reply arrived. Checks it and counts it. Returns the outcome when this
-    /// reply completed a round; its floor `VAT(N0)` is put in force by
-    /// [`Self::settle`], once what else has arrived is handled.
+    /// reply completed a round and its floor `VAT(N0)` is recorded.
     pub fn on_reply(
         &mut self,
         engine: &mut ConsensusEngine,
@@ -252,34 +238,20 @@ impl ViewReports {
             enter = counted.enter, counted = c.w0.counted() + 1, "view report counted");
         let outcome = engine.count_view_report(&mut c.w0, nonce, &counted)?;
         let responders: Vec<String> = c.responders.iter().map(|(member, peer)| format!("{member}@{peer}")).collect();
-        self.due = Some(DueFloor { outcome: outcome.clone(), responders: responders.join(","), round: c.w0.rounds() });
-        Some(outcome)
-    }
-
-    /// Whether a completed round waits for [`Self::settle`].
-    pub const fn floor_due(&self) -> bool {
-        self.due.is_some()
-    }
-
-    /// Puts the floor of a completed round in force on `engine` (persisted;
-    /// never lowering one), raised to every view the engine could be in by
-    /// then (`ConsensusEngine::take_collected_floor`).
-    pub fn settle(&mut self, engine: &mut ConsensusEngine) {
-        let Some(DueFloor { outcome, responders, round }) = self.due.take() else { return };
-        let reported_enter = self.collecting.as_ref().map_or(0, |c| c.reported_enter);
-        match engine.take_collected_floor(outcome.floor, reported_enter) {
+        match engine.take_collected_floor(outcome.floor, c.reported_enter) {
             Ok(floor) => {
                 info!(target: "n42.h2.node", w0 = outcome.w0, n0 = outcome.n0, floor, collected = outcome.floor,
-                    members = outcome.members.len(), responders, round,
-                    "journal missing, vote floor {floor} (W0 {}, N0 {} from {} members)",
+                    members = outcome.members.len(), responders = %responders.join(","), round = c.w0.rounds(),
+                    "journal missing, vote floor {floor} (W0 {}, N0 {} from {} members); nothing is signed until a commit above it is durable",
                     outcome.w0, outcome.n0, outcome.members.len());
                 self.collecting = None;
-                self.outcome = Some(outcome);
+                self.outcome = Some(outcome.clone());
+                Some(outcome)
             }
-            // Not persisted, so not in force: the node keeps abstaining and
-            // the next round tries again.
+            // Not persisted, so it holds for nothing: the next round tries again.
             Err(err) => {
                 warn!(target: "n42.h2.node", %err, w0 = outcome.w0, "the V14-1 floor could not be persisted; still abstaining");
+                None
             }
         }
     }

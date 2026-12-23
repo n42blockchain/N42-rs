@@ -29,7 +29,8 @@
 //! unchanged Timeout that comes again is passed on again, by
 //! `/rpc/consensus_msg/1` ([`H2Service::pass_on_repeats`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use alloy_primitives::B256;
@@ -103,6 +104,9 @@ pub(super) struct Arrived {
     rank: Rank,
     /// Too far ahead, or of a view whose set is not known.
     far: bool,
+    /// Between which marks it came ([`Checks::mark`]); held as long as the
+    /// message is anywhere on its way.
+    epoch: Arc<()>,
 }
 
 /// A message back from its checks.
@@ -147,6 +151,12 @@ pub(super) struct Checks {
     /// Requests of strangers in hand.
     pub(super) requests: usize,
     pub(super) back: (mpsc::UnboundedSender<Checked>, mpsc::UnboundedReceiver<Checked>),
+    /// What waited at a mark and is checked before everything else.
+    marked: VecDeque<(PeerId, Arrived)>,
+    /// What came since the last mark holds this.
+    epoch: Arc<()>,
+    /// The epochs before the last mark, until all of them is settled.
+    before: Vec<Weak<()>>,
     pub(super) totals: Totals,
 }
 
@@ -166,8 +176,28 @@ impl Checks {
             at_once: checks_at_once(),
             requests: 0,
             back: mpsc::unbounded_channel(),
+            marked: VecDeque::new(),
+            epoch: Arc::default(),
+            before: Vec::new(),
             totals: Totals::default(),
         }
+    }
+
+    /// Sets a mark behind every message that has arrived, wherever it waits.
+    /// Those that wait for a budget or for their second go first from now on,
+    /// so nothing that comes later delays them. A failed check is still paid
+    /// for by its connection.
+    pub(super) fn mark(&mut self) {
+        let epoch = std::mem::take(&mut self.epoch);
+        self.before.push(Arc::downgrade(&epoch));
+        self.marked.extend(self.queue.take_waiting());
+        self.marked.extend(self.far.take_waiting());
+    }
+
+    /// How many epochs before the last mark still have a message on its way.
+    pub(super) fn before_mark(&mut self) -> usize {
+        self.before.retain(|epoch| epoch.strong_count() > 0);
+        self.before.len()
     }
 
     /// When something waits for time to pass alone.
@@ -217,7 +247,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let id = alloy_primitives::keccak256(bytes.as_deref().unwrap_or_default());
         let (subject, block, rank) = subject_of(&envelope.message);
         let far = self.is_far(&subject);
-        let arrived = Arrived { peer, road, envelope, high_tc, idle_tc: None, malformed_tc: false, id, subject, block, rank, far };
+        let arrived = Arrived { peer, road, envelope, high_tc, idle_tc: None, malformed_tc: false, id, subject, block, rank, far, epoch: Arc::clone(&self.checks.epoch) };
         // The changes hash of the envelope is signed by nobody and zero on this
         // profile. A copy with another must not go on in the true one's place.
         // Bytes that do not encode are not possible for what was just decoded.
@@ -259,6 +289,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                     return self.take_older_copy(arrived);
                 }
             }
+        }
+        // One that waited for the check of the same bytes at a mark.
+        if !Arc::ptr_eq(&arrived.epoch, &self.checks.epoch) {
+            self.checks.marked.push_back((arrived.peer, arrived));
+            return;
         }
         if arrived.far {
             let (peer, subject) = (arrived.peer, arrived.subject);
@@ -312,6 +347,13 @@ impl<E: ExecutionLayer> H2Service<E> {
         for (_, mut arrived) in self.checks.far.due(now, |view| view > near) {
             arrived.far = self.is_far(&arrived.subject);
             self.queue_message(arrived);
+        }
+        while self.checks.under_way.len() < self.checks.at_once
+            && let Some((peer, mut arrived)) = self.checks.marked.pop_front()
+        {
+            arrived.far = self.is_far(&arrived.subject);
+            self.checks.queue.reserve(peer, self.is_member_peer(&peer), now);
+            self.start_check(peer, arrived);
         }
         while self.checks.under_way.len() < self.checks.at_once
             && let Some((peer, arrived)) = self.checks.queue.pop(now)

@@ -1327,6 +1327,9 @@ mod unnamed_tests;
 #[path = "service_view_report_tests.rs"]
 mod view_report_tests;
 
+#[path = "service_vote_floor_tests.rs"]
+mod vote_floor_tests;
+
 // ---------------------------------------------------------------------------
 // Blocks taken without their transactions (N42_TAKE_COMPACT)
 // ---------------------------------------------------------------------------

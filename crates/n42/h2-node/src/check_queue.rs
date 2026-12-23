@@ -210,22 +210,53 @@ impl<T> CheckQueue<T> {
         if member { limits.member } else { limits.stranger }
     }
 
-    /// Takes a message that `peer`, a configured `member` or not, delivered;
-    /// by `gossip` or on a stream of its own.
-    pub(crate) fn push(&mut self, peer: PeerId, member: bool, gossip: bool, message: T, now: Instant) -> Taken<T> {
-        let limits = self.limits;
-        let configured = self.configured.contains(&peer);
-        let connection = self.connections.entry(peer).or_insert_with(|| Connection {
+    fn connection<'a>(
+        connections: &'a mut HashMap<PeerId, Connection<T>>,
+        configured: &HashSet<PeerId>,
+        limits: &Limits,
+        peer: PeerId,
+        member: bool,
+        now: Instant,
+    ) -> &'a mut Connection<T> {
+        connections.entry(peer).or_insert_with(|| Connection {
             member,
-            configured,
+            configured: configured.contains(&peer),
             seen: VecDeque::new(),
             queue: VecDeque::new(),
-            budget: Budget::full(Self::rate(&limits, member), now),
+            budget: Budget::full(Self::rate(limits, member), now),
             in_hand: 0,
             paused: false,
             own_turn: false,
             was_in_debt: false,
-        });
+        })
+    }
+
+    /// Everything that waits, whatever the budgets say. The caller checks it
+    /// and reserves a unit for each message ([`Self::reserve`]).
+    pub(crate) fn take_waiting(&mut self) -> Vec<(PeerId, T)> {
+        self.strangers_waiting = 0;
+        let mut out = Vec::new();
+        for peer in std::mem::take(&mut self.turn) {
+            if let Some(connection) = self.connections.get_mut(&peer) {
+                out.extend(connection.seen.drain(..).chain(connection.queue.drain(..)).map(|message| (peer, message)));
+            }
+        }
+        out
+    }
+
+    /// Reserves a unit for a message that did not come from [`Self::pop`],
+    /// also when none is left; [`Self::checked`] settles it.
+    pub(crate) fn reserve(&mut self, peer: PeerId, member: bool, now: Instant) {
+        let connection = Self::connection(&mut self.connections, &self.configured, &self.limits, peer, member, now);
+        connection.in_hand += 1;
+        self.strangers_in_hand += usize::from(!connection.member);
+    }
+
+    /// Takes a message that `peer`, a configured `member` or not, delivered;
+    /// by `gossip` or on a stream of its own.
+    pub(crate) fn push(&mut self, peer: PeerId, member: bool, gossip: bool, message: T, now: Instant) -> Taken<T> {
+        let limits = self.limits;
+        let connection = Self::connection(&mut self.connections, &self.configured, &limits, peer, member, now);
         // A peer may prove itself a member only after it connected.
         if member && !connection.member {
             connection.member = true;

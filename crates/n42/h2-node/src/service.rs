@@ -414,6 +414,9 @@ pub struct H2Service<E> {
     checkpointed: Option<(u64, B256)>,
     /// When `Self::secure_collected_floor` last tried.
     floor_tried: Option<std::time::Instant>,
+    /// When the mark behind what had arrived was set, while the abstention
+    /// waits for what is before it.
+    floor_mark: Option<std::time::Instant>,
     /// The builder declined to propose for the current view — the period had
     /// not elapsed — so the next step must not wait for the view to time out
     /// before asking again. See [`PROPOSE_RETRY`].
@@ -2449,6 +2452,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             checkpoint: None,
             checkpointed: None,
             floor_tried: None,
+            floor_mark: None,
             proposal_deferred: false,
             inbound_forward: None,
             refused_inbound: None,
@@ -3847,7 +3851,6 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.report_committed_head_wait(std::time::Instant::now());
         self.report_checks(std::time::Instant::now());
         self.hold_view_clock_until_meshed();
-        self.settle_collected_floor(&mut events).await?;
 
         // Drain, then propose, then drain again — before waiting, not after.
         //
@@ -4117,7 +4120,12 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.on_own_import_end(end, &mut events).await?;
                 }
             }
-            () = &mut timeout => {
+            // Not this member's view to end: it signs nothing. It asks for the
+            // certificate that leads on, as after an own Timeout.
+            () = &mut timeout => if self.engine.vote_floor().is_abstaining() {
+                self.engine.on_timeout()?;
+                self.ask_for_the_way_on();
+            } else {
                 // A view that produced nothing advances only because of this.
                 // Logged at warn, and with its cause, because this is the
                 // fleet's dominant cost rather than an exceptional event: at
@@ -4144,7 +4152,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
                 metrics::counter!(crate::ops::METRIC_VIEW_TIMEOUTS_TOTAL).increment(1);
                 self.engine.on_timeout()?;
-            }
+            },
             () = tokio::time::sleep_until(propose_at), if self.proposal_deferred => {
                 // Nothing happened; the builder is asked again -- at once when
                 // this was the pacing tick, else at the top of the next step.
@@ -5446,7 +5454,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
         }
         // Before what is named is settled: the proof may import a block.
-        self.secure_collected_floor().await;
+        moved |= self.secure_collected_floor(events).await?;
         // What was named, or has room now.
         moved |= self.settle_unnamed(events).await;
         while let Some(output) = self.next_output() {
@@ -5778,12 +5786,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     && timeout.sender == self.engine.my_index()
                     && timeout.view == self.engine.current_view()
                 {
-                    let now = std::time::Instant::now();
-                    let deadline = now + self.engine.pacemaker().remaining();
-                    let peers = self.transport.connected_peer_ids();
-                    let n = self.view_cert_set_size();
-                    let ask = self.view_certs.on_own_timeout(timeout.view, now, deadline, &peers, n);
-                    self.ask_view_certs(ask);
+                    self.ask_for_the_way_on();
                 }
                 #[cfg(feature = "test-hooks")]
                 let injected = self.test_equivocation.is_some().then(|| message.clone());
@@ -9614,89 +9617,6 @@ impl<E: ExecutionLayer> H2Service<E> {
             .is_some_and(|leader| n42_h2_consensus::verify_seal(header, &leader).is_ok())
     }
 
-    /// Puts the floor of a completed round of view reports in force, after the
-    /// events that have already arrived: a certificate among them may enter a
-    /// view this member was in before it lost its record (rule 5e). Until
-    /// nothing came for `SETTLE_QUIET` and no message is being checked, so that
-    /// what is still in a connection's task or in a check counts; bounded, so a peer that keeps sending cannot
-    /// hold the floor back. An abstaining member has nothing to sign meanwhile.
-    async fn settle_collected_floor(&mut self, events: &mut Vec<ServiceEvent>) -> Result<(), ServiceError> {
-        /// No event for this long: everything that had arrived is handled.
-        const SETTLE_QUIET: std::time::Duration = std::time::Duration::from_millis(100);
-        /// The floor is set after this long whatever still comes.
-        const SETTLE_AT_MOST: std::time::Duration = std::time::Duration::from_secs(1);
-        if !self.view_reports.floor_due() {
-            return Ok(());
-        }
-        let end = tokio::time::Instant::now() + SETTLE_AT_MOST;
-        while tokio::time::Instant::now() < end {
-            // One that waited for its view may be near by now.
-            self.start_checks();
-            let quiet = (tokio::time::Instant::now() + SETTLE_QUIET).min(end);
-            tokio::select! {
-                biased;
-                event = self.transport.next_event() => {
-                    self.handle_transport_event(event.ok_or(ServiceError::TransportEnded)?)?;
-                }
-                Some(checked) = self.checks.back.1.recv() => self.settle_check(checked),
-                // A message whose check runs has arrived too.
-                () = tokio::time::sleep_until(quiet) => if self.checks.under_way.is_empty() { break },
-            }
-            self.drain_outputs(events).await?;
-        }
-        self.view_reports.settle(&mut self.engine);
-        Ok(())
-    }
-
-    /// The one place that ends an abstention on the disk, once the last commit
-    /// secures the collected vote floor
-    /// (`ConsensusEngine::collected_floor_secured`) and its block is proven
-    /// durable with every ancestor ([`Self::proven_durable`]): the checkpoint
-    /// is written, and only then the floor settled. The commit's own checkpoint
-    /// ends nothing: the block may come after it, and on a chain that then
-    /// stands still there is no later one. A block that came by a pull is
-    /// journalled for no commit vote, so that is asked for here. Only for a
-    /// commit whose checkpoint went through: one that was held back is not
-    /// written by this road. A failed step is tried again. Nothing on any other
-    /// member.
-    async fn secure_collected_floor(&mut self) {
-        /// The least time between two tries.
-        const RETRY: std::time::Duration = std::time::Duration::from_millis(500);
-        let Some(floor) = self.engine.collected_floor() else { return };
-        let (view, block) = (self.engine.last_committed_qc().view, self.engine.last_committed_qc().block_hash);
-        if view <= floor
-            || self.checkpointed != Some((view, block))
-            || !self.imported.contains(&block)
-            || self.safety_halt.is_some()
-            || self.floor_tried.is_some_and(|at| at.elapsed() < RETRY)
-        {
-            return;
-        }
-        self.floor_tried = Some(std::time::Instant::now());
-        if self.engine.collected_floor_secured().is_none() {
-            self.make_durable(block).await;
-        }
-        if self.engine.collected_floor_secured().is_none() {
-            return;
-        }
-        // The engine remembers that the block was durable; the proof asks the
-        // journal and the execution layer as they are now.
-        if let Err(reason) = self.proven_durable(block).await {
-            debug!(target: "n42.h2.node", view, %block, reason, "the commit above the collected vote floor does not end the abstention yet");
-            return;
-        }
-        // The proof may have told the engine of a block. A commit from that
-        // goes the way of every commit first.
-        if self.engine.last_committed_qc().block_hash != block {
-            return;
-        }
-        if let Err(error) = self.write_checkpoint() {
-            warn!(target: "n42.h2.node", %error, view, "could not write the checkpoint that secures the collected vote floor; tried again");
-        } else if let Err(error) = self.engine.settle_collected_floor() {
-            warn!(target: "n42.h2.node", %error, view, "could not end the abstention on the disk; tried again");
-        }
-    }
-
     /// Writes the checkpoint, when the node keeps one. It ends no abstention:
     /// that is for [`Self::secure_collected_floor`] alone.
     fn write_checkpoint(&mut self) -> Result<(), String> {
@@ -10061,7 +9981,9 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// When the loop has to wake to start an import again if nothing else
     /// wakes it: the driver's next retry, or the end of the standing
-    /// proposal's pause. A time already past wakes it at once. That does not
+    /// proposal's pause; also the next look at what ends an abstention or a
+    /// hold-back, which on a chain that stands still nothing else brings. A
+    /// time already past wakes it at once. That does not
     /// spin: every step begins with a drain, which takes each due retry off
     /// the driver's list (a halted driver arms none) and, on the conditions
     /// this asks for too, starts a new pause of the re-drive, before anything
@@ -10073,7 +9995,13 @@ impl<E: ExecutionLayer> H2Service<E> {
             .as_ref()
             .filter(|last| self.standing_block_to_import() == Some(last.block) && self.body_is_here(&last.block))
             .map(|last| last.at + last.pause);
-        redrive.into_iter().chain(self.driver.next_import_retry()).chain(self.next_unnamed_wake()).min()
+        redrive
+            .into_iter()
+            .chain(self.driver.next_import_retry())
+            .chain(self.next_unnamed_wake())
+            .chain(self.floor_wake())
+            .chain(self.withheld_wake())
+            .min()
     }
 
     /// The standing proposal's block, unless it is imported or on its way, or
@@ -10225,6 +10153,17 @@ impl<E: ExecutionLayer> H2Service<E> {
             Ok(false) => self.view_cert_start_ask(),
             Err(err) => report_engine_error(&err, "view announcement", &mut self.fatal),
         }
+    }
+
+    /// Starts the `view_cert` schedule of the current view over, bounded by
+    /// the view's timer.
+    fn ask_for_the_way_on(&mut self) {
+        let now = std::time::Instant::now();
+        let deadline = now + self.engine.pacemaker().remaining();
+        let peers = self.transport.connected_peer_ids();
+        let n = self.view_cert_set_size();
+        let ask = self.view_certs.on_own_timeout(self.engine.current_view(), now, deadline, &peers, n);
+        self.ask_view_certs(ask);
     }
 
     /// R3(a) of `view_cert` in a start view AM42 sent no Timeout in: every
@@ -12238,6 +12177,9 @@ mod lock_fetch;
 
 #[path = "service_unnamed.rs"]
 mod unnamed;
+
+#[path = "service_vote_floor.rs"]
+mod vote_floor;
 
 /// Whether a build that came back as a JSON `getPayload` envelope (no
 /// header: the execution layer does not answer `n42Engine_getPayloadRaw`)

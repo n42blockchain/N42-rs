@@ -551,6 +551,14 @@ impl<T> FarLane<T> {
         out
     }
 
+    /// Everything that waits. The times stay.
+    pub(crate) fn take_waiting(&mut self) -> Vec<(PeerId, T)> {
+        self.places
+            .iter_mut()
+            .flat_map(|((peer, _), place)| place.waiting.drain(..).map(|(.., item)| (*peer, item)))
+            .collect()
+    }
+
     /// When [`Self::due`] has something again.
     pub(crate) fn wake_at(&self, now: Instant) -> Option<Instant> {
         self.places

@@ -176,7 +176,7 @@ fn tc_one_without(me: u32) -> (n42_h2_primitives::consensus::TimeoutCertificate,
 /// holds f+1 valid Timeout(v) times v out at once -- its own Timeout(v) goes
 /// out on the (f+1)-th, not when its timer fires -- and counts it as a timer
 /// timeout (c += 1) under E7a (both watermarks at v). With only f Timeouts
-/// nothing is sent. An abstaining member (AM43) does the same.
+/// nothing is sent. An abstaining member (AM43) signs none at all.
 #[test]
 fn f_plus_one_timeouts_time_out_the_current_view_at_once() {
     for abstaining in [false, true] {
@@ -201,6 +201,11 @@ fn f_plus_one_timeouts_time_out_the_current_view_at_once() {
         // f + 1: our Timeout(v) at once.
         e.process_event(timeout(&e, &sks, v, senders[1], QuorumCertificate::genesis())).expect("the second");
         let out = outputs(&mut rx);
+        if abstaining {
+            assert_eq!(own_timeouts(&out, v), 0, "it signs none");
+            assert_eq!((e.consecutive_timeouts(), e.last_voted_view(), e.last_commit_voted_view()), (0, 0, 0));
+            continue;
+        }
         assert_eq!(own_timeouts(&out, v), 1, "f+1 Timeouts: ours at once (abstaining {abstaining})");
         assert_eq!(e.consecutive_timeouts(), 1, "counted as one timeout");
         assert!(e.last_voted_view() >= v && e.last_commit_voted_view() >= v, "E7a watermarks");

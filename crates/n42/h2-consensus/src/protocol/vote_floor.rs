@@ -13,19 +13,22 @@
 //! signed nothing above this view"), where the start table of `n42-h2-node`
 //! (`start_rules`) takes one, or on profile 1 from the view reports of 2f + 1
 //! other members (V14-1, [`super::view_report`]). Until then the node
-//! abstains: no vote, no commit vote, no proposal, no view report.
+//! abstains: it signs no vote, commit vote, proposal, view report, Timeout or
+//! NewView. It follows: it enters views by the certificates of others, its
+//! view timer signs nothing and moves nothing, and an f + 1 join enters the
+//! view without a Timeout of its own.
 //!
-//! A collected floor ends the abstention in this process only. On the disk the
-//! node goes on abstaining until a checkpoint holds a commit above the floor
-//! whose block is durable here with its ancestors, and a lock above the floor
-//! ([`ConsensusEngine::collected_floor_secured`]): a restart before that
-//! collects anew, with the first floor as the least one.
+//! A floor of the operator ends the abstention at once. A collected one does
+//! not: the node abstains on, running or restarted, until it holds a commit
+//! above the floor whose block is durable here with its ancestors, and a lock
+//! above the floor ([`ConsensusEngine::collected_floor_secured`]). A restart
+//! before that collects anew, with the first floor as the least one.
 //!
-//! An abstaining node neither votes nor answers a collection, so more than f
-//! abstaining or stopped nodes neither commit nor collect.
+//! Before the end every message that had arrived is handled, and the floor
+//! covers the view the node is in by then.
 //!
-//! An abstaining node signs Timeouts. With a collected floor the running node
-//! votes above it.
+//! More than f abstaining or stopped nodes neither commit nor collect: the
+//! chain stands still until operators give a floor.
 
 use n42_h2_primitives::consensus::ViewNumber;
 
@@ -39,9 +42,11 @@ pub enum VoteFloor {
     /// runs without one (tests, dev mode).
     #[default]
     Off,
-    /// No journal and no floor source: no vote of either phase, no proposal;
-    /// Timeouts only.
+    /// No journal and no floor source: nothing is signed.
     Abstaining,
+    /// A floor collected from view reports, and no commit above it yet:
+    /// nothing is signed.
+    Collected(ViewNumber),
     /// No vote of either phase, and no proposal, in any view at or below this.
     At(ViewNumber),
 }
@@ -51,29 +56,28 @@ impl VoteFloor {
     pub const fn permits(&self, view: ViewNumber) -> bool {
         match self {
             Self::Off => true,
-            Self::Abstaining => false,
+            Self::Abstaining | Self::Collected(_) => false,
             Self::At(floor) => view > *floor,
         }
     }
 
-    /// The floor in force, if one is known.
+    /// The floor, if one is known.
     pub const fn floor(&self) -> Option<ViewNumber> {
         match self {
-            Self::At(floor) => Some(*floor),
+            Self::At(floor) | Self::Collected(floor) => Some(*floor),
             _ => None,
         }
     }
 
-    /// Whether the node abstains for want of a floor source.
+    /// Whether the node abstains: it signs nothing.
     pub const fn is_abstaining(&self) -> bool {
-        matches!(self, Self::Abstaining)
+        matches!(self, Self::Abstaining | Self::Collected(_))
     }
 }
 
 impl ConsensusEngine {
-    /// AM43 interim rule 1: started without a journal and without a floor
-    /// source. No vote and no proposal; Timeouts still go out. A floor
-    /// already in force is kept.
+    /// Started without a journal and without a floor source: nothing is
+    /// signed. A floor already in force is kept.
     pub fn abstain_without_floor(&mut self) {
         if matches!(self.round_state.vote_floor(), VoteFloor::Off) {
             *self.round_state.vote_floor_mut() = VoteFloor::Abstaining;
@@ -87,26 +91,38 @@ impl ConsensusEngine {
     /// Never lowers a floor in force; the journal's voted views still apply
     /// beside it (a vote needs both).
     pub fn set_vote_floor(&mut self, floor: ViewNumber) -> crate::ConsensusResult<()> {
-        self.end_abstention(floor, false).map(drop)
+        self.end_abstention(floor).map(drop)
     }
 
     /// The floor of a completed round of view reports. It is raised to
     /// [`Self::least_vote_floor`] and to `reported_enter`, the highest view a
     /// verified certificate in a report enters: that view, too, may be one
-    /// this key signed in (rule 5e). Returns the floor in force.
+    /// this key signed in (rule 5e). An abstaining member abstains on, with
+    /// this floor; one whose floor is in force has it raised. Persisted first.
+    /// Returns the floor.
     pub fn take_collected_floor(
         &mut self,
         floor: ViewNumber,
         reported_enter: ViewNumber,
     ) -> crate::ConsensusResult<ViewNumber> {
-        self.end_abstention(floor.max(reported_enter).max(self.least_vote_floor()), true)
+        let floor = floor.max(reported_enter).max(self.least_vote_floor());
+        if matches!(self.vote_floor(), VoteFloor::At(_)) {
+            return self.end_abstention(floor);
+        }
+        let floor = self.vote_floor().floor().map_or(floor, |held| held.max(floor));
+        self.vote_log.record_collected_floor(floor)?;
+        *self.round_state.vote_floor_mut() = VoteFloor::Collected(floor);
+        tracing::info!(target: "n42::cl::vote_floor", floor, "vote floor collected: nothing is signed until a commit above it is durable");
+        Ok(floor)
     }
 
-    /// The floor in force, if this process collected it from view reports and
-    /// the abstention still stands on the disk. A floor from the disk or from
-    /// the operator is not one.
+    /// The view a commit has to be above to end the abstention, while a
+    /// collected floor waits for it.
     pub fn collected_floor(&self) -> Option<ViewNumber> {
-        self.vote_floor().floor().filter(|_| self.entry.floor_collected)
+        match self.vote_floor() {
+            VoteFloor::Collected(floor) => Some(*floor),
+            _ => None,
+        }
     }
 
     /// [`Self::collected_floor`] once the last commit is above it and the
@@ -115,8 +131,7 @@ impl ConsensusEngine {
     /// lock a checkpoint would hold is above it too. The lock is asked for by
     /// itself: it may follow the commit only with the entry into the next view.
     /// A checkpoint of that state gives a restart a lock above every view this
-    /// key may have signed in, so with it the abstention may end on the disk too
-    /// ([`Self::settle_collected_floor`]).
+    /// key may have voted in.
     pub fn collected_floor_secured(&self) -> Option<ViewNumber> {
         let committed = self.last_committed_qc();
         self.collected_floor().filter(|floor| {
@@ -126,17 +141,18 @@ impl ConsensusEngine {
         })
     }
 
-    /// Ends the abstention on the disk when the collected floor is secured;
-    /// the node calls it right AFTER it has written, durably, the checkpoint of
-    /// this very state. A crash between the two leaves a member that abstains
-    /// and collects anew. On a failed write nothing changes, and the next call
+    /// Ends the abstention when the collected floor is secured: the floor is
+    /// raised over every view shown, durable with the end of the abstention,
+    /// and only then in force. The node calls it once what had arrived is
+    /// handled, right AFTER it has written, durably, the checkpoint of this
+    /// very state. A crash before the end leaves a member that abstains and
+    /// collects anew. On a failed write nothing changes, and the next call
     /// tries again.
     pub fn settle_collected_floor(&mut self) -> crate::ConsensusResult<()> {
         let Some(floor) = self.collected_floor_secured() else { return Ok(()) };
-        self.vote_log.record_vote_floor(floor)?;
-        self.entry.floor_collected = false;
+        let floor = self.end_abstention(floor.max(self.least_vote_floor()))?;
         tracing::info!(target: "n42::cl::vote_floor", floor, committed = self.last_committed_qc().view,
-            "a commit above the collected vote floor is durable: a restart keeps the floor and does not abstain again");
+            "a commit above the collected vote floor is durable: the abstention ends");
         Ok(())
     }
 
@@ -149,7 +165,7 @@ impl ConsensusEngine {
         let held = self.held_certificates().iter().map(|cert| cert.enter(vat)).max().unwrap_or(0);
         let waiting = [self.held_prepare_qc.as_ref().map(|held| held.qc.view), self.entry.pulled_qc.as_ref().map(|qc| qc.view)];
         let waiting = waiting.into_iter().flatten().max().map_or(0, |view| view.saturating_add(1));
-        // Also by a certificate that is withheld (ruling 52): it is not sent on,
+        // Also by a certificate that is withheld: it is not sent on,
         // but this member entered the view by it.
         self.current_view().max(held).max(self.journalled_enter()).max(waiting).max(self.entry.disk_view)
     }
@@ -163,14 +179,9 @@ impl ConsensusEngine {
 
     /// Puts `floor` in force: the one place where an abstention ends.
     /// Persisted before it takes effect; on a failed write nothing changes.
-    fn end_abstention(&mut self, floor: ViewNumber, collected: bool) -> crate::ConsensusResult<ViewNumber> {
+    fn end_abstention(&mut self, floor: ViewNumber) -> crate::ConsensusResult<ViewNumber> {
         let floor = self.round_state.vote_floor().floor().map_or(floor, |held| held.max(floor));
-        if collected {
-            self.vote_log.record_collected_floor(floor)?;
-        } else {
-            self.vote_log.record_vote_floor(floor)?;
-        }
-        self.entry.floor_collected = collected;
+        self.vote_log.record_vote_floor(floor)?;
         *self.round_state.vote_floor_mut() = VoteFloor::At(floor);
         tracing::info!(target: "n42::cl::vote_floor", floor, "vote floor set: no vote or proposal at or below it");
         Ok(floor)

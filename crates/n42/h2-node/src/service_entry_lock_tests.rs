@@ -276,6 +276,34 @@ async fn a_body_that_arrives_later_ends_the_hold_back() {
     }
 }
 
+/// Nothing arrives and no timer of a view ends: the next look at the block of
+/// a certificate that is held back wakes the loop by itself.
+#[tokio::test]
+async fn a_hold_back_ends_on_a_chain_that_stands_still() {
+    let (mut rig, b, _) = restart(Found { journalled: &[1], ..Found::default() }).await;
+    let (a, _, _) = block(1, ID.genesis_hash);
+    let (_, header, body) = block(2, a);
+    rig.svc.remember_block(b, &header);
+    rig.svc.remember_body(b, body);
+    rig.svc.engine.remember_parent(b, a);
+    rig.svc.remember_imported(b);
+    rig.el.set_behaviour(MockBehaviour { includability: Some(Err("balance".to_owned())), ..Default::default() });
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    assert!(rig.svc.engine.withheld_entry(), "no passed verdict yet");
+    rig.el.set_behaviour(MockBehaviour::default());
+    let soon = std::time::Instant::now() + Duration::from_millis(600);
+    assert!(rig.svc.retry_wake().is_some_and(|at| at <= soon), "the loop wakes for it");
+    let view = rig.svc.engine.current_view();
+    let end = tokio::time::Instant::now() + Duration::from_millis(1_200);
+    while rig.svc.engine.withheld_entry()
+        && let Ok(done) = tokio::time::timeout_at(end, rig.svc.step()).await
+    {
+        done.expect("a step");
+    }
+    assert!(!rig.svc.engine.withheld_entry(), "looked at again");
+    assert_eq!(rig.svc.engine.current_view(), view, "by no change of the view");
+}
+
 /// The body arrived, but it cannot be made durable (no body to journal).
 #[tokio::test]
 async fn an_imported_block_that_cannot_be_journalled_stays_held_back() {

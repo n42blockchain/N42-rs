@@ -89,9 +89,6 @@ pub struct EntryState {
     pub(super) pulled_qc: Option<QuorumCertificate>,
     /// The highest view the disk named at the start (rule 5e).
     pub(super) disk_view: ViewNumber,
-    /// Whether the vote floor in force was collected from view reports by this
-    /// process ([`ConsensusEngine::collected_floor`]).
-    pub(super) floor_collected: bool,
     /// The signing domains of the QCs this engine formed, verified or
     /// restored ([`super::qc_domain`]). Behind a lock so the `&self`
     /// verification paths can record what they found.
@@ -213,7 +210,7 @@ impl ConsensusEngine {
                 },
                 Err(error) => {
                     tracing::warn!(target: "n42::cl::entry", kind = cert.kind_name(), view = cert.view(), %error,
-                        "a journalled entry certificate does not verify; dropped: it is not counted and not sent");
+                        "a journalled entry certificate cannot be verified here; dropped: it is not counted and not sent");
                     continue;
                 }
             }

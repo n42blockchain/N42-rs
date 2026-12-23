@@ -1038,13 +1038,16 @@ impl ConsensusEngine {
             );
             return Ok(());
         }
+        if self.vote_floor().is_abstaining() {
+            tracing::debug!(target: "n42::cl::proposal", view, floor = ?self.vote_floor().floor(), "abstaining: no vote");
+            return Ok(());
+        }
         if !self.round_state.may_vote_in(view) {
             tracing::warn!(
                 target: "n42::cl::proposal",
                 view,
                 last_voted = self.round_state.last_voted_view(),
                 vote_floor = ?self.round_state.vote_floor().floor(),
-                abstaining = self.round_state.vote_floor().is_abstaining(),
                 "suppressed vote (already voted in this view, or under the AM43 vote floor)"
             );
             return Ok(());
@@ -1218,7 +1221,7 @@ impl ConsensusEngine {
         // nothing is recorded in the vote log.
         if let Some(at) = self.withheld_votes.iter().position(|w| w.block_hash == block_hash) {
             let withheld = self.withheld_votes.remove(at).expect("position just found");
-            if self.is_local_validator_active_for_view(withheld.view) {
+            if self.is_local_validator_active_for_view(withheld.view) && !self.vote_floor().is_abstaining() {
                 let leader = self.leader_index_for_view(withheld.view);
                 let message = self.signing_profile.progress_vote_message(withheld.view, block_hash);
                 let signature = self.signing_profile.sign(&self.secret_key, &message);

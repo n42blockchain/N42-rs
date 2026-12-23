@@ -115,6 +115,12 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         self.record_view_entry_with_domain(view, entry, domain)
     }
 
+    /// Records the lock alone, for a member that signs nothing (it abstains):
+    /// a start under an operator's floor begins with it.
+    fn record_lock(&self, _locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+        Ok(())
+    }
+
     /// Record that this node sent a Timeout for `view` (E7a): from then on
     /// it casts no R1 vote and no R2 commit vote in that view, so both
     /// watermarks rise to `view`. MUST `fsync` before returning. The default

@@ -1266,7 +1266,7 @@ async fn a_pause_ends_with_the_connection() {
 }
 
 /// Member `view % 4`'s proposal of [`OF_COPIES`].
-fn proposal(rig: &Rig, view: u64, justify_qc: H2QuorumCertificate, prepare_qc: Option<H2QuorumCertificate>) -> H2V4Envelope {
+pub(super) fn proposal(rig: &Rig, view: u64, justify_qc: H2QuorumCertificate, prepare_qc: Option<H2QuorumCertificate>) -> H2V4Envelope {
     let proposer = (view % 4) as u32;
     let message = n42_h2_wire::h2_v4::proposal_signing_message(ID, view, OF_COPIES, B256::ZERO);
     let signature = rig.keys[proposer as usize].sign_h2_v4(&message);

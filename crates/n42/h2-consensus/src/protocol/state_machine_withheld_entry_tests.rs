@@ -332,6 +332,16 @@ fn gave_up_now(by_tc: bool) -> Restarted {
     r
 }
 
+/// Everything sent for views behind is one interval older.
+fn an_interval_later(r: &mut Restarted) {
+    let interval = r.e.pacemaker().timeout_duration(0);
+    let entry = &mut r.e.entry;
+    let wishes = entry.views_behind.values_mut().filter_map(|wish| wish.sent.as_mut()).map(|(_, sent)| sent);
+    for sent in wishes.chain(&mut entry.views_behind_sent) {
+        *sent = sent.checked_sub(interval).expect("the host is up longer than the intervals");
+    }
+}
+
 /// One Timeout per view behind and base timeout, whoever asks and how often;
 /// asked again later, the same message; after a restart, the same signature.
 #[test]
@@ -344,9 +354,7 @@ fn a_view_behind_gets_one_timeout_per_interval() {
         behind(&mut r, ENTRY, 2);
         behind(&mut r, ENTRY, 1);
         assert!(timeouts(&mut r).is_empty(), "by_tc {by_tc}: once per interval");
-        let interval = r.e.pacemaker().timeout_duration(0);
-        let Some(Some((_, sent))) = r.e.entry.views_behind.get_mut(&ENTRY) else { panic!("signed") };
-        *sent = sent.checked_sub(interval).expect("the host is up longer than one timeout");
+        an_interval_later(&mut r);
         behind(&mut r, ENTRY, 2);
         assert_eq!(timeouts(&mut r), first, "by_tc {by_tc}: the same message when asked again");
         behind(&mut r, ENTRY, 3);
@@ -370,7 +378,7 @@ fn a_view_behind_waits_for_the_vote_record() {
     behind(&mut r, ENTRY - 1, 1);
     assert!(timeouts(&mut r).is_empty(), "the commit-vote record is below");
     r.e.on_timeout().expect("the timer");
-    assert_eq!(views(&timeouts(&mut r)), vec![(NOW, LOCK), (ENTRY - 1, LOCK), (ENTRY, LOCK)]);
+    assert_eq!(views(&timeouts(&mut r)), vec![(NOW, LOCK), (ENTRY, LOCK), (ENTRY - 1, LOCK)]);
 }
 
 /// A vote log whose next `failures` Timeout writes fail.
@@ -419,6 +427,59 @@ fn a_waiting_wish_is_looked_at_again() {
     r.e.round_state.record_timeout(NOW);
     behind(&mut r, ENTRY, 1);
     assert_eq!(views(&timeouts(&mut r)), vec![(ENTRY, LOCK)]);
+}
+
+/// Twenty wishes at once: the own view's Timeout, then the four highest;
+/// four more with every interval, until each has gone out once.
+#[test]
+fn at_most_four_views_behind_an_interval() {
+    let mut r = restarted(0, false);
+    let now = LOCK + 21;
+    r.e.advance_to_view(now).expect("entered");
+    for view in LOCK + 1..now {
+        behind(&mut r, view, 1);
+    }
+    assert!(timeouts(&mut r).is_empty(), "not given up yet");
+    r.e.on_timeout().expect("the timer");
+    let expected = |own: bool, highest: u64| -> Vec<(u64, u64)> {
+        own.then_some(now).into_iter().chain((0..4).map(|i| highest - i)).map(|view| (view, LOCK)).collect()
+    };
+    assert_eq!(views(&timeouts(&mut r)), expected(true, now - 1));
+    for round in 1..5 {
+        // The own view's repeat has its room, the others wait.
+        r.e.on_timeout().expect("the repeat");
+        assert_eq!(views(&timeouts(&mut r)), vec![(now, LOCK)], "round {round}");
+        behind(&mut r, LOCK + 1, 2);
+        assert!(timeouts(&mut r).is_empty(), "round {round}: asking again makes no room");
+        an_interval_later(&mut r);
+        // The highest are asked for again: they do not hold up the others.
+        if round % 2 == 0 {
+            r.e.on_timeout().expect("the repeat");
+            assert_eq!(views(&timeouts(&mut r)), expected(true, now - 1 - 4 * round), "round {round}");
+        } else {
+            behind(&mut r, now - 1, 2);
+            assert_eq!(views(&timeouts(&mut r)), expected(false, now - 1 - 4 * round), "round {round}");
+        }
+    }
+    // All had their turn. The one asked for again meanwhile goes once more.
+    an_interval_later(&mut r);
+    r.e.on_timeout().expect("the repeat");
+    assert_eq!(views(&timeouts(&mut r)), vec![(now, LOCK), (now - 1, LOCK)]);
+    an_interval_later(&mut r);
+    r.e.on_timeout().expect("the repeat");
+    assert_eq!(views(&timeouts(&mut r)), vec![(now, LOCK)], "nothing is wanted any more");
+}
+
+/// A halted member sends nothing, not even a message it sent before.
+#[test]
+fn a_halted_member_answers_no_view_behind() {
+    let mut r = gave_up_now(false);
+    behind(&mut r, ENTRY, 1);
+    assert_eq!(timeouts(&mut r).len(), 1);
+    an_interval_later(&mut r);
+    r.e.halt_voting("test");
+    behind(&mut r, ENTRY, 1);
+    assert!(timeouts(&mut r).is_empty());
 }
 
 /// Above the lock's view only, and at most fifty views back.

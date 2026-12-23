@@ -33,6 +33,13 @@
 //! ([`ConsensusEngine::persistable_lock`]). Asked again, it sends the same
 //! message again, at most once per base timeout and `w`.
 //!
+//! At most four views an interval (counted over any one base
+//! timeout), so the own view always has room in a receiver's budget. The own
+//! view's Timeout is not counted and goes first. A view not answered yet goes
+//! before one answered already, of those the one answered longest ago goes
+//! first, and then the highest: no wish is lost, and views asked for again
+//! and again do not keep the others waiting.
+//!
 //! **Across a restart** this needs no record of its own. A Timeout's
 //! signature covers the view alone and BLS signatures are deterministic, so
 //! signing `w` again gives the same signature; the promise rests on the
@@ -49,9 +56,17 @@ use crate::ConsensusResult;
 /// How far below its own view a member signs a Timeout on request.
 pub const MAX_VIEWS_BACK: u64 = 50;
 
-/// A view behind this one somebody asked for: this node's own Timeout there
-/// and when it was last sent, or `None` while it may not be signed yet.
-pub(super) type Wish = Option<(TimeoutMessage, Instant)>;
+/// At most this many views behind are answered in one base timeout.
+pub(super) const MAX_PER_INTERVAL: usize = 4;
+
+/// A view behind this one that somebody asked for.
+#[derive(Debug, Default)]
+pub(super) struct Wish {
+    /// Asked for, and not answered since.
+    wanted: bool,
+    /// This node's own Timeout there and when it was last sent.
+    pub(super) sent: Option<(TimeoutMessage, Instant)>,
+}
 
 impl ConsensusEngine {
     fn is_view_behind(&self, view: ViewNumber) -> bool {
@@ -64,14 +79,16 @@ impl ConsensusEngine {
     pub(super) fn note_view_behind(&mut self, timeout: &TimeoutMessage) -> ConsensusResult<()> {
         let view = timeout.view;
         let interval = self.pacemaker.timeout_duration(0);
-        // Checked before, and waiting for the vote record: looked at again.
-        if matches!(self.entry.views_behind.get(&view), Some(None)) {
+        let known = self.entry.views_behind.get(&view);
+        // Checked before and still waiting: looked at again, no signature
+        // check to pay for.
+        if known.is_some_and(|wish| wish.wanted) {
             return self.time_out_views_behind();
         }
         if timeout.sender == self.my_index
             || !self.is_view_behind(view)
-            // Sent within the interval: no signature check to pay for.
-            || self.entry.views_behind.get(&view).and_then(Option::as_ref).is_some_and(|(_, sent)| sent.elapsed() < interval)
+            // Sent within the interval: nothing to pay for either.
+            || known.and_then(|wish| wish.sent.as_ref()).is_some_and(|(_, sent)| sent.elapsed() < interval)
             // Before any signature check: what a member that can show a
             // certificate pays for a late Timeout ends here.
             || self.view_cert_reply(view).is_some()
@@ -81,40 +98,58 @@ impl ConsensusEngine {
         {
             return Ok(());
         }
-        if let Some((message, sent)) = self.entry.views_behind.entry(view).or_default() {
-            *sent = Instant::now();
-            let message = message.clone();
-            return self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(message)));
-        }
+        self.entry.views_behind.entry(view).or_default().wanted = true;
         self.time_out_views_behind()
     }
 
-    /// Signs and broadcasts the Timeouts wished for that are allowed now.
+    /// Broadcasts the Timeouts wished for that are allowed now, as many as
+    /// the interval has room for; the others stay wished for. One sent before
+    /// is the same message again.
     pub(super) fn time_out_views_behind(&mut self) -> ConsensusResult<()> {
         if self.entry.views_behind.is_empty() {
+            return Ok(());
+        }
+        let interval = self.pacemaker.timeout_duration(0);
+        self.entry.views_behind_sent.retain(|sent| sent.elapsed() < interval);
+        let room = MAX_PER_INTERVAL.saturating_sub(self.entry.views_behind_sent.len());
+        if room == 0 {
             return Ok(());
         }
         let mut wished = std::mem::take(&mut self.entry.views_behind);
         wished.retain(|view, _| self.is_view_behind(*view));
         // Durable: raised with the vote log write, rolled back without it.
         let gave_up = self.round_state.last_voted_view().min(self.round_state.last_commit_voted_view());
+        let mut next: Vec<(Option<Instant>, ViewNumber)> = wished
+            .iter()
+            .filter(|(view, wish)| {
+                wish.wanted
+                    && **view <= gave_up
+                    && self.round_state.vote_floor().permits(**view)
+                    && self.is_local_validator_active_for_view(**view)
+                    && self.view_cert_reply(**view).is_none()
+            })
+            .map(|(view, wish)| (wish.sent.as_ref().map(|(_, sent)| *sent), *view))
+            .collect();
+        next.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        // One time for all sent here, so that the highest goes first again.
+        let now = Instant::now();
         let mut out = Vec::new();
-        for (view, wish) in &mut wished {
-            if wish.is_some()
-                || *view > gave_up
-                || !self.round_state.vote_floor().permits(*view)
-                || !self.is_local_validator_active_for_view(*view)
-                || self.view_cert_reply(*view).is_some()
-            {
-                continue;
-            }
-            let mut timeout = self.own_timeout_message(*view);
-            timeout.high_qc = self.persistable_lock().clone();
-            tracing::info!(target: "n42::cl::timeout", view = *view, current_view = self.round_state.current_view(),
-                high_qc_view = timeout.high_qc.view,
-                "no certificate to show that leads past a view behind this one: signing a Timeout for it");
+        for (_, view) in next.into_iter().take(room) {
+            let Some(wish) = wished.get_mut(&view) else { continue };
+            let timeout = match wish.sent.take() {
+                Some((timeout, _)) => timeout,
+                None => {
+                    let mut timeout = self.own_timeout_message(view);
+                    timeout.high_qc = self.persistable_lock().clone();
+                    tracing::info!(target: "n42::cl::timeout", view, current_view = self.round_state.current_view(),
+                        high_qc_view = timeout.high_qc.view,
+                        "no certificate to show that leads past a view behind this one: signing a Timeout for it");
+                    timeout
+                }
+            };
             out.push(timeout.clone());
-            *wish = Some((timeout, Instant::now()));
+            *wish = Wish { wanted: false, sent: Some((timeout, now)) };
+            self.entry.views_behind_sent.push(now);
         }
         self.entry.views_behind = wished;
         for timeout in out {

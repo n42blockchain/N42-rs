@@ -65,6 +65,8 @@ pub struct EntryState {
     /// Ruling 52 (e): the views behind this one a valid Timeout arrived for
     /// ([`super::views_behind`]).
     pub(super) views_behind: std::collections::BTreeMap<ViewNumber, super::views_behind::Wish>,
+    /// When a Timeout for one of them was sent, within the last interval.
+    pub(super) views_behind_sent: Vec<std::time::Instant>,
     /// The certificate the view entry in progress was reached by, taken by
     /// `advance_to_view`.
     pending: Option<EntryCertificate>,

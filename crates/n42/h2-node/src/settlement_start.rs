@@ -14,7 +14,7 @@
 //! - a journal with a commit QC whose block the execution layer holds starts
 //!   there; any other start starts at the execution layer's head;
 //! - the first start from a CP1 bundle (the anchor seeded the engine, or
-//!   raised its lock) starts at the bundle's pivot and floors both tags
+//!   raised its lock without entering its view) starts at the bundle's pivot and floors both tags
 //!   there, whatever the init stored as the execution layer's tags (an older
 //!   init stored none);
 //! - genesis is the floor only when the execution layer is at block 0; any

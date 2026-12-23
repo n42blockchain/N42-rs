@@ -197,6 +197,18 @@ impl ConsensusEngine {
         self.entry.journalled.as_ref()
     }
 
+    /// The QC the journalled certificate carries (a QC entry's QC, a TC
+    /// entry's HighQC) when its view is above the lock's; `None` for no
+    /// entry, a JC, or a QC the lock has reached.
+    pub fn entry_qc_above_lock(&self) -> Option<&QuorumCertificate> {
+        let qc = match self.entry.journalled.as_ref()? {
+            EntryCertificate::Qc(qc) => qc,
+            EntryCertificate::Tc(tc) => &tc.high_qc,
+            EntryCertificate::Jc(_) => return None,
+        };
+        (qc.view > self.round_state.locked_qc().view).then_some(qc)
+    }
+
     /// E: the maximal `enter()` over the journalled certificates, at least 1
     /// (the genesis QC, which every member holds, enters 1).
     pub fn journalled_enter(&self) -> ViewNumber {

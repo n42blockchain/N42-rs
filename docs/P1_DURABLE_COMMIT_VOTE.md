@@ -87,6 +87,16 @@ height (pruned on every commit at `n42Engine_persistedBlock`), normally one or t
   only, no forkchoice, which would move the head back. Either way its body, header and parent are
   remembered so it is served and built on. This happens before the node serves, votes or builds. Test:
   `a_restart_replays_a_journalled_block_by_hash_when_the_layer_has_another_at_its_height`.
+- **The entry certificate's QC at a restart** (ruling 49). The vote log also holds the certificate the current
+  view was entered by, and its QC can be above the lock on disk, precisely because its block was never durable
+  here. The restart raises the lock to it only when the block and every ancestor are proven durable and
+  verified on this node: journalled and, after the replay, executed with the verdict that releases Round 1
+  (`imported_event`), down to a block of the execution layer's canonical chain at or below its persisted
+  block, by hash, or genesis. Otherwise the restored lock stands and the QC is logged
+  (`crates/n42/h2-node/src/service_entry_lock.rs`). Without the condition a power cut after a `PrepareQC` and
+  before the body reached any disk could leave more than f members locked on a block nobody has. The verified CP1
+  anchor `CommitQC` is a separate case and always raises the lock (`cp1_anchor::lock_from_anchor`).
+  Test on a whole set: `tests/lost_body_restart.rs`.
 - **Pruning** (on every `BlockCommitted(C)`), also by hash: the walk from C by parent hash names the
   committed chain; its journalled blocks at or below the layer's persisted height go (the layer holds
   them), and so do journalled blocks at or below C's height that are not on it (siblings no certificate

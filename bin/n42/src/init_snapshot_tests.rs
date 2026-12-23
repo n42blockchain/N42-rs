@@ -973,26 +973,32 @@ fn the_streamed_init_refuses_a_root_other_than_the_headers() {
     FILE_MODE.set(None);
 }
 
-/// CP1 rules 1 and 2: the QC names P+1..=P+256, `commit-qc.bin` starts at
-/// its block and ends at exactly max(P-255, 1); shorter, further, a QC past
-/// P+256 or a manifest naming another lowest header are refused.
+/// CP1 rules 1 and 2: the QC names exactly P+1 (2026-12-22: an anchor on
+/// P+2 or later is refused, as gov5 and n42-26 refuse it), `commit-qc.bin`
+/// starts at its block and ends at exactly max(P-255, 1); shorter, further,
+/// a QC on any other block or a manifest naming another lowest header are
+/// refused.
 #[test]
-fn a_bundle_window_is_exactly_the_blockhash_headers_under_a_near_qc() {
-    // P = 300: the headers run 302..=45.
-    check_bundle_window(300, 302, Some(302), Some(45), 45).expect("the strict shape");
-    check_bundle_window(300, 556, Some(556), Some(45), 45).expect("a QC on P+256");
-    // A short chain: P = 10 carries 1..
+fn a_bundle_window_is_exactly_the_blockhash_headers_under_a_p_plus_1_qc() {
+    // P = 300: the headers run 301..=45.
+    check_bundle_window(300, 301, Some(301), Some(45), 45).expect("the anchor on P+1");
+    // A short chain: P = 10 carries 11 down to 1.
     check_bundle_window(10, 11, Some(11), Some(1), 1).expect("down to block 1");
     let refused = |pivot, named, top, bottom, lowest, what: &str| {
         let err = check_bundle_window(pivot, named, top, bottom, lowest).expect_err(what);
         assert!(!err.to_string().is_empty(), "{what}");
+        err.to_string()
     };
-    refused(300, 302, Some(302), Some(46), 45, "stops short of P-255");
-    refused(300, 302, Some(302), Some(44), 45, "goes below P-255");
-    refused(300, 302, Some(303), Some(45), 45, "headers above the QC's block");
+    for named in [302, 556] {
+        let err = refused(300, named, Some(named), Some(45), 45, "an anchor past P+1");
+        assert!(err.contains("exactly P+1 = 301"), "{err}");
+    }
+    refused(300, 301, Some(301), Some(46), 45, "stops short of P-255");
+    refused(300, 301, Some(301), Some(44), 45, "goes below P-255");
+    refused(300, 301, Some(302), Some(45), 45, "headers above the QC's block");
     refused(300, 557, Some(557), Some(45), 45, "a QC beyond P+256");
     refused(300, 300, Some(300), Some(45), 45, "a QC on P itself");
-    refused(300, 302, Some(302), Some(45), 46, "the manifest's lowest header");
+    refused(300, 301, Some(301), Some(45), 46, "the manifest's lowest header");
     refused(10, 11, Some(11), Some(2), 2, "a short chain that does not reach block 1");
 }
 

@@ -226,6 +226,24 @@ fn a_higher_lock_does_not_release_it() {
     assert_eq!(replied(&r.e, 0), Some(bytes(&r.cert)));
 }
 
+/// A QC that does not verify is not sent on, though its block is held.
+#[test]
+fn a_certificate_whose_qc_does_not_verify_is_not_released() {
+    for by_tc in [false, true] {
+        let mut r = restarted(0, by_tc);
+        let mut damaged = r.qc.clone();
+        damaged.block_hash = B256::repeat_byte(0x24);
+        let cert = if by_tc { EntryCertificate::Tc(tc_with(&r.e, &r.sks, &r.vs, &damaged)) } else { EntryCertificate::Qc(damaged.clone()) };
+        r.e.forget_journalled_entry();
+        r.e.restore_entry_certificates_with_domains([(cert, QcDomain::Vote)]);
+        assert!(r.e.withheld_entry(), "by_tc {by_tc}");
+        r.e.release_withheld_entry(damaged.block_hash);
+        assert!(r.e.withheld_entry(), "by_tc {by_tc}");
+        assert!(r.e.view_report_certificate().is_none(), "by_tc {by_tc}");
+        assert_eq!(replied(&r.e, 0), Some(bytes(&EntryCertificate::Qc(r.e.locked_qc().clone()))), "by_tc {by_tc}");
+    }
+}
+
 /// Released once, released for good: the certificate has gone out, so a
 /// later lock on another block does not take it back.
 #[test]

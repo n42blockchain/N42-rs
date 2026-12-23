@@ -265,10 +265,16 @@ impl ConsensusEngine {
 
     /// Ends the withholding for good: the caller established that `held`, the
     /// block of the certificate's QC, is durable and verified on this node.
-    pub fn release_withheld_entry(&mut self, held: B256) {
-        if self.entry_qc().is_some_and(|qc| qc.block_hash == held) {
+    /// The QC has to verify as well: every receiver would refuse a damaged
+    /// one. Returns whether nothing is withheld now.
+    pub fn release_withheld_entry(&mut self, held: B256) -> bool {
+        if self
+            .withheld_entry_qc()
+            .is_some_and(|qc| qc.block_hash == held && self.verify_embedded_qc(qc).is_ok())
+        {
             self.round_state.await_lock(None);
         }
+        !self.withheld_entry()
     }
 
     /// E: the maximal `enter()` over the journalled certificates, at least 1

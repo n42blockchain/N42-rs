@@ -462,6 +462,44 @@ fn a_bundle_anchor_with_a_gap_is_refused() {
     }
 }
 
+/// A first start from a bundle with an operator's floor still takes the
+/// bundle's anchor: the floor is no journal (`highest_signed_view` leaves it
+/// out), while its view reports count it.
+#[tokio::test]
+async fn an_operator_floor_on_a_bundle_start_does_not_hide_the_anchor() {
+    use crate::settlement_start::decide_start;
+    use n42_h2_execution::MockExecutionLayer;
+
+    const P: u64 = 162;
+    const FLOOR: u64 = V + 40;
+    let dir = tempfile::tempdir().expect("datadir");
+    let store = crate::ConsensusStore::open(dir.path()).expect("store");
+    let vote_log: Arc<dyn VoteLogWriter> = Arc::new(store.vote_log().expect("vote log"));
+    let loaded = store.load().expect("load");
+    let floor = store.floor_start(Some(FLOOR), crate::start_rules::ElHead::GENESIS).expect("the operator's floor");
+    assert_eq!(floor, crate::FloorStart::Floor(FLOOR));
+    let (keys, set) = keys();
+    let (tx, _rx) = mpsc::channel(1024);
+    let mut e =
+        ConsensusEngine::with_epoch_manager_and_vote_log(0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx, vote_log);
+    e.set_vote_floor(FLOOR).expect("on disk already");
+    e.enable_h2_v4_signing(ID);
+    let journal_present = loaded.is_some() || e.journalled_entry().is_some() || e.highest_signed_view() > 0;
+    assert!(!journal_present, "a floor is no journal");
+
+    let (payload, _) = anchor_of(&e, &keys, &set, P, 1);
+    std::fs::write(dir.path().join(ANCHOR_QC_FILE), &payload).expect("anchor");
+    let el = MockExecutionLayer::new();
+    for (_, rlp) in chain(anchor_low(P), P, 1) {
+        let header: N42Header = alloy_rlp::Decodable::decode(&mut rlp.as_ref()).expect("header");
+        el.hold_block(n42_h2_execution::ChainBlock { header, transactions: Vec::new(), withdrawals: None });
+    }
+    let decision = decide_start(&el, &mut e, None, journal_present, Some(dir.path()), fast_retry()).await.expect("start");
+    assert_eq!(decision.seed, Some(AnchorSeed::Seeded { qc_view: V, view: V + 1 }));
+    assert_eq!(e.view_report_signed(), FLOOR);
+    assert!(e.view_report_silenced(), "the anchor enters below the floor");
+}
+
 /// mxv1, rs member 2, through the start path: a fresh consensus store, a
 /// bundle anchor in the datadir, the execution layer at the pivot P (with
 /// safe = finalized = P stored by the init, or with no tags, as the older
@@ -697,7 +735,7 @@ fn hdr_rules_an_anchor_lock_survives_a_restart_before_the_first_commit() {
             let vote_log: Arc<dyn VoteLogWriter> = Arc::new(store.vote_log().expect("vote log"));
             let loaded = store.load().expect("load");
             let mut journal_present = loaded.is_some();
-            let floor_start = store.floor_start(loaded.as_ref(), floor).expect("floor");
+            let floor_start = store.floor_start(floor, crate::start_rules::ElHead::GENESIS).expect("floor");
             let (tx, rx) = mpsc::channel(1024);
             let mut e = match loaded {
                 None => ConsensusEngine::with_epoch_manager_and_vote_log(
@@ -711,7 +749,7 @@ fn hdr_rules_an_anchor_lock_survives_a_restart_before_the_first_commit() {
             };
             match (floor_start, floor) {
                 (crate::FloorStart::Floor(f), _) | (crate::FloorStart::None, Some(f)) => e.set_vote_floor(f).expect("floor"),
-                (crate::FloorStart::Abstain, _) => e.abstain_without_floor(),
+                (crate::FloorStart::Abstain | crate::FloorStart::AbstainAfterLoss(_), _) => e.abstain_without_floor(),
                 (crate::FloorStart::None, None) => {}
             }
             e.enable_h2_v4_signing(ID);
@@ -767,7 +805,7 @@ fn start_on(
     let vote_log: Arc<dyn VoteLogWriter> = Arc::new(store.vote_log().expect("vote log"));
     let loaded = store.load().expect("load");
     let mut journal_present = loaded.is_some();
-    let floor_start = store.floor_start(loaded.as_ref(), floor).expect("floor");
+    let floor_start = store.floor_start(floor, crate::start_rules::ElHead::GENESIS).expect("floor");
     let (tx, rx) = mpsc::channel(1024);
     let mut e = match loaded {
         None => ConsensusEngine::with_epoch_manager_and_vote_log(0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx, vote_log),
@@ -779,7 +817,7 @@ fn start_on(
     };
     match (floor_start, floor) {
         (crate::FloorStart::Floor(f), _) | (crate::FloorStart::None, Some(f)) => e.set_vote_floor(f).expect("floor"),
-        (crate::FloorStart::Abstain, _) => e.abstain_without_floor(),
+        (crate::FloorStart::Abstain | crate::FloorStart::AbstainAfterLoss(_), _) => e.abstain_without_floor(),
         (crate::FloorStart::None, None) => {}
     }
     e.enable_h2_v4_signing(ID);
@@ -1074,6 +1112,29 @@ async fn hdr_rules_only_an_entry_qc_that_verifies_as_a_commit_raises_the_lock() 
         assert_eq!((e.locked_qc().view, e.current_view()), (want, V + 2), "{what}");
         if want == V {
             assert_eq!(e.qc_domain(&commit), as_commit, "{what}: a view report names its proven kind");
+        }
+    }
+}
+
+/// A bundle's init writes the committed-head marker from its anchor before
+/// the member ever runs: that marker is no trace of an earlier life, any
+/// other one is.
+#[test]
+fn the_bundles_own_marker_is_no_trace_of_an_earlier_life() {
+    use n42_h2_consensus::committed_head_marker::{marker_path, write, Marker};
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let (payload, _) = anchor(&probe, &keys, &set);
+    for own in [true, false] {
+        let dir = tempfile::tempdir().expect("a dir");
+        std::fs::write(dir.path().join(ANCHOR_QC_FILE), &payload).expect("anchor");
+        let hash = if own { anchor_block(dir.path()).expect("the anchor's block") } else { B256::repeat_byte(9) };
+        write(&marker_path(dir.path()), &Marker { hash, height: Some(PIVOT + 1), qc: vec![1] }).expect("marker");
+        let store = crate::persistence::ConsensusStore::open(dir.path()).expect("open");
+        let start = store.floor_start(Some(V + 8), crate::start_rules::ElHead::GENESIS);
+        match start {
+            Ok(start) => assert!(own && start == crate::FloorStart::Floor(V + 8), "{start:?}"),
+            Err(err) => assert!(!own && matches!(err, crate::StoreError::FloorAfterLoss { .. }), "{err}"),
         }
     }
 }

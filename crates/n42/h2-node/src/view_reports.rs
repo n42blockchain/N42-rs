@@ -7,14 +7,21 @@
 //! vote floor `VAT(N0)` (`W0 + 2` at tenure 1).
 //!
 //! **Serving.** A request gets no reply at all (the channel is dropped, as
-//! a v1.3 member's would be) unless: this node serves (Profile 1), it is not
-//! under the E < S silence, and the asking peer was not answered within the
+//! a v1.3 member's would be) unless: this node serves (Profile 1), it does
+//! not abstain, it is not under the E < S silence, and the asking peer was not answered within the
 //! last second (`PerPeerReplyLimit`). Any peer is answered; members (the
 //! configured fleet's peers, the validator set's `p2p_peer_id`s and peers a
 //! verified vote hello maps to a validator) are always tracked, strangers in
 //! a bounded map that evicts its oldest entry, so a flood can neither evict
 //! nor starve a member. No global limit ("Serve load"). The silence is
-//! looked at before the limiter, so a silenced node spends no peer's turn.
+//! looked at before the limiter, so a silent node spends no peer's turn.
+//!
+//! After the safety halt (`crate::safety_halt`) the service answers none, also
+//! after a restart: two conflicting commits prove that the quorum rules were
+//! broken or that this node's chain is wrong, so its certificates are no base
+//! for another member's floor. A halt because the own execution layer refuses
+//! a committed block (`commit_invalid`) silences nothing: the certificates are
+//! valid and S still holds.
 //!
 //! **Collecting.** Until a round completes the node keeps the v1.3
 //! behaviour (Timeouts only). The floor goes through
@@ -40,9 +47,13 @@ use tracing::{debug, info, warn};
 pub enum NoReply {
     /// Not serving (not Profile 1).
     NotServing,
-    /// The E < S silence: no journalled certificate enters the highest
-    /// signed view.
+    /// No vote record and no floor: nothing bounds what this key signed.
+    Abstaining,
+    /// The E < S silence: no journalled certificate enters the highest view
+    /// this key may have signed in (the vote record's, or the vote floor).
     Silenced,
+    /// The safety halt: a conflicting commit is proven here.
+    SafetyHalt,
     /// Answered within the last second.
     Limited,
     /// Nothing the engine can report (off H2-v4, or a certificate it cannot
@@ -61,8 +72,17 @@ pub struct ViewReports {
     collecting: Option<Collecting>,
     /// Forged replies per peer, each the weight of one gossip Reject.
     penalties: HashMap<PeerId, u32>,
-    /// The completed round, once there is one.
+    /// A completed round whose floor is not in force yet.
+    due: Option<DueFloor>,
+    /// The completed round, once its floor is in force.
     outcome: Option<W0Outcome>,
+}
+
+#[derive(Debug)]
+struct DueFloor {
+    outcome: W0Outcome,
+    responders: String,
+    round: u64,
 }
 
 impl Default for ViewReports {
@@ -72,6 +92,7 @@ impl Default for ViewReports {
             limit: PerPeerReplyLimit::for_members(std::iter::empty()),
             collecting: None,
             penalties: HashMap::new(),
+            due: None,
             outcome: None,
         }
     }
@@ -83,6 +104,8 @@ struct Collecting {
     next_round: Instant,
     /// The current round's counted members and the peers they answered on.
     responders: BTreeMap<u32, PeerId>,
+    /// The highest view a counted report's certificate enters, over all rounds.
+    reported_enter: u64,
 }
 
 impl ViewReports {
@@ -108,7 +131,7 @@ impl ViewReports {
     /// Collects W0 from the peers: the node abstains until a round completes.
     pub fn collect(&mut self, engine: &ConsensusEngine) {
         self.collecting =
-            Some(Collecting { w0: engine.w0_collector(), next_round: Instant::now(), responders: BTreeMap::new() });
+            Some(Collecting { w0: engine.w0_collector(), next_round: Instant::now(), responders: BTreeMap::new(), reported_enter: 0 });
     }
 
     /// Whether W0 is still being collected.
@@ -135,6 +158,9 @@ impl ViewReports {
     /// every connected peer (a non-member's reply fails check 2). Returns the
     /// requests to send.
     pub fn due_round(&mut self, now: Instant, peers: &[PeerId]) -> Vec<(PeerId, B256)> {
+        if self.due.is_some() {
+            return Vec::new();
+        }
         let Some(c) = self.collecting.as_mut().filter(|c| c.next_round <= now) else {
             return Vec::new();
         };
@@ -165,6 +191,9 @@ impl ViewReports {
         if !self.serve {
             return Err(NoReply::NotServing);
         }
+        if engine.vote_floor().is_abstaining() {
+            return Err(NoReply::Abstaining);
+        }
         if engine.view_report_silenced() {
             return Err(NoReply::Silenced);
         }
@@ -174,9 +203,9 @@ impl ViewReports {
         engine.view_report(nonce).ok_or(NoReply::NothingToReport)
     }
 
-    /// A reply arrived. Checks it, counts it, and when the round completes
-    /// sets the floor `VAT(N0)` on `engine` (persisted; never lowering one).
-    /// Returns the outcome when this reply completed a round.
+    /// A reply arrived. Checks it and counts it. Returns the outcome when this
+    /// reply completed a round; its floor `VAT(N0)` is put in force by
+    /// [`Self::settle`], once what else has arrived is handled.
     pub fn on_reply(
         &mut self,
         engine: &mut ConsensusEngine,
@@ -218,26 +247,39 @@ impl ViewReports {
             Err(err) => warn!(target: "n42.h2.node", %err, "a view report's QC jump failed"),
         }
         c.responders.insert(counted.member, peer);
+        c.reported_enter = c.reported_enter.max(counted.enter);
         debug!(target: "n42.h2.node", %peer, member = counted.member, cert_view = counted.cert_view,
             enter = counted.enter, counted = c.w0.counted() + 1, "view report counted");
         let outcome = engine.count_view_report(&mut c.w0, nonce, &counted)?;
         let responders: Vec<String> = c.responders.iter().map(|(member, peer)| format!("{member}@{peer}")).collect();
-        match engine.set_vote_floor(outcome.floor) {
-            Ok(()) => {
-                let floor = engine.vote_floor().floor().unwrap_or(outcome.floor);
-                info!(target: "n42.h2.node", w0 = outcome.w0, n0 = outcome.n0, floor, members = outcome.members.len(),
-                    responders = %responders.join(","), round = c.w0.rounds(),
+        self.due = Some(DueFloor { outcome: outcome.clone(), responders: responders.join(","), round: c.w0.rounds() });
+        Some(outcome)
+    }
+
+    /// Whether a completed round waits for [`Self::settle`].
+    pub const fn floor_due(&self) -> bool {
+        self.due.is_some()
+    }
+
+    /// Puts the floor of a completed round in force on `engine` (persisted;
+    /// never lowering one), raised to every view the engine could be in by
+    /// then (`ConsensusEngine::take_collected_floor`).
+    pub fn settle(&mut self, engine: &mut ConsensusEngine) {
+        let Some(DueFloor { outcome, responders, round }) = self.due.take() else { return };
+        let reported_enter = self.collecting.as_ref().map_or(0, |c| c.reported_enter);
+        match engine.take_collected_floor(outcome.floor, reported_enter) {
+            Ok(floor) => {
+                info!(target: "n42.h2.node", w0 = outcome.w0, n0 = outcome.n0, floor, collected = outcome.floor,
+                    members = outcome.members.len(), responders, round,
                     "journal missing, vote floor {floor} (W0 {}, N0 {} from {} members)",
                     outcome.w0, outcome.n0, outcome.members.len());
                 self.collecting = None;
-                self.outcome = Some(outcome.clone());
-                Some(outcome)
+                self.outcome = Some(outcome);
             }
+            // Not persisted, so not in force: the node keeps abstaining and
+            // the next round tries again.
             Err(err) => {
-                // Not persisted, so not in force: the node keeps abstaining
-                // and the next round tries again.
                 warn!(target: "n42.h2.node", %err, w0 = outcome.w0, "the V14-1 floor could not be persisted; still abstaining");
-                None
             }
         }
     }

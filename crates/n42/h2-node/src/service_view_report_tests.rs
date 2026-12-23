@@ -13,6 +13,16 @@ use n42_h2_wire::view_report::{ViewReport, CERT_KIND_JC, CERT_KIND_VOTE_QC};
 /// A rig whose engine was recovered having signed up to `signed` (a v1.3
 /// journal: no entry record), so E = 1 < S until an entry reaches S.
 async fn recovered_node(keys: &[BlsSecretKey], set: &ValidatorSet, index: usize, signed: u64) -> Rig {
+    recovered_node_with(keys, set, index, signed, Arc::new(n42_h2_consensus::NoopVoteLog)).await
+}
+
+async fn recovered_node_with(
+    keys: &[BlsSecretKey],
+    set: &ValidatorSet,
+    index: usize,
+    signed: u64,
+    log: Arc<dyn n42_h2_consensus::VoteLogWriter>,
+) -> Rig {
     let mut transport =
         H2V4Transport::new(TransportConfig::new(ID).with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().expect("addr")))
             .expect("transport");
@@ -41,7 +51,7 @@ async fn recovered_node(keys: &[BlsSecretKey], set: &ValidatorSet, index: usize,
         0,
         signed,
         signed,
-        Arc::new(n42_h2_consensus::NoopVoteLog),
+        log,
     );
     engine.enable_h2_v4_signing(ID);
     let el = MockExecutionLayer::new();
@@ -178,4 +188,414 @@ async fn a_jc_report_crosses_the_wire_and_counts() {
     assert_eq!((report.cert_kind, report.v_m), (CERT_KIND_JC, 1), "v_m = min(view 1, enter 11)");
     let counted = asker.svc.engine.check_view_report(&body, nonce).expect("counts");
     assert_eq!((counted.cert_view, counted.enter), (10, 11));
+}
+
+/// `asker` asks `server` for its best certificate (`view_cert/1`) entering
+/// above view 0: whether one came.
+async fn ask_cert(asker: &mut Rig, server: &mut Rig) -> bool {
+    let server_peer = *server.svc.transport.local_peer_id();
+    asker.svc.transport.request_view_cert(server_peer, 0);
+    within(async {
+        loop {
+            tokio::select! {
+                event = server.svc.transport.next_event() => {
+                    server.svc.handle_transport_event(event.expect("server transport open")).expect("handled");
+                }
+                event = asker.svc.transport.next_event() => match event.expect("asker transport open") {
+                    TransportEvent::ViewCertFetched { reply, .. } => {
+                        return matches!(reply, Ok(n42_h2_net::view_cert::ViewCertResponse::Cert(_)));
+                    }
+                    other => asker.svc.handle_transport_event(other).expect("handled"),
+                },
+            }
+        }
+    })
+    .await
+}
+
+/// The safety halt silences view reports: after a proven conflict, after a
+/// conflict that follows a `commit_invalid` halt (whose reason the engine
+/// keeps), and after a restart into the halt. A `commit_invalid` halt alone
+/// does not. `view_cert/1` answers in all of them.
+#[tokio::test]
+async fn the_safety_halt_silences_view_reports_and_an_invalid_commit_does_not() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Case {
+        Invalid,
+        Conflict,
+        InvalidThenConflict,
+        Restart,
+    }
+    let dir = tempfile::tempdir().expect("datadir");
+    let path = crate::safety_halt::evidence_path(dir.path());
+    for case in [Case::Invalid, Case::Conflict, Case::InvalidThenConflict, Case::Restart] {
+        let mut server = if case == Case::Restart {
+            // The evidence of the case before is in the datadir.
+            node(4, 0, None).await
+        } else {
+            let _ = std::fs::remove_file(&path);
+            super::halt_tests::committed_rig().await.0
+        };
+        server.svc = server.svc.with_safety_halt_file(path.clone()).with_view_reports(true, false).with_view_certs(true);
+        if matches!(case, Case::Invalid | Case::InvalidThenConflict) {
+            server.svc.halt_commit_invalid();
+        }
+        if matches!(case, Case::Conflict | Case::InvalidThenConflict) {
+            super::halt_tests::conflicted(&mut server).await;
+        }
+        let reason = if matches!(case, Case::Conflict | Case::Restart) { "commit_conflict" } else { "commit_invalid" };
+        assert_eq!(server.svc.voting_halted(), Some(reason), "{case:?}");
+        assert!(!server.svc.engine.view_report_silenced(), "{case:?}: only the halt can silence it");
+
+        let set = server.svc.engine.epoch_manager().current_validator_set().clone();
+        let mut asker = node_in(&server.keys, &set, 1, None).await;
+        connect(&mut asker, &mut server).await;
+        let nonce = B256::repeat_byte(0x61);
+        let reply = ask(&mut asker, &mut server, nonce).await;
+        if case == Case::Invalid {
+            asker.svc.engine.check_view_report(&reply.expect("answered"), nonce).expect("counts");
+        } else {
+            assert!(reply.is_err(), "{case:?}: no reply ({reply:?})");
+        }
+        assert!(ask_cert(&mut asker, &mut server).await, "{case:?}: view_cert answers");
+    }
+}
+
+/// Rule 5e: a round is complete, and a certificate that enters a higher view
+/// has arrived and is not handled yet. The floor waits for it, and covers the
+/// view it enters.
+#[tokio::test]
+async fn a_collected_floor_covers_a_certificate_that_waits_in_the_queue() {
+    let (keys, set) = shared_keys();
+    let mut asker = node_in(&keys, &set, 0, None).await;
+    let mut server = node_in(&keys, &set, 1, None).await;
+    connect(&mut asker, &mut server).await;
+    asker.svc = asker.svc.with_view_reports(true, true);
+    server.svc = server.svc.with_view_reports(true, false);
+    asker.svc.engine.abstain_without_floor();
+
+    // The three other members report the genesis QC.
+    let peer = *server.svc.transport.local_peer_id();
+    let asked = asker.svc.view_reports.due_round(std::time::Instant::now(), &[peer; 3]);
+    let nonce = asked.first().expect("a round").1;
+    let mut outcome = None;
+    for i in 1..4 {
+        let mut member = node_in(&keys, &set, i, None).await;
+        let body = member.svc.engine.view_report(nonce).expect("a report");
+        outcome = asker.svc.view_reports.on_reply(&mut asker.svc.engine, peer, nonce, Ok(body));
+    }
+    let outcome = outcome.expect("2f+1 members");
+    assert!(outcome.floor < 16, "{outcome:?}");
+    assert!(asker.svc.engine.vote_floor().is_abstaining(), "not in force yet");
+
+    // Member 1 enters view 16 by TC(15) and answers once more.
+    let profile = server.svc.engine.signing_profile();
+    let sigs: Vec<_> = (1..4).map(|i| profile.sign(&keys[i], &profile.timeout_message(15))).collect();
+    let refs: Vec<_> = sigs.iter().collect();
+    let tc = n42_h2_primitives::consensus::TimeoutCertificate {
+        view: 15,
+        aggregate_signature: n42_h2_primitives::bls::AggregateSignature::aggregate(&refs).expect("aggregate"),
+        signers: [false, true, true, true].into_iter().collect(),
+        high_qc: QuorumCertificate::genesis(),
+    };
+    server.svc.engine.restore_entry_certificates(vec![EntryCertificate::Tc(tc)]);
+    asker.svc.transport.request_view_report(peer, nonce);
+    within(async {
+        loop {
+            tokio::select! {
+                event = server.svc.transport.next_event() => {
+                    let event = event.expect("server transport open");
+                    let asked = matches!(event, TransportEvent::ViewReportRequest { .. });
+                    server.svc.handle_transport_event(event).expect("handled");
+                    if asked { break }
+                }
+                event = asker.svc.transport.next_event() => {
+                    asker.svc.handle_transport_event(event.expect("asker transport open")).expect("handled");
+                }
+            }
+        }
+    })
+    .await;
+    // The reply crosses while the asker looks at nothing.
+    let quiet = tokio::time::Instant::now() + Duration::from_millis(500);
+    while let Ok(event) = tokio::time::timeout_at(quiet, server.svc.transport.next_event()).await {
+        server.svc.handle_transport_event(event.expect("server transport open")).expect("handled");
+    }
+    assert!(asker.svc.engine.vote_floor().is_abstaining());
+    asker.svc.settle_collected_floor(&mut Vec::new()).await.expect("settled");
+    // The round's own answer over the newer report: VAT(16) at tenure 1.
+    assert_eq!(asker.svc.engine.vote_floor().floor(), Some(17));
+    assert!(!asker.svc.view_reports.floor_due());
+}
+
+/// Rule 5e: a report counted in a round that did not complete still names a
+/// view its certificate enters; the floor of a later round covers it.
+#[tokio::test]
+async fn a_collected_floor_covers_a_report_of_an_earlier_round() {
+    let (keys, set) = shared_keys();
+    let mut asker = node_in(&keys, &set, 0, None).await;
+    asker.svc = asker.svc.with_view_reports(false, true);
+    asker.svc.engine.abstain_without_floor();
+    let peer = *asker.svc.transport.local_peer_id();
+    let now = std::time::Instant::now();
+
+    let nonce = asker.svc.view_reports.due_round(now, &[peer; 3]).first().expect("a round").1;
+    let mut member = node_in(&keys, &set, 1, None).await;
+    let profile = member.svc.engine.signing_profile();
+    let sigs: Vec<_> = (1..4).map(|i| profile.sign(&keys[i], &profile.timeout_message(15))).collect();
+    let refs: Vec<_> = sigs.iter().collect();
+    let tc = n42_h2_primitives::consensus::TimeoutCertificate {
+        view: 15,
+        aggregate_signature: n42_h2_primitives::bls::AggregateSignature::aggregate(&refs).expect("aggregate"),
+        signers: [false, true, true, true].into_iter().collect(),
+        high_qc: QuorumCertificate::genesis(),
+    };
+    member.svc.engine.restore_entry_certificates(vec![EntryCertificate::Tc(tc)]);
+    let body = member.svc.engine.view_report(nonce).expect("a report");
+    assert!(asker.svc.view_reports.on_reply(&mut asker.svc.engine, peer, nonce, Ok(body)).is_none(), "one of three");
+
+    let later = now + Duration::from_secs(3_600);
+    let nonce = asker.svc.view_reports.due_round(later, &[peer; 3]).first().expect("a second round").1;
+    let mut outcome = None;
+    for i in 1..4 {
+        let mut member = node_in(&keys, &set, i, None).await;
+        let body = member.svc.engine.view_report(nonce).expect("a report");
+        outcome = asker.svc.view_reports.on_reply(&mut asker.svc.engine, peer, nonce, Ok(body));
+    }
+    assert!(outcome.expect("2f+1 members").floor < 16);
+    asker.svc.settle_collected_floor(&mut Vec::new()).await.expect("settled");
+    assert_eq!(asker.svc.engine.vote_floor().floor(), Some(16));
+}
+
+/// Member 0 on the store in `dir`, abstaining, with a floor of 32 it collected
+/// in this life; every checkpoint it writes is counted.
+async fn with_a_collected_floor(dir: &std::path::Path) -> (Rig, Arc<std::sync::atomic::AtomicUsize>) {
+    use crate::persistence::{checkpoint_from, ConsensusStore};
+    let (keys, set) = shared_keys();
+    let store = ConsensusStore::open(dir).expect("open");
+    assert!(store.floor_start(None, crate::start_rules::ElHead::GENESIS).expect("starts").abstains());
+    let mut rig = recovered_node_with(&keys, &set, 0, 0, Arc::new(store.vote_log().expect("log"))).await;
+    let journal = crate::block_journal::BlockJournal::open(dir.join("block-journal")).expect("journal");
+    let saves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&saves);
+    rig.svc = rig.svc.with_block_journal(journal).with_checkpoint(move |engine| {
+        store.save(&checkpoint_from(engine)).map_err(|err| err.to_string())?;
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    rig.svc.engine.abstain_without_floor();
+    assert_eq!(rig.svc.engine.take_collected_floor(32, 0).expect("a floor"), 32);
+    (rig, saves)
+}
+
+/// The Decide of `b` in view 33 arrives.
+fn commit_in_33(rig: &mut Rig, b: B256) {
+    let keys = rig.keys.clone();
+    let profile = rig.svc.engine.signing_profile();
+    let sigs: Vec<_> = (1..4).map(|i| profile.sign(&keys[i], &profile.commit_message(33, b, B256::ZERO))).collect();
+    let commit_qc = QuorumCertificate {
+        view: 33,
+        block_hash: b,
+        aggregate_signature: n42_h2_primitives::bls::AggregateSignature::aggregate(&sigs.iter().collect::<Vec<_>>()).expect("aggregate"),
+        signers: [false, true, true, true].into_iter().collect(),
+    };
+    let decide = n42_h2_primitives::consensus::Decide { view: 33, block_hash: b, commit_qc, validator_changes_hash: B256::ZERO };
+    let decide = n42_h2_primitives::consensus::ConsensusMessage::Decide(decide);
+    rig.svc.engine.process_event(ConsensusEvent::Message(decide)).expect("the commit");
+}
+
+fn on_disk(dir: &std::path::Path) -> (crate::persistence::VoteFloorRecord, Option<u64>) {
+    let store = crate::persistence::ConsensusStore::open(dir).expect("open");
+    let committed = store.load().expect("load").map(|held| held.last_committed_qc.view);
+    (store.vote_floor().expect("the record"), committed.filter(|view| *view > 0))
+}
+
+/// A commit above a collected floor arrives before its block, and the chain
+/// then stands still: the block and its parent alone end the abstention on the
+/// disk, by a checkpoint written without a new commit.
+#[tokio::test]
+async fn a_block_that_comes_after_its_commit_secures_the_floor_without_another_commit() {
+    use crate::persistence::VoteFloorRecord::{NoFloor, Set};
+    let dir = tempfile::tempdir().expect("a dir");
+    let (mut rig, saves) = with_a_collected_floor(dir.path()).await;
+    let saved = || saves.load(std::sync::atomic::Ordering::SeqCst);
+    let (a, header_a, body_a) = block(1, ID.genesis_hash);
+    let (b, header_b, body_b) = block(2, a);
+    commit_in_33(&mut rig, b);
+    let mut events = Vec::new();
+    within(rig.svc.drain_outputs(&mut events)).await.expect("drain");
+    assert_eq!((saved(), on_disk(dir.path())), (1, (NoFloor, Some(33))), "the commit's own checkpoint; its block is not here");
+
+    rig.svc.remember_block(b, &header_b);
+    rig.svc.remember_body(b, body_b);
+    rig.svc.remember_imported(b);
+    within(rig.svc.drain_outputs(&mut events)).await.expect("drain");
+    assert_eq!((saved(), on_disk(dir.path())), (1, (NoFloor, Some(33))), "the block before it is not here");
+
+    rig.svc.remember_block(a, &header_a);
+    rig.svc.remember_body(a, body_a);
+    rig.svc.remember_imported(a);
+    rig.svc.floor_tried = None;
+    within(rig.svc.drain_outputs(&mut events)).await.expect("drain");
+    assert_eq!((saved(), on_disk(dir.path())), (2, (Set(32), Some(33))), "no commit since");
+    rig.svc.floor_tried = None;
+    within(rig.svc.drain_outputs(&mut events)).await.expect("drain");
+    assert_eq!(saved(), 2, "once");
+}
+
+/// The committed block's body is here and not executed: it is not journalled
+/// for the floor's sake, and the abstention stands until it is imported.
+#[tokio::test]
+async fn a_committed_block_that_is_not_imported_does_not_end_the_abstention() {
+    use crate::persistence::VoteFloorRecord::{NoFloor, Set};
+    let dir = tempfile::tempdir().expect("a dir");
+    let (mut rig, _) = with_a_collected_floor(dir.path()).await;
+    let (a, header, body) = block(1, ID.genesis_hash);
+    commit_in_33(&mut rig, a);
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    rig.svc.remember_block(a, &header);
+    rig.svc.remember_body(a, body);
+    rig.svc.secure_collected_floor().await;
+    assert!(!rig.svc.block_journal().expect("journal").contains(&a), "not executed here");
+    assert_eq!(on_disk(dir.path()), (NoFloor, Some(33)));
+    rig.svc.remember_imported(a);
+    rig.svc.secure_collected_floor().await;
+    assert_eq!(on_disk(dir.path()), (Set(32), Some(33)));
+}
+
+/// After a safety halt nothing more is written about the floor: the commit may
+/// be one of the two that conflict. The member goes on abstaining on its disk.
+#[tokio::test]
+async fn a_halted_member_does_not_end_its_abstention() {
+    use crate::persistence::VoteFloorRecord::{NoFloor, Set};
+    let dir = tempfile::tempdir().expect("a dir");
+    let (mut rig, saves) = with_a_collected_floor(dir.path()).await;
+    let (a, header, body) = block(1, ID.genesis_hash);
+    commit_in_33(&mut rig, a);
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    rig.svc.remember_block(a, &header);
+    rig.svc.remember_body(a, body);
+    rig.svc.remember_imported(a);
+    rig.svc.safety_halt = Some(crate::safety_halt::SafetyHalt::Unreadable { path: dir.path().join("evidence"), error: "damaged".into() });
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    let saved = saves.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!((saved, on_disk(dir.path())), (1, (NoFloor, Some(33))), "halted");
+    // The halt alone stood in the way.
+    rig.svc.safety_halt = None;
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    assert_eq!(on_disk(dir.path()), (Set(32), Some(33)));
+}
+
+/// The order on the disk at a commit that secures the floor: the commit's own
+/// checkpoint, the one that secures the floor, the floor file, the mark. Cut
+/// off before the last, the member would abstain at a restart; the running one
+/// tries again.
+#[tokio::test]
+async fn the_checkpoint_is_on_the_disk_before_the_abstention_ends() {
+    use crate::persistence::{write_cut, VoteFloorRecord::{NoFloor, Set}};
+    for (writes, then) in [(0, (NoFloor, None)), (1, (NoFloor, Some(33))), (2, (NoFloor, Some(33))), (3, (NoFloor, Some(33))), (4, (Set(32), Some(33)))] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut rig, _) = with_a_collected_floor(dir.path()).await;
+        let (a, header, body) = block(1, ID.genesis_hash);
+        rig.svc.remember_block(a, &header);
+        rig.svc.remember_body(a, body);
+        rig.svc.remember_imported(a);
+        rig.svc.make_durable(a).await;
+        commit_in_33(&mut rig, a);
+        let mut events = Vec::new();
+        write_cut::after(Some(writes));
+        let drained = within(rig.svc.drain_outputs(&mut events)).await;
+        write_cut::after(None);
+        drained.expect("drain");
+        assert_eq!(on_disk(dir.path()), then, "cut off after {writes} writes");
+        // A commit whose own checkpoint failed is not finalised here: its
+        // checkpoint is not written by this road either.
+        let later = if writes == 0 { (NoFloor, None) } else { (Set(32), Some(33)) };
+        rig.svc.floor_tried = None;
+        within(rig.svc.drain_outputs(&mut events)).await.expect("drain");
+        assert_eq!(on_disk(dir.path()), later, "cut off after {writes} writes, then tried again");
+    }
+}
+
+/// The block before the committed one is in the execution layer's memory only
+/// and has no journalled copy: the abstention stands until the layer has
+/// persisted it.
+#[tokio::test]
+async fn a_pruned_ancestor_that_is_not_persisted_does_not_end_the_abstention() {
+    use crate::persistence::VoteFloorRecord::{NoFloor, Set};
+    use n42_h2_execution::{ChainBlock, PersistedHeight};
+    let dir = tempfile::tempdir().expect("a dir");
+    let (mut rig, _) = with_a_collected_floor(dir.path()).await;
+    let persisted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let height = Arc::clone(&persisted);
+    rig.svc.driver.set_persisted_height(Arc::new(move || PersistedHeight::Known(height.load(std::sync::atomic::Ordering::SeqCst))));
+    let (a, header_a, _) = block(1, ID.genesis_hash);
+    let (b, header_b, body_b) = block(2, a);
+    rig.el.hold_block(ChainBlock { header: header_a, transactions: Vec::new(), withdrawals: None });
+    rig.svc.remember_block(b, &header_b);
+    rig.svc.remember_body(b, body_b);
+    rig.svc.remember_imported(a);
+    rig.svc.remember_imported(b);
+    rig.svc.make_durable(b).await;
+    let journalled = |rig: &Rig| [a, b].map(|hash| rig.svc.block_journal().expect("journal").contains(&hash));
+    assert_eq!(journalled(&rig), [true, true], "durable with its ancestor");
+
+    commit_in_33(&mut rig, b);
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    assert_eq!(journalled(&rig), [false, true], "the commit took the ancestor out");
+    assert_eq!(on_disk(dir.path()), (NoFloor, Some(33)), "it is in the layer's memory only");
+
+    persisted.store(1, std::sync::atomic::Ordering::SeqCst);
+    rig.svc.floor_tried = None;
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    assert_eq!(on_disk(dir.path()), (Set(32), Some(33)), "persisted by the layer");
+}
+
+/// Rule 5e (iii) through the road a commit vote takes: the bound of a block
+/// about to be journalled is the view this member is in.
+#[tokio::test]
+async fn a_block_above_the_view_it_is_certified_in_is_not_journalled() {
+    let (keys, set) = shared_keys();
+    for (view, journalled) in [(9, true), (10, false), (1_000, false)] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let mut rig = recovered_node(&keys, &set, 0, 9).await;
+        rig.svc = rig.svc.with_block_journal(crate::block_journal::BlockJournal::open(dir.path()).expect("journal"));
+        rig.svc.header_rules.profile1 = true;
+        let mut header = block(1, ID.genesis_hash).1;
+        header.extra_data = n42_h2_consensus::HeaderExtra::for_view(view).encode();
+        let hash = header.hash_slow();
+        let body = alloy_primitives::Bytes::from(n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None));
+        rig.svc.remember_block(hash, &header);
+        rig.svc.remember_body(hash, body);
+        rig.svc.make_durable(hash).await;
+        assert_eq!(rig.svc.block_journal().expect("journal").contains(&hash), journalled, "view {view} in view 9");
+    }
+}
+
+/// Rule 5e: a Timeout whose TC enters a higher view has arrived and its
+/// signatures are being checked beside the loop. The floor waits for it.
+#[tokio::test]
+async fn a_collected_floor_covers_a_message_whose_check_runs() {
+    let (keys, set) = shared_keys();
+    let mut asker = node_in(&keys, &set, 0, None).await;
+    asker.svc = asker.svc.with_view_reports(false, true);
+    asker.svc.engine.abstain_without_floor();
+    let peer = *asker.svc.transport.local_peer_id();
+    let nonce = asker.svc.view_reports.due_round(std::time::Instant::now(), &[peer; 3]).first().expect("a round").1;
+    let mut outcome = None;
+    for i in 1..4 {
+        let mut member = node_in(&keys, &set, i, None).await;
+        let body = member.svc.engine.view_report(nonce).expect("a report");
+        outcome = asker.svc.view_reports.on_reply(&mut asker.svc.engine, peer, nonce, Ok(body));
+    }
+    assert!(outcome.expect("2f+1 members").floor < 16);
+
+    let mut timeout = checks_tests::timeout(&asker, 1, 1, 16, checks_tests::genesis_qc());
+    let H2Message::Timeout(message) = &mut timeout.message else { unreachable!("a Timeout") };
+    message.high_tc = Some(checks_tests::tc(&asker, 15));
+    asker.svc.message_arrived(peer, super::checks::Road::Direct, timeout);
+    assert!(!asker.svc.checks.under_way.is_empty(), "its check runs");
+    asker.svc.settle_collected_floor(&mut Vec::new()).await.expect("settled");
+    assert_eq!(asker.svc.engine.current_view(), 16);
+    assert!(asker.svc.engine.vote_floor().floor() >= Some(16), "{:?}", asker.svc.engine.vote_floor());
 }

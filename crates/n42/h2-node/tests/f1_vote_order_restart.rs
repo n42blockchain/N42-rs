@@ -188,6 +188,9 @@ impl VoteLogWriter for EntryWritesLost {
     fn record_vote_floor(&self, floor: u64) -> ConsensusResult<()> {
         self.0.record_vote_floor(floor)
     }
+    fn record_collected_floor(&self, floor: u64) -> ConsensusResult<()> {
+        self.0.record_collected_floor(floor)
+    }
     // record_view and every entry write keep the trait's no-op default.
 }
 

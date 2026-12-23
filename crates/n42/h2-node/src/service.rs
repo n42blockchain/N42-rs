@@ -410,6 +410,10 @@ pub struct H2Service<E> {
     meshed: bool,
     /// Persists consensus state before a commit is announced as final.
     checkpoint: Option<Box<CheckpointWriter>>,
+    /// The last commit in the checkpoint this process wrote: view and block.
+    checkpointed: Option<(u64, B256)>,
+    /// When `Self::secure_collected_floor` last tried.
+    floor_tried: Option<std::time::Instant>,
     /// The builder declined to propose for the current view — the period had
     /// not elapsed — so the next step must not wait for the view to time out
     /// before asking again. See [`PROPOSE_RETRY`].
@@ -2443,6 +2447,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             after_build_hook: None,
             meshed: false,
             checkpoint: None,
+            checkpointed: None,
+            floor_tried: None,
             proposal_deferred: false,
             inbound_forward: None,
             refused_inbound: None,
@@ -3841,6 +3847,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.report_committed_head_wait(std::time::Instant::now());
         self.report_checks(std::time::Instant::now());
         self.hold_view_clock_until_meshed();
+        self.settle_collected_floor(&mut events).await?;
 
         // Drain, then propose, then drain again — before waiting, not after.
         //
@@ -5046,7 +5053,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             TransportEvent::ViewReportRequest { peer, nonce, channel } => {
                 // No report: the channel drops and the peer sees a no-reply.
-                match self.view_reports.answer(&mut self.engine, &peer, nonce, std::time::Instant::now()) {
+                match self.answer_view_report(&peer, nonce) {
                     Ok(body) => self.transport.respond_view_report(channel, body),
                     Err(why) => debug!(target: "n42.h2.node", %peer, ?why, "view report request: no reply"),
                 }
@@ -5097,6 +5104,17 @@ impl<E: ExecutionLayer> H2Service<E> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// This node's signed view report for `peer`, or why it sends none. None
+    /// in the safety halt. Read from the halt itself, not from the engine's
+    /// reason: `halt_voting` keeps the first one, so a conflict proven after a
+    /// `commit_invalid` would not show there.
+    fn answer_view_report(&mut self, peer: &PeerId, nonce: B256) -> Result<Vec<u8>, crate::view_reports::NoReply> {
+        if self.safety_halt.is_some() {
+            return Err(crate::view_reports::NoReply::SafetyHalt);
+        }
+        self.view_reports.answer(&mut self.engine, peer, nonce, std::time::Instant::now())
     }
 
     /// Hands a mobile-verification message to the relay task, if there is one.
@@ -5427,6 +5445,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                 moved = true;
             }
         }
+        // Before what is named is settled: the proof may import a block.
+        self.secure_collected_floor().await;
         // What was named, or has room now.
         moved |= self.settle_unnamed(events).await;
         while let Some(output) = self.next_output() {
@@ -5606,9 +5626,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         // Durability first, and only for the output that announces finality.
         // See the module docs: the Engine API has no way to un-finalise a block.
-        if let (EngineOutput::BlockCommitted { view, block_hash, .. }, Some(write)) =
-            (&output, self.checkpoint.as_ref())
-            && let Err(error) = write(&self.engine)
+        if let EngineOutput::BlockCommitted { view, block_hash, .. } = &output
+            && let Err(error) = self.write_checkpoint()
         {
             self.checkpoint_failures += 1;
             metrics::counter!(METRIC_CHECKPOINT_FAILURES_TOTAL).increment(1);
@@ -9595,13 +9614,118 @@ impl<E: ExecutionLayer> H2Service<E> {
             .is_some_and(|leader| n42_h2_consensus::verify_seal(header, &leader).is_ok())
     }
 
+    /// Puts the floor of a completed round of view reports in force, after the
+    /// events that have already arrived: a certificate among them may enter a
+    /// view this member was in before it lost its record (rule 5e). Until
+    /// nothing came for `SETTLE_QUIET` and no message is being checked, so that
+    /// what is still in a connection's task or in a check counts; bounded, so a peer that keeps sending cannot
+    /// hold the floor back. An abstaining member has nothing to sign meanwhile.
+    async fn settle_collected_floor(&mut self, events: &mut Vec<ServiceEvent>) -> Result<(), ServiceError> {
+        /// No event for this long: everything that had arrived is handled.
+        const SETTLE_QUIET: std::time::Duration = std::time::Duration::from_millis(100);
+        /// The floor is set after this long whatever still comes.
+        const SETTLE_AT_MOST: std::time::Duration = std::time::Duration::from_secs(1);
+        if !self.view_reports.floor_due() {
+            return Ok(());
+        }
+        let end = tokio::time::Instant::now() + SETTLE_AT_MOST;
+        while tokio::time::Instant::now() < end {
+            // One that waited for its view may be near by now.
+            self.start_checks();
+            let quiet = (tokio::time::Instant::now() + SETTLE_QUIET).min(end);
+            tokio::select! {
+                biased;
+                event = self.transport.next_event() => {
+                    self.handle_transport_event(event.ok_or(ServiceError::TransportEnded)?)?;
+                }
+                Some(checked) = self.checks.back.1.recv() => self.settle_check(checked),
+                // A message whose check runs has arrived too.
+                () = tokio::time::sleep_until(quiet) => if self.checks.under_way.is_empty() { break },
+            }
+            self.drain_outputs(events).await?;
+        }
+        self.view_reports.settle(&mut self.engine);
+        Ok(())
+    }
+
+    /// The one place that ends an abstention on the disk, once the last commit
+    /// secures the collected vote floor
+    /// (`ConsensusEngine::collected_floor_secured`) and its block is proven
+    /// durable with every ancestor ([`Self::proven_durable`]): the checkpoint
+    /// is written, and only then the floor settled. The commit's own checkpoint
+    /// ends nothing: the block may come after it, and on a chain that then
+    /// stands still there is no later one. A block that came by a pull is
+    /// journalled for no commit vote, so that is asked for here. Only for a
+    /// commit whose checkpoint went through: one that was held back is not
+    /// written by this road. A failed step is tried again. Nothing on any other
+    /// member.
+    async fn secure_collected_floor(&mut self) {
+        /// The least time between two tries.
+        const RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+        let Some(floor) = self.engine.collected_floor() else { return };
+        let (view, block) = (self.engine.last_committed_qc().view, self.engine.last_committed_qc().block_hash);
+        if view <= floor
+            || self.checkpointed != Some((view, block))
+            || !self.imported.contains(&block)
+            || self.safety_halt.is_some()
+            || self.floor_tried.is_some_and(|at| at.elapsed() < RETRY)
+        {
+            return;
+        }
+        self.floor_tried = Some(std::time::Instant::now());
+        if self.engine.collected_floor_secured().is_none() {
+            self.make_durable(block).await;
+        }
+        if self.engine.collected_floor_secured().is_none() {
+            return;
+        }
+        // The engine remembers that the block was durable; the proof asks the
+        // journal and the execution layer as they are now.
+        if let Err(reason) = self.proven_durable(block).await {
+            debug!(target: "n42.h2.node", view, %block, reason, "the commit above the collected vote floor does not end the abstention yet");
+            return;
+        }
+        // The proof may have told the engine of a block. A commit from that
+        // goes the way of every commit first.
+        if self.engine.last_committed_qc().block_hash != block {
+            return;
+        }
+        if let Err(error) = self.write_checkpoint() {
+            warn!(target: "n42.h2.node", %error, view, "could not write the checkpoint that secures the collected vote floor; tried again");
+        } else if let Err(error) = self.engine.settle_collected_floor() {
+            warn!(target: "n42.h2.node", %error, view, "could not end the abstention on the disk; tried again");
+        }
+    }
+
+    /// Writes the checkpoint, when the node keeps one. It ends no abstention:
+    /// that is for [`Self::secure_collected_floor`] alone.
+    fn write_checkpoint(&mut self) -> Result<(), String> {
+        let Some(write) = self.checkpoint.as_ref() else { return Ok(()) };
+        write(&self.engine)?;
+        let committed = self.engine.last_committed_qc();
+        self.checkpointed = Some((committed.view, committed.block_hash));
+        Ok(())
+    }
+
     /// AM35: makes `block_hash` and every ancestor durable here, then tells
     /// the engine ([`ConsensusEvent::BlockDurable`]), which releases the
     /// commit vote it holds. An ancestor at or below the execution layer's
     /// persisted height is durable there; any other one not journalled yet
     /// is journalled with the block, ancestors first. A body or header not
     /// here yet leaves the block pending, tried again on the next drain.
+    ///
+    /// Rule 5e (iii), profile 1: a header view on the disk counts for this
+    /// member's floor, so it is bounded before it gets there. The block's is at
+    /// most the view it is certified in, and each parent's is below its
+    /// child's. A header that names no view gives no bound of its own; the one
+    /// in force stays.
     async fn make_durable(&mut self, block_hash: B256) {
+        let certified = self.engine.certified_view(&block_hash);
+        self.make_durable_under(block_hash, certified).await;
+    }
+
+    /// [`Self::make_durable`] for a block certified in the view `certified`.
+    async fn make_durable_under(&mut self, block_hash: B256, certified: u64) {
         /// The most blocks one request journals (the block and the
         /// ancestors above the persisted height that are not journalled).
         const MAX_WALK: usize = 64;
@@ -9620,6 +9744,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         let el = self.driver.execution_layer_arc();
         let mut chain: Vec<(u64, B256, B256)> = Vec::new();
+        let mut below = certified.saturating_add(1);
         let mut current = block_hash;
         let mut complete = false;
         while chain.len() < MAX_WALK {
@@ -9635,13 +9760,15 @@ impl<E: ExecutionLayer> H2Service<E> {
             // The header here, else the execution layer's (after a restart
             // the layer holds blocks this node has no header for).
             let header = match self.block_headers.get(&current) {
-                Some(header) => Some((header.number, header.parent_hash)),
+                Some(header) => Some((header.number, header.parent_hash, n42_h2_consensus::header_view(header))),
                 None => match el.block_by_hash(current).await {
-                    Ok(Some(block)) => Some((block.header.number, block.header.parent_hash)),
+                    Ok(Some(block)) => {
+                        Some((block.header.number, block.header.parent_hash, n42_h2_consensus::header_view(&block.header)))
+                    }
                     _ => None,
                 },
             };
-            let Some((number, parent)) = header else { break };
+            let Some((number, parent, view)) = header else { break };
             // Persisted by hash, not by height: the layer's canonical block
             // at this number is this one, and the number is persisted.
             if let Some(persisted) = persisted
@@ -9651,6 +9778,17 @@ impl<E: ExecutionLayer> H2Service<E> {
             {
                 complete = true;
                 break;
+            }
+            if self.header_rules.is_profile1()
+                && let Some(view) = view.ok().filter(|view| *view > 0)
+            {
+                if view >= below {
+                    error!(target: "n42.h2.node", ?block_hash, refused = ?current, number, view, below,
+                        "not journalled: a header's view is not below its child's, or is above the certified one; no commit vote for the block");
+                    self.durability_pending.retain(|(pending, _)| *pending != block_hash);
+                    return;
+                }
+                below = view;
             }
             chain.push((number, current, parent));
             current = parent;

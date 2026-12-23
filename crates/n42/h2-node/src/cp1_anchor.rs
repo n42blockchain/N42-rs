@@ -332,6 +332,14 @@ pub fn lock_from_anchor(engine: &mut ConsensusEngine, payload: &[u8]) -> AnchorS
     AnchorSeed::LockRaised { qc_view: qc.view }
 }
 
+/// The block of the anchor file in `datadir`, as far as it decodes; the QC is
+/// not verified here.
+pub(crate) fn anchor_block(datadir: &Path) -> Option<B256> {
+    let payload = read_anchor(datadir).ok().flatten()?;
+    let checked = check_commit_qc_capped(&CommitQcRequest::HIGHEST, &payload, MAX_BUNDLE_ANCHOR_HEADERS).ok()?;
+    Some(B256::from(checked.qc.block_hash))
+}
+
 /// The anchor's `CommitQC` and its hash-chained headers, for the
 /// committed-head rule (which re-verifies the QC in full): `None` when the
 /// payload does not decode or the QC is not a commit anchor here. Call it

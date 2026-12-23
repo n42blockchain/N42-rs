@@ -1781,3 +1781,47 @@ async fn a_withheld_block_whose_parent_only_the_layer_has_is_executed() {
     stage.drain().await;
     assert!(stage.executed().contains(&block.0));
 }
+
+/// The proof that ends an abstention may find an ancestor in the execution
+/// layer that this service did not know as imported. A block that waited for
+/// that ancestor starts in the same drain, not with the next event.
+#[tokio::test]
+async fn a_block_on_an_ancestor_the_floors_proof_found_starts_in_that_drain() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut stage = Stage::at_view_2(1).await;
+    let journal = crate::block_journal::BlockJournal::open(dir.path()).expect("journal");
+    stage.rig.svc = stage.rig.svc.with_block_journal(journal).with_checkpoint(|_| Ok(()));
+    stage.rig.svc.engine.abstain_without_floor();
+    let floor = stage.rig.svc.engine.take_collected_floor(4, 0).expect("a floor");
+    let a = stage.block_on(&stage.base.1, 2, 0);
+    let b = stage.block_on(&a.1, 3, 0);
+    stage.rig.svc.remember_body(stage.base.0, stage.base.2.clone());
+    for (hash, header, body) in [&a, &b] {
+        stage.rig.svc.remember_block(*hash, header);
+        stage.rig.svc.remember_body(*hash, body.clone());
+        stage.rig.svc.engine.remember_parent(*hash, header.parent_hash);
+        stage.rig.svc.remember_imported(*hash);
+        stage.rig.el.hold_block(n42_h2_execution::ChainBlock { header: header.clone(), transactions: Vec::new(), withdrawals: None });
+    }
+    stage.rig.svc.make_durable_under(b.0, floor + 1).await;
+    assert!([a.0, b.0].iter().all(|hash| stage.rig.svc.block_journal().expect("journal").contains(hash)));
+
+    let mut commit = stage.qc(floor + 1, b.0);
+    commit.aggregate_signature = stage.quorum(&commit_signing_message(ID, floor + 1, b.0, B256::ZERO));
+    let commit_qc = wire_bridge::qc_to_engine(&commit, 4, "test").expect("a QC");
+    let decide = n42_h2_primitives::consensus::Decide { view: floor + 1, block_hash: b.0, commit_qc, validator_changes_hash: B256::ZERO };
+    stage.rig.svc.engine.process_event(ConsensusEvent::Message(n42_h2_primitives::consensus::ConsensusMessage::Decide(decide))).expect("the commit");
+    // The commit's own drain, with the proof not due yet.
+    stage.rig.svc.floor_tried = Some(Instant::now());
+    stage.drain().await;
+    assert_eq!(stage.rig.svc.engine.collected_floor(), Some(floor));
+    stage.rig.svc.floor_tried = None;
+    stage.rig.svc.imported.remove(&a.0);
+    let next = stage.block_on(&a.1, floor + 2, 1);
+    stage.arrive(Road::Push, &next);
+    assert!(stage.waits(&next), "its parent is not imported here");
+    stage.drain().await;
+    assert_eq!(stage.rig.svc.engine.collected_floor(), None, "the abstention ended");
+    assert!(stage.rig.svc.imported.contains(&a.0), "by a proof that found the parent");
+    assert!(stage.executed().contains(&next.0), "started in the same drain");
+}

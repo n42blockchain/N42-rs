@@ -46,7 +46,7 @@ async fn decide(rig: &mut Rig, qc: QuorumCertificate) -> Vec<ServiceEvent> {
 
 /// One member of four whose committed chain is blocks 1..=3 (block 3
 /// committed at view 3), the headers held. Returns the rig and the chain.
-async fn committed_rig() -> (Rig, Vec<(B256, Header, alloy_primitives::Bytes)>) {
+pub(super) async fn committed_rig() -> (Rig, Vec<(B256, Header, alloy_primitives::Bytes)>) {
     let mut rig = node(4, 0, None).await;
     let blocks = chain(3);
     for (hash, header, _) in &blocks {
@@ -58,6 +58,16 @@ async fn committed_rig() -> (Rig, Vec<(B256, Header, alloy_primitives::Bytes)>) 
     ours.block_hash = blocks[2].0;
     rig.svc.sync_note_commit(Some(3), &ours, &mut events);
     (rig, blocks)
+}
+
+/// [`committed_rig`] after a verified commit of another block at height 3:
+/// in the safety halt.
+pub(super) async fn conflicted(rig: &mut Rig) {
+    let (theirs, header, _) = sibling_of_three();
+    rig.svc.remember_block(theirs, &header);
+    let qc = commit_qc(rig, &[0, 1, 2], 5, theirs, theirs);
+    decide(rig, qc).await;
+    assert_eq!(rig.svc.safety_halt().map(|halt| halt.reason()), Some("conflict"));
 }
 
 /// Another block at height 3 (its parent is not block 2).

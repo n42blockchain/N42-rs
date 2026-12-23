@@ -167,6 +167,10 @@ impl n42_h2_consensus::VoteLogWriter for TapLog {
         self.inner.record_vote_floor(floor)
     }
 
+    fn record_collected_floor(&self, floor: u64) -> n42_h2_consensus::ConsensusResult<()> {
+        self.inner.record_collected_floor(floor)
+    }
+
     // The entry certificate a view is entered by (V14-1): without these the
     // file never holds one and the member stays under the E < S silence.
     fn record_view_entry(&self, view: u64, entry: &n42_h2_primitives::consensus::EntryCertificate) -> n42_h2_consensus::ConsensusResult<()> {
@@ -286,8 +290,12 @@ async fn build_node_prepared(
     }
     prepare(&mut engine);
 
-    let el = MockExecutionLayer::new();
-    let driver = ExecutionDriver::new(el.clone(), identity.genesis_hash);
+    let el = MockExecutionLayer::on_genesis(identity.genesis_hash);
+    let mut driver = ExecutionDriver::new(el.clone(), identity.genesis_hash);
+    if journal_less {
+        // The mock persists nothing and says so: the journal below holds all.
+        driver.set_persisted_height(Arc::new(|| n42_h2_execution::PersistedHeight::Known(0)));
+    }
     let mut service = H2Service::new(transport, engine, driver, output_rx, VALIDATORS);
     if store.is_some() {
         // v1.4 V14-1: every member with a store serves view reports (to any
@@ -304,6 +312,12 @@ async fn build_node_prepared(
                 .save(&n42_h2_node::persistence::checkpoint_from(engine))
                 .map_err(|error| error.to_string())
         });
+        if journal_less {
+            // A collected floor is settled only on a commit that is proven
+            // durable here with its ancestors.
+            let journal = n42_h2_node::block_journal::BlockJournal::open(dir.join("block-journal")).expect("journal");
+            service = service.with_block_journal(journal);
+        }
     }
     if propose {
         service = service.with_payload_attributes(attributes);
@@ -777,7 +791,7 @@ async fn a_member_whose_journal_was_wiped_takes_w0_plus_two_from_signed_view_rep
         }
     })
     .await
-    .expect("the journal-less member persists a floor from its peers' reports");
+    .expect("the journal-less member persists a floor from its peers' reports, and a commit above it");
     // The peers held a certificate of at least the committed view: W0 >= it.
     assert!(floor >= committed + 2, "floor {floor} = W0 + 2 with W0 >= {committed}");
 
@@ -920,11 +934,6 @@ async fn under_leader_tenures_only_committed_blocks_are_safe_or_finalized() {
             build_node_prepared(index, key, &validator_set, identity, first_addr.clone(), true, false, None, false, &tenure)
                 .await;
         let Node { service, el } = node;
-        // A member that has not imported its parent yet does not build.
-        el.set_behaviour(n42_h2_execution::MockBehaviour {
-            syncing_above: Some(identity.genesis_hash),
-            ..Default::default()
-        });
         els.push(el.clone());
         if first_addr.is_none() {
             first_addr = Some(addr);
@@ -1034,7 +1043,7 @@ async fn build_gap_node_prepared(
         ConsensusEngine::new(index as u32, key, validator_set.clone(), base_ms, base_ms * 4, output_tx);
     engine.enable_h2_v4_signing(identity);
     prepare(&mut engine);
-    let el = MockExecutionLayer::new();
+    let el = MockExecutionLayer::on_genesis(identity.genesis_hash);
     let driver = ExecutionDriver::new(el.clone(), identity.genesis_hash);
     // Gossip-only votes: no vote hello, so no mapping is learned beyond
     // `members` (empty for the cold-start case).

@@ -1,0 +1,611 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The start table row by row, over real store files.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use alloy_primitives::B256;
+use n42_h2_consensus::{committed_head_marker, HeaderExtra, VoteLogWriter as _};
+use n42_h2_primitives::consensus::QuorumCertificate;
+
+use super::*;
+use crate::block_journal::{BlockJournal, JOURNAL_DIR};
+use crate::persistence::{write_cut, ConsensusCheckpoint, ConsensusStore};
+
+const LOG: &str = "vote-log.bin";
+const FLOOR: &str = "vote-floor.bin";
+const ABSTAIN: &str = "vote-abstain.bin";
+const GENESIS: ElHead = ElHead::GENESIS;
+
+fn head(number: u64, view: u64) -> ElHead {
+    ElHead { number, view: Some(view) }
+}
+
+fn dir() -> tempfile::TempDir {
+    tempfile::tempdir().expect("a dir")
+}
+
+/// One start, as a new process makes it.
+fn start(dir: &Path, operator: Option<u64>, el: ElHead) -> Result<FloorStart, StoreError> {
+    ConsensusStore::open(dir).expect("open").floor_start(operator, el)
+}
+
+/// Every file below `dir` with its bytes.
+fn files(dir: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).expect("read") {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            out.extend(files(&path));
+        } else {
+            out.insert(path.clone(), std::fs::read(&path).expect("bytes"));
+        }
+    }
+    out
+}
+
+/// Refused, twice in a row and for the same reason, with nothing written.
+fn refused(dir: &Path, operator: u64, el: ElHead) -> StoreError {
+    let before = files(dir);
+    let errs: Vec<StoreError> = (0..2).map(|_| start(dir, Some(operator), el).expect_err("refused")).collect();
+    assert_eq!(files(dir), before, "a refused start changes nothing");
+    assert_eq!(errs[0].to_string(), errs[1].to_string());
+    errs.into_iter().next().expect("two")
+}
+
+fn checkpoint(view: u64) -> ConsensusCheckpoint {
+    ConsensusCheckpoint {
+        view,
+        locked_qc: QuorumCertificate::genesis(),
+        last_committed_qc: QuorumCertificate::genesis(),
+        consecutive_timeouts: 0,
+        last_voted_view: 0,
+        last_commit_voted_view: 0,
+    }
+}
+
+fn journal(dir: &Path, view: Option<u64>) {
+    let header = alloy_consensus::Header {
+        number: 1,
+        extra_data: view.map_or_else(Default::default, |view| HeaderExtra::for_view(view).encode()),
+        ..Default::default()
+    };
+    let header = n42_h2_consensus::N42Header::from(header);
+    let body = n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None);
+    BlockJournal::open(dir.join(JOURNAL_DIR)).expect("journal").append(1, header.hash_slow(), B256::ZERO, &body).expect("append");
+}
+
+fn vote(dir: &Path, view: u64) {
+    let log = ConsensusStore::open(dir).expect("open").vote_log().expect("log");
+    log.record_vote(view, &QuorumCertificate::genesis()).expect("vote");
+}
+
+fn marker(dir: &Path) {
+    let marker = committed_head_marker::Marker { hash: B256::repeat_byte(9), height: Some(7), qc: vec![1] };
+    committed_head_marker::write(&committed_head_marker::marker_path(dir), &marker).expect("marker");
+}
+
+/// A trace alone: what it writes, and the view the refusal names for it.
+type Trace = (&'static str, fn(&Path), Option<u64>);
+
+const TRACES: [Trace; 4] = [
+    ("checkpoint", |dir| ConsensusStore::open(dir).expect("open").save(&checkpoint(12)).expect("save"), Some(12)),
+    ("marker", marker, None),
+    ("journal", |dir| journal(dir, Some(16)), Some(16)),
+    ("floor", |dir| {
+        start(dir, Some(5), GENESIS).expect("a new chain");
+        std::fs::remove_file(dir.join(LOG)).expect("the log");
+    }, None),
+];
+
+/// A and C: a new chain, whatever its start was cut off after. The new log
+/// holds a record from the first moment.
+#[test]
+fn a_new_member_keeps_its_floor_through_restarts() {
+    let dir = dir();
+    drop(ConsensusStore::open(dir.path()).expect("open").vote_log().expect("log"));
+    assert_eq!(std::fs::metadata(dir.path().join(LOG)).expect("log").len(), 20, "not 0 bytes");
+    assert_eq!(start(dir.path(), Some(0), GENESIS).expect("cut off after the log"), FloorStart::Floor(0));
+    for operator in [None, Some(0), None] {
+        assert_eq!(start(dir.path(), operator, GENESIS).expect("nothing signed yet"), FloorStart::Floor(0));
+    }
+    assert_eq!(start(dir.path(), Some(9), GENESIS).expect("raised"), FloorStart::Floor(9));
+    assert_eq!(start(dir.path(), Some(3), GENESIS).expect("never lowered"), FloorStart::Floor(9));
+    assert_eq!(start(dir.path(), None, head(4, 8)).expect("a head below it"), FloorStart::Floor(9));
+
+    // A lone 0-byte log says nothing.
+    let lone = self::dir();
+    std::fs::write(lone.path().join(LOG), b"").expect("log");
+    assert_eq!(start(lone.path(), Some(0), GENESIS).expect("a new chain"), FloorStart::Floor(0));
+}
+
+/// A with an execution layer that has blocks: a snapshot, or a directory
+/// lost as a whole.
+#[test]
+fn a_floor_without_a_record_is_above_the_execution_head() {
+    let dir = dir();
+    for floor in [0, 39, 40] {
+        let err = refused(dir.path(), floor, head(30, 40));
+        assert!(matches!(err, StoreError::FloorTooLow { view: 40, .. }), "{err}");
+    }
+    let err = refused(dir.path(), 1_000, ElHead { number: 30, view: None });
+    assert!(matches!(err, StoreError::FloorNotChecked { .. }), "{err}");
+    assert_eq!(start(dir.path(), Some(41), head(30, 40)).expect("above it"), FloorStart::Floor(41));
+    assert_eq!(start(self::dir().path(), None, head(30, 40)).expect("no floor"), FloorStart::Abstain);
+}
+
+/// B, D and F: every operator floor is refused, a start without one abstains
+/// and records the loss, and only a collected floor ends it.
+#[test]
+fn a_lost_vote_record_takes_no_operator_floor() {
+    for (name, write, names) in TRACES {
+        for loss in ["missing", "cut", "empty"] {
+            let dir = dir();
+            write(dir.path());
+            let log = dir.path().join(LOG);
+            match loss {
+                "missing" => {}
+                "cut" => std::fs::write(&log, b"").expect("cut"),
+                _ if name == "floor" => continue, // C: a member that signed nothing yet
+                _ => drop(crate::persistence::FileVoteLog::open(&log).expect("an old empty log")),
+            }
+            for floor in [0, 17, 1_000] {
+                let err = refused(dir.path(), floor, GENESIS);
+                assert!(matches!(err, StoreError::FloorAfterLoss { .. }), "{name} {loss}: {err}");
+                if let Some(view) = names {
+                    assert!(err.to_string().contains(&format!("name view {view} at least")), "{name}: {err}");
+                }
+            }
+            let held = if name == "floor" { 5 } else { 0 };
+            for _ in 0..2 {
+                assert_eq!(start(dir.path(), None, GENESIS).expect("abstains"), FloorStart::AbstainAfterLoss(held), "{name} {loss}");
+            }
+            assert!(matches!(refused(dir.path(), 1_000, GENESIS), StoreError::FloorAfterLoss { .. }), "{name} {loss}: still lost");
+
+            // What the engine writes when it collected its floor: the loss
+            // stays on record, with the floor as the least one.
+            let store = ConsensusStore::open(dir.path()).expect("open");
+            store.vote_log().expect("log").record_collected_floor(3).expect("floor");
+            assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Lost(3.max(held)), "{name} {loss}");
+            assert_eq!(start(dir.path(), None, GENESIS).expect("abstains"), FloorStart::AbstainAfterLoss(3.max(held)), "{name} {loss}");
+            // What ends it: the floor in both files.
+            store.vote_log().expect("log").record_vote_floor(3).expect("floor");
+            assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Set(3.max(held)), "{name} {loss}");
+            // S1: the floor is kept twice; a floor file that is lost, or an
+            // older one put back, does not lower it.
+            for older in [None, Some(0u64)] {
+                if older.is_none() {
+                    std::fs::remove_file(dir.path().join(FLOOR)).expect("the floor file");
+                }
+                if let Some(floor) = older {
+                    let other = self::dir();
+                    start(other.path(), Some(floor), GENESIS).expect("a new chain");
+                    std::fs::copy(other.path().join(FLOOR), dir.path().join(FLOOR)).expect("put back");
+                }
+                assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Set(3.max(held)), "{name} {loss} {older:?}");
+            }
+        }
+    }
+}
+
+/// D by the execution layer alone: an old empty log, a head from k on.
+#[test]
+fn an_empty_log_below_the_execution_head_is_a_lost_one() {
+    for el in [head(30, 5), head(30, 40), ElHead { number: 30, view: None }] {
+        let dir = dir();
+        start(dir.path(), Some(5), GENESIS).expect("a new chain");
+        assert!(matches!(refused(dir.path(), 100, el), StoreError::FloorAfterLoss { .. }), "{el:?}");
+        assert_eq!(start(dir.path(), None, el).expect("abstains"), FloorStart::AbstainAfterLoss(5), "{el:?}");
+    }
+}
+
+/// E: a member that abstained takes a floor above every view its log, its
+/// journalled headers and the execution layer name.
+#[test]
+fn a_floor_after_an_abstention_is_above_every_view_here() {
+    let dir = dir();
+    assert_eq!(start(dir.path(), None, GENESIS).expect("abstains"), FloorStart::Abstain);
+    let copy = |name: &str| {
+        let to = self::dir();
+        for file in [LOG, FLOOR, ABSTAIN] {
+            std::fs::copy(dir.path().join(file), to.path().join(file)).unwrap_or_else(|err| panic!("{name}: {err}"));
+        }
+        to
+    };
+    let unsigned = copy("nothing signed");
+    assert_eq!(start(unsigned.path(), Some(0), GENESIS).expect("nothing signed"), FloorStart::Floor(0));
+    assert_eq!(start(unsigned.path(), None, GENESIS).expect("kept"), FloorStart::Floor(0));
+
+    let log = ConsensusStore::open(dir.path()).expect("open").vote_log().expect("log");
+    log.record_timeout(4, &QuorumCertificate::genesis()).expect("a Timeout");
+    for floor in [0, 4] {
+        assert!(matches!(refused(dir.path(), floor, GENESIS), StoreError::FloorTooLow { view: 4, .. }));
+    }
+    let journalled = copy("journalled");
+    journal(journalled.path(), Some(16));
+    assert!(matches!(refused(journalled.path(), 16, GENESIS), StoreError::FloorTooLow { view: 16, .. }));
+    let unreadable = copy("unreadable");
+    journal(unreadable.path(), None);
+    assert!(matches!(refused(unreadable.path(), 1_000, GENESIS), StoreError::FloorNotChecked { .. }));
+    assert_eq!(start(unreadable.path(), None, GENESIS).expect("goes on"), FloorStart::Abstain);
+    assert!(matches!(refused(dir.path(), 9, head(3, 9)), StoreError::FloorTooLow { view: 9, .. }));
+    assert_eq!(start(dir.path(), Some(5), GENESIS).expect("above all"), FloorStart::Floor(5));
+}
+
+/// 5e (v): with a log that has records, a floor file that is gone, or an
+/// older one put back, does not end an abstention.
+#[test]
+fn an_abstention_outlives_its_floor_file() {
+    let dir = dir();
+    start(dir.path(), Some(2), GENESIS).expect("a new chain");
+    let older = std::fs::read(dir.path().join(FLOOR)).expect("the older floor");
+    std::fs::remove_dir_all(dir.path()).expect("lost");
+    std::fs::create_dir(dir.path()).expect("dir");
+    assert_eq!(start(dir.path(), None, GENESIS).expect("abstains"), FloorStart::Abstain);
+    vote(dir.path(), 8);
+    for put_back in [None, Some(&older)] {
+        match put_back {
+            None => std::fs::remove_file(dir.path().join(FLOOR)).expect("gone"),
+            Some(bytes) => std::fs::write(dir.path().join(FLOOR), bytes).expect("put back"),
+        }
+        for _ in 0..2 {
+            assert_eq!(start(dir.path(), None, GENESIS).expect("starts"), FloorStart::Abstain, "{put_back:?}");
+        }
+        assert!(matches!(refused(dir.path(), 8, GENESIS), StoreError::FloorTooLow { view: 8, .. }));
+    }
+    // And the other way round, for a directory without a mark.
+    std::fs::remove_file(dir.path().join(ABSTAIN)).expect("the mark");
+    std::fs::remove_file(dir.path().join(FLOOR)).expect("the older floor");
+    let _ = start(dir.path(), None, GENESIS);
+    assert_eq!(start(dir.path(), None, GENESIS).expect("starts"), FloorStart::None, "it never abstained, as far as it shows");
+}
+
+/// G: a whole record binds by itself. A floor below what it names is refused,
+/// so one left in a script stops the next start.
+#[test]
+fn a_whole_record_starts_as_before() {
+    let dir = dir();
+    start(dir.path(), Some(0), GENESIS).expect("a new chain");
+    vote(dir.path(), 8);
+    assert_eq!(start(dir.path(), None, head(5, 7)).expect("restart"), FloorStart::Floor(0));
+    for floor in [0, 7] {
+        let err = refused(dir.path(), floor, head(5, 7));
+        assert!(matches!(err, StoreError::FloorBelowRecord { view: 8, what: "the vote log", .. }), "{err}");
+    }
+    assert_eq!(start(dir.path(), Some(8), head(5, 7)).expect("not below it"), FloorStart::Floor(8));
+    assert_eq!(start(dir.path(), Some(30), head(5, 7)).expect("above it"), FloorStart::Floor(30));
+    assert!(matches!(refused(dir.path(), 29, GENESIS), StoreError::FloorBelowRecord { view: 30, .. }));
+
+    let old = self::dir();
+    vote(old.path(), 8);
+    assert_eq!(start(old.path(), None, head(5, 7)).expect("a directory without a mark"), FloorStart::None);
+    assert!(matches!(refused(old.path(), 7, GENESIS), StoreError::FloorBelowRecord { view: 8, .. }));
+}
+
+fn key(seed: u8) -> n42_h2_primitives::BlsSecretKey {
+    n42_h2_primitives::BlsSecretKey::key_gen(&[seed; 32]).expect("key")
+}
+
+/// The member with key 1, at a tenure of 8 that rotates on timeout.
+fn member_store(dir: &Path) -> ConsensusStore {
+    let member = crate::persistence::StoreMember { key: key(1).public_key(), tenure: 8, rotate_from: Some(0), epoch_length: 0 };
+    ConsensusStore::open(dir).expect("open").for_member(member)
+}
+
+/// Journals a block of `view` sealed by the member `sealer`.
+fn sealed(dir: &Path, view: u64, sealer: u8) {
+    let header = alloy_consensus::Header { number: view, extra_data: HeaderExtra::for_view(view).encode(), ..Default::default() };
+    let mut header = n42_h2_consensus::N42Header::from(header);
+    n42_h2_consensus::seal_header(&mut header, &key(sealer)).expect("sealed");
+    let body = n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None);
+    BlockJournal::open(dir.join(JOURNAL_DIR)).expect("journal").append(view, header.hash_slow(), B256::ZERO, &body).expect("append");
+}
+
+/// H, the loss that the vote mark and the view alone do not both show: view 9
+/// commits, the member leads view 10, and only the vote log is put back.
+/// `copied` is what the older log held.
+#[test]
+fn an_older_vote_log_put_back_is_a_lost_record() {
+    type Write = fn(&Path);
+    let entered_10: Write = |dir| member_store(dir).vote_log().expect("log").record_view(10).expect("entry");
+    let own_vote_10: Write = |dir| vote(dir, 10);
+    let checkpoint_10: Write = |dir| {
+        let held = ConsensusCheckpoint { last_voted_view: 9, last_commit_voted_view: 9, ..checkpoint(10) };
+        member_store(dir).save(&held).expect("save");
+    };
+    for (what, copied, then, reason) in [
+        // (a) copied in view 5: the checkpoint names later votes.
+        ("copied in view 5", vec![], vec![own_9, entered_10, checkpoint_10], "names a vote in view 9"),
+        // (b) copied in view 10 before the own vote there: nothing else tells.
+        ("copied before the own vote", vec![own_9 as Write, entered_10], vec![checkpoint_10, own_vote_10, own_block_10], "has this key's seal"),
+        // (c) copied in view 5, no vote since: a block another member leads.
+        ("copied before the last views", vec![], vec![entered_10, other_block_10], "the block journal names view 10"),
+        ("a checkpoint alone", vec![], vec![entered_10, bare_checkpoint_10], "the checkpoint names view 10"),
+    ] {
+        let dir = dir();
+        start(dir.path(), Some(0), GENESIS).expect("a new chain");
+        let log = member_store(dir.path()).vote_log().expect("log");
+        log.record_view(5).expect("entry");
+        log.record_vote(5, &QuorumCertificate::genesis()).expect("vote");
+        drop(log);
+        copied.iter().for_each(|write| write(dir.path()));
+        let copy = std::fs::read(dir.path().join(LOG)).expect("the copy");
+        then.iter().for_each(|write| write(dir.path()));
+        let plan = member_store(dir.path()).check_start(None, GENESIS).expect("a whole record");
+        assert_eq!((plan.floor, plan.evidence.stale), (FloorStart::Floor(0), None), "{what}: nothing was put back yet");
+
+        std::fs::write(dir.path().join(LOG), copy).expect("put back");
+        let before = files(dir.path());
+        let err = member_store(dir.path()).floor_start(Some(1_000), GENESIS).expect_err("refused");
+        assert!(matches!(err, StoreError::FloorAfterLoss { .. }) && err.to_string().contains(reason), "{what}: {err}");
+        assert_eq!(files(dir.path()), before, "{what}");
+        for _ in 0..2 {
+            assert_eq!(member_store(dir.path()).floor_start(None, GENESIS).expect("abstains"), FloorStart::AbstainAfterLoss(0), "{what}");
+        }
+        // The collected floor stands for the views that the log lacks, once
+        // the abstention has ended.
+        member_store(dir.path()).vote_log().expect("log").record_vote_floor(16).expect("floor");
+        assert_eq!(member_store(dir.path()).floor_start(None, GENESIS).expect("goes on"), FloorStart::Floor(16), "{what}");
+    }
+}
+
+fn own_9(dir: &Path) {
+    let log = member_store(dir).vote_log().expect("log");
+    log.record_vote(9, &QuorumCertificate::genesis()).expect("vote");
+    log.record_commit_vote(9, &QuorumCertificate::genesis()).expect("commit vote");
+}
+
+fn own_block_10(dir: &Path) {
+    sealed(dir, 10, 1);
+}
+
+fn other_block_10(dir: &Path) {
+    sealed(dir, 10, 2);
+}
+
+fn bare_checkpoint_10(dir: &Path) {
+    member_store(dir).save(&checkpoint(10)).expect("save");
+}
+
+/// A crash after any write of a road that journals a block or writes a
+/// checkpoint is not called a loss: the log has the view, and the own vote,
+/// first.
+#[test]
+fn a_crash_between_two_writes_is_not_a_loss() {
+    type Write = fn(&Path);
+    fn enter<const VIEW: u64>(dir: &Path) {
+        member_store(dir).vote_log().expect("log").record_view(VIEW).expect("entry");
+    }
+    fn commit_at_10(dir: &Path) {
+        member_store(dir).save(&ConsensusCheckpoint { last_voted_view: 9, last_commit_voted_view: 9, ..checkpoint(10) }).expect("save");
+    }
+    /// A commit of view 30 whose entry of view 31 could not be written.
+    fn commit_30_in_view_10(dir: &Path) {
+        let last_committed_qc = QuorumCertificate { view: 30, ..QuorumCertificate::genesis() };
+        member_store(dir).save(&ConsensusCheckpoint { last_committed_qc, ..checkpoint(10) }).expect("save");
+    }
+    fn vote_10(dir: &Path) {
+        vote(dir, 10);
+    }
+    fn block_of_an_earlier_view(dir: &Path) {
+        sealed(dir, 8, 2);
+    }
+    let roads: [(&str, Vec<Write>); 6] = [
+        ("a follower's PrepareQC", vec![enter::<9>, own_9, enter::<10>, commit_at_10, other_block_10]),
+        ("the leader's own block", vec![enter::<9>, own_9, enter::<10>, commit_at_10, vote_10, own_block_10]),
+        ("a commit of a later view", vec![enter::<10>, bare_checkpoint_10]),
+        ("a later commit whose entry failed", vec![enter::<10>, commit_30_in_view_10]),
+        ("a restored entry certificate's block", vec![enter::<11>, block_of_an_earlier_view, other_block_10]),
+        ("the CP1 anchor", vec![enter::<11>, block_of_an_earlier_view]),
+    ];
+    for (road, writes) in roads {
+        let dir = dir();
+        start(dir.path(), Some(0), GENESIS).expect("a new chain");
+        for (at, write) in writes.iter().enumerate() {
+            write(dir.path());
+            let plan = member_store(dir.path()).check_start(None, GENESIS).expect("starts");
+            assert_eq!((plan.floor, plan.evidence.stale), (FloorStart::Floor(0), None), "{road}: crash after write {at}");
+        }
+    }
+}
+
+/// (c) needs a readable view in the log: a log written before AM38 item 9 has
+/// none.
+#[test]
+fn a_log_without_a_view_is_not_called_older_by_its_view() {
+    let dir = dir();
+    vote(dir.path(), 5);
+    other_block_10(dir.path());
+    assert_eq!(member_store(dir.path()).check_start(None, GENESIS).expect("starts").floor, FloorStart::None);
+}
+
+/// S3: the operator's floor is compared with the view that a journalled
+/// certificate enters: TC(9) enters 16.
+#[test]
+fn a_floor_is_above_the_view_a_journalled_certificate_enters() {
+    use n42_h2_primitives::consensus::{EntryCertificate, TimeoutCertificate};
+    let dir = dir();
+    assert_eq!(member_store(dir.path()).floor_start(None, GENESIS).expect("abstains"), FloorStart::Abstain);
+    let high_qc = QuorumCertificate::genesis();
+    let tc = TimeoutCertificate { view: 9, aggregate_signature: high_qc.aggregate_signature.clone(), signers: Default::default(), high_qc };
+    // The view is written as 10: only the certificate tells of 16.
+    member_store(dir.path()).vote_log().expect("log").record_view_entry(10, &EntryCertificate::Tc(tc)).expect("entry");
+    let err = member_store(dir.path()).check_start(Some(16), GENESIS).expect_err("not above 16");
+    assert!(matches!(err, StoreError::FloorTooLow { view: 16, .. }), "{err}");
+    member_store(dir.path()).check_start(Some(17), GENESIS).expect("above it");
+}
+
+/// The request of an earlier start does not block the way out after a loss,
+/// and only the start that abstains removes it.
+#[test]
+fn a_leftover_request_does_not_block_the_abstention_after_a_loss() {
+    let dir = dir();
+    ConsensusStore::open(dir.path()).expect("open").begin_vote_floor_request(Some(30)).expect("request");
+    assert!(matches!(start(dir.path(), None, GENESIS), Err(StoreError::VoteFloorRequestRefused { .. })), "nothing lost");
+    journal(dir.path(), Some(16));
+    refused(dir.path(), 40, GENESIS);
+    let store = ConsensusStore::open(dir.path()).expect("open");
+    assert_eq!(store.vote_floor_request().expect("request"), Some(30));
+    assert_eq!(start(dir.path(), None, GENESIS).expect("abstains"), FloorStart::AbstainAfterLoss(0));
+    assert_eq!(store.vote_floor_request().expect("request"), None);
+}
+
+/// What a collected floor is raised to, and the warning for an old directory
+/// beside a newer execution layer: both heights, no abstention.
+#[test]
+fn an_older_directory_is_named_and_not_refused() {
+    let dir = dir();
+    start(dir.path(), Some(0), GENESIS).expect("a new chain");
+    vote(dir.path(), 8);
+    marker(dir.path());
+    let store = ConsensusStore::open(dir.path()).expect("open");
+    let evidence = store.start_evidence().expect("evidence");
+    assert_eq!((evidence.behind(head(9, 8)), evidence.behind(GENESIS)), (None, None));
+    let warning = evidence.behind(head(90, 60)).expect("older");
+    assert!(warning.contains("committed height 7") && warning.contains("block 90 of view 60"), "{warning}");
+    assert_eq!(start(dir.path(), None, head(90, 60)).expect("a warning only"), FloorStart::Floor(0));
+    assert_eq!((evidence.least_floor(GENESIS), evidence.least_floor(head(90, 60))), (8, 60));
+}
+
+/// An observer is refused nothing, and leaves an abstention behind it: its
+/// directory shows no record of a key that signs.
+#[test]
+fn an_observer_start_refuses_nothing() {
+    let dir = dir();
+    journal(dir.path(), Some(16));
+    let store = ConsensusStore::open(dir.path()).expect("open");
+    let plan = store.observer_start().expect("starts");
+    store.begin_start(&plan).expect("written");
+    assert_eq!(plan.floor, FloorStart::AbstainAfterLoss(0));
+}
+
+/// An observer on a member's directory with an older vote log records the
+/// loss. The views it then writes to the log would hide it from the member.
+#[test]
+fn an_observer_start_does_not_hide_an_older_vote_log() {
+    let dir = dir();
+    start(dir.path(), Some(0), GENESIS).expect("a new chain");
+    vote(dir.path(), 5);
+    member_store(dir.path()).vote_log().expect("log").record_view(5).expect("entry");
+    other_block_10(dir.path());
+    let store = ConsensusStore::open(dir.path()).expect("open");
+    let plan = store.observer_start().expect("refused nothing");
+    assert!(plan.evidence.stale.is_some(), "named in the start's lines");
+    store.begin_start(&plan).expect("written");
+    store.vote_log().expect("log").record_view(11).expect("the observer enters view 11");
+
+    assert!(matches!(member_store(dir.path()).floor_start(Some(1_000), GENESIS), Err(StoreError::FloorAfterLoss { .. })));
+    assert_eq!(member_store(dir.path()).floor_start(None, GENESIS).expect("abstains"), FloorStart::AbstainAfterLoss(0));
+}
+
+/// The start of `plan` cut off after `writes` durable writes, or after all of
+/// them; whether it was cut off.
+fn cut_off(dir: &Path, operator: Option<u64>, writes: usize) -> bool {
+    let store = ConsensusStore::open(dir).expect("open");
+    let plan = store.check_start(operator, GENESIS).expect("not refused");
+    write_cut::after(Some(writes));
+    let done = store.begin_start(&plan);
+    write_cut::after(None);
+    done.is_err()
+}
+
+/// The order of the writes of a start after a loss: wherever it is cut off,
+/// the next one still sees the loss.
+#[test]
+fn a_start_after_a_loss_cut_off_anywhere_is_still_a_loss() {
+    for (name, write, _) in TRACES {
+        let mut cuts = 0;
+        loop {
+            let dir = dir();
+            write(dir.path());
+            let cut = cut_off(dir.path(), None, cuts);
+            let held = if name == "floor" { 5 } else { 0 };
+            assert!(matches!(refused(dir.path(), 1_000, GENESIS), StoreError::FloorAfterLoss { .. }), "{name}: cut after {cuts}");
+            assert_eq!(start(dir.path(), None, GENESIS).expect("abstains"), FloorStart::AbstainAfterLoss(held), "{name}: cut after {cuts}");
+            if !cut {
+                break;
+            }
+            cuts += 1;
+        }
+        assert_eq!(cuts, 4, "{name}: the mark, the floor file, the log, the request");
+    }
+}
+
+/// The order of the writes that end an abstention with an operator's floor:
+/// the floor file, then the mark. Until the last one the record abstains, and
+/// the request holds the operator to its floor.
+#[test]
+fn an_operator_floor_cut_off_anywhere_ends_no_abstention_early() {
+    let mut cuts = 0;
+    loop {
+        let dir = dir();
+        assert_eq!(start(dir.path(), None, GENESIS).expect("abstains"), FloorStart::Abstain);
+        let cut = cut_off(dir.path(), Some(9), cuts);
+        let store = ConsensusStore::open(dir.path()).expect("open");
+        let file = |name: &str| crate::persistence::read_vote_floor(&dir.path().join(name)).expect("readable");
+        let settled = file(ABSTAIN) == VoteFloorRecord::Set(9);
+        assert_eq!(store.vote_floor().expect("record"), if settled { VoteFloorRecord::Set(9) } else { VoteFloorRecord::NoFloor }, "cut after {cuts}");
+        assert!(!settled || file(FLOOR) == VoteFloorRecord::Set(9), "cut after {cuts}: the floor file comes first");
+        if cut && cuts > 0 {
+            assert_eq!(store.vote_floor_request().expect("request"), Some(9), "cut after {cuts}");
+        }
+        assert_eq!(start(dir.path(), Some(9), GENESIS).expect("again"), FloorStart::Floor(9), "cut after {cuts}");
+        assert_eq!(start(dir.path(), None, GENESIS).expect("kept"), FloorStart::Floor(9), "cut after {cuts}");
+        if !cut {
+            break;
+        }
+        cuts += 1;
+    }
+    assert_eq!(cuts, 4, "the request, the floor file, the mark, the request's end");
+}
+
+/// The same with an operator's floor raised over one in force.
+#[test]
+fn a_raised_floor_reaches_the_floor_file_first() {
+    let dir = dir();
+    start(dir.path(), Some(2), GENESIS).expect("a new chain");
+    assert!(cut_off(dir.path(), Some(9), 2), "after the request and one floor write");
+    let file = |name: &str| crate::persistence::read_vote_floor(&dir.path().join(name)).expect("readable");
+    assert_eq!((file(FLOOR), file(ABSTAIN)), (VoteFloorRecord::Set(9), VoteFloorRecord::Set(2)));
+    assert_eq!(ConsensusStore::open(dir.path()).expect("open").vote_floor().expect("record"), VoteFloorRecord::Set(9));
+}
+
+/// Without a datadir nothing is checked, and the operator's floor applies as it
+/// is; with one, the start table alone decides.
+#[test]
+fn an_operator_floor_without_a_datadir_is_in_force() {
+    assert_eq!(FloorStart::None.floor_in_force(Some(100), false), Some(100));
+    assert_eq!(FloorStart::None.floor_in_force(None, false), None);
+    assert_eq!(FloorStart::Floor(7).floor_in_force(Some(5), true), Some(7));
+    for start in [FloorStart::None, FloorStart::Abstain, FloorStart::AbstainAfterLoss(3)] {
+        assert_eq!(start.floor_in_force(Some(100), true), None, "{start:?}");
+    }
+}
+
+/// Row E with a floor in the abstention mark alone: the floor stays, over every
+/// start, and an operator's floor is never taken below it.
+#[test]
+fn a_floor_in_the_mark_is_kept_by_an_abstaining_start() {
+    let dir = dir();
+    start(dir.path(), None, GENESIS).expect("abstains");
+    let no_floor = std::fs::read(dir.path().join(FLOOR)).expect("the floor file");
+    ConsensusStore::open(dir.path()).expect("open").vote_log().expect("log").record_view(8).expect("view 8");
+    assert_eq!(start(dir.path(), Some(20), GENESIS).expect("taken"), FloorStart::Floor(20));
+    std::fs::write(dir.path().join(FLOOR), no_floor).expect("no floor");
+    for round in 0..3 {
+        assert_eq!(start(dir.path(), None, GENESIS).expect("abstains"), FloorStart::Abstain, "start {round}");
+        let evidence = ConsensusStore::open(dir.path()).expect("open").start_evidence().expect("read");
+        assert_eq!((evidence.record, evidence.least_floor(GENESIS)), (VoteFloorRecord::NoFloor, 20), "start {round}");
+    }
+    for file in [FLOOR, ABSTAIN] {
+        let copy = tempfile::tempdir().expect("a dir");
+        for (path, bytes) in files(dir.path()) {
+            std::fs::write(copy.path().join(path.file_name().expect("a name")), bytes).expect("copied");
+        }
+        std::fs::remove_file(copy.path().join(file)).expect("removed");
+        assert_eq!(start(copy.path(), None, GENESIS).expect("abstains"), FloorStart::Abstain, "{file} gone");
+    }
+    assert_eq!(start(dir.path(), Some(9), GENESIS).expect("taken"), FloorStart::Floor(20));
+}

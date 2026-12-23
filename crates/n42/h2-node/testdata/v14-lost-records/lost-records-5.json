@@ -1,0 +1,698 @@
+{
+ "schema": "n42-v14-lost-records-5",
+ "replaces": "n42-v14-lost-records-4",
+ "changes": [
+  "Against -3: the steps in which an abstaining member is offered a Timeout to sign have 'signs': null.",
+  "The signers of the later timeout certificates follow from that.",
+  "New: the last six vectors, on the end of an abstention.",
+  "Since -4: a later round with a higher floor, a restart before the end, and a missing parent."
+ ],
+ "rule": "S = max(highest view of a vote, second vote, Timeout or released block of its own, vote floor), taken anew at every answer. E = the highest enter() of the verified certificates held. A member with E < S sends no report. An abstaining member sends no report.",
+ "rule_for_the_end": "A collected floor ends an abstention once the member holds durably a CommitQC of a view above the floor, with the block and all blocks before it. That QC, or a later one, is then its lock. A floor from the operator ends it at once. A restart before the end begins anew. 'collected_floor' gives the result of a round of reports; 'abstains' is what holds after the step.",
+ "setup": {
+  "members": 4,
+  "f": 1,
+  "leader_tenure": 8,
+  "epoch_length": 200,
+  "leader_of_view_16": 2,
+  "blocks": {
+   "P": "of view 8, on genesis; the PrepareQC is for it",
+   "A": "of view 16, on P",
+   "B": "of view 16, on P",
+   "C": "of view 32, on P",
+   "D": "of view 33, on C",
+   "E": "of view 41, on D"
+  },
+  "note": "TC(9) is signed by 0, 1 and 2 and carries PrepareQC(8). TC(16) is signed by 0, 2 and 3. Each step says which member holds what. An operator floor is VAT(L) + 1 for a view L."
+ },
+ "vectors": [
+  {
+   "name": "wiped_member_with_a_floor_is_silent",
+   "what": "Member 0 has a floor from its operator and no certificate yet that enters the floor or a later view. Expected: its report is absent until it holds one.",
+   "steps": [
+    {
+     "member": 0,
+     "receives": "PrepareQC",
+     "view": 8,
+     "enters": 9
+    },
+    {
+     "member": 0,
+     "signs": "Timeout",
+     "view": 9
+    },
+    {
+     "member": 1,
+     "receives": "PrepareQC",
+     "view": 8,
+     "enters": 9
+    },
+    {
+     "member": 1,
+     "signs": "Timeout",
+     "view": 9
+    },
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 1,
+     "offered": "A",
+     "view": 16,
+     "votes": true
+    },
+    {
+     "member": 0,
+     "loses_record": true
+    },
+    {
+     "member": 0,
+     "operator_floor": 17
+    },
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "asks": 1,
+     "answers": {
+      "0": null,
+      "2": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      },
+      "3": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      }
+     },
+     "counted": 2,
+     "floor": null
+    },
+    {
+     "member": 1,
+     "offered": "B",
+     "view": 16,
+     "votes": false
+    },
+    {
+     "member": 0,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 0,
+     "signs": "Timeout",
+     "view": 16
+    },
+    {
+     "member": 1,
+     "signs": null,
+     "view": 16
+    },
+    {
+     "member": 3,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 3,
+     "signs": "Timeout",
+     "view": 16
+    },
+    {
+     "member": 0,
+     "receives": "TC",
+     "view": 16,
+     "enters": 24
+    },
+    {
+     "asks": 1,
+     "answers": {
+      "0": {
+       "v_m": 24,
+       "cert": "TC",
+       "view": 16,
+       "enter": 24
+      },
+      "2": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      },
+      "3": {
+       "v_m": 16,
+       "cert": "TC",
+       "view": 9,
+       "enter": 16
+      }
+     },
+     "counted": 3,
+     "floor": 32
+    },
+    {
+     "member": 1,
+     "offered": "B",
+     "view": 16,
+     "votes": false
+    }
+   ]
+  },
+  {
+   "name": "abstaining_member_is_silent",
+   "what": "Member 0 abstains. Expected: no report and no Timeout from it, also after a TC.",
+   "steps": [
+    {
+     "member": 0,
+     "receives": "PrepareQC",
+     "view": 8,
+     "enters": 9
+    },
+    {
+     "member": 0,
+     "signs": "Timeout",
+     "view": 9
+    },
+    {
+     "member": 1,
+     "receives": "PrepareQC",
+     "view": 8,
+     "enters": 9
+    },
+    {
+     "member": 1,
+     "signs": "Timeout",
+     "view": 9
+    },
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 1,
+     "offered": "A",
+     "view": 16,
+     "votes": true
+    },
+    {
+     "member": 0,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "asks": 1,
+     "answers": {
+      "0": null,
+      "2": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      },
+      "3": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      }
+     },
+     "counted": 2,
+     "floor": null
+    },
+    {
+     "member": 1,
+     "offered": "B",
+     "view": 16,
+     "votes": false
+    },
+    {
+     "member": 0,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 0,
+     "signs": null,
+     "view": 16
+    },
+    {
+     "member": 1,
+     "signs": null,
+     "view": 16
+    },
+    {
+     "asks": 1,
+     "answers": {
+      "0": null,
+      "2": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      },
+      "3": {
+       "v_m": 1,
+       "cert": "genesis QC",
+       "enter": 1
+      }
+     },
+     "counted": 2,
+     "floor": null
+    },
+    {
+     "member": 1,
+     "operator_floor": 25
+    },
+    {
+     "member": 1,
+     "offered": "B",
+     "view": 16,
+     "votes": false
+    }
+   ]
+  },
+  {
+   "name": "timeout_after_the_start_silences",
+   "what": "Member 3 has view 20 in its record and no certificate that enters it. Expected: a report after the start, then Timeout(20), then no report until it holds a certificate that enters view 20 or a later one.",
+   "steps": [
+    {
+     "member": 3,
+     "restarts_with": {
+      "view": 20,
+      "voted": 8,
+      "lock": 8
+     }
+    },
+    {
+     "member": 3,
+     "is_asked": true,
+     "answer": {
+      "v_m": 9,
+      "cert": "PrepareQC",
+      "view": 8,
+      "enter": 9
+     }
+    },
+    {
+     "member": 3,
+     "signs": "Timeout",
+     "view": 20
+    },
+    {
+     "member": 3,
+     "is_asked": true,
+     "answer": null,
+     "if_S_were_taken_at_the_start": {
+      "v_m": 9,
+      "cert": "PrepareQC",
+      "view": 8,
+      "enter": 9
+     }
+    },
+    {
+     "member": 3,
+     "receives": "TC",
+     "view": 20,
+     "enters": 24
+    },
+    {
+     "member": 3,
+     "is_asked": true,
+     "answer": {
+      "v_m": 24,
+      "cert": "TC",
+      "view": 20,
+      "enter": 24
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_start_refuses_a_floor_that_its_disk_contradicts",
+   "what": "Member 1 starts with floor 0, and its disk holds a certificate that enters view 16. Expected: a floor is taken only above every view that a header or a certificate on the disk shows.",
+   "steps": [
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 1,
+     "offered": "A",
+     "view": 16,
+     "votes": true
+    },
+    {
+     "member": 1,
+     "loses_vote_record": true,
+     "disk_shows_view": 16,
+     "starts": [
+      {
+       "floor": 0,
+       "accepted": false
+      },
+      {
+       "floor": 16,
+       "accepted": false
+      },
+      {
+       "floor": 17,
+       "accepted": true
+      },
+      {
+       "floor": 25,
+       "accepted": true
+      }
+     ]
+    },
+    {
+     "member": 1,
+     "operator_floor": 17
+    },
+    {
+     "member": 1,
+     "offered": "B",
+     "view": 16,
+     "votes": false
+    }
+   ]
+  },
+  {
+   "name": "a_commit_above_the_floor_ends_the_abstention",
+   "what": "A commit above the floor, first without its block and then with it. Expected: the end comes with the block.",
+   "steps": [
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "collected_floor": 32,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "P"
+    },
+    {
+     "member": 1,
+     "has_block": "C"
+    },
+    {
+     "member": 1,
+     "receives": "CommitQC",
+     "block": "D",
+     "view": 33,
+     "enters": 34,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "signs": null,
+     "view": 34
+    },
+    {
+     "member": 1,
+     "has_block": "D",
+     "abstains": false,
+     "lock_at_least": 33,
+     "floor_at_least": 32
+    },
+    {
+     "member": 1,
+     "signs": "Timeout",
+     "view": 34,
+     "high_qc_view": 33
+    }
+   ]
+  },
+  {
+   "name": "a_commit_at_the_floor_does_not",
+   "what": "A commit in the view of the floor. Expected: no end.",
+   "steps": [
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "collected_floor": 32,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "P"
+    },
+    {
+     "member": 1,
+     "has_block": "C"
+    },
+    {
+     "member": 1,
+     "receives": "CommitQC",
+     "block": "C",
+     "view": 32,
+     "enters": 33,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "signs": null,
+     "view": 33
+    }
+   ]
+  },
+  {
+   "name": "a_floor_of_the_operator_ends_it_without_a_commit",
+   "what": "A floor from the operator and no commit above it. Expected: the end, and no vote in a view up to the floor.",
+   "steps": [
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "has_block": "P"
+    },
+    {
+     "member": 1,
+     "receives": "PrepareQC",
+     "view": 8,
+     "enters": 9
+    },
+    {
+     "member": 1,
+     "signs": null,
+     "view": 9
+    },
+    {
+     "member": 1,
+     "operator_floor": 25,
+     "abstains": false,
+     "lock_at_least": 8,
+     "floor_at_least": 25
+    },
+    {
+     "member": 1,
+     "signs": "Timeout",
+     "view": 9,
+     "high_qc_view": 8
+    },
+    {
+     "member": 1,
+     "offered": "B",
+     "view": 16,
+     "votes": false
+    }
+   ]
+  },
+  {
+   "name": "a_later_round_gives_a_higher_floor",
+   "what": "A commit above the first floor, whose block comes after a second, higher floor.",
+   "steps": [
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "collected_floor": 32,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "P"
+    },
+    {
+     "member": 1,
+     "has_block": "C"
+    },
+    {
+     "member": 1,
+     "receives": "CommitQC",
+     "block": "D",
+     "view": 33,
+     "enters": 34,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "collected_floor": 40,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "D",
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "signs": null,
+     "view": 34
+    },
+    {
+     "member": 1,
+     "has_block": "E",
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "receives": "CommitQC",
+     "block": "E",
+     "view": 41,
+     "enters": 42,
+     "abstains": false,
+     "lock_at_least": 41,
+     "floor_at_least": 40
+    }
+   ]
+  },
+  {
+   "name": "a_restart_before_the_end_begins_anew",
+   "what": "A restart between the first round and the end. Expected: the member begins anew.",
+   "steps": [
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "collected_floor": 32,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "P"
+    },
+    {
+     "member": 1,
+     "has_block": "C"
+    },
+    {
+     "member": 1,
+     "receives": "CommitQC",
+     "block": "D",
+     "view": 33,
+     "enters": 34,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "restarts": true
+    },
+    {
+     "member": 1,
+     "has_block": "P"
+    },
+    {
+     "member": 1,
+     "has_block": "C"
+    },
+    {
+     "member": 1,
+     "has_block": "D",
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "signs": null,
+     "view": 34
+    },
+    {
+     "member": 1,
+     "collected_floor": 40,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "E",
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "receives": "CommitQC",
+     "block": "E",
+     "view": 41,
+     "enters": 42,
+     "abstains": false,
+     "lock_at_least": 41,
+     "floor_at_least": 40
+    }
+   ]
+  },
+  {
+   "name": "the_parent_of_the_block_is_missing",
+   "what": "The block of the commit is here and its parent is not. Expected: no end.",
+   "steps": [
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "collected_floor": 32,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "P"
+    },
+    {
+     "member": 1,
+     "has_block": "D"
+    },
+    {
+     "member": 1,
+     "receives": "CommitQC",
+     "block": "D",
+     "view": 33,
+     "enters": 34,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "signs": null,
+     "view": 34
+    },
+    {
+     "member": 1,
+     "has_block": "C",
+     "abstains": false,
+     "lock_at_least": 33,
+     "floor_at_least": 32
+    }
+   ]
+  }
+ ]
+}

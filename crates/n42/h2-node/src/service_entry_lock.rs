@@ -40,7 +40,8 @@
 //! with the pauses of `service_lock_fetch.rs`. Once the block is imported it
 //! is journalled as for a commit vote, and the same proof as at the start
 //! raises the lock, which ends the hold-back; the QC itself has to verify for
-//! that, and when it does not the certificate is not looked at again. A
+//! that (it did at the restore, where one that does not is dropped; checked
+//! again here, and a failure ends the work for it). A
 //! halted node does none of this. Nobody is asked for the block once its
 //! import was refused (until it is imported after all) or a commit at or above
 //! its height is known. A commit QC is never withheld (ruling 49 (b)).
@@ -80,7 +81,9 @@ pub(super) struct WithheldEntry {
     /// A block not wanted from anybody any more: its import was refused.
     /// Taken back when it is imported after all.
     pub(super) given_up: Option<B256>,
-    /// A block whose QC does not verify: no work is done for it.
+    /// A block whose QC does not verify: no work is done for it. A second
+    /// line only: a restored certificate that does not verify is dropped at
+    /// the restore, so a withheld one has been verified once.
     pub(super) bad_qc: Option<B256>,
     /// When the proof was last tried.
     checked: Option<Instant>,
@@ -159,6 +162,19 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         }
         self.make_durable(block).await;
+        match self.proven_durable(block).await {
+            Ok(()) => {
+                self.release_withheld_entry(block);
+            }
+            Err(reason) => debug!(target: "n42.h2.node", %block, reason, "the entry certificate stays held back"),
+        }
+        self.say_withheld_entry();
+    }
+
+    /// Whether `block` and every ancestor are durable here with this node's
+    /// verdict, looked up now: journalled and verified down to a block that the
+    /// execution layer has persisted on its canonical chain, or to genesis.
+    pub(super) async fn proven_durable(&mut self, block: B256) -> Result<(), &'static str> {
         // The journalled run below the block, each with this node's verdict.
         // An ancestor may be known to the execution layer alone as well.
         let mut verified = HashMap::new();
@@ -176,13 +192,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             PersistedHeight::Known(number) => Some(number),
             _ => None,
         };
-        match Self::held_durably_and_verified(self.driver.execution_layer_arc(), self.identity.genesis_hash, block, &verified, persisted).await {
-            Ok(()) => {
-                self.release_withheld_entry(block);
-            }
-            Err(reason) => debug!(target: "n42.h2.node", %block, reason, "the entry certificate stays held back"),
-        }
-        self.say_withheld_entry();
+        Self::held_durably_and_verified(self.driver.execution_layer_arc(), self.identity.genesis_hash, block, &verified, persisted).await
     }
 
     /// A withheld certificate's block, or an ancestor, may be in the execution

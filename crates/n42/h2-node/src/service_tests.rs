@@ -2180,3 +2180,41 @@ async fn a_non_leaders_evidence_reaches_the_log_and_the_rpc() {
         assert_eq!(record["validatorIndex"], voter);
     }
 }
+
+/// Rule 5e (iii), vector `a_child_without_a_view_lifts_no_bound`: Q under
+/// `PrepareQC(9)` and its parent R. R is journalled only with a view below
+/// Q's; a Q that names no view leaves the bound of the certificate in force.
+#[tokio::test]
+async fn a_journalled_parent_has_a_lower_view_than_its_child() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../testdata/v14-lost-records/lost-records-late-floor-4.json")).expect("vectors");
+    let vector = vectors["vectors"].as_array().expect("vectors").iter().find(|v| v["name"] == "a_child_without_a_view_lifts_no_bound");
+    let steps = vector.expect("the vector")["steps"].as_array().expect("steps");
+    let pulls = steps.iter().find_map(|step| step["pulls"].as_array()).expect("pulls");
+    assert_eq!(pulls.len(), 4);
+    let with_view = |number: u64, parent: B256, view: Option<u64>| {
+        let mut header = block(number, parent).1;
+        header.extra_data = view.map_or_else(|| b"none".to_vec().into(), |view| n42_h2_consensus::HeaderExtra::for_view(view).encode());
+        let body = alloy_primitives::Bytes::from(n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None));
+        (header.hash_slow(), header, body)
+    };
+    // The block itself is bounded by its certificate as well.
+    let own = serde_json::json!({ "view_of_Q": 10, "view_of_R": 8, "stores_R": false });
+    for (n, pull) in pulls.iter().chain([&own]).enumerate() {
+        let dir = journal_dir(&format!("view-order-{n}"));
+        let mut svc = node(4, 0, None).await.svc.with_block_journal(crate::block_journal::BlockJournal::open(&dir).expect("journal"));
+        svc.header_rules.profile1 = true;
+        let (r, header_r, body_r) = with_view(1, ID.genesis_hash, pull["view_of_R"].as_u64());
+        let (q, header_q, body_q) = with_view(2, r, pull["view_of_Q"].as_u64());
+        for (hash, header, body) in [(r, header_r, body_r), (q, header_q, body_q)] {
+            svc.remember_block(hash, &header);
+            svc.remember_body(hash, body);
+        }
+        svc.make_durable_under(q, 9).await;
+        let journal = svc.block_journal().expect("journal");
+        assert_eq!(Some(journal.contains(&r)), pull["stores_R"].as_bool(), "{pull}");
+        assert_eq!(journal.contains(&q), journal.contains(&r), "{pull}: never a block without its parent");
+        assert!(svc.durability_pending.is_empty(), "{pull}: decided, not tried again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

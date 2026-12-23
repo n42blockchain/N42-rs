@@ -1,0 +1,86 @@
+{
+ "schema": "n42-v14-lost-records-view-1",
+ "rule": "Every record that a client writes only when it signs, or later, is a trace of its view, whatever the view. A start is refused if its floor is not above the highest view of a trace. A record that every start writes before any signature is no trace by itself.",
+ "setup": {
+  "members": 4,
+  "leader_tenure": 8,
+  "leader_of_view_1": 0,
+  "blocks": {
+   "A": "of view 1, on genesis",
+   "B": "of view 1, on genesis"
+  }
+ },
+ "vectors": [
+  {
+   "name": "a_vote_in_view_1_is_a_trace",
+   "what": "A chain started with floor 0. The disk of member 1 has a trace of view 1 from a vote, and no vote record.",
+   "steps": [
+    {
+     "member": 1,
+     "offered": "A",
+     "view": 1,
+     "votes": true
+    },
+    {
+     "member": 1,
+     "loses_vote_record": true,
+     "disk_shows_view": 1,
+     "starts": [
+      {
+       "floor": 0,
+       "accepted": false
+      },
+      {
+       "floor": 1,
+       "accepted": false
+      },
+      {
+       "floor": 2,
+       "accepted": true
+      },
+      {
+       "floor": 9,
+       "accepted": true
+      }
+     ],
+     "after_an_accepted_start": "member 1 casts no vote in view 1"
+    }
+   ]
+  },
+  {
+   "name": "a_timeout_in_view_1_is_a_trace",
+   "what": "A chain started with floor 0. The disk of member 1 has a trace of view 1 from a Timeout, and no vote record.",
+   "steps": [
+    {
+     "member": 1,
+     "signs": "Timeout",
+     "view": 1
+    },
+    {
+     "member": 1,
+     "loses_vote_record": true,
+     "disk_shows_view": 1,
+     "starts": [
+      {
+       "floor": 0,
+       "accepted": false
+      },
+      {
+       "floor": 1,
+       "accepted": false
+      },
+      {
+       "floor": 2,
+       "accepted": true
+      },
+      {
+       "floor": 9,
+       "accepted": true
+      }
+     ],
+     "after_an_accepted_start": "member 1 casts no vote in view 1"
+    }
+   ]
+  }
+ ]
+}

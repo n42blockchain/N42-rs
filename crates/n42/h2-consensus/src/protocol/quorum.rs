@@ -828,6 +828,23 @@ pub fn verify_qc_domain_with_profile(
         })
 }
 
+/// Whether `qc` has been verified here, in either domain, and held. Looks the
+/// checks up and makes none.
+pub(super) fn is_known_qc(
+    qc: &QuorumCertificate,
+    validator_set: &ValidatorSet,
+    changes_hash: &B256,
+    signing_profile: ConsensusSigningProfile,
+) -> bool {
+    let quorum_size = validator_set.quorum_size();
+    let Ok(keys) = collect_signer_keys(&qc.signers, validator_set, quorum_size, qc.view, CertKind::QC) else {
+        return false;
+    };
+    let known = |message: &[u8]| signing_profile.is_known_aggregate(message, &qc.aggregate_signature, &keys);
+    known(&signing_profile.vote_message(qc.view, qc.block_hash))
+        || known(&signing_profile.commit_message(qc.view, qc.block_hash, *changes_hash))
+}
+
 /// Verifies a TimeoutCertificate against the validator set.
 pub fn verify_tc(tc: &TimeoutCertificate, validator_set: &ValidatorSet) -> ConsensusResult<()> {
     verify_tc_with_profile(tc, validator_set, ConsensusSigningProfile::Native)

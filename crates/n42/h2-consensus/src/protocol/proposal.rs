@@ -533,6 +533,7 @@ impl ConsensusEngine {
             proposal,
         )))?;
         self.own_proposal = Some((view, block_hash));
+        self.name_proposed_block(view, block_hash);
 
         // Check if quorum already reached (single-validator scenario).
         self.try_form_prepare_qc()
@@ -634,6 +635,9 @@ impl ConsensusEngine {
             )?;
             return Ok(());
         }
+        // The first signed proposal of the view: it names its block, whatever
+        // the checks of the justify below say.
+        self.name_proposed(&proposal);
 
         // Verify the justify_qc's aggregate BLS signature to prevent a Byzantine leader
         // from injecting a forged QC that manipulates honest nodes' locked_qc.

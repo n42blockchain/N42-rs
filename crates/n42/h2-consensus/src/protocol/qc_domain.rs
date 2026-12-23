@@ -104,6 +104,9 @@ impl QcDomains {
 impl ConsensusEngine {
     /// Records the domain `qc` was formed or verified in.
     pub(super) fn note_qc_domain(&self, qc: &QuorumCertificate, domain: QcDomain) {
+        if domain.is_known() {
+            self.name_certified(qc);
+        }
         self.entry.domains.lock().unwrap_or_else(std::sync::PoisonError::into_inner).note(qc, domain);
     }
 

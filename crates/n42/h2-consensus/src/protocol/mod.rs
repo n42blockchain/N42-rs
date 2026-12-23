@@ -9,6 +9,7 @@ pub mod message_check;
 mod own_verdict;
 #[cfg(test)]
 mod member_equivocation_tests;
+pub mod named_blocks;
 mod pacemaker;
 mod proposal;
 pub mod qc_domain;

@@ -769,6 +769,8 @@ pub struct ConsensusEngine {
     pub(super) stale_timeout_answered: std::collections::HashSet<(u32, ViewNumber)>,
     /// v1.4 V14-1: the entry-certificate journal state (see `entry_cert`).
     pub(super) entry: super::entry_cert::EntryState,
+    /// The blocks consensus messages have named (see `named_blocks`).
+    pub(super) names: std::sync::Mutex<super::named_blocks::NamedBlocks>,
 }
 
 /// Consecutive vote-log failures that make the engine stop, by default.
@@ -904,6 +906,7 @@ impl ConsensusEngine {
             last_own_timeout_view: None,
             stale_timeout_answered: std::collections::HashSet::new(),
             entry: Default::default(),
+            names: Default::default(),
         }
     }
 
@@ -1057,6 +1060,7 @@ impl ConsensusEngine {
             last_own_timeout_view: None,
             stale_timeout_answered: std::collections::HashSet::new(),
             entry: Default::default(),
+            names: Default::default(),
         }
     }
 
@@ -2246,6 +2250,7 @@ impl ConsensusEngine {
         msg: ConsensusMessage,
         authenticated_proof: Option<AuthenticatedVoteProof>,
     ) -> ConsensusResult<()> {
+        self.name_known_certificates(&msg);
         // AM36 item 5 (n42-52 ruling, 2026-12-09): a proposal whose justify
         // QC view is not below its view is refused here, before the future
         // path (QC view jump, buffering) and the stale path (QC adoption,
@@ -2366,6 +2371,7 @@ impl ConsensusEngine {
                 _ => {}
             }
             if let ConsensusMessage::Proposal(ref proposal) = msg {
+                self.name_late_proposal(proposal);
                 // A second proposal of a closed view (E15), whatever else it is.
                 self.note_late_proposal(proposal)?;
                 if self.recover_late_committed_proposal(proposal)? {
@@ -2720,6 +2726,15 @@ impl ConsensusEngine {
             return false;
         }
 
+        // Kept, and its signature checked above: it names its block now, not
+        // only when its view is entered.
+        if let ConsensusMessage::Proposal(proposal) = &msg
+            && !authenticated
+            && self.epoch_manager.known_validator_set_for_view(view).is_some()
+            && proposal.proposer == self.leader_index_for_view(view)
+        {
+            self.name_proposed(proposal);
+        }
         self.future_msg_buffer.push((view, msg));
         true
     }

@@ -565,7 +565,10 @@ impl ConsensusEngine {
         qc: &n42_h2_primitives::consensus::QuorumCertificate,
         domain: n42_h2_primitives::consensus::QcDomain,
     ) {
-        if !self.qc_domain(qc).is_known() {
+        if self.qc_domain(qc).is_known() {
+            // The record is kept; the certificate names its block again.
+            self.name_certified(qc);
+        } else {
             self.note_qc_domain(qc, domain);
         }
     }
@@ -1136,6 +1139,7 @@ impl ConsensusEngine {
     /// is a 1.2 source, verified only when it would act. `Ok(true)` also
     /// when that HighQC moved the node.
     pub fn adopt_embedded_tc(&mut self, tc: &TimeoutCertificate) -> ConsensusResult<bool> {
+        self.name_if_known(&tc.high_qc);
         match self.adopt_tc_certificate(tc, None, "piggybacked TC")? {
             super::view_cert::CertAdoption::Entered => Ok(true),
             super::view_cert::CertAdoption::NotAhead => {

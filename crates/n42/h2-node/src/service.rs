@@ -9461,7 +9461,19 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// persisted height is durable there; any other one not journalled yet
     /// is journalled with the block, ancestors first. A body or header not
     /// here yet leaves the block pending, tried again on the next drain.
+    ///
+    /// Rule 5e (iii), profile 1: a header view on the disk counts for this
+    /// member's floor, so it is bounded before it gets there. The block's is at
+    /// most the view it is certified in, and each parent's is below its
+    /// child's. A header that names no view gives no bound of its own; the one
+    /// in force stays.
     async fn make_durable(&mut self, block_hash: B256) {
+        let certified = self.engine.certified_view(&block_hash);
+        self.make_durable_under(block_hash, certified).await;
+    }
+
+    /// [`Self::make_durable`] for a block certified in the view `certified`.
+    async fn make_durable_under(&mut self, block_hash: B256, certified: u64) {
         /// The most blocks one request journals (the block and the
         /// ancestors above the persisted height that are not journalled).
         const MAX_WALK: usize = 64;
@@ -9480,6 +9492,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         let el = self.driver.execution_layer_arc();
         let mut chain: Vec<(u64, B256, B256)> = Vec::new();
+        let mut below = certified.saturating_add(1);
         let mut current = block_hash;
         let mut complete = false;
         while chain.len() < MAX_WALK {
@@ -9495,13 +9508,15 @@ impl<E: ExecutionLayer> H2Service<E> {
             // The header here, else the execution layer's (after a restart
             // the layer holds blocks this node has no header for).
             let header = match self.block_headers.get(&current) {
-                Some(header) => Some((header.number, header.parent_hash)),
+                Some(header) => Some((header.number, header.parent_hash, n42_h2_consensus::header_view(header))),
                 None => match el.block_by_hash(current).await {
-                    Ok(Some(block)) => Some((block.header.number, block.header.parent_hash)),
+                    Ok(Some(block)) => {
+                        Some((block.header.number, block.header.parent_hash, n42_h2_consensus::header_view(&block.header)))
+                    }
                     _ => None,
                 },
             };
-            let Some((number, parent)) = header else { break };
+            let Some((number, parent, view)) = header else { break };
             // Persisted by hash, not by height: the layer's canonical block
             // at this number is this one, and the number is persisted.
             if let Some(persisted) = persisted
@@ -9511,6 +9526,17 @@ impl<E: ExecutionLayer> H2Service<E> {
             {
                 complete = true;
                 break;
+            }
+            if self.header_rules.is_profile1()
+                && let Some(view) = view.ok().filter(|view| *view > 0)
+            {
+                if view >= below {
+                    error!(target: "n42.h2.node", ?block_hash, refused = ?current, number, view, below,
+                        "not journalled: a header's view is not below its child's, or is above the certified one; no commit vote for the block");
+                    self.durability_pending.retain(|(pending, _)| *pending != block_hash);
+                    return;
+                }
+                below = view;
             }
             chain.push((number, current, parent));
             current = parent;

@@ -257,11 +257,17 @@ impl ConsensusEngine {
         })
     }
 
+    /// Whether a TC of `view` can move this node on: by its own view, or by its
+    /// high QC, which may be of a later one.
+    pub fn tc_leads_on(&self, view: u64, high_qc_view: u64) -> bool {
+        view != 0 && self.view_after_tc(view).max(high_qc_view.saturating_add(1)) > self.current_view()
+    }
+
     /// The check of a TC that came beside a message: the TC and its high QC.
     /// `None` when the engine would not look at it: it leads nowhere ahead,
     /// or a set is not known.
     pub fn high_tc_check(&self, tc: &TimeoutCertificate) -> Option<MessageCheck> {
-        if !self.checks_messages() || tc.view == 0 || self.view_after_tc(tc.view) <= self.current_view() {
+        if !self.checks_messages() || !self.tc_leads_on(tc.view, tc.high_qc.view) {
             return None;
         }
         let mut certificates = vec![Certificate::Timeout(Box::new(tc.clone()), self.set_known_at(tc.view)?.clone())];

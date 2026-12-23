@@ -233,7 +233,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if arrived
             .high_tc
             .as_ref()
-            .is_some_and(|tc| tc.view == 0 || self.engine.view_after_tc(tc.view) <= self.engine.current_view())
+            .is_some_and(|tc| !self.engine.tc_leads_on(tc.view, tc.high_qc.view))
         {
             arrived.idle_tc = arrived.high_tc.take();
         }

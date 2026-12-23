@@ -24,14 +24,14 @@ const FEW: Limits = Limits {
     strangers_queue: 100,
 };
 
-async fn p1_node(index: usize) -> Rig {
+pub(super) async fn p1_node(index: usize) -> Rig {
     set_profile1(true);
     let rig = node(4, index, None).await;
     set_profile1(false);
     rig
 }
 
-fn envelope(message: H2Message) -> H2V4Envelope {
+pub(super) fn envelope(message: H2Message) -> H2V4Envelope {
     H2V4Envelope { identity: ID, changes_hash: B256::ZERO, message }
 }
 
@@ -62,13 +62,13 @@ pub(super) fn timeout(rig: &Rig, sender: u32, by: usize, view: u64, high_qc: H2Q
     envelope(H2Message::Timeout(H2Timeout { view, high_qc, sender, signature, high_tc: None }))
 }
 
-fn vote(rig: &Rig, voter: u32, by: usize, view: u64, block_hash: B256, high_tc: Option<H2TimeoutCertificate>) -> H2V4Envelope {
+pub(super) fn vote(rig: &Rig, voter: u32, by: usize, view: u64, block_hash: B256, high_tc: Option<H2TimeoutCertificate>) -> H2V4Envelope {
     let signature = rig.keys[by].sign_h2_v4(&vote_signing_message(ID, view, block_hash));
     envelope(H2Message::Vote(H2Vote { view, block_hash, voter, signature, high_tc }))
 }
 
 /// A TC of members 0 to 2 for `view`, on the genesis QC.
-fn tc(rig: &Rig, view: u64) -> H2TimeoutCertificate {
+pub(super) fn tc(rig: &Rig, view: u64) -> H2TimeoutCertificate {
     let message = timeout_signing_message(ID, view);
     let signatures: Vec<_> = rig.keys[..3].iter().map(|key| key.sign_h2_v4(&message)).collect();
     let aggregate = AggregateSignature::aggregate(&signatures.iter().collect::<Vec<_>>()).expect("aggregate");
@@ -1039,6 +1039,37 @@ async fn one_drain_of_checks_is_bounded() {
     assert_eq!(back(&rig), 200 - 32);
     settle(&mut rig).await;
     assert_eq!(back(&rig), 0);
+}
+
+/// A TC of a view long over leads on by its high QC when that one is ahead; a
+/// false one beside a true message still costs who brought it.
+#[tokio::test]
+async fn an_old_tc_with_a_high_qc_ahead_leads_on() {
+    let mut rig = p1_node(0).await;
+    let peer = member(&mut rig);
+    let beside = |rig: &Rig, sender: u32, view: u64, high_tc| {
+        let mut message = timeout(rig, sender, sender as usize, view, genesis_qc());
+        if let H2Message::Timeout(timeout) = &mut message.message {
+            timeout.high_tc = Some(high_tc);
+        }
+        message
+    };
+    let first = beside(&rig, 1, 10, tc(&rig, 9));
+    arrives(&mut rig, peer, first).await;
+    assert_eq!(rig.svc.engine.current_view(), 10);
+
+    let mut old = tc(&rig, 5);
+    old.high_qc = qc(&rig, 30, BLOCK);
+    let mut forged = old.clone();
+    forged.high_qc.block_hash = B256::repeat_byte(0xee);
+    let message = beside(&rig, 2, 11, forged);
+    arrives(&mut rig, peer, message).await;
+    assert_eq!((rig.svc.engine.current_view(), rig.svc.checks.totals.charged), (10, 1));
+
+    let message = beside(&rig, 2, 12, old);
+    arrives(&mut rig, peer, message).await;
+    assert_eq!((rig.svc.engine.current_view(), rig.svc.engine.locked_qc().view), (31, 30));
+    assert_eq!(rig.svc.checks.totals.charged, 1);
 }
 
 /// True messages of views long over cost the connection that brings them; a

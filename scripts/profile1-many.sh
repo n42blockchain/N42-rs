@@ -26,7 +26,8 @@
 #   P1M_EL_BASE=22000   layer e: HTTP base+e, authrpc base+200+e, devp2p base+300+e
 #   P1M_CPUS            taskset list (default skips the faulty core 99/227)
 #   P1M_VAL_THREADS=2   tokio workers per validator (--worker-threads)
-#   P1M_VOTE_FLOOR=<view> AM43: --consensus.vote-floor for every validator `up` starts;
+#   P1M_VOTE_FLOOR=<view> AM43: --consensus.vote-floor for every validator `up` starts
+#                   without a vote-log.bin (one with a log relies on it);
 #                   unset: 0 only on a validator's first start after `init` (marker
 #                   v<i>/.fresh-floor0, no vote-log.bin), nothing on a restart
 #   P1M_SKIP="0 1 ..."  validator indices another client runs (mixed gate 5): not
@@ -148,12 +149,13 @@ cmd_init() {
 }
 
 # AM43 vote floor for validator dir $1 as arguments (none for a binary without
-# the flag): P1M_VOTE_FLOOR, else 0 on the first start after init, else nothing.
+# the flag, or a validator with a vote log): P1M_VOTE_FLOOR, else 0 on the first start after init, else nothing.
 vote_floor_args() {
   [ -n "${VF_OK:-}" ] || { VF_OK=no; "$VAL" --help 2>&1 | /usr/bin/grep -q -- --consensus.vote-floor && VF_OK=yes; }
   [ "$VF_OK" = yes ] || return 0
+  [ ! -e "$1/consensus/vote-log.bin" ] || return 0
   if [ -n "${P1M_VOTE_FLOOR:-}" ]; then echo "--consensus.vote-floor $P1M_VOTE_FLOOR"
-  elif [ -e "$1/.fresh-floor0" ] && [ ! -e "$1/consensus/vote-log.bin" ]; then echo "--consensus.vote-floor 0"; fi
+  elif [ -e "$1/.fresh-floor0" ]; then echo "--consensus.vote-floor 0"; fi
 }
 
 # The connection flag for a validator with the `--peer` arguments $@ (none for a

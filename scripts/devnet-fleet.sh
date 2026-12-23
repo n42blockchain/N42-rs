@@ -13,7 +13,8 @@
 #     block's StreamPacket to 127.0.0.1:21010, which publishes it to the fleet)
 #   EQUIVOCATE_VALIDATOR=<i> EQUIVOCATE=<kind>:<view|every-n> TEST ONLY: Rust member i signs a
 #     conflicting twin of its vote / commit_vote / proposal (docs/P1_EQUIVOCATION_INJECTOR.md)
-#   DEVNET_VOTE_FLOOR=<view> AM43: pass --consensus.vote-floor <view> to every validator start.
+#   DEVNET_VOTE_FLOOR=<view> AM43: pass --consensus.vote-floor <view> to every validator start
+#     without a vote-log.bin (one with a log relies on it; a member started from LATE_SNAPSHOT otherwise gets one above the snapshot's head view).
 #     Unset: 0 only for a consensus dir this script just wiped (marker consensus-<i>.fresh-floor0,
 #     consumed at that start); a --keep restart relies on its journal, a lost one abstains
 #   PACKETD_WS=1 with PACKETD: the main EL also serves WebSocket on 18546 (eth) and packetd
@@ -56,8 +57,20 @@ VF_OK=; $BIN/examples/h2_validator --help 2>&1 | grep -q -- --consensus.vote-flo
 fresh_floor() { [ -n "$KEEP" ] || : > $F/consensus-$1.fresh-floor0; }
 vf_flag() {
   [ -n "$VF_OK" ] || { rm -f $F/consensus-$1.fresh-floor0; return 0; }
+  [ ! -e $F/consensus-$1/vote-log.bin ] || { rm -f $F/consensus-$1.fresh-floor0; return 0; }
   if [ -n "${DEVNET_VOTE_FLOOR:-}" ]; then echo "--consensus.vote-floor $DEVNET_VOTE_FLOOR"
-  elif [ -e $F/consensus-$1.fresh-floor0 ] && [ ! -e $F/consensus-$1/vote-log.bin ]; then echo "--consensus.vote-floor 0"; fi
+  elif [ -n "${LATE_SNAPSHOT:-}" ] && [ "${LATE_VALIDATOR:-}" = "$1" ]; then
+    # A floor beside a snapshot has to be above the view of its head block
+    # (magic N42H, then the view, little-endian, in the header's extra data).
+    local at; at=$(python3 -c '
+import sys
+raw = open(sys.argv[1], "rb").read()
+try: raw = bytes.fromhex(raw.decode().strip().removeprefix("0x"))
+except ValueError: pass
+at = raw.find(b"N42H")
+if at >= 0: print(int.from_bytes(raw[at + 4:at + 12], "little") + 1)' $LATE_SNAPSHOT/state.jsonl.header.rlp)
+    [ -n "$at" ] && echo "--consensus.vote-floor $at"
+  elif [ -e $F/consensus-$1.fresh-floor0 ]; then echo "--consensus.vote-floor 0"; fi
   rm -f $F/consensus-$1.fresh-floor0
 }
 mkdir -p $F

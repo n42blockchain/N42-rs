@@ -47,7 +47,8 @@
 #   P1_BIN=<dir>          release dir holding n42 and examples/h2_validator, h2_keygen
 #   P1_CPUS=<list>        taskset CPU list (default skips the faulty core 99/227)
 #   P1_VOTE_FLOOR=<view>  AM43: pass `--consensus.vote-floor <view>` to every validator `up`
-#                         starts. Unset: 0 only for a member `init` just created (marker
+#                         starts that has no vote-log.bin yet (a floor below a member's own
+#                         record stops its start, docs/OPERATOR_FAULTS.md section 10). Unset: 0 only for a member `init` just created (marker
 #                         <member>/.fresh-floor0, removed at its first start, and no
 #                         vote-log.bin yet); a restart relies on its journal, and a member
 #                         whose consensus store was deleted gets no floor and abstains
@@ -183,13 +184,14 @@ PY
 }
 
 # AM43 vote floor for member dir $1, as validator arguments (none for a binary
-# without the flag). P1_VOTE_FLOOR wins; otherwise 0 only on the member's first
+# without the flag, or a member with a vote log). P1_VOTE_FLOOR wins; otherwise 0 only on the member's first
 # start after `init` (marker present, no vote log). Never 0 for a deleted journal.
 vote_floor_args() {
   local d=$1
   "$VAL" --help 2>&1 | /usr/bin/grep -q -- --consensus.vote-floor || return 0
+  [ ! -e "$d/consensus/vote-log.bin" ] || return 0
   if [ -n "${P1_VOTE_FLOOR:-}" ]; then echo "--consensus.vote-floor $P1_VOTE_FLOOR"; return 0; fi
-  if [ -e "$d/.fresh-floor0" ] && [ ! -e "$d/consensus/vote-log.bin" ]; then echo "--consensus.vote-floor 0"; fi
+  if [ -e "$d/.fresh-floor0" ]; then echo "--consensus.vote-floor 0"; fi
 }
 
 # The connection flag for a validator with the `--peer` arguments $@ (none for a
@@ -582,6 +584,8 @@ cmd_snapshot_import() {
   rm -rf "$d/el" "$d/consensus"
   taskset -c "$P1_CPUS" "$init_bin" init --datadir "$d/el" --chain "$G" --bundle "$bundle" \
     > "$P1_DIR/import-$si_i/init.log" 2>&1 || { echo "init failed: $P1_DIR/import-$si_i/init.log" >&2; tail -5 "$P1_DIR/import-$si_i/init.log" >&2; exit 1; }
+  # The execution layer starts above genesis: a floor of 0 is refused beside it.
+  rm -f "$d/.fresh-floor0"
   echo "init: $(strip "$P1_DIR/import-$si_i/init.log" | /usr/bin/grep -aE '^(bundle|head|anchor|state|QMDB)' | tr '\n' ';')"
   P1_MEMBERS=$si_i cmd_up
 }

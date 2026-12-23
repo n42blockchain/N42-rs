@@ -748,7 +748,9 @@ f7_validator_args() {
 }
 
 # AM43: a validator with no consensus journal abstains unless it is given a
-# vote floor. F7_VOTE_FLOOR=<view> passes that view to every start; otherwise
+# vote floor. F7_VOTE_FLOOR=<view> passes that view to every start of
+# a node without a vote log (a floor below a node's own record stops its start,
+# docs/OPERATOR_FAULTS.md section 10); otherwise
 # 0 only for a node `up --fresh` just wiped (marker <node>/.fresh-floor0, which
 # fleet7.sh removes once the validator is spawned) and that has no vote log.
 # A `roll` relies on its journal; a lost journal is not quietly given 0.
@@ -761,9 +763,10 @@ f7_vote_floor_args() {
     "$F7_BIN/examples/h2_validator" --help 2>&1 | grep -q -- --consensus.vote-floor && F7_VF_OK=yes
   fi
   [[ $F7_VF_OK == yes ]] || return 0
+  [[ ! -e $d/consensus/vote-log.bin ]] || return 0
   if [[ -n ${F7_VOTE_FLOOR:-} ]]; then
     F7_V_ARGS+=(--consensus.vote-floor "$F7_VOTE_FLOOR")
-  elif [[ -e $d/.fresh-floor0 && ! -e $d/consensus/vote-log.bin ]]; then
+  elif [[ -e $d/.fresh-floor0 ]]; then
     F7_V_ARGS+=(--consensus.vote-floor 0)
   fi
   return 0

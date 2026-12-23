@@ -360,7 +360,8 @@ pub fn lock_from_entry_commit(engine: &mut ConsensusEngine) -> Option<u64> {
             "the journalled entry certificate's QC is above the restored lock and is not a verified CommitQC; the lock stands unless its block proves durable and verified here");
         return None;
     }
-    engine.note_verified_qc_domain(&qc, QcDomain::Commit(B256::ZERO));
+    // A view report names the QC's kind by this: a wrong record is corrected.
+    engine.correct_qc_domain(&qc, QcDomain::Commit(B256::ZERO));
     match engine.adopt_verified_qc_by(&qc, QcCarrier::AboveView) {
         Ok(adoption) if adoption.lock_moved() => {
             tracing::info!(target: "n42.h2.node", from = before, to = qc.view, block = %qc.block_hash, ?adoption,

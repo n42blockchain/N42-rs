@@ -1065,5 +1065,8 @@ async fn hdr_rules_only_an_entry_qc_that_verifies_as_a_commit_raises_the_lock() 
         let (mut e, _rx) = restarted_with(&keys, &set, V + 2, low(), entry, recorded);
         decide_restart(&mut e, dir.path()).await;
         assert_eq!((e.locked_qc().view, e.current_view()), (want, V + 2), "{what}");
+        if want == V {
+            assert_eq!(e.qc_domain(&commit), as_commit, "{what}: a view report names its proven kind");
+        }
     }
 }

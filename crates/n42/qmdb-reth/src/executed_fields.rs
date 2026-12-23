@@ -820,6 +820,61 @@ pub(crate) mod tests {
         no_places();
     }
 
+    /// A role that moves to a block without a result here (the lock on a block
+    /// whose body has not come) leaves the last block that has one its place,
+    /// through any number of such moves and until the new block's result is
+    /// complete for everybody: the new block is executed on the old one.
+    #[test]
+    fn a_role_that_moves_to_a_block_without_a_result_keeps_the_old_ones() {
+        let _serial = serialized();
+        type Set = fn(u64, B256);
+        let roles: [(&str, Set); 3] = [
+            ("locked", |_, hash| set_locked(hash)),
+            ("applied", |_, hash| set_applied_head(hash)),
+            ("committed", set_last_committed),
+        ];
+        for (tag, (role, set)) in (0x90..).zip(roles) {
+            no_places();
+            let block = |n: usize| numbered(tag, n);
+            let run = u64::MAX - 11;
+            remember(block(1), some_fields(1));
+            set(1, block(1));
+            set(2, block(2));
+            set(3, block(3));
+            many_children(0x94);
+            assert_eq!(get(&block(1)), Some(some_fields(1)), "{role}: the new block's body has not come");
+            // Half of the new block's result, or an unfinished run's, is none.
+            remember_state_root(block(3), B256::repeat_byte(3));
+            in_run(run, || remember_receipts(block(3), B256::repeat_byte(3), Bloom::default(), 1));
+            many_children(0x95);
+            assert_eq!(get(&block(1)), Some(some_fields(1)), "{role}: the new block is being executed");
+            keep_run(run);
+            many_children(0x96);
+            assert_eq!(get(&block(3)), Some(some_fields(3)), "{role}");
+            assert_eq!(get(&block(1)), None, "{role}: the new block has its result, the old one's place is free");
+        }
+        no_places();
+    }
+
+    /// The same for a block whose result is filed under its builder's hash.
+    #[test]
+    fn a_result_under_the_builders_hash_counts_as_the_blocks_own() {
+        let _serial = serialized();
+        no_places();
+        let block = |n: usize| numbered(0x97, n);
+        note_built(block(1), block(11));
+        remember(block(11), some_fields(1));
+        set_locked(block(1));
+        set_locked(block(2));
+        many_children(0x98);
+        assert_eq!(get(&block(1)), Some(some_fields(1)));
+        note_built(block(2), block(12));
+        remember(block(12), some_fields(2));
+        many_children(0x99);
+        assert_eq!((get(&block(1)), get(&block(2))), (None, Some(some_fields(2))));
+        no_places();
+    }
+
     /// A reorg of the head to a sibling: the place goes with the role.
     #[test]
     fn a_reorg_moves_the_applied_heads_place_to_the_sibling() {

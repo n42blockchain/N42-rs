@@ -200,6 +200,19 @@ async fn member(
     (service, addr)
 }
 
+/// Whether `ancestor` is on the chain of `head`, by parent hash (the mock
+/// layer's block at a height is the last one executed, not the canonical one).
+async fn descends_from(el: &MockExecutionLayer, head: B256, ancestor: B256) -> bool {
+    let mut current = head;
+    while current != ancestor {
+        match el.block_by_hash(current).await.expect("answers") {
+            Some(block) => current = block.header.parent_hash,
+            None => return false,
+        }
+    }
+    true
+}
+
 /// Restarts the whole set, member `i` in its view by `entered[i]`, with the
 /// body durable at `holder` (nobody: `None`). Returns once every member has
 /// committed twice, and fails when that takes over a minute; every member
@@ -254,12 +267,14 @@ async fn restarted_set_goes_on(entered: [Entered; VALIDATORS], holder: Option<us
     drop(tx);
 
     let mut commits = [0usize; VALIDATORS];
+    let mut heads = [B256::ZERO; VALIDATORS];
     let went_on = tokio::time::timeout(Duration::from_secs(60), async {
         while let Some((index, event)) = rx.recv().await {
             if let ServiceEvent::Committed { view, block_hash, .. } = event {
                 assert!(view > LOST, "a new view: {view}");
                 assert!(holder.is_some() || block_hash != lost_hash);
                 commits[index] += 1;
+                heads[index] = block_hash;
                 if commits.iter().all(|count| *count >= 2) {
                     return true;
                 }
@@ -273,8 +288,7 @@ async fn restarted_set_goes_on(entered: [Entered; VALIDATORS], holder: Option<us
     }
     assert_eq!(went_on, Ok(true), "the set commits again; commits per member {commits:?}");
     for (index, el) in layers.iter().enumerate() {
-        let second = el.block_by_number(2).await.expect("answers").expect("block 2").header.hash_slow();
-        assert_eq!(second == lost_hash, holder.is_some(), "member {index}: block 2 is {second}");
+        assert_eq!(descends_from(el, heads[index], lost_hash).await, holder.is_some(), "member {index}");
     }
 }
 

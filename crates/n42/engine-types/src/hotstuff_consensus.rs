@@ -1286,11 +1286,40 @@ mod tests {
         assert_eq!(ancestor_executed_fields(&genesis, &block2, 3), None);
     }
 
+    /// Whether this is the process `test` of `module` has to itself; the caller
+    /// goes on only then. Otherwise runs the test alone in a new process and
+    /// checks that it passed. For a test that floods the registry of execution
+    /// results: that is global to the process, and a flood would drop what the
+    /// tests beside it have just filed.
+    fn in_a_process_of_its_own(module: &str, test: &str) -> bool {
+        const MARK: &str = "N42_TEST_OWN_PROCESS";
+        if std::env::var_os(MARK).is_some() {
+            return true;
+        }
+        let (_, module) = module.split_once("::").expect("the module path starts with the crate");
+        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([&format!("{module}::{test}"), "--exact", "--nocapture"])
+            .env(MARK, "1")
+            .output()
+            .expect("the test binary runs");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{test} on its own: {}\n{text}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
     /// At depth 2 a child carries its grandparent's result, so checking many
     /// children of one parent reads that one; the parent's own result, which
     /// the grandchildren will carry, must stay as well.
     #[test]
     fn at_depth_two_a_parents_result_outlives_its_children_too() {
+        if !in_a_process_of_its_own(module_path!(), "at_depth_two_a_parents_result_outlives_its_children_too") {
+            return;
+        }
         let genesis = depth_two_genesis();
         let name = |n: u64| alloy_primitives::keccak256([&b"depth-two-many-children"[..], &n.to_be_bytes()].concat());
         let block = |number: u64, parent: u64| {
@@ -1778,6 +1807,9 @@ mod tests {
     /// and 300 results nobody reads are filed: the child is still checked.
     #[test]
     fn a_child_of_the_applied_head_is_checked_after_300_commits_ahead_of_it() {
+        if !in_a_process_of_its_own(module_path!(), "a_child_of_the_applied_head_is_checked_after_300_commits_ahead_of_it") {
+            return;
+        }
         let c = deferred_consensus();
         let mut parent_header = good_header(710, TS_SHANGHAI);
         parent_header.state_root = B256::repeat_byte(0xD8);
@@ -1801,10 +1833,14 @@ mod tests {
         assert!(!c.is_transient_error(&err), "a wrong child is refused for good: {err}");
     }
 
-    /// 256 other results filed after the parent's: its valid child, accepted
-    /// before, has no verdict any more.
+    /// 300 children of one parent are checked and their results filed, more
+    /// than the registry holds: every one of them has a verdict, for each
+    /// check reads the parent's result and so keeps it.
     #[test]
     fn a_child_is_accepted_after_256_siblings_were_filed() {
+        if !in_a_process_of_its_own(module_path!(), "a_child_is_accepted_after_256_siblings_were_filed") {
+            return;
+        }
         let c = deferred_consensus();
         let mut parent_header = good_header(700, TS_SHANGHAI);
         parent_header.state_root = B256::repeat_byte(0xD7);

@@ -150,10 +150,39 @@ async fn the_committed_marker_moves_forward_only_and_only_to_a_canonical_block()
     assert_eq!(n42_engine_types::executed_fields::last_committed(), Some((ahead, hash(ahead))));
 }
 
+/// Whether this is the process `test` of `module` has to itself; the caller
+/// goes on only then. Otherwise runs the test alone in a new process and
+/// checks that it passed. For a test that floods the registry of execution
+/// results: that is global to the process, and a flood would drop what the
+/// tests beside it have just filed.
+fn in_a_process_of_its_own(module: &str, test: &str) -> bool {
+    const MARK: &str = "N42_TEST_OWN_PROCESS";
+    if std::env::var_os(MARK).is_some() {
+        return true;
+    }
+    let (_, module) = module.split_once("::").expect("the module path starts with the crate");
+    let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([&format!("{module}::{test}"), "--exact", "--nocapture"])
+        .env(MARK, "1")
+        .output()
+        .expect("the test binary runs");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "{test} on its own: {}\n{text}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
 /// The lock's place is taken before the block is executed, and its result
 /// stays although nobody reads it.
 #[tokio::test]
 async fn the_locked_blocks_result_is_kept_from_the_moment_it_is_filed() {
+    if !in_a_process_of_its_own(module_path!(), "the_locked_blocks_result_is_kept_from_the_moment_it_is_filed") {
+        return;
+    }
     use alloy_primitives::{keccak256, B256};
     use n42_engine_types::executed_fields;
     let ext = ext(Script::Unknown, None);

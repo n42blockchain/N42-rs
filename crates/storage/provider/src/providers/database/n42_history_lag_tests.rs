@@ -314,9 +314,17 @@ fn a_job_cut_short_is_done_again() {
             let mut rng = Rng(written);
             let mut model = Model::default();
             let (lagging, today) = (factory_with_genesis(), factory_with_genesis());
-            // Close to a shard's limit, so that the job that is cut short splits a shard.
-            let first = if limit { 1_990 } else { 10 };
-            model.extend(&mut rng, first + 60);
+            // Ten entries short of a shard's limit for account 0 (not every block changes it), so
+            // that the job that is cut short splits its shard.
+            let entries = if limit { 1_990 } else { 10 };
+            let mut held = 0;
+            while held < entries {
+                let before = model.after.last().and_then(|accounts| accounts[0]);
+                model.extend(&mut rng, 1);
+                held += u64::from(model.after.last().expect("a block")[0] != before);
+            }
+            let first = model.tip();
+            model.extend(&mut rng, 60);
             save(&lagging, &model, 0, first);
             save(&today, &model, 0, first);
             {
@@ -345,6 +353,10 @@ fn a_job_cut_short_is_done_again() {
             forget(&lagging);
 
             let label = format!("{written} accounts written, limit {limit}");
+            if limit && written > 0 {
+                let shards = lagging.rocksdb_provider().account_history_shards(key(0)).unwrap();
+                assert_eq!(shards.len(), 2, "{label}: the job that was cut short split the shard");
+            }
             let tip = first + 40;
             assert_eq!(marker(&lagging), Some(first + 1), "{label}");
             let near = || (1..12).chain(first - 5..=tip);

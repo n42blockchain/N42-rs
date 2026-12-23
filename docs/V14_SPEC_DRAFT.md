@@ -147,6 +147,17 @@ cargo run -p n42-h2-wire --example v14_vectors > crates/n42/h2-wire/testdata/v14
 Generator: `crates/n42/h2-wire/examples/v14_vectors.rs`. Output: `crates/n42/h2-wire/testdata/v14_draft_vectors.json`
 (deterministic: BLS signing is deterministic and the keys come from a fixed seed).
 
+**The HighQC of a TC** has a file of its own; the file above keeps its bytes (no entry of it has a HighQC at or above its TC):
+
+```bash
+cargo run -p n42-h2-wire --example v14_vectors -- ruling57 > crates/n42/h2-wire/testdata/v14_ruling57_vectors.json
+```
+
+sha256 `19218dbfcb95ffceacefbc01e82f080c132ce7781e7a5f6b0c0e1fb06203abc7`. Its `responder` cases give the certificates
+a member holds, the one it sends (`chosen`) and the one that `ViewAfterTimeout` alone would have picked, with the bytes
+of its `/rpc/view_report/1` and `/rpc/view_cert/1` answers; `requester` has the accepts and refusals; `round` has three
+reports whose floor is 48.
+
 **What must match (n42-90, 2026-12-01; ruled).** The `reason` text is informative only, but a refusal must be for the
 right cause. Per entry:
 - the outcome (accept or refuse) must match;
@@ -177,7 +188,7 @@ Check ids (one per refusal path; each is also given where its check is defined):
 | `cert_encoding` | check 4, canonical encoding and strict decode (kinds 1-3) | the QC or TC does not decode strictly or does not re-encode to the same bytes (padding bit, trailing byte, wrong lengths) |
 | `qc_aggregate` | check 4 (kinds 1-2) | kind 1: not the genesis QC and the aggregate fails in the Vote domain; kind 2: the aggregate fails in the Commit domain with the carried changes_hash, or view 0 |
 | `tc_aggregate` | check 4 (kind 3) | the TC aggregate fails over `base(4, tc.view)` |
-| `tc_high_qc` | check 4 (kind 3) | `high_qc.view ≥ tc.view`, which includes every TC of view 0 (its HighQC cannot be below 0), or the HighQC is not admissible as an embedded QC |
+| `tc_high_qc` | check 4 (kind 3) | `tc.view` is 0, or the HighQC is not admissible as an embedded QC; its view has no relation to the TC's |
 | `jc_length` | JC encoding | the JC ends inside its layout, or bytes follow the aggregate |
 | `jc_no_group` | JC encoding | g = 0 |
 | `jc_empty_group` | JC encoding | a group with count 0 |
@@ -311,11 +322,13 @@ if all hold:
    - kind 1: changes_hash is zero (`changes_hash`); the QC is the genesis QC, or its aggregate verifies in the Vote
      domain (`qc_aggregate`);
    - kind 2: the aggregate verifies in the Commit domain with the carried changes_hash (view > 0) (`qc_aggregate`);
-   - kind 3: the TC aggregate verifies over `base(4, tc.view)` (`tc_aggregate`); its HighQC has
-     `high_qc.view < tc.view` and is admissible as an embedded QC (genesis, Vote, or Commit with the carried
-     changes_hash) (`tc_high_qc`). **A TC of view 0 is refused** by this rule (`tc_high_qc`): no HighQC is below
-     view 0, so no separate view-0 check is needed (gov5 dropped its own), and `enter()` is never evaluated at t = 0
-     (vector `refuse_tc_view_0`);
+   - kind 3: the TC aggregate verifies over `base(4, tc.view)` (`tc_aggregate`); its HighQC is
+     admissible as an embedded QC (genesis, Vote, or Commit with the carried changes_hash) (`tc_high_qc`).
+     **There is no relation between `high_qc.view` and `tc.view`.** A member that holds the PrepareQC of
+     its view and then times out signs a Timeout whose HighQC is of that very view, so an honest TC can carry
+     `high_qc.view = tc.view`. The rule holds for `/rpc/view_report/1` and `/rpc/view_cert/1` alike, and for a
+     certificate restored from the own journal. A responder OFFERS such a TC. **A TC of view 0 is refused** by a
+     check of its own (`tc_high_qc`, vector `refuse_tc_view_0`), so `enter()` is never evaluated at t = 0;
    - kind 4: changes_hash is zero (`changes_hash`); the JC decodes canonically against the set (see "Join
      certificate", ids `jc_length` to `jc_view_zero`) and its aggregate verifies (`jc_aggregate`); its view is
      `min(view_i) − 1`;
@@ -339,8 +352,12 @@ the next tenure window, not to t + 1. So the view a certificate lets its holder 
 | Certificate | `enter(cert)` |
 |---|---|
 | QC of view c (Vote or Commit domain) | c + 1; the genesis QC gives 1 |
-| TC of view t (t ≥ 1; a TC of view 0 is refused at check 4, `tc_high_qc`) | `VAT(t) = ViewAfterTimeout(t, leaderTenure, epochLength)` |
+| TC of view t (t ≥ 1; a TC of view 0 is refused at check 4, `tc_high_qc`) | `max(VAT(t), high_qc.view + 1)`, `VAT(t) = ViewAfterTimeout(t, leaderTenure, epochLength)`. Responder and requester both choose the best certificate by this value |
 | JC | `min(view_i)` (= JC.view + 1) |
+
+This value says what a report may carry and how the best certificate is chosen; it does not change which TC moves a
+running member, which stays with AM48 1.3 on purpose: a TC whose VAT is not above the current view moves no view, and
+its HighQC goes the way of AM48 1.2 (in place at or below the view, entering when above it).
 
 **`ViewAfterTimeout` (VAT)** is the sync standard's section 10.4 rule (N42-SYNC-SPEC "Leader rotation on timeout";
 gov5 `ViewAfterTimeout`, `internal/consensus/hotstuff/validator.go`; n42-rs `LeaderSelector::view_after_timeout`,
@@ -425,6 +442,8 @@ fewer than 2f+1 v1.4 members reachable the operator floor stays necessary.
 gov5 main 84fb5baf; rs counts only other members). It needs 2f+1 distinct **other** members. At n = 4 (f = 1) that
 is 3 of the 3 others: a single silent or unreachable peer leaves the wiped node abstaining (Timeouts only) until an
 operator sets `--consensus.vote-floor`. At n = 7 (f = 2) it is 5 of the 6 others, so one silent peer is tolerated.
+A member that abstains is itself a silent peer, and casts no vote. More than f abstaining or stopped members (two at
+n = 4, three at n = 7) therefore neither commit nor complete a collection; if all of them abstain, only an operator ends it.
 A wiped restart on a four-member network therefore keeps the operator floor in its runbook step.
 
 **Rollout (amendment 2026-12-01).** V14-1 works only once at least 2f+1 **other** members run v1.4 (with the JC

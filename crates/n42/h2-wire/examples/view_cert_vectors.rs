@@ -66,7 +66,7 @@ fn varint(mut v: u64) -> Vec<u8> {
 /// The requester's signature check of a decoded certificate (R4), the
 /// same as gossip's: a Vote-domain QC (or the genesis QC) for kind 1, the
 /// Commit domain over the carried changes_hash for kind 2, a TC's aggregate
-/// over `base(4, view)` with a HighQC below it that is genesis, Vote, or
+/// over `base(4, view)` with a HighQC of any view that is genesis, Vote, or
 /// Commit over the carried changes_hash.
 fn verifies(keys: &[BlsSecretKey], cert: &ViewReportCert, changes_hash: B256) -> bool {
     match cert {
@@ -85,7 +85,6 @@ fn verifies(keys: &[BlsSecretKey], cert: &ViewReportCert, changes_hash: B256) ->
         ViewReportCert::Tc(tc) => {
             tc.view >= 1
                 && aggregate_ok(keys, &timeout_signing_message(identity(), tc.view), &tc.aggregate_signature, &tc.signers_bitmap)
-                && tc.high_qc.view < tc.view
                 && verify_embedded_qc(keys, &tc.high_qc, changes_hash)
         }
         ViewReportCert::Jc(_) => false,
@@ -100,7 +99,10 @@ fn response(keys: &[BlsSecretKey], note: &str, cert: &ViewReportCert, changes_ha
     let ok = verifies(keys, cert, changes_hash);
     let mut result = json!({"decode": true, "verify": ok});
     if ok {
-        result["enter"] = json!(enter(reply.cert_kind, cert.view(), RULES));
+        result["enter"] = json!(match cert {
+            ViewReportCert::Tc(tc) => enter_tc(tc.view, tc.high_qc.view, RULES),
+            _ => enter(reply.cert_kind, cert.view(), RULES),
+        });
     } else {
         result["check"] = json!("cert_signature");
     }

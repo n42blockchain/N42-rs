@@ -14,8 +14,10 @@
 //! below its own with its own Timeout for `w`, when all of these hold:
 //!
 //! - it holds no QC or TC it may send that leads past `w`
-//!   ([`ConsensusEngine::view_cert_reply`]). A member that does signs
-//!   nothing here: the certificate is the answer, as before;
+//!   ([`ConsensusEngine::can_lead_out_of`]). A member that does signs
+//!   nothing here: the certificate is the answer, as before. A TC that only
+//!   raises the lock of a member in `w` (its HighQC is of exactly `w`, its own
+//!   step ends at or below it) is no such answer, although it is sent;
 //! - `w` is above its lock's view and at most [`MAX_VIEWS_BACK`] views below
 //!   its own. The lock is never below the last `CommitVote` (it is raised to
 //!   the `PrepareQC` before that vote is signed, and the vote log writes the
@@ -91,7 +93,7 @@ impl ConsensusEngine {
             || known.and_then(|wish| wish.sent.as_ref()).is_some_and(|(_, sent)| sent.elapsed() < interval)
             // Before any signature check: what a member that can show a
             // certificate pays for a late Timeout ends here.
-            || self.view_cert_reply(view).is_some()
+            || self.can_lead_out_of(view)
             || self.epoch_manager.known_validator_set_for_view(view).is_none()
             || !self.verify_timeout_signature(timeout)
             || self.verify_embedded_qc(&timeout.high_qc).is_err()
@@ -104,8 +106,8 @@ impl ConsensusEngine {
 
     /// Broadcasts the Timeouts wished for that are allowed now, as many as
     /// the interval has room for; the others stay wished for. One sent before
-    /// is the same message again. A wish this node can show a certificate for
-    /// by now is answered by that one and ends.
+    /// is the same message again. A wish for a view that a certificate of this
+    /// node leads out of by now is answered by that one and ends.
     pub(super) fn time_out_views_behind(&mut self) -> ConsensusResult<()> {
         if self.entry.views_behind.is_empty() {
             return Ok(());
@@ -138,8 +140,9 @@ impl ConsensusEngine {
             if out.len() == room {
                 break;
             }
-            // A certificate answers it now: no wish any more.
-            if self.view_cert_reply(view).is_some() {
+            // A certificate that leads out of it answers it now: no wish any
+            // more.
+            if self.can_lead_out_of(view) {
                 wished.remove(&view);
                 continue;
             }

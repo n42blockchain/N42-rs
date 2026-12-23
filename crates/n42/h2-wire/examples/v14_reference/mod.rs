@@ -370,12 +370,19 @@ pub const fn vat(t: u64, rules: Rules, rotate: bool) -> u64 {
 
 /// `enter(cert)` (n42-58, tenure amendment): the view a certificate lets its
 /// holder enter. QC of view c (the genesis QC included): c + 1. TC of view
-/// t >= 1: VAT(t). JC: min(view_i) = JC.view + 1.
+/// t >= 1: VAT(t), for a HighQC below it; see [`enter_tc`] for any other. JC:
+/// min(view_i) = JC.view + 1.
 pub const fn enter(kind: u8, cert_view: u64, rules: Rules) -> u64 {
     match kind {
         KIND_TC => vat(cert_view, rules, true),
         _ => cert_view + 1,
     }
+}
+
+/// `enter` of a TC with its HighQC: `max(VAT(t), high_qc.view + 1)`.
+pub const fn enter_tc(view: u64, high_qc_view: u64, rules: Rules) -> u64 {
+    let (rotated, after_qc) = (vat(view, rules, true), high_qc_view.saturating_add(1));
+    if after_qc > rotated { after_qc } else { rotated }
 }
 
 /// The kind order on an enter() and view tie: QC, then TC, then JC.
@@ -684,7 +691,7 @@ pub enum Refusal {
     QcAggregate,
     /// A TC whose aggregate does not verify over base(4, view) (`tc_aggregate`).
     TcAggregate,
-    /// A TC whose HighQC is not below it or not admissible (`tc_high_qc`).
+    /// A TC of view 0, or whose HighQC is not admissible (`tc_high_qc`).
     TcHighQc,
     /// A JC that fails its decode against the set (the `jc_*` ids).
     Jc(JcError),
@@ -900,8 +907,10 @@ fn tc_aggregate_ok(keys: &[BlsSecretKey], t: &H2TimeoutCertificate) -> bool {
     )
 }
 
+/// The HighQC's view has no relation to the TC's; a TC of view 0 is
+/// refused by itself.
 fn tc_high_qc_ok(keys: &[BlsSecretKey], t: &H2TimeoutCertificate, changes_hash: B256) -> bool {
-    t.high_qc.view < t.view && verify_embedded_qc(keys, &t.high_qc, changes_hash)
+    t.view > 0 && verify_embedded_qc(keys, &t.high_qc, changes_hash)
 }
 
 fn signature_ok(keys: &[BlsSecretKey], r: &Report, nonce: B256) -> Result<(), Refusal> {
@@ -932,7 +941,7 @@ pub fn check_report(
         return Err(Refusal::NotAMember);
     }
     signature_ok(keys, &r, nonce)?;
-    let cert_view = match r.kind {
+    let (cert_view, entered) = match r.kind {
         KIND_QC_VOTE | KIND_QC_COMMIT => {
             let q = decode_qc_cert(&r.cert)?;
             if r.kind == KIND_QC_VOTE && r.changes_hash != B256::ZERO {
@@ -944,7 +953,7 @@ pub fn check_report(
             if !qc_cert_verifies(keys, r.kind, r.changes_hash, &q) {
                 return Err(Refusal::QcAggregate);
             }
-            q.view
+            (q.view, enter(r.kind, q.view, rules))
         }
         KIND_TC => {
             let t = decode_tc(keys, &r.cert).map_err(Refusal::CertEncoding)?;
@@ -957,7 +966,7 @@ pub fn check_report(
             if !tc_high_qc_ok(keys, &t, r.changes_hash) {
                 return Err(Refusal::TcHighQc);
             }
-            t.view
+            (t.view, enter_tc(t.view, t.high_qc.view, rules))
         }
         KIND_JC => {
             if r.changes_hash != B256::ZERO {
@@ -968,12 +977,12 @@ pub fn check_report(
                 return Err(Refusal::JcAggregate);
             }
             // view_i >= 1 is checked at decode.
-            entries.iter().map(|e| e.1).min().expect("f+1 >= 1 entries") - 1
+            let view = entries.iter().map(|e| e.1).min().expect("f+1 >= 1 entries") - 1;
+            (view, enter(r.kind, view, rules))
         }
         other => return Err(Refusal::UnknownKind(other)),
     };
     // Check 5: enter(cert) >= v_m.
-    let entered = enter(r.kind, cert_view, rules);
     if entered < r.v_m {
         return Err(Refusal::Bound {
             cert_view,
@@ -1127,7 +1136,7 @@ pub fn failing_checks(
                         ids.insert("tc_high_qc");
                     }
                 }
-                Some(enter(KIND_TC, t.view, rules))
+                Some(enter_tc(t.view, t.high_qc.view, rules))
             }
             Err(_) => {
                 ids.insert("cert_encoding");

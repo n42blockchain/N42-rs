@@ -46,7 +46,8 @@
 //! without one (so a restart, whose vote log may by then hold its Timeouts,
 //! still knows it has no floor), then the floor itself. The abstention is also
 //! kept in `vote-abstain.bin` (rule 5e (v)): a floor file that is missing, or
-//! an older copy put back, does not end it. Which floor a start takes, and
+//! an older copy put back, does not end it. The floor that ends it is kept
+//! there as well, so a lost or older floor file does not lower it. Which floor a start takes, and
 //! when a vote record counts as lost, is the table in [`crate::start_rules`]:
 //! everything is read first, and a start that is refused writes nothing.
 //!
@@ -96,6 +97,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use n42_h2_consensus::{committed_head_marker, ConsensusError, ConsensusResult, VoteLogWriter};
+use n42_h2_primitives::bls::BlsPublicKey;
 use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, QuorumCertificate};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
@@ -277,6 +279,20 @@ pub enum StoreError {
         /// By what.
         what: &'static str,
     },
+    /// Ruling 2: the member's own record is whole and names a view above the
+    /// operator's floor, so the floor is a wrong or a leftover one.
+    #[error(
+        "vote floor {floor} refused: this member's vote record is whole and {what} names view {view}. The record binds by itself: \
+         start without --consensus.vote-floor (one left in a script or a unit file has to go), or give a floor of {view} or higher"
+    )]
+    FloorBelowRecord {
+        /// The operator's floor.
+        floor: u64,
+        /// The highest view the record names.
+        view: u64,
+        /// By what.
+        what: &'static str,
+    },
     /// The operator's floor cannot be compared with what is here.
     #[error("vote floor {floor} refused: there is no whole vote record here, and {reason}, so the floor cannot be checked")]
     FloorNotChecked {
@@ -355,6 +371,35 @@ fn io(path: &Path) -> impl Fn(std::io::Error) -> StoreError + '_ {
 #[derive(Debug)]
 pub struct ConsensusStore {
     dir: PathBuf,
+    member: Option<StoreMember>,
+}
+
+/// What a start needs to know about the member and its chain to judge a vote
+/// log ([`ConsensusStore::for_member`]).
+#[derive(Debug, Clone)]
+pub struct StoreMember {
+    /// The member's consensus key: it tells its own seal on a journalled block.
+    pub key: BlsPublicKey,
+    /// The chain's leader tenure.
+    pub tenure: u64,
+    /// The first TC view that rotate-on-timeout applies to.
+    pub rotate_from: Option<u64>,
+    /// The chain's epoch length in views, 0 for none.
+    pub epoch_length: u64,
+}
+
+impl StoreMember {
+    /// The view a TC of `view` enters by itself, as the engine has it
+    /// (`ConsensusEngine::view_after_tc`).
+    fn view_after_tc(&self, view: u64) -> u64 {
+        if !self.rotate_from.is_some_and(|from| view >= from) {
+            return view.saturating_add(1);
+        }
+        match n42_h2_consensus::LeaderSelector::view_after_timeout(view, self.tenure, self.epoch_length, true) {
+            0 => u64::MAX,
+            next => next,
+        }
+    }
 }
 
 /// The AM43 vote-floor file.
@@ -420,11 +465,21 @@ impl ConsensusStore {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir).map_err(io(&dir))?;
-        Ok(Self { dir })
+        Ok(Self { dir, member: None })
+    }
+
+    /// Tells the store whose directory it is. Without it a start does not look
+    /// for the member's own seal on a journalled block, and takes a TC to enter
+    /// the view after its own.
+    #[must_use]
+    pub fn for_member(mut self, member: StoreMember) -> Self {
+        self.member = Some(member);
+        self
     }
 
     /// The AM43 floor record: an abstention that the vote-floor file or
-    /// `vote-abstain.bin` shows holds, whatever the other one says.
+    /// `vote-abstain.bin` shows holds, whatever the other one says; of two
+    /// floors the higher one.
     pub fn vote_floor(&self) -> Result<VoteFloorRecord, StoreError> {
         Ok(self.floor_record()?.0)
     }
@@ -432,17 +487,19 @@ impl ConsensusStore {
     /// [`Self::vote_floor`], and a floor that was in force once.
     fn floor_record(&self) -> Result<(VoteFloorRecord, Option<u64>), StoreError> {
         use VoteFloorRecord::{Absent, Lost, NoFloor, Set};
-        let abstain = self.dir.join(VOTE_ABSTAIN_FILE);
-        let (file, mark) = (read_vote_floor(&self.dir.join(VOTE_FLOOR_FILE))?, read_vote_floor(&abstain)?);
+        let (file, mark) =
+            (read_vote_floor(&self.dir.join(VOTE_FLOOR_FILE))?, read_vote_floor(&self.dir.join(VOTE_ABSTAIN_FILE))?);
         let floor = |record| match record {
             Set(floor) | Lost(floor) => Some(floor),
             Absent | NoFloor => None,
         };
         let held = floor(file).max(floor(mark));
         let record = match (file, mark) {
-            (_, Set(_)) => return Err(StoreError::CorruptVoteFloor { path: abstain }),
             (Lost(_), _) | (_, Lost(_)) => Lost(held.unwrap_or(0)),
             (_, NoFloor) => NoFloor,
+            // The mark got its floor after the file did: a file without it, or
+            // with a lower one, is gone or an older copy.
+            (_, Set(_)) => Set(held.unwrap_or(0)),
             (file, Absent) => file,
         };
         Ok((record, held))
@@ -465,13 +522,14 @@ impl ConsensusStore {
                 logged.last_commit_vote_view,
                 logged.current_view,
                 logged.lock_view().unwrap_or(0),
-                logged.entry_certificates().iter().map(EntryCertificate::view).max().unwrap_or(0),
+                logged.entry_certificates().iter().map(|cert| self.enters(cert)).max().unwrap_or(0),
             ]
             .into_iter()
             .fold(0, u64::max),
         )];
         let mut traces = Vec::new();
-        if let Some(held) = self.read_checkpoint()? {
+        let checkpoint = self.read_checkpoint()?;
+        if let Some(held) = &checkpoint {
             traces.push("the checkpoint");
             views.push((
                 "the checkpoint",
@@ -503,6 +561,11 @@ impl ConsensusStore {
             traces.push("the block journal");
             views.push(("the block journal", blocks.highest));
         }
+        let stale = if log == LogState::Records {
+            self.older_log(&logged, floor.unwrap_or(0), checkpoint.as_ref(), &blocks.headers)
+        } else {
+            None
+        };
         if let Some(file) = blocks.unreadable {
             unreadable = Some(format!("the block journal ({file})"));
         }
@@ -514,8 +577,65 @@ impl ConsensusStore {
             traces,
             views,
             unreadable,
+            stale,
             committed_height: marker.ok().flatten().and_then(|marker| marker.height),
         })
+    }
+
+    /// The view `cert` lets its holder enter.
+    fn enters(&self, cert: &EntryCertificate) -> u64 {
+        cert.enter(|view| self.member.as_ref().map_or_else(|| view.saturating_add(1), |member| member.view_after_tc(view)))
+    }
+
+    /// Whether the vote log is older than the files beside it (an old copy put
+    /// back), and by what that shows. Every one of these is written to the log
+    /// first:
+    ///
+    /// * (a) a vote or commit vote, before the checkpoint that names it;
+    /// * (b) the self-vote in a view, before this key seals a block of it;
+    /// * (c) a view entered, before a checkpoint is written in it and before
+    ///   any block of it is journalled: a journalled block is certified in a
+    ///   view this member has entered, and its header's view is not above that.
+    ///
+    /// (c) leaves out view 1, which is entered without a write, and a log that
+    /// holds no readable view (written before AM38 item 9, or cut off in the
+    /// rewrite of a later record). The checkpoint's lock and last committed QC
+    /// do not count for it: after a failed entry write they may be above the
+    /// view. A floor `floor` in force stands for all views up to it: a log
+    /// that was made anew after a loss holds none of them.
+    fn older_log(
+        &self,
+        logged: &VoteRecord,
+        floor: u64,
+        checkpoint: Option<&ConsensusCheckpoint>,
+        headers: &[(u64, n42_h2_consensus::N42Header)],
+    ) -> Option<String> {
+        let (vote, commit) = (logged.last_vote_view.max(floor), logged.last_commit_vote_view.max(floor));
+        if let Some(held) = checkpoint {
+            for (what, there, here) in
+                [("vote", held.last_voted_view, vote), ("commit vote", held.last_commit_voted_view, commit)]
+            {
+                if there > here {
+                    return Some(format!("the checkpoint names a {what} in view {there}, the vote log none above view {here}"));
+                }
+            }
+        }
+        if let Some(member) = &self.member
+            && let Some((view, _)) = headers
+                .iter()
+                .find(|(view, header)| *view > vote && n42_h2_consensus::verify_seal(header, &member.key).is_ok())
+        {
+            return Some(format!("a journalled block of view {view} has this key's seal, the vote log names no vote above view {vote}"));
+        }
+        if logged.current_view == 0 {
+            return None;
+        }
+        let here = logged.entry_certificates().iter().map(|cert| self.enters(cert)).fold(vote.max(commit).max(logged.current_view), u64::max);
+        let journalled = headers.iter().map(|(view, _)| *view).max().unwrap_or(0);
+        [("the checkpoint", checkpoint.map_or(0, |held| held.view)), ("the block journal", journalled)]
+            .into_iter()
+            .find(|(_, there)| *there >= 2 && *there > here)
+            .map(|(what, there)| format!("{what} names view {there}, the vote log none above view {here}"))
     }
 
     /// The checks of a validator's start, before anything is written:
@@ -536,7 +656,9 @@ impl ConsensusStore {
     /// An observer's start: it signs nothing, so nothing is refused, and no
     /// operator floor or request is looked at.
     pub fn observer_start(&self) -> Result<StartPlan, StoreError> {
-        let (evidence, el) = (self.start_evidence()?, ElHead::GENESIS);
+        let (mut evidence, el) = (self.start_evidence()?, ElHead::GENESIS);
+        // It casts no vote that an older log could make it repeat.
+        evidence.stale = None;
         Ok(StartPlan { floor: decide(&evidence, None, el)?, evidence, el, operator: None })
     }
 
@@ -1413,7 +1535,8 @@ fn create_vote_log(path: &Path) -> Result<(), StoreError> {
 }
 
 /// Records `floor` in `dir`, never lowering one that was in force, and then
-/// removes the abstention mark.
+/// puts it in the place of the abstention mark: a floor file that is lost, or
+/// an older copy put back, later on does not lower it.
 fn settle_vote_floor(dir: &Path, floor: u64) -> Result<(), StoreError> {
     let path = dir.join(VOTE_FLOOR_FILE);
     match read_vote_floor(&path)? {
@@ -1423,7 +1546,8 @@ fn settle_vote_floor(dir: &Path, floor: u64) -> Result<(), StoreError> {
         }
         VoteFloorRecord::Absent | VoteFloorRecord::NoFloor => write_vote_floor(&path, VoteFloorRecord::Set(floor))?,
     }
-    remove_durably(&dir.join(VOTE_ABSTAIN_FILE))
+    let (settled, mark) = (read_vote_floor(&path)?, dir.join(VOTE_ABSTAIN_FILE));
+    if read_vote_floor(&mark)? == settled { Ok(()) } else { write_vote_floor(&mark, settled) }
 }
 
 /// Reads the vote-floor request at `path`: `None` when there is none.

@@ -168,7 +168,17 @@ fn a_lost_vote_record_takes_no_operator_floor() {
             let store = ConsensusStore::open(dir.path()).expect("open");
             store.vote_log().expect("log").record_vote_floor(3).expect("floor");
             assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Set(3.max(held)), "{name} {loss}");
-            assert!(!dir.path().join(ABSTAIN).exists());
+            // S1: the floor is kept twice; a floor file that is lost, or an
+            // older one put back, does not lower it.
+            for older in [None, Some(0u64)] {
+                std::fs::remove_file(dir.path().join(FLOOR)).expect("the floor file");
+                if let Some(floor) = older {
+                    let other = self::dir();
+                    start(other.path(), Some(floor), GENESIS).expect("a new chain");
+                    std::fs::copy(other.path().join(FLOOR), dir.path().join(FLOOR)).expect("put back");
+                }
+                assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Set(3.max(held)), "{name} {loss} {older:?}");
+            }
         }
     }
 }
@@ -245,16 +255,178 @@ fn an_abstention_outlives_its_floor_file() {
     assert_eq!(start(dir.path(), None, GENESIS).expect("starts"), FloorStart::None, "it never abstained, as far as it shows");
 }
 
-/// G: a whole record binds by itself; a floor left in a script does no harm.
+/// G: a whole record binds by itself. A floor below what it names is refused
+/// (ruling 2), so one left in a script stops the next start.
 #[test]
 fn a_whole_record_starts_as_before() {
     let dir = dir();
     start(dir.path(), Some(0), GENESIS).expect("a new chain");
     vote(dir.path(), 8);
     assert_eq!(start(dir.path(), None, head(5, 7)).expect("restart"), FloorStart::Floor(0));
-    assert_eq!(start(dir.path(), Some(0), head(5, 7)).expect("restart"), FloorStart::Floor(0));
-    std::fs::remove_file(dir.path().join(FLOOR)).expect("an older build's directory");
-    assert_eq!(start(dir.path(), None, head(5, 7)).expect("restart"), FloorStart::None);
+    for floor in [0, 7] {
+        let err = refused(dir.path(), floor, head(5, 7));
+        assert!(matches!(err, StoreError::FloorBelowRecord { view: 8, what: "the vote log", .. }), "{err}");
+    }
+    assert_eq!(start(dir.path(), Some(8), head(5, 7)).expect("not below it"), FloorStart::Floor(8));
+    assert_eq!(start(dir.path(), Some(30), head(5, 7)).expect("above it"), FloorStart::Floor(30));
+    assert!(matches!(refused(dir.path(), 29, GENESIS), StoreError::FloorBelowRecord { view: 30, .. }));
+
+    let old = self::dir();
+    vote(old.path(), 8);
+    assert_eq!(start(old.path(), None, head(5, 7)).expect("an older build's directory"), FloorStart::None);
+    assert!(matches!(refused(old.path(), 7, GENESIS), StoreError::FloorBelowRecord { view: 8, .. }));
+}
+
+fn key(seed: u8) -> n42_h2_primitives::BlsSecretKey {
+    n42_h2_primitives::BlsSecretKey::key_gen(&[seed; 32]).expect("key")
+}
+
+/// The member with key 1, at a tenure of 8 that rotates on timeout.
+fn member_store(dir: &Path) -> ConsensusStore {
+    let member = crate::persistence::StoreMember { key: key(1).public_key(), tenure: 8, rotate_from: Some(0), epoch_length: 0 };
+    ConsensusStore::open(dir).expect("open").for_member(member)
+}
+
+/// Journals a block of `view` sealed by the member `sealer`.
+fn sealed(dir: &Path, view: u64, sealer: u8) {
+    let header = alloy_consensus::Header { number: view, extra_data: HeaderExtra::for_view(view).encode(), ..Default::default() };
+    let mut header = n42_h2_consensus::N42Header::from(header);
+    n42_h2_consensus::seal_header(&mut header, &key(sealer)).expect("sealed");
+    let body = n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None);
+    BlockJournal::open(dir.join(JOURNAL_DIR)).expect("journal").append(view, header.hash_slow(), B256::ZERO, &body).expect("append");
+}
+
+/// H, the loss that the vote mark and the view alone do not both show: view 9
+/// commits, the member leads view 10, and only the vote log is put back.
+/// `copied` is what the older log held.
+#[test]
+fn an_older_vote_log_put_back_is_a_lost_record() {
+    type Write = fn(&Path);
+    let entered_10: Write = |dir| member_store(dir).vote_log().expect("log").record_view(10).expect("entry");
+    let own_vote_10: Write = |dir| vote(dir, 10);
+    let checkpoint_10: Write = |dir| {
+        let held = ConsensusCheckpoint { last_voted_view: 9, last_commit_voted_view: 9, ..checkpoint(10) };
+        member_store(dir).save(&held).expect("save");
+    };
+    for (what, copied, then, reason) in [
+        // (a) copied in view 5: the checkpoint names later votes.
+        ("copied in view 5", vec![], vec![own_9, entered_10, checkpoint_10], "names a vote in view 9"),
+        // (b) copied in view 10 before the own vote there: nothing else tells.
+        ("copied before the own vote", vec![own_9 as Write, entered_10], vec![checkpoint_10, own_vote_10, own_block_10], "has this key's seal"),
+        // (c) copied in view 5, no vote since: a block another member leads.
+        ("copied before the last views", vec![], vec![entered_10, other_block_10], "the block journal names view 10"),
+        ("a checkpoint alone", vec![], vec![entered_10, bare_checkpoint_10], "the checkpoint names view 10"),
+    ] {
+        let dir = dir();
+        start(dir.path(), Some(0), GENESIS).expect("a new chain");
+        let log = member_store(dir.path()).vote_log().expect("log");
+        log.record_view(5).expect("entry");
+        log.record_vote(5, &QuorumCertificate::genesis()).expect("vote");
+        drop(log);
+        copied.iter().for_each(|write| write(dir.path()));
+        let copy = std::fs::read(dir.path().join(LOG)).expect("the copy");
+        then.iter().for_each(|write| write(dir.path()));
+        let plan = member_store(dir.path()).check_start(None, GENESIS).expect("a whole record");
+        assert_eq!((plan.floor, plan.evidence.stale), (FloorStart::Floor(0), None), "{what}: nothing was put back yet");
+
+        std::fs::write(dir.path().join(LOG), copy).expect("put back");
+        let before = files(dir.path());
+        let err = member_store(dir.path()).floor_start(Some(1_000), GENESIS).expect_err("refused");
+        assert!(matches!(err, StoreError::FloorAfterLoss { .. }) && err.to_string().contains(reason), "{what}: {err}");
+        assert_eq!(files(dir.path()), before, "{what}");
+        for _ in 0..2 {
+            assert_eq!(member_store(dir.path()).floor_start(None, GENESIS).expect("abstains"), FloorStart::AbstainAfterLoss(0), "{what}");
+        }
+        // The collected floor stands for the views that the log lacks.
+        member_store(dir.path()).vote_log().expect("log").record_vote_floor(16).expect("floor");
+        assert_eq!(member_store(dir.path()).floor_start(None, GENESIS).expect("goes on"), FloorStart::Floor(16), "{what}");
+    }
+}
+
+fn own_9(dir: &Path) {
+    let log = member_store(dir).vote_log().expect("log");
+    log.record_vote(9, &QuorumCertificate::genesis()).expect("vote");
+    log.record_commit_vote(9, &QuorumCertificate::genesis()).expect("commit vote");
+}
+
+fn own_block_10(dir: &Path) {
+    sealed(dir, 10, 1);
+}
+
+fn other_block_10(dir: &Path) {
+    sealed(dir, 10, 2);
+}
+
+fn bare_checkpoint_10(dir: &Path) {
+    member_store(dir).save(&checkpoint(10)).expect("save");
+}
+
+/// A crash after any write of a road that journals a block or writes a
+/// checkpoint is not called a loss: the log has the view, and the own vote,
+/// first.
+#[test]
+fn a_crash_between_two_writes_is_not_a_loss() {
+    type Write = fn(&Path);
+    fn enter<const VIEW: u64>(dir: &Path) {
+        member_store(dir).vote_log().expect("log").record_view(VIEW).expect("entry");
+    }
+    fn commit_at_10(dir: &Path) {
+        member_store(dir).save(&ConsensusCheckpoint { last_voted_view: 9, last_commit_voted_view: 9, ..checkpoint(10) }).expect("save");
+    }
+    /// A commit of view 30 whose entry of view 31 could not be written.
+    fn commit_30_in_view_10(dir: &Path) {
+        let last_committed_qc = QuorumCertificate { view: 30, ..QuorumCertificate::genesis() };
+        member_store(dir).save(&ConsensusCheckpoint { last_committed_qc, ..checkpoint(10) }).expect("save");
+    }
+    fn vote_10(dir: &Path) {
+        vote(dir, 10);
+    }
+    fn block_of_an_earlier_view(dir: &Path) {
+        sealed(dir, 8, 2);
+    }
+    let roads: [(&str, Vec<Write>); 6] = [
+        ("a follower's PrepareQC", vec![enter::<9>, own_9, enter::<10>, commit_at_10, other_block_10]),
+        ("the leader's own block", vec![enter::<9>, own_9, enter::<10>, commit_at_10, vote_10, own_block_10]),
+        ("a commit of a later view", vec![enter::<10>, bare_checkpoint_10]),
+        ("a later commit whose entry failed", vec![enter::<10>, commit_30_in_view_10]),
+        ("a restored entry certificate's block", vec![enter::<11>, block_of_an_earlier_view, other_block_10]),
+        ("the CP1 anchor", vec![enter::<11>, block_of_an_earlier_view]),
+    ];
+    for (road, writes) in roads {
+        let dir = dir();
+        start(dir.path(), Some(0), GENESIS).expect("a new chain");
+        for (at, write) in writes.iter().enumerate() {
+            write(dir.path());
+            let plan = member_store(dir.path()).check_start(None, GENESIS).expect("starts");
+            assert_eq!((plan.floor, plan.evidence.stale), (FloorStart::Floor(0), None), "{road}: crash after write {at}");
+        }
+    }
+}
+
+/// (c) needs a readable view in the log: a log written before AM38 item 9 has
+/// none.
+#[test]
+fn a_log_without_a_view_is_not_called_older_by_its_view() {
+    let dir = dir();
+    vote(dir.path(), 5);
+    other_block_10(dir.path());
+    assert_eq!(member_store(dir.path()).check_start(None, GENESIS).expect("starts").floor, FloorStart::None);
+}
+
+/// S3: the operator's floor is compared with the view that a journalled
+/// certificate enters: TC(9) enters 16.
+#[test]
+fn a_floor_is_above_the_view_a_journalled_certificate_enters() {
+    use n42_h2_primitives::consensus::{EntryCertificate, TimeoutCertificate};
+    let dir = dir();
+    assert_eq!(member_store(dir.path()).floor_start(None, GENESIS).expect("abstains"), FloorStart::Abstain);
+    let high_qc = QuorumCertificate::genesis();
+    let tc = TimeoutCertificate { view: 9, aggregate_signature: high_qc.aggregate_signature.clone(), signers: Default::default(), high_qc };
+    // The view is written as 10: only the certificate tells of 16.
+    member_store(dir.path()).vote_log().expect("log").record_view_entry(10, &EntryCertificate::Tc(tc)).expect("entry");
+    let err = member_store(dir.path()).check_start(Some(16), GENESIS).expect_err("not above 16");
+    assert!(matches!(err, StoreError::FloorTooLow { view: 16, .. }), "{err}");
+    member_store(dir.path()).check_start(Some(17), GENESIS).expect("above it");
 }
 
 /// The request of an earlier start does not block the way out after a loss,

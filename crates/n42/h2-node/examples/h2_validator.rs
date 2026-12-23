@@ -597,10 +597,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let (output_tx, output_rx) = tokio::sync::mpsc::channel::<EngineOutput>(256);
-        let store = datadir
-            .as_ref()
-            .map(ConsensusStore::open)
-            .transpose()?;
+        let store = datadir.as_ref().map(ConsensusStore::open).transpose()?.map(|store| {
+            store.for_member(n42_h2_node::persistence::StoreMember {
+                key: secret_key.public_key(),
+                tenure: leader_tenure,
+                rotate_from: rotate_on_timeout_view,
+                epoch_length: hotstuff_config.as_ref().map_or(0, |config| config.epoch_length),
+            })
+        });
         // The execution layer's head has to be recovered alongside the view. A
         // node that resumes consensus at view N but points its driver at genesis
         // sends a forkchoiceUpdated for a block thousands behind, and a live
@@ -646,6 +650,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         eprintln!("FATAL vote floor: {err}");
                     })?
                 };
+                if let Some(why) = &plan.evidence.stale {
+                    tracing::error!(target: "n42.h2.node", why, "the vote log is an older one; it counts as lost");
+                    eprintln!("vote record  : the vote log is an older one: {why}");
+                }
                 if let Some(warning) = plan.evidence.behind(plan.el) {
                     tracing::warn!(target: "n42.h2.node", "{warning}");
                     eprintln!("WARNING      : {warning}");
@@ -727,7 +735,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let n42_h2_node::FloorStart::AbstainAfterLoss(_) = floor_start
             && !observer
         {
-            println!("vote record  : LOST: abstaining, no vote, commit vote or proposal, no view report, until 2f+1 other members' reports give a floor; no --consensus.vote-floor is accepted here");
+            if hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some()) {
+                println!("vote record  : LOST: abstaining, no vote, commit vote or proposal, no view report, until 2f+1 other members' reports give a floor; no --consensus.vote-floor is accepted here. Timeouts are still signed (ruling 52 (h) is not built)");
+            } else {
+                println!("vote record  : LOST: abstaining for good, no vote, commit vote or proposal: this chain collects no view reports and no --consensus.vote-floor is accepted here. The way out is a new data directory with a floor (docs/OPERATOR_FAULTS.md, section 8)");
+            }
         }
         match (floor_start, operator_vote_floor) {
             (n42_h2_node::FloorStart::Floor(floor), _) => {
@@ -745,6 +757,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     println!("vote floor   : journal missing, no floor source, abstaining (Timeouts only; pass --consensus.vote-floor)");
                 }
+            }
+            // No datadir, so nothing was checked and nothing is recorded: the
+            // operator's floor is all this member has.
+            (n42_h2_node::FloorStart::None, Some(floor)) if store.is_none() && !observer => {
+                engine.set_vote_floor(floor)?;
+                println!("vote floor   : {floor} (no vote at or below it; kept in memory only)");
             }
             (n42_h2_node::FloorStart::None, _) => {}
         }
@@ -791,11 +809,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // (an older binary's checkpoint, or a Decide whose entry write
             // failed) is re-verified and the node enters the view after it,
             // journalled; one that does not verify stops the start here.
+            // So is a view that the journalled entry certificate enters.
             if let Some(repair) = engine.repair_restart_view()? {
-                println!(
-                    "restart      : view {} -> {} (lock {}, committed {} above it, re-verified; AM48 1.5b)",
-                    repair.from, repair.to, repair.lock_view, repair.committed_view
-                );
+                if repair.by_entry {
+                    println!(
+                        "restart      : view {} -> {} (what the journalled entry certificate enters, re-verified; the lock stays at {})",
+                        repair.from, repair.to, repair.lock_view
+                    );
+                } else {
+                    println!(
+                        "restart      : view {} -> {} (lock {}, committed {} above it, re-verified; AM48 1.5b)",
+                        repair.from, repair.to, repair.lock_view, repair.committed_view
+                    );
+                }
             }
         }
         // CP1: decided here, with the journal as restored; the anchor is

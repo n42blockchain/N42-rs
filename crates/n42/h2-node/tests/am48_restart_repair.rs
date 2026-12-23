@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use alloy_primitives::{Address, B256};
 use n42_h2_consensus::{
-    ConsensusEngine, ConsensusError, ConsensusEvent, ConsensusResult, EngineOutput, EpochManager, ValidatorInfo,
-    ValidatorSet, VoteCollector, VoteLogWriter,
+    ConsensusEngine, ConsensusError, ConsensusEvent, ConsensusResult, EngineOutput, EpochManager, TimeoutCollector,
+    ValidatorInfo, ValidatorSet, VoteCollector, VoteLogWriter,
 };
 use n42_h2_node::{ConsensusCheckpoint, ConsensusStore, StoreError};
 use n42_h2_primitives::bls::BlsSecretKey;
@@ -488,4 +488,66 @@ fn a_failed_decide_entry_leaves_c_above_v_and_the_restart_repairs_it() {
     assert_eq!(engine.last_committed_qc().view, 9);
     drop(engine);
     assert_eq!(reload(&dir.0).view, 10, "the repair is durable");
+}
+
+/// Ruling 57: a directory of a build without AM48, which entered a TC's VAT
+/// (10) although its HighQC (11) is above it. The start enters 12, log first,
+/// and leaves the lock; with the HighQC's block journalled after that, no
+/// later start calls the log an older one, and nothing is signed twice.
+#[test]
+fn a_view_entered_by_vat_alone_is_made_up_for_once() {
+    let (keys, set) = keys();
+    let dir = TempDir::new("vat-alone");
+    let (tx, _rx) = mpsc::channel(16);
+    let mut probe = ConsensusEngine::new(0, keys[0].clone(), set.clone(), BASE, MAX, tx);
+    probe.enable_h2_v4_signing(ID);
+    let profile = probe.signing_profile();
+    let mut timeouts = TimeoutCollector::new(9, set.len());
+    for i in 1..4u32 {
+        let signature = profile.sign(&keys[i as usize], &profile.timeout_message(9));
+        timeouts.add_timeout(i, signature, QuorumCertificate::genesis()).expect("a timeout");
+    }
+    let mut tc = timeouts.build_tc_with_profile(&set, profile).expect("a TC");
+    tc.high_qc = qc(&keys, &set, 11, false, true);
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    let log = store.vote_log().expect("vote log");
+    log.record_view_entry(10, &EntryCertificate::Tc(tc)).expect("entry");
+    log.record_vote(10, &QuorumCertificate::genesis()).expect("vote");
+    drop((log, store));
+
+    let whole = |when: &str| {
+        let store = ConsensusStore::open(&dir.0).expect("open").for_member(n42_h2_node::persistence::StoreMember {
+            key: keys[0].public_key(),
+            tenure: 1,
+            rotate_from: Some(0),
+            epoch_length: 0,
+        });
+        let plan = store.check_start(None, n42_h2_node::start_rules::ElHead::GENESIS).expect("starts");
+        assert_eq!((plan.floor, plan.evidence.stale), (n42_h2_node::FloorStart::None, None), "{when}");
+    };
+    whole("as the older build left it");
+    for (start, signs) in [(1, true), (2, false), (3, false)] {
+        let (engine, _) = restart(&dir.0, &keys, &set);
+        let mut engine = engine.expect("starts");
+        assert_eq!((engine.current_view(), engine.locked_qc().view), (12, 0), "start {start}");
+        assert_eq!(ConsensusStore::open(&dir.0).expect("open").load().expect("load").expect("a record").view, 12, "start {start}: on disk");
+        // The member leads view 12: its own vote there is recorded once.
+        assert_eq!(engine.reserve_proposal().expect("written"), signs, "start {start}");
+        if start == 1 {
+            whole("the view entered, its block not here");
+            let header = alloy_consensus::Header {
+                number: 1,
+                extra_data: n42_h2_consensus::HeaderExtra::for_view(11).encode(),
+                ..Default::default()
+            };
+            let header = n42_h2_consensus::N42Header::from(header);
+            let body = n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None);
+            let blocks = dir.0.join(n42_h2_node::block_journal::JOURNAL_DIR);
+            n42_h2_node::block_journal::BlockJournal::open(blocks)
+                .expect("journal")
+                .append(1, header.hash_slow(), B256::ZERO, &body)
+                .expect("append");
+        }
+        whole("after a start");
+    }
 }

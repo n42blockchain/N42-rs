@@ -20,9 +20,12 @@
 //! | D | empty | a floor k, and a trace or a head from k on | refused | abstain, loss recorded |
 //! | E | empty or records | "no floor" | above every view named here | abstain |
 //! | F | any | a recorded loss | refused | abstain |
-//! | G | records | a floor, or none | taken, never below k | k, or none |
+//! | G | records | a floor, or none | refused below any view named here or k, else taken | k, or none |
+//! | H | records, older than a file beside it | any | refused | abstain, loss recorded |
 //!
 //! An empty L beside a trace counts as B unless a floor k is there (then D).
+//! H is a log that an old copy was put back for: it lacks what is written to it
+//! before the checkpoint or the block journal (`ConsensusStore::older_log`).
 //! A start that is refused changes nothing on the disk (ruling 50).
 
 use std::path::PathBuf;
@@ -84,6 +87,8 @@ pub struct StartEvidence {
     pub views: Vec<(&'static str, u64)>,
     /// A file whose views could not be read.
     pub unreadable: Option<String>,
+    /// Why the vote log is older than the files beside it, if it is.
+    pub stale: Option<String>,
     /// The height in the committed-head marker.
     pub committed_height: Option<u64>,
 }
@@ -131,9 +136,12 @@ pub fn decide(evidence: &StartEvidence, operator: Option<u64>, el: ElHead) -> Re
         VoteFloorRecord::Set(floor) => gone || (log == LogState::Empty && (traced || head_from(floor))),
         VoteFloorRecord::NoFloor => gone || (log == LogState::Empty && traced),
         VoteFloorRecord::Absent => log != LogState::Records && traced,
-    };
+    } || evidence.stale.is_some();
     if lost {
         return operator.map_or(Ok(FloorStart::AbstainAfterLoss(held)), |floor| Err(after_loss(evidence, floor)));
+    }
+    if log == LogState::Records && matches!(evidence.record, VoteFloorRecord::Set(_) | VoteFloorRecord::Absent) {
+        not_below_the_record(evidence, operator)?;
     }
     match (evidence.record, operator) {
         (VoteFloorRecord::Set(floor), operator) => Ok(FloorStart::Floor(operator.map_or(floor, |op| op.max(floor)))),
@@ -144,6 +152,17 @@ pub fn decide(evidence: &StartEvidence, operator: Option<u64>, el: ElHead) -> Re
             above_everything(evidence, floor, el)?;
             Ok(FloorStart::Floor(floor.max(held)))
         }
+    }
+}
+
+/// Ruling 2: an operator's floor beside a whole record is not below what the
+/// record names.
+fn not_below_the_record(evidence: &StartEvidence, operator: Option<u64>) -> Result<(), StoreError> {
+    let recorded = evidence.floor.map(|floor| ("the recorded vote floor", floor));
+    let named = evidence.highest().into_iter().chain(recorded).max_by_key(|(_, view)| *view);
+    match (operator, named) {
+        (Some(floor), Some((what, view))) if floor < view => Err(StoreError::FloorBelowRecord { floor, view, what }),
+        _ => Ok(()),
     }
 }
 
@@ -172,14 +191,18 @@ fn above_everything(evidence: &StartEvidence, floor: u64, el: ElHead) -> Result<
 }
 
 fn after_loss(evidence: &StartEvidence, floor: u64) -> StoreError {
+    let highest = evidence.highest().map_or_else(
+        || "No other file here names a view".to_owned(),
+        |(what, view)| format!("The other files here name view {view} at least ({what})"),
+    );
     StoreError::FloorAfterLoss {
         floor,
         dir: evidence.dir.clone(),
         log: evidence.log,
-        highest: evidence.highest().map_or_else(
-            || "No other file here names a view".to_owned(),
-            |(what, view)| format!("The other files here name view {view} at least ({what})"),
-        ),
+        highest: match &evidence.stale {
+            Some(why) => format!("The vote log is an older one: {why}. {highest}"),
+            None => highest,
+        },
     }
 }
 

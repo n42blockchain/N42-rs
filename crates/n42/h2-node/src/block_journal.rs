@@ -258,6 +258,8 @@ pub(crate) struct HeaderViews {
     pub(crate) blocks: usize,
     /// The highest view a header names.
     pub(crate) highest: u64,
+    /// Each header that names a view, with it.
+    pub(crate) headers: Vec<(u64, n42_h2_consensus::N42Header)>,
     /// A file whose header view could not be read.
     pub(crate) unreadable: Option<String>,
 }
@@ -284,20 +286,24 @@ pub(crate) fn header_views(dir: &Path) -> HeaderViews {
         }
         views.blocks += 1;
         match fs::read(&path).ok().as_deref().and_then(body_view) {
-            Some(view) => views.highest = views.highest.max(view),
+            Some((view, header)) => {
+                views.highest = views.highest.max(view);
+                views.headers.push((view, header));
+            }
             None => views.unreadable = Some(path.display().to_string()),
         }
     }
     views
 }
 
-/// The view in the header of a journal record's body (`[header, ...]`).
-fn body_view(record: &[u8]) -> Option<u64> {
+/// The header of a journal record's body (`[header, ...]`), and its view.
+fn body_view(record: &[u8]) -> Option<(u64, n42_h2_consensus::N42Header)> {
     use alloy_rlp::Decodable as _;
     let mut body = record.strip_prefix(MAGIC)?.get(32..)?;
     alloy_rlp::Header::decode(&mut body).ok().filter(|head| head.list)?;
     let header = n42_h2_consensus::N42Header::decode(&mut body).ok()?;
-    n42_h2_consensus::header_view(&header).ok().filter(|view| *view > 0)
+    let view = n42_h2_consensus::header_view(&header).ok().filter(|view| *view > 0)?;
+    Some((view, header))
 }
 
 fn parse_name(name: &str) -> Option<(u64, B256)> {

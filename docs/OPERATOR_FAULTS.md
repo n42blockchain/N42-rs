@@ -210,6 +210,11 @@ as section 6's restart.
 
 ## 8. The vote floor is refused, or the vote record is lost (exit 1)
 
+**Limit (ruling 52 (h) is not built).** An abstaining member still signs
+Timeouts, and a collected floor ends the abstention at once. A lock lost with the
+record is not made up for: do not restart a member between its collected floor
+(`vote floor set`) and its first commit above that floor.
+
 A start reads `vote-log.bin`, `vote-floor.bin`, `vote-abstain.bin`, the
 checkpoint, `committed-head.bin`, the block journal and the execution layer's
 head before it writes anything. A start that is refused leaves the consensus
@@ -220,9 +225,23 @@ in `crates/n42/h2-node/src/start_rules.rs`.
 |---|---|---|
 | `vote floor <F> refused: this directory has lost its vote record …` | The vote log is missing, cut to 0 bytes or empty while another file shows an earlier life. No floor is taken here. | (1) Start without the flag: on profile 1 the member abstains until the view reports of 2f+1 other members give its floor. (2) If too few answer: a new data directory with a floor. Highest view in this member's own logs and the current view of every running member, plus 24, rounded up to a tenure start. One member at a time. |
 | `vote floor <F> refused: <file or head> names view <V> at least …` | There is no whole record here, or the member abstained, and the disk or the execution layer's head shows a view from F on. V is a least view: the key may have signed later ones. | A floor above every view the key may have signed in, Timeouts included. |
+| `vote floor <F> refused: this member's vote record is whole and …` | Nothing is lost; the flag gives a floor below what the record names, mostly one left in a script. | Take the flag out. |
+| `… The vote log is an older one: <why>` (in the first line above, or as `vote record  : …` at a start without the flag) | The vote log lacks what is written to it before the checkpoint or the block journal: an older copy was put back. It counts as lost. | As in the first line. |
 | `vote floor <F> refused: there is no whole vote record here, and …` | The head names no view, or a journalled block cannot be read. | Start without the flag, or repair what is named. |
 
-`vote record  : LOST: abstaining …` is the start of way (1).
+`vote record  : LOST: abstaining …` is the start of way (1). Off profile 1 no view
+reports are collected and no floor is taken in such a directory: only way (2) is
+left there.
+
+What a start cannot tell:
+
+- An older `vote-log.bin` that was copied after the member entered its last view and
+  before its vote in it, with another member leading that view. The copy has the
+  view, and no other file names this member's vote. Never put back a copy of
+  `vote-log.bin`, not even one of a moment ago: rebuild under R5.
+- A crash in view 1 before the member's first vote, with the block of view 1 already
+  journalled, reads as a loss: view 1 is entered without a write. The member
+  abstains and collects a floor; nothing is lost.
 
 `WARNING      : this consensus directory is older than the execution layer's head …`:
 the start goes on. If an older copy of the consensus directory was put back, stop
@@ -235,6 +254,14 @@ gives no commit vote for that block; nothing is to be done here.
 
 Upgrade and downgrade:
 
+- Take `--consensus.vote-floor` out of every script and unit file before the upgrade.
+  Older binaries ignored a floor below the member's own record; now it stops the
+  start of a healthy member.
+- Collect a floor (way 1) only once EVERY member runs these rules. An older binary
+  answers view reports while it abstains or is below its own floor, and one such
+  answer beside a faulty one gives a floor that is too low. Until then: way (2).
+- `vote-abstain.bin` stays after an abstention has ended and holds the floor a second
+  time. Do not remove it.
 - `vote-abstain.bin` and the state "lost" in `vote-floor.bin` are new. An older
   binary refuses a "lost" floor file as unreadable (`CorruptVoteFloor`) and does not
   know `vote-abstain.bin`: do not go back to it while a member abstains.

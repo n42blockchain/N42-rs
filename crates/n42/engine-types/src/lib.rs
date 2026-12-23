@@ -28,6 +28,7 @@ pub mod n42_evm;
 pub mod pool;
 pub mod rpc;
 pub mod rpc_batch;
+pub mod unknown_hash;
 pub mod built_executions;
 pub mod canon_lag;
 pub mod canonical_head;

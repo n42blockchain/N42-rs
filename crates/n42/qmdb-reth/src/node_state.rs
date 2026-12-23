@@ -96,7 +96,7 @@ use n42_qmdb_state::{
 };
 use n42_twig_core::qmdb_compat::QmdbProof;
 use reth_chainspec::ChainSpec;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::changes::changes_from_alloc;
 
@@ -275,6 +275,7 @@ fn persist_batch_env() -> bool {
 /// renames, the head, the reader's keep) and the lease's own return. Every
 /// other label waits until the tree is back.
 const TREE_FREE_LABELS: &[&str] = &[
+    "end_run",
     "root_of",
     "rename",
     "head",
@@ -285,6 +286,7 @@ const TREE_FREE_LABELS: &[&str] = &[
     "on_persisted_parts",
     "lease_return",
     "on_canonical_defer",
+    "filed",
 ];
 
 /// How often (in persistence calls) the QMDB persist split's running sums
@@ -825,6 +827,10 @@ struct Inner {
     /// computing thread: a test's way to act while the tree is out.
     #[cfg(test)]
     during_lease: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once between the next filing's look for the block and what follows
+    /// from it, with no lock held.
+    #[cfg(test)]
+    after_look: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// `N42_QMDB_COMPUTE_OFFLOCK`, or `set_compute_offlock`.
     compute_offlock: std::sync::atomic::AtomicBool,
     /// Whether a build on an ancestor of the canonical head is refused
@@ -1267,6 +1273,87 @@ pub struct QmdbNodeState {
     inner: Arc<Inner>,
 }
 
+/// A run of blocks whose roots are filed before the run is known to be good.
+/// Until [`Self::keep`], what it alone filed answers nobody else and carries
+/// nobody else's block; dropped before that (a refusal, a panic), its records
+/// and the fields it recorded ([`crate::executed_fields::in_run`]) are removed.
+/// A block another caller files as well is that caller's and stays.
+#[derive(Debug)]
+pub struct FilingRun<'a> {
+    state: &'a QmdbNodeState,
+    id: u64,
+    kept: std::sync::atomic::AtomicBool,
+}
+
+impl FilingRun<'_> {
+    /// The run's name, unique in this process.
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// [`QmdbNodeState::insert_block_operations`] for this run.
+    pub fn insert_block_operations(
+        &self,
+        parent: B256,
+        block_hash: B256,
+        number: u64,
+        ops: QmdbOps,
+    ) -> Result<B256, NodeStateError> {
+        self.state.insert_block_operations_for(parent, block_hash, number, ops, Some(self.id))
+    }
+
+    /// [`QmdbNodeState::validate_block_operations`] for this run.
+    pub fn validate_block_operations(
+        &self,
+        parent: B256,
+        block_hash: B256,
+        number: u64,
+        ops: QmdbOps,
+        header_root: B256,
+    ) -> Result<B256, NodeStateError> {
+        self.state.validate_block_operations_for(parent, block_hash, number, ops, header_root, Some(self.id))
+    }
+
+    /// The run is good: its records and fields are held as any others from now
+    /// on, and dropping it removes nothing.
+    pub fn keep(&self) -> Result<(), NodeStateError> {
+        self.state.with_forest("end_run", |forest| {
+            forest.end_run(self.id);
+            Ok(())
+        })?;
+        crate::executed_fields::keep_run(self.id);
+        self.kept.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Whether [`Self::keep`] was called.
+    pub fn is_kept(&self) -> bool {
+        self.kept.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Removes what is still this run's alone. See `QmdbForest::discard_run`.
+    fn discard(&self) -> Result<usize, NodeStateError> {
+        self.state.with_forest("discard", |forest| forest.discard_run(self.id))
+    }
+}
+
+impl Drop for FilingRun<'_> {
+    fn drop(&mut self) {
+        if self.is_kept() {
+            return;
+        }
+        // Records that cannot be removed stay marked as the run's: they are
+        // nobody's answer, and a caller that computes the block compares.
+        // Of a wrong root (deferred execution only) that caller then gets
+        // `OtherRoot` until a restart. Not replaced here: what is left is a
+        // poisoned forest or an entry file that cannot be read.
+        if let Err(err) = self.discard() {
+            error!(target: "n42.qmdb", %err, "the roots of a refused run could not be removed; nobody is answered from them");
+        }
+        crate::executed_fields::forget_run(self.id);
+    }
+}
+
 /// Two handles are equal when they share the forest — the only comparison that
 /// means anything for a handle, and what lets types holding one keep their
 /// derived `PartialEq`.
@@ -1342,6 +1429,8 @@ impl QmdbNodeState {
                 tree_back: std::sync::Condvar::new(),
                 #[cfg(test)]
                 during_lease: Mutex::new(None),
+                #[cfg(test)]
+                after_look: Mutex::new(None),
                 compute_offlock: std::sync::atomic::AtomicBool::new(compute_offlock_env()),
                 refuse_stale_builds: std::sync::atomic::AtomicBool::new(false),
                 committed_source: std::sync::RwLock::new(None),
@@ -2364,7 +2453,8 @@ impl QmdbNodeState {
         ops: QmdbOps,
         pre_leaves: Option<n42_twig_core::qmdb_compat::LeafHashes>,
         apply_pool: Option<&rayon::ThreadPool>,
-        held: impl Fn(&QmdbForest) -> Option<T>,
+        run: Option<u64>,
+        held: impl Fn(&mut QmdbForest) -> Option<T>,
         file: impl FnOnce(&mut QmdbForest, PreparedBlock) -> Result<T, StateError>,
     ) -> Result<T, NodeStateError> {
         let before = RootCounters::now();
@@ -2394,7 +2484,7 @@ impl QmdbNodeState {
             leaves = Some(n42_twig_core::qmdb_compat::LeafHashes::of(&ops));
             guard = self.lock_as(label);
             split.lock_wait_ms += guard.waited_ms;
-            let held_again = held(guard.as_ref().ok_or(NodeStateError::Uninitialised)?);
+            let held_again = held(guard.as_mut().ok_or(NodeStateError::Uninitialised)?);
             if let Some(value) = held_again {
                 drop(guard);
                 before.finish(&mut split);
@@ -2403,7 +2493,7 @@ impl QmdbNodeState {
             }
         }
         let forest = guard.as_mut().ok_or(NodeStateError::Uninitialised)?;
-        let mut lease = forest.lease_tree(parent)?;
+        let mut lease = forest.lease_tree_for(parent, run)?;
         let leased_at = std::time::Instant::now();
         drop(guard);
         // Only the apply goes to `apply_pool`: nothing that waits for the
@@ -2476,6 +2566,22 @@ impl QmdbNodeState {
     #[cfg(test)]
     pub(crate) fn set_during_lease(&self, hook: Box<dyn FnOnce() + Send>) {
         *self.inner.during_lease.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    /// Runs the hook [`Self::set_after_look`] left, once.
+    #[cfg(test)]
+    fn run_after_look(&self) {
+        let hook = self.inner.after_look.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Runs `hook` in the next [`Self::insert_block_operations`], after it
+    /// looked whether the block is filed.
+    #[cfg(test)]
+    pub(crate) fn set_after_look(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self.inner.after_look.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
     }
 
     /// Where the root last computed under `key` spent its time: the block's
@@ -3443,6 +3549,7 @@ impl QmdbNodeState {
                 ops,
                 pre_leaves,
                 apply_pool,
+                None,
                 |forest| self.check_build_parent(forest, &parent).err().map(Err),
                 |_, prepared| Ok(Ok(prepared)),
             )?
@@ -3463,7 +3570,19 @@ impl QmdbNodeState {
         ops: impl Into<QmdbOps>,
         header_root: B256,
     ) -> Result<B256, NodeStateError> {
-        let ops = ops.into();
+        self.validate_block_operations_for(parent, block_hash, number, ops.into(), header_root, None)
+    }
+
+    /// [`Self::validate_block_operations`], for the run `run` when there is one.
+    fn validate_block_operations_for(
+        &self,
+        parent: B256,
+        block_hash: B256,
+        number: u64,
+        ops: QmdbOps,
+        header_root: B256,
+        run: Option<u64>,
+    ) -> Result<B256, NodeStateError> {
         if self.compute_offlock() {
             return self.with_leased_root(
                 "validate_block_operations",
@@ -3472,11 +3591,12 @@ impl QmdbNodeState {
                 ops,
                 None,
                 None,
-                |forest| forest.root_of(&block_hash),
+                run,
+                |forest| forest.root_for(&block_hash, run),
                 |forest, prepared| {
                     let root = prepared.root;
                     if root == header_root {
-                        forest.insert(block_hash, number, prepared)?;
+                        forest.insert_for(block_hash, number, prepared, run)?;
                     } else {
                         warn!(
                             target: "n42.qmdb",
@@ -3489,14 +3609,14 @@ impl QmdbNodeState {
             );
         }
         self.with_forest_root("validate_block_operations", block_hash, |forest| {
-            if let Some(root) = forest.root_of(&block_hash) {
+            if let Some(root) = forest.root_for(&block_hash, run) {
                 return Ok((root, None));
             }
-            let prepared = forest.compute_operations(parent, ops)?;
+            let prepared = forest.compute_operations_for(parent, ops, run)?;
             let root = prepared.root;
             let filed = std::time::Instant::now();
             if root == header_root {
-                forest.insert(block_hash, number, prepared)?;
+                forest.insert_for(block_hash, number, prepared, run)?;
             } else {
                 warn!(
                     target: "n42.qmdb",
@@ -3510,13 +3630,14 @@ impl QmdbNodeState {
 
     /// Files a producer's computed tree under the block it turned out to be.
     pub fn insert(&self, block_hash: B256, number: u64, prepared: PreparedBlock) -> Result<(), NodeStateError> {
-        self.with_forest("insert", |forest| forest.insert(block_hash, number, prepared))
+        self.with_forest("insert", |forest| forest.insert_for(block_hash, number, prepared, None))
     }
 
     /// Computes a block's root and files its tree whatever its header says:
     /// under deferred execution the header carries the *parent's* root, and
     /// this block's own root is checked by its child. Returns the root (the
-    /// held one for a block already filed).
+    /// held one for a block already filed, when this execution agrees with it;
+    /// another root is [`StateError::OtherRoot`]).
     pub fn insert_block_operations(
         &self,
         parent: B256,
@@ -3524,7 +3645,61 @@ impl QmdbNodeState {
         number: u64,
         ops: impl Into<QmdbOps>,
     ) -> Result<B256, NodeStateError> {
-        let ops = ops.into();
+        self.insert_block_operations_for(parent, block_hash, number, ops.into(), None)
+    }
+
+    /// [`Self::insert_block_operations`], for the run `run` when there is one.
+    fn insert_block_operations_for(
+        &self,
+        parent: B256,
+        block_hash: B256,
+        number: u64,
+        mut ops: QmdbOps,
+        run: Option<u64>,
+    ) -> Result<B256, NodeStateError> {
+        let filed = self.with_forest("filed", |forest| Ok(forest.filed(&block_hash).map(|filed| (filed, forest.is_unchecked_for(&block_hash, run)))))?;
+        #[cfg(test)]
+        self.run_after_look();
+        if let Some(((root, held_parent, held_ops), unchecked)) = filed {
+            // Compared with no lock held. Equal operations on the same parent
+            // give the same root; others may too, so only then is it computed.
+            if !ops.is_sorted() {
+                ops.sort();
+            }
+            let same = held_parent == parent && *held_ops == ops;
+            if same && !unchecked {
+                return Ok(root);
+            }
+            if same && let Some(root) = self.with_forest("filed", |forest| Ok(forest.take_over(&block_hash, &held_ops, run)))? {
+                return Ok(root);
+            }
+            // What only another run has filed is no answer, whatever becomes
+            // of the computation: the block goes the way of one not held, and
+            // the filing compares the roots.
+            if !unchecked {
+                return self.with_forest("refile", |forest| {
+                    // A block at or below the canonical head is not computed
+                    // again (the tree would leave the head), nor one whose parent
+                    // is not held: the restored head keeps no operations.
+                    let prepared = match forest.check_build_parent(&parent).and_then(|()| forest.compute_operations_for(parent, ops, run)) {
+                        Ok(prepared) => prepared,
+                        Err(StateError::UnknownParent(_)) => return Ok(root),
+                        Err(StateError::StaleBuildParent { .. }) => {
+                            warn!(
+                                target: "n42.qmdb",
+                                %block_hash, number, held = %root,
+                                "a canonical block was executed again to other leaf operations; its filed root is kept",
+                            );
+                            return Ok(root);
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let offered = prepared.root;
+                    forest.insert_for(block_hash, number, prepared, run)?;
+                    Ok(offered)
+                });
+            }
+        }
         if self.compute_offlock() {
             return self.with_leased_root(
                 "insert_block_operations",
@@ -3533,22 +3708,23 @@ impl QmdbNodeState {
                 ops,
                 None,
                 None,
-                |forest| forest.root_of(&block_hash),
+                run,
+                |forest| forest.root_for(&block_hash, run),
                 |forest, prepared| {
                     let root = prepared.root;
-                    forest.insert(block_hash, number, prepared)?;
+                    forest.insert_for(block_hash, number, prepared, run)?;
                     Ok(root)
                 },
             );
         }
         self.with_forest_root("insert_block_operations", block_hash, |forest| {
-            if let Some(root) = forest.root_of(&block_hash) {
+            if let Some(root) = forest.root_for(&block_hash, run) {
                 return Ok((root, None));
             }
-            let prepared = forest.compute_operations(parent, ops)?;
+            let prepared = forest.compute_operations_for(parent, ops, run)?;
             let root = prepared.root;
             let filed = std::time::Instant::now();
-            forest.insert(block_hash, number, prepared)?;
+            forest.insert_for(block_hash, number, prepared, run)?;
             Ok((root, Some(filed.elapsed().as_micros() as u64)))
         })
     }
@@ -3568,13 +3744,13 @@ impl QmdbNodeState {
         header_root: B256,
     ) -> Result<B256, NodeStateError> {
         self.with_forest("validate_block", |forest| {
-            if let Some(root) = forest.root_of(&block_hash) {
+            if let Some(root) = forest.root_for(&block_hash, None) {
                 return Ok(root);
             }
             let prepared = forest.compute(parent, changes)?;
             let root = prepared.root;
             if root == header_root {
-                forest.insert(block_hash, number, prepared)?;
+                forest.insert_for(block_hash, number, prepared, None)?;
             } else {
                 warn!(
                     target: "n42.qmdb",
@@ -3593,20 +3769,33 @@ impl QmdbNodeState {
         self.with_forest("rename", |forest| forest.rename(from, to))
     }
 
+    /// Starts filing for a run of blocks that is taken back as a whole when it
+    /// is refused ([`FilingRun`]).
+    pub fn filing_run(&self) -> FilingRun<'_> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        FilingRun { state: self, id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), kept: false.into() }
+    }
+
     /// The root of a block the forest holds, if it does. A miss tries the
     /// failed deferred renames kept as aliases first (`drain_renames`), so a
     /// sealed hash whose rename failed resolves once its block is filed.
+    /// `None` too for a block only an unfinished [`FilingRun`] has filed.
     pub fn root_of(&self, block_hash: &B256) -> Option<B256> {
         let mut guard = self.lock_as("root_of");
         let forest = guard.as_mut()?;
-        if let Some(root) = forest.root_of(block_hash) {
+        if let Some(root) = forest.root_for(block_hash, None) {
             return Some(root);
         }
         if self.inner.rename_alias_count.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return None;
         }
         self.retry_rename_aliases(forest);
-        forest.root_of(block_hash)
+        forest.root_for(block_hash, None)
+    }
+
+    /// Whether `block_hash` is held as an unfinished [`FilingRun`]'s alone.
+    pub fn is_filed_by_run_only(&self, block_hash: &B256) -> bool {
+        self.lock_as("root_of").as_ref().is_some_and(|forest| forest.is_unchecked_for(block_hash, None))
     }
 
     /// The canonical head the forest stands at.

@@ -122,11 +122,13 @@ for i in $(seq 0 $LAST); do
       # instead of at genesis: <dir> holds state.jsonl (+ .header.rlp) and
       # state.qmdb, as n42-reth-state-dump / n42-qmdb-export / the export
       # side of n42-init-snapshot write them. The member then pulls only
-      # what the fleet produced after the snapshot.
+      # what the fleet produced after the snapshot. It also holds
+      # ancestors.hex, the headers max(N-255,1)..N-1 (debug_getRawHeader, one a
+      # line): init refuses a snapshot without the hashes BLOCKHASH reads.
       if [ -n "${LATE_SNAPSHOT:-}" ]; then
         $BIN/n42-init-snapshot init --datadir $F/datadir-late --chain $GENESIS \
           --state $LATE_SNAPSHOT/state.jsonl --header $LATE_SNAPSHOT/state.jsonl.header.rlp \
-          --qmdb $LATE_SNAPSHOT/state.qmdb > $F/init-late-$TAG.log 2>&1
+          --qmdb $LATE_SNAPSHOT/state.qmdb --ancestors $LATE_SNAPSHOT/ancestors.hex > $F/init-late-$TAG.log 2>&1
       fi
       env $(serve 18581) RUST_LOG=${RUST_LOG_EL:-info} $BIN/n42 node --chain $GENESIS --datadir $F/datadir-late \
         --authrpc.port 18561 --authrpc.jwtsecret $F/jwt.hex --http --http.port 18555 --http.api eth,net,web3,debug --port 30323 \

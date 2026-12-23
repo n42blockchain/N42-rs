@@ -266,11 +266,11 @@ async fn an_import_task_that_dies_reports_not_yet_instead_of_hanging() {
     let mut rx = driver.take_foreign_imports().expect("channel");
     driver.cache_payload(built.hash, built.execution_data.clone());
     driver.handle_output(&execute(built.hash)).await;
-    let ImportReport::Done(hash, ImportVerdict::NoVerdict) = next_report(&mut rx).await else {
+    let ImportReport::Done(hash, ImportVerdict::NoVerdict(why)) = next_report(&mut rx).await else {
         panic!("expected a no-verdict report from the guard");
     };
     assert_eq!(hash, built.hash);
-    let actions = driver.finish_execute(ImportReport::Done(hash, ImportVerdict::NoVerdict)).await;
+    let actions = driver.finish_execute(ImportReport::Done(hash, ImportVerdict::NoVerdict(why))).await;
     assert!(actions.iter().all(|action| action.rejection().is_none()), "no rejection: {actions:?}");
     assert!(!driver.is_importing(&built.hash), "the slot is not held for good");
 }
@@ -404,7 +404,7 @@ async fn a_body_the_layer_takes_and_then_fails_is_asked_again_not_resent_as_a_pa
     // A failure after the layer took the body (a timeout while it executed,
     // a dropped connection) is no verdict on the block: asked for again
     // (audit 2026-10 B-5), not sent again as a payload on this attempt.
-    let ImportReport::Done(_, ImportVerdict::NoVerdict) = next_report(&mut rx).await else { panic!("expected no verdict") };
+    let ImportReport::Done(_, ImportVerdict::NoVerdict(_)) = next_report(&mut rx).await else { panic!("expected no verdict") };
     assert_eq!(count(&el, |c| matches!(c, ElCall::NewPayload(_))), 0, "a failure after the body was taken is not retried as a payload");
 
     // INVALID after a VALID check: the check released the vote, the verdict withdraws it.
@@ -1001,4 +1001,38 @@ async fn an_import_without_a_verdict_is_executed_again_from_what_is_held() {
     driver.handle_output(&execute(built.hash)).await;
     let actions = driver.finish_execute(next_report(&mut rx).await).await;
     assert!(actions.iter().all(|a| a.missing_block().is_none()), "the compact body is not given up: {actions:?}");
+}
+
+/// A block the execution layer cannot execute is tried again for as long as
+/// that lasts, also past the end of the pauses; the log names it once, with
+/// the layer's reason, and once more when the reason changes.
+#[tokio::test]
+async fn a_block_without_a_verdict_is_said_once_per_reason() {
+    for spawned in [false, true] {
+        let built = MockExecutionLayer::built_block(1);
+        let el = MockExecutionLayer::new();
+        let mut driver = ExecutionDriver::new(el.clone(), GENESIS);
+        driver.set_import_retry_backoff(vec![Duration::ZERO; 3]);
+        driver.set_spawn_imports(spawned);
+        let mut rx = driver.take_foreign_imports().expect("channel");
+        driver.cache_payload(built.hash, built.execution_data.clone());
+        let mut tries = 0;
+        for reason in ["block 303 asks for the hash of block 299", "timed out"] {
+            el.set_behaviour(MockBehaviour { new_payload_error: Some(reason.to_owned()), ..Default::default() });
+            for _ in 0..6 {
+                driver.handle_output(&execute(built.hash)).await;
+                driver.retry_failed_imports().await;
+                if spawned {
+                    let report = next_report(&mut rx).await;
+                    driver.finish_execute(report).await;
+                }
+                tries += 1;
+            }
+        }
+        assert!(count(&el, |c| matches!(c, ElCall::NewPayload(_))) >= tries, "spawned {spawned}");
+        let said: Vec<_> = driver.no_verdict_said().collect();
+        assert_eq!(said.len(), 2, "spawned {spawned}: {said:?}");
+        assert!(said.iter().all(|(block, _)| **block == built.hash));
+        assert!(said[0].1.contains("asks for the hash of block 299") && said[1].1.contains("timed out"), "{said:?}");
+    }
 }

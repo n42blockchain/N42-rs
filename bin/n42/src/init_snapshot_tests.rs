@@ -81,7 +81,7 @@ const TEST_DB_MAX_SIZE: &str = "4GB";
 fn init_args(scratch: &Scratch, scheme: Option<&str>) -> InitArgs {
     let genesis = scratch.path("genesis.json");
     fs::write(&genesis, genesis_json(scheme)).unwrap();
-    InitArgs::parse_from([
+    let mut args = InitArgs::parse_from([
         "init".to_owned(),
         "--chain".to_owned(),
         genesis.display().to_string(),
@@ -95,7 +95,19 @@ fn init_args(scratch: &Scratch, scheme: Option<&str>) -> InitArgs {
         scratch.path("header.rlp").display().to_string(),
         "--qmdb".to_owned(),
         scratch.path("snapshot.bin").display().to_string(),
-    ])
+    ]);
+    // Block 1, the one ancestor a snapshot at block 2 has.
+    let ancestors = scratch.path("ancestors.hex");
+    let mut rlp = Vec::new();
+    alloy_rlp::Encodable::encode(&block_one(args.env.chain.genesis_hash()), &mut rlp);
+    fs::write(&ancestors, hex::encode(rlp)).unwrap();
+    args.ancestors = Some(ancestors);
+    args
+}
+
+/// The chain's block 1.
+fn block_one(genesis_hash: B256) -> n42_header::N42Header {
+    Header { number: 1, parent_hash: genesis_hash, ..Default::default() }.into()
 }
 
 fn run_init(scratch: &Scratch) -> eyre::Result<()> {
@@ -104,7 +116,8 @@ fn run_init(scratch: &Scratch) -> eyre::Result<()> {
 
 /// The snapshot's header: `number` and `root` are what the checks read.
 fn write_header(scratch: &Scratch, number: u64, root: B256) {
-    let header = Header { number, state_root: root, ..Default::default() };
+    let parent_hash = block_one(init_args(scratch, Some("qmdb")).env.chain.genesis_hash()).hash_slow();
+    let header = Header { number, parent_hash, state_root: root, ..Default::default() };
     fs::write(scratch.path("header.rlp"), header_rlp(&header)).unwrap();
 }
 
@@ -373,7 +386,8 @@ fn write_snapshot_files_at(
     code: &[u8],
     registry_root: Option<B256>,
 ) -> n42_header::N42Header {
-    write_snapshot_files_on(scratch, alice, bob, code, registry_root, 2, B256::ZERO)
+    let parent = block_one(init_args(scratch, Some("qmdb")).env.chain.genesis_hash()).hash_slow();
+    write_snapshot_files_on(scratch, alice, bob, code, registry_root, 2, parent)
 }
 
 /// [`write_snapshot_files_at`] at block `number` on `parent_hash`.
@@ -781,8 +795,7 @@ fn init_writes_the_real_ancestor_headers_so_blockhash_reads_them() {
     let code = [0x60u8, 0x00, 0x60, 0x00];
     let scratch = Scratch::new();
     let genesis_hash = init_args(&scratch, Some("qmdb")).env.chain.genesis_hash();
-    // Blocks 1..=4 above the genesis; the snapshot is at 5, ancestors 2..=4
-    // given (block 1 stays a dummy, as below max(P-255, 1) on a long chain).
+    // Blocks 1..=4 above the genesis; the snapshot is at 5.
     let mut parent = genesis_hash;
     let chain: Vec<n42_header::N42Header> = (1..=4)
         .map(|number| {
@@ -800,7 +813,7 @@ fn init_writes_the_real_ancestor_headers_so_blockhash_reads_them() {
         empty_line(EMPTY)
     );
     fs::write(scratch.path("state.jsonl"), dump).unwrap();
-    let hex: String = chain[1..]
+    let hex: String = chain
         .iter()
         .map(|h| {
             let mut rlp = Vec::new();
@@ -808,7 +821,7 @@ fn init_writes_the_real_ancestor_headers_so_blockhash_reads_them() {
             format!("{}\n", hex::encode(rlp))
         })
         .collect();
-    fs::write(scratch.path("ancestors.hex"), hex).unwrap();
+    fs::write(scratch.path("all.hex"), hex).unwrap();
     // Ancestors that do not end at the head's parent are refused.
     fs::write(scratch.path("bad.hex"), {
         let mut rlp = Vec::new();
@@ -820,15 +833,26 @@ fn init_writes_the_real_ancestor_headers_so_blockhash_reads_them() {
     args.ancestors = Some(scratch.path("bad.hex"));
     assert!(init(args, reth_tasks::Runtime::test()).unwrap_err().to_string().contains("not the parent"));
 
+    // Without block 1 `BLOCKHASH(1)` has no answer; nor with no headers at all.
+    let short = fs::read_to_string(scratch.path("all.hex")).unwrap().lines().skip(1).collect::<Vec<_>>().join("\n");
+    fs::write(scratch.path("short.hex"), short).unwrap();
+    for ancestors in [Some(scratch.path("short.hex")), None] {
+        let mut args = init_args(&scratch, Some("qmdb"));
+        args.ancestors = ancestors;
+        let err = init(args, reth_tasks::Runtime::test()).expect_err("too few ancestors");
+        assert!(err.to_string().contains("needs every header from block 1"), "{err}");
+        assert!(!scratch.path("datadir").exists(), "a refused init opens no datadir");
+    }
+
     let mut args = init_args(&scratch, Some("qmdb"));
-    args.ancestors = Some(scratch.path("ancestors.hex"));
+    args.ancestors = Some(scratch.path("all.hex"));
     init(args, reth_tasks::Runtime::test()).expect("init with ancestors");
     let args = init_args(&scratch, Some("qmdb"));
     let Environment { provider_factory, .. } =
         args.env.init::<N42Node>(AccessRights::RO, reth_tasks::Runtime::test()).unwrap();
     let provider = provider_factory.provider().unwrap();
     // What the EVM's BLOCKHASH reads (`BlockHashReader`): the real hashes.
-    for h in &chain[1..] {
+    for h in &chain {
         assert_eq!(provider.block_hash(h.number).unwrap(), Some(h.hash_slow()), "block {}", h.number);
         assert_eq!(provider.header_by_number(h.number).unwrap().as_ref(), Some(h));
         assert_eq!(provider.header(h.hash_slow()).unwrap().as_ref(), Some(h), "found by hash");
@@ -1294,7 +1318,8 @@ fn export_names_every_empty_leaf_and_init_takes_the_result() {
     let allocated = Address::with_last_byte(1);
     let allocated_leaf = encode_gov5_account_value(0, &U256::from(0x64).to_be_bytes::<32>(), &alloy_primitives::KECCAK256_EMPTY.0);
     let extra = [(allocated, allocated_leaf), (EMPTY, vec![0]), (PRAGUE_SYSTEM_CALLER, vec![0])];
-    let header = write_snapshot_files_with(&source, alice, bob, &code, None, 2, B256::ZERO, &extra);
+    let parent = block_one(init_args(&source, Some("qmdb")).env.chain.genesis_hash()).hash_slow();
+    let header = write_snapshot_files_with(&source, alice, bob, &code, None, 2, parent, &extra);
     let dump = format!(
         "{}{}\n{}\n{}\n{}\n{}\n",
         root_line(header.state_root),
@@ -1772,4 +1797,77 @@ fn a_bundle_init_refuses_to_overwrite_a_marker_that_is_not_an_ancestor_of_its_an
     let (result, written, _) = run("ancestor", Marker { hash: parent.hash_slow(), height: Some(parent.number), qc: vec![1] });
     result.expect("an ancestor's marker is replaced");
     assert_eq!((written.hash, written.height, written.qc), (named, Some(top), qc));
+}
+
+/// A snapshot at P needs the headers P-255..P-1 (with P the 256 `BLOCKHASH`
+/// reads in block P+1); fewer only where the chain has no more.
+#[test]
+fn a_snapshot_needs_every_header_blockhash_reads() {
+    let genesis_hash = B256::repeat_byte(9);
+    let chain = |last: u64| {
+        let mut parent = genesis_hash;
+        (1..=last)
+            .map(|number| {
+                let h = n42_header::N42Header::from(Header { number, parent_hash: parent, ..Default::default() });
+                parent = h.hash_slow();
+                h
+            })
+            .collect::<Vec<_>>()
+    };
+    let headers = chain(300);
+    let (head, below) = headers.split_last().expect("headers");
+    check_ancestors(head, below, genesis_hash).expect("more than needed");
+    let from = |lowest: u64| &below[lowest as usize - 1..];
+    check_ancestors(head, from(45), genesis_hash).expect("P-255 and up");
+    let err = check_ancestors(head, from(46), genesis_hash).expect_err("one short");
+    assert!(err.to_string().contains("needs every header from block 45"), "{err}");
+    assert!(check_ancestors(head, &[], genesis_hash).is_err(), "none");
+
+    let headers = chain(256);
+    let (head, below) = headers.split_last().expect("headers");
+    check_ancestors(head, below, genesis_hash).expect("down to block 1");
+    assert!(check_ancestors(head, &below[1..], genesis_hash).is_err(), "block 1 is readable from block 257");
+}
+
+/// `anchor` itself refuses a bundle whose snapshot and dump agree with each
+/// other but are not the state the next header carries, and leaves it without
+/// an anchor.
+#[test]
+fn anchor_refuses_a_bundle_of_another_state() {
+    let scratch = Scratch::new();
+    let genesis = scratch.path("genesis.json");
+    let keys = own_profile1_genesis(&genesis);
+    let bundle_dir = scratch.path("bundle");
+    own_profile1_bundle(&genesis, &keys, &bundle_dir, &[EMPTY]);
+    let headers = bundle_dir.with_extension("headers.hex");
+    let other = scratch.path("other");
+    own_profile1_bundle(&genesis, &keys, &other, &[Address::repeat_byte(0xED)]);
+    let right: Vec<_> = [bundle::QMDB, bundle::STATE].map(|name| (name, fs::read(bundle_dir.join(name)).unwrap())).into();
+    for (name, _) in &right {
+        fs::copy(other.join(name), bundle_dir.join(name)).unwrap();
+    }
+    let err = anchor_dir(&genesis, &bundle_dir, &headers).expect_err("another state");
+    assert!(err.to_string().contains("this node's state is not the chain's"), "{err}");
+    for name in [bundle::NEXT_HEADER, bundle::COMMIT_QC, bundle::MANIFEST] {
+        assert!(!bundle_dir.join(name).exists(), "{name} is not written");
+    }
+    for (name, bytes) in right {
+        fs::write(bundle_dir.join(name), bytes).unwrap();
+    }
+    anchor_dir(&genesis, &bundle_dir, &headers).expect("the chain's own state");
+}
+
+/// [`check_exported_root`] on the two roots.
+#[test]
+fn an_exported_snapshot_must_have_the_root_in_the_next_header() {
+    let scratch = Scratch::new();
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let header = write_snapshot_files(&scratch, Address::repeat_byte(0xA1), Address::repeat_byte(0xB2), &code);
+    let chain = init_args(&scratch, Some("qmdb")).env.chain;
+    let portable = fs::read(scratch.path("snapshot.bin")).unwrap();
+    let verified = verify_portable_stream(portable.as_slice(), chain.chain().id(), &chain.genesis_hash().0).unwrap();
+    let next = |state_root| n42_header::N42Header::from(Header { number: 3, state_root, ..Default::default() });
+    check_exported_root(&verified, &next(header.state_root)).expect("the chain's root");
+    let err = check_exported_root(&verified, &next(B256::repeat_byte(0x7e))).expect_err("another root");
+    assert!(err.to_string().contains("next header"), "{err}");
 }

@@ -419,6 +419,17 @@ struct BlockRecord {
     offsets: Option<Arc<[u64]>>,
 }
 
+/// Two executions of one block gave two roots: one of them is wrong, and
+/// nothing here tells which. Said as an error, never passed over.
+fn other_root(block: B256, number: u64, held: B256, offered: B256) -> StateError {
+    tracing::error!(
+        target: "n42.qmdb",
+        %block, number, %held, %offered,
+        "the same block was executed to two state roots; the one filed first is kept and this execution is refused",
+    );
+    StateError::OtherRoot { block, held, offered }
+}
+
 /// What [`QmdbForest::set_canonical_releasing`] took out of the forest: the
 /// records of the blocks that fell out of the window and the leaf trees of
 /// the twigs it evicted. Dropping it frees them; the point is to drop it
@@ -501,6 +512,11 @@ pub struct QmdbForest {
     /// (leg `GA1b`, 2026-11-06); the parent alone does not tell them apart.
     pending_root: B256,
     records: HashMap<B256, BlockRecord>,
+    /// The records only a run of blocks still being checked has filed, and
+    /// which run: what [`Self::discard_run`] may take back. A record leaves
+    /// the map as soon as any other caller files the block, or is answered
+    /// its root. Empty but for a range import.
+    claims: HashMap<B256, u64>,
     head: (u64, B256),
     retain_depth: u64,
     /// The lowest block a reader still needs the record of; see
@@ -1063,6 +1079,13 @@ impl QmdbForest {
     /// Nothing can cut or move the tree while it is out: every move goes
     /// through the tree.
     pub fn lease_tree(&mut self, parent: B256) -> Result<TreeLease, StateError> {
+        self.lease_tree_for(parent, None)
+    }
+
+    /// [`Self::lease_tree`] for the run `run`, whose own records may be the
+    /// parent.
+    pub fn lease_tree_for(&mut self, parent: B256, run: Option<u64>) -> Result<TreeLease, StateError> {
+        self.refuse_unchecked_parent(&parent, run)?;
         self.refuse_leased()?;
         let moved_at = std::time::Instant::now();
         self.move_to(parent)?;
@@ -1179,6 +1202,7 @@ impl QmdbForest {
             pending: None,
             pending_root: B256::ZERO,
             records,
+            claims: HashMap::new(),
             head: (number, hash),
             retain_depth: DEFAULT_RETAIN_DEPTH,
             keep_from: None,
@@ -1428,6 +1452,121 @@ impl QmdbForest {
         Some((record.number, record.parent, parent.root))
     }
 
+    /// What is filed under `block_hash`: its root, its parent and its
+    /// operations (shared, so the caller compares them without the forest's
+    /// lock). `None` for a block not held.
+    pub fn filed(&self, block_hash: &B256) -> Option<(B256, B256, Arc<QmdbOps>)> {
+        self.records.get(block_hash).map(|record| (record.root, record.parent, Arc::clone(&record.ops)))
+    }
+
+    /// Whether only a run still being checked has filed `block_hash`, and
+    /// `run` (the caller, when it is a run) is not that run.
+    pub fn is_unchecked_for(&self, block_hash: &B256, run: Option<u64>) -> bool {
+        self.claims.get(block_hash).is_some_and(|owner| Some(*owner) != run)
+    }
+
+    /// [`Self::root_of`] for the caller `run` (`None`: not a run). A record
+    /// only another run has filed is not an answer: that run may be refused,
+    /// so the caller computes the block itself and [`Self::insert_for`]
+    /// compares.
+    pub fn root_for(&self, block_hash: &B256, run: Option<u64>) -> Option<B256> {
+        if self.is_unchecked_for(block_hash, run) { None } else { self.root_of(block_hash) }
+    }
+
+    /// The root under `block_hash` for a caller that found its own operations
+    /// equal to `ops` ([`Self::filed`]) on the same parent. Another run's
+    /// record becomes an ordinary one, unless its parent is unchecked too or
+    /// another record has taken its place: then `None`.
+    pub fn take_over(&mut self, block_hash: &B256, ops: &Arc<QmdbOps>, run: Option<u64>) -> Option<B256> {
+        let record = self.records.get(block_hash)?;
+        if self.is_unchecked_for(block_hash, run) {
+            if !Arc::ptr_eq(&record.ops, ops) || self.is_unchecked_for(&record.parent, run) {
+                return None;
+            }
+            self.claims.remove(block_hash);
+        }
+        self.root_of(block_hash)
+    }
+
+    /// Refuses to stand a caller's block on what only another run has filed.
+    fn refuse_unchecked_parent(&self, parent: &B256, run: Option<u64>) -> Result<(), StateError> {
+        if self.is_unchecked_for(parent, run) { Err(StateError::UncheckedParent(*parent)) } else { Ok(()) }
+    }
+
+    /// [`Self::insert`] for the run `run`: a record this call creates is the
+    /// run's until another caller files the block too, with the same root.
+    pub fn insert_for(
+        &mut self,
+        block_hash: B256,
+        number: u64,
+        prepared: PreparedBlock,
+        run: Option<u64>,
+    ) -> Result<(), StateError> {
+        let first = !self.contains(&block_hash);
+        self.insert_record(block_hash, number, prepared)?;
+        match run {
+            Some(run) if first => {
+                self.claims.insert(block_hash, run);
+            }
+            _ if self.is_unchecked_for(&block_hash, run) => {
+                self.claims.remove(&block_hash);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Removes the records that are still `run`'s alone ([`Self::insert_for`])
+    /// and takes the tree off them: the run was refused, and its roots are not
+    /// to be taken over by a later execution of the same blocks. A record
+    /// another caller's block stands on is kept, as is the canonical head and
+    /// what is below it: these are ordinary records afterwards, so the chain
+    /// goes on from them. Returns how many records went; on an error none did,
+    /// and they stay the run's.
+    pub fn discard_run(&mut self, run: u64) -> Result<usize, StateError> {
+        self.refuse_poisoned()?;
+        self.refuse_leased()?;
+        let mut gone: std::collections::HashSet<B256> = self
+            .claims
+            .iter()
+            .filter(|(hash, owner)| **owner == run && **hash != self.head.1 && self.records.contains_key(*hash))
+            .map(|(hash, _)| *hash)
+            .collect();
+        if gone.is_empty() {
+            self.end_run(run);
+            return Ok(0);
+        }
+        // Whatever stands on a kept record's parent chain is kept.
+        for (hash, record) in &self.records {
+            if gone.contains(hash) {
+                continue;
+            }
+            let mut below = record.parent;
+            while gone.remove(&below) {
+                let Some(record) = self.records.get(&below) else { break };
+                below = record.parent;
+            }
+        }
+        let mut stand = self.tip;
+        while gone.contains(&stand) {
+            stand = self.records.get(&stand).ok_or(StateError::UnknownBlock(stand))?.parent;
+        }
+        // Also reverts a pending application, whose parent may be among them.
+        if stand != self.tip || self.pending.as_ref().is_some_and(|(parent, _)| gone.contains(parent)) {
+            self.move_to(stand)?;
+        }
+        for hash in &gone {
+            self.records.remove(hash);
+        }
+        self.end_run(run);
+        Ok(gone.len())
+    }
+
+    /// The run `run` is over: what is left of it is held as any other record.
+    pub fn end_run(&mut self, run: u64) {
+        self.claims.retain(|_, owner| *owner != run);
+    }
+
     /// Files a computed block under a different hash.
     ///
     /// A builder computes a block's root before consensus seals its header,
@@ -1469,19 +1608,29 @@ impl QmdbForest {
             // gets to it, and both must succeed. A `from` that is gone while
             // `to` is held is that case; a `from` that is gone with no `to`
             // is a block this forest never had.
-            return if self.root_of(&to).is_some() { Ok(RenameOutcome::AlreadyRenamed) } else { Err(StateError::UnknownBlock(from)) };
+            return if self.root_for(&to, None).is_some() { Ok(RenameOutcome::AlreadyRenamed) } else { Err(StateError::UnknownBlock(from)) };
         };
         if let Some(existing) = self.root_of(&to) {
             // Already filed under the sealed hash -- by an earlier rename, or by
             // a validation that computed it -- with the same root: nothing to do.
             // A different root under that hash is a block this is not.
-            return if existing == from_root { Ok(RenameOutcome::SameRootHeld) } else { Err(StateError::UnknownBlock(to)) };
+            if existing != from_root {
+                return Err(StateError::UnknownBlock(to));
+            }
+            // Computed by the renaming caller as well: no longer a run's alone.
+            if !self.claims.contains_key(&from) {
+                self.claims.remove(&to);
+            }
+            return Ok(RenameOutcome::SameRootHeld);
         }
         let mut record = self.records.remove(&from).ok_or(StateError::UnknownBlock(from))?;
         if let Some(delta) = record.delta.as_mut() {
             delta.head_hash = to;
         }
         self.records.insert(to, record);
+        if let Some(owner) = self.claims.remove(&from) {
+            self.claims.insert(to, owner);
+        }
         // Every reference to the old hash follows it: the tip the tree stands
         // at, the canonical head, the parent of pending work, and the parent
         // of any block already computed on it.
@@ -1532,6 +1681,7 @@ impl QmdbForest {
     /// block stays applied on the tree as pending work, and any other move of
     /// the tree reverts it first.
     pub fn compute(&mut self, parent: B256, changes: &BlockChanges) -> Result<PreparedBlock, StateError> {
+        self.refuse_unchecked_parent(&parent, None)?;
         self.move_to(parent)?;
         let mut ops = changes.ops();
         ops.sort();
@@ -1565,6 +1715,18 @@ impl QmdbForest {
     /// Owned operations (`Vec<QmdbOperation>`) are copied into one arena
     /// first; the node's builders hand a [`QmdbOps`] built as one.
     pub fn compute_operations(&mut self, parent: B256, ops: impl Into<QmdbOps>) -> Result<PreparedBlock, StateError> {
+        self.compute_operations_for(parent, ops, None)
+    }
+
+    /// [`Self::compute_operations`] for the run `run`, whose own records may
+    /// be the parent.
+    pub fn compute_operations_for(
+        &mut self,
+        parent: B256,
+        ops: impl Into<QmdbOps>,
+        run: Option<u64>,
+    ) -> Result<PreparedBlock, StateError> {
+        self.refuse_unchecked_parent(&parent, run)?;
         let mut ops = ops.into();
         let moved_at = std::time::Instant::now();
         self.move_to(parent)?;
@@ -1661,8 +1823,14 @@ impl QmdbForest {
     ///
     /// Idempotent: a block already held is left as it is. The same block reaches
     /// a producer twice — once when it builds it, once when its own execution
-    /// layer validates it — and both arrive at the same root.
+    /// layer validates it — and both arrive at the same root. A record only a
+    /// run had filed ([`Self::insert_for`]) is an ordinary one afterwards.
     pub fn insert(&mut self, block_hash: B256, number: u64, prepared: PreparedBlock) -> Result<(), StateError> {
+        self.insert_for(block_hash, number, prepared, None)
+    }
+
+    /// [`Self::insert_for`] without its marks.
+    fn insert_record(&mut self, block_hash: B256, number: u64, prepared: PreparedBlock) -> Result<(), StateError> {
         self.refuse_poisoned()?;
         let traced = forest_trace(prepared.ops.len());
         if let Some(held) = self.records.get(&block_hash) {
@@ -1676,7 +1844,11 @@ impl QmdbForest {
                     tip = %self.tip, "forest insert: already held, kept (early return)",
                 );
             }
-            return Ok(());
+            return if held.root == prepared.root {
+                Ok(())
+            } else {
+                Err(other_root(block_hash, number, held.root, prepared.root))
+            };
         }
         let pending_before = self.pending.as_ref().map(|(parent, _)| (*parent, self.pending_root));
         // The pending work is this very block, on the same parent: adopt it as
@@ -1753,7 +1925,7 @@ impl QmdbForest {
         number: u64,
         changes: &BlockChanges,
     ) -> Result<B256, StateError> {
-        if let Some(root) = self.root_of(&block_hash) {
+        if let Some(root) = self.root_for(&block_hash, None) {
             return Ok(root);
         }
         let prepared = self.compute(parent, changes)?;
@@ -3037,6 +3209,132 @@ mod tests {
 
         let mut clean = QmdbForest::genesis(GENESIS, &BlockChanges::new()).unwrap();
         assert_eq!(clean.compute(GENESIS, &changes(1)).unwrap().root, kept.root);
+    }
+
+    /// The same block filed again with another root is an error, and the
+    /// first record stays; with the same root it is a no-op.
+    #[test]
+    fn a_block_filed_again_with_another_root_is_refused() {
+        let mut forest = QmdbForest::genesis(GENESIS, &BlockChanges::new()).unwrap();
+        let first = forest.compute(GENESIS, &changes(1)).unwrap();
+        forest.insert(h(1), 1, first.clone()).unwrap();
+        forest.insert(h(1), 1, first.clone()).unwrap();
+        let second = forest.compute(GENESIS, &changes(2)).unwrap();
+        let offered = second.root;
+        assert!(matches!(
+            forest.insert(h(1), 1, second),
+            Err(StateError::OtherRoot { held, offered: got, .. }) if held == first.root && got == offered
+        ));
+        assert_eq!(forest.root_of(&h(1)), Some(first.root));
+        // The refused work is reverted by the next move, as any abandoned one.
+        let child = forest.compute(h(1), &changes(3)).unwrap();
+        let mut clean = QmdbForest::genesis(GENESIS, &BlockChanges::new()).unwrap();
+        clean.apply(GENESIS, h(1), 1, &changes(1)).unwrap();
+        assert_eq!(clean.compute(h(1), &changes(3)).unwrap().root, child.root);
+    }
+
+    /// The records of a refused run leave neither a record nor their leaves on
+    /// the tree, with or without work pending on them; the same hashes can be
+    /// filed again with their right roots.
+    #[test]
+    fn a_refused_run_leaves_nothing_behind() {
+        let mut clean = QmdbForest::genesis(GENESIS, &BlockChanges::new()).unwrap();
+        clean.apply(GENESIS, h(1), 1, &changes(1)).unwrap();
+        let right = clean.apply(h(1), h(2), 2, &changes(5)).unwrap();
+
+        let mut forest = QmdbForest::genesis(GENESIS, &BlockChanges::new()).unwrap();
+        forest.apply(GENESIS, h(1), 1, &changes(1)).unwrap();
+        forest.set_canonical(h(1)).unwrap();
+        file_for(&mut forest, 2, 2, Some(7));
+        file_for(&mut forest, 3, 3, Some(7));
+        forest.compute_operations_for(h(3), changes(4).ops(), Some(7)).unwrap();
+        assert_eq!(forest.discard_run(8).unwrap(), 0, "another run's");
+        // A discard that fails leaves the records the run's: nobody's answer.
+        let lease = forest.lease_tree(h(1)).unwrap();
+        assert!(matches!(forest.discard_run(7), Err(StateError::TreeLeased)));
+        let _ = forest.return_tree(lease, Err(StateError::TreeLeased));
+        assert_eq!(forest.root_for(&h(2), None), None);
+        assert_eq!(forest.discard_run(7).unwrap(), 2);
+        assert!(!forest.contains(&h(2)) && !forest.contains(&h(3)));
+        assert_eq!(forest.tip(), h(1));
+        assert_eq!(forest.apply(h(1), h(2), 2, &changes(5)).unwrap(), right);
+        assert!(forest.claims.is_empty());
+    }
+
+    /// Computes and files block `n` on block `n - 1` with `changes(seed)`.
+    fn file_for(forest: &mut QmdbForest, n: u8, seed: u8, run: Option<u64>) {
+        let parent = if n == 1 { GENESIS } else { h(n - 1) };
+        let prepared = forest.compute_operations_for(parent, changes(seed).ops(), run).unwrap();
+        forest.insert_for(h(n), u64::from(n), prepared, run).unwrap();
+    }
+
+    /// The operations filed under block `n`.
+    fn ops_of(forest: &QmdbForest, n: u8) -> Arc<QmdbOps> {
+        forest.filed(&h(n)).unwrap().2
+    }
+
+    /// A refused run takes back only what it alone filed: not a record held
+    /// before it, nor one another caller filed too or compared with its own.
+    /// Asking is not comparing, and nobody else can build on the run's blocks.
+    #[test]
+    fn a_refused_run_keeps_what_another_caller_holds() {
+        type Other = fn(&mut QmdbForest);
+        let others: [(&str, Other, &[u8]); 7] = [
+            ("nobody", |_| {}, &[1]),
+            ("filed again", |forest| file_for(forest, 2, 2, None), &[1, 2]),
+            ("asked", |forest| {
+                assert_eq!(forest.root_for(&h(3), None), None);
+                assert_eq!(forest.root_for(&h(3), Some(8)), None);
+            }, &[1]),
+            ("compared", |forest| {
+                let (two, three) = (ops_of(forest, 2), ops_of(forest, 3));
+                assert_eq!(forest.take_over(&h(3), &three, None), None, "its parent is unchecked");
+                assert_eq!(forest.take_over(&h(2), &three, None), None, "other operations");
+                assert!(forest.take_over(&h(2), &two, None).is_some());
+                assert!(forest.take_over(&h(3), &three, None).is_some());
+            }, &[1, 2, 3]),
+            ("built on", |forest| {
+                let refused = |got: Option<StateError>| matches!(got, Some(StateError::UncheckedParent(parent)) if parent == h(2));
+                assert!(refused(forest.compute(h(2), &changes(9)).err()));
+                assert!(refused(forest.compute_operations(h(2), changes(9).ops()).err()));
+                assert!(refused(forest.lease_tree(h(2)).err()));
+            }, &[1]),
+            ("renamed onto", |forest| {
+                let prepared = forest.compute(h(1), &changes(2)).unwrap();
+                forest.insert(h(0x22), 2, prepared).unwrap();
+                assert!(forest.rename(h(0x33), h(3)).is_err(), "nobody filed it but the run");
+                forest.rename(h(0x22), h(2)).unwrap();
+            }, &[1, 2]),
+            ("asked by the run", |forest| assert!(forest.root_for(&h(3), Some(7)).is_some()), &[1]),
+        ];
+        for (what, other, kept) in others {
+            let mut forest = QmdbForest::genesis(GENESIS, &BlockChanges::new()).unwrap();
+            file_for(&mut forest, 1, 1, None);
+            for n in 1..=4 {
+                file_for(&mut forest, n, n, Some(7));
+            }
+            other(&mut forest);
+            forest.discard_run(7).unwrap();
+            assert!(forest.claims.is_empty(), "{what}");
+            for n in [1, 2, 3, 4, 0x33] {
+                assert_eq!(forest.contains(&h(n)), kept.contains(&n), "{what}: block {n}");
+            }
+            // What is left still computes.
+            let top = h(*kept.last().unwrap());
+            forest.compute(top, &changes(6)).unwrap();
+        }
+    }
+
+    /// Once the run is found good its records answer and carry anybody.
+    #[test]
+    fn a_good_runs_records_are_ordinary_ones() {
+        let mut forest = QmdbForest::genesis(GENESIS, &BlockChanges::new()).unwrap();
+        file_for(&mut forest, 1, 1, Some(7));
+        assert!(forest.compute(h(1), &changes(2)).is_err());
+        forest.end_run(7);
+        assert!(forest.root_for(&h(1), None).is_some());
+        forest.compute(h(1), &changes(2)).unwrap();
+        assert_eq!(forest.discard_run(7).unwrap(), 0);
     }
 
     #[test]

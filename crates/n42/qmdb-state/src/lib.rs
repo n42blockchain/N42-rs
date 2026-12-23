@@ -214,12 +214,27 @@ pub enum StateError {
     /// A checkpoint was rolled back to that this tree does not hold.
     #[error("no checkpoint at block {0}")]
     UnknownCheckpoint(u64),
+    /// A block is held with another root than a later execution of it gave.
+    #[error("block {block} is filed with root {held}, another execution of it gave {offered}")]
+    OtherRoot {
+        /// The block.
+        block: B256,
+        /// The root filed for it.
+        held: B256,
+        /// The later execution's root.
+        offered: B256,
+    },
     /// A block was built on a parent whose tree is not held — either never
     /// validated here, or already outside the retention window. Its root
     /// cannot be computed, because the root depends on the parent's append
     /// history and not only on its state.
     #[error("no QMDB tree for parent block {0}")]
     UnknownParent(B256),
+    /// The parent's tree was filed only by a run of blocks still being checked
+    /// ([`QmdbForest::insert_for`]), which may be refused: nobody but that run
+    /// builds on it.
+    #[error("the QMDB tree of parent block {0} was filed by a range import that is not finished")]
+    UncheckedParent(B256),
     /// A block was to be built on an ancestor of the canonical head: a stale
     /// build. Computing it would move the tree below the head, taking the
     /// undos of every canonical block above the parent (the persisted ones'

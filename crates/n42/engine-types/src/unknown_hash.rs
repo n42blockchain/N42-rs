@@ -43,14 +43,14 @@ const SAID_KEPT: usize = 64;
 static SAID: Mutex<VecDeque<(BlockNumber, B256, BlockNumber)>> = Mutex::new(VecDeque::new());
 
 /// Names the executing block in an error [`UnknownBlockHash`] is the cause of,
-/// and logs it the first time; returns any other error as it is.
-pub(crate) fn name(err: BlockExecutionError, asking: BlockNumber, parent: B256) -> BlockExecutionError {
+/// and logs it the first time unless `quiet`; returns any other error as it is.
+pub(crate) fn name(err: BlockExecutionError, asking: BlockNumber, parent: B256, quiet: bool) -> BlockExecutionError {
     let BlockExecutionError::Internal(InternalBlockExecutionError::EVM { hash, error }) = &err else {
         return err;
     };
     let Some(UnknownBlockHash { asked }) = cause(error) else { return err };
     let named = HashUnknownToBlock { asking, parent, asked, transaction: *hash };
-    if first_time(&named) {
+    if !quiet && first_time(&named) {
         tracing::error!(
             target: "n42.evm",
             block = asking, %parent, asked, transaction = %named.transaction,
@@ -114,11 +114,13 @@ mod tests {
             })
         };
         let parent = B256::repeat_byte(0x93);
-        let named = name(failure(ProviderError::other(UnknownBlockHash { asked: 299 })), 303, parent);
+        let named = name(failure(ProviderError::other(UnknownBlockHash { asked: 299 })), 303, parent, true);
         assert!(matches!(named, BlockExecutionError::Internal(_)), "no verdict: {named}");
         let text = named.to_string();
         assert!(text.contains("block 303") && text.contains("the hash of block 299"), "{text}");
-        let other = name(failure(ProviderError::BestBlockNotFound), 303, parent).to_string();
+        let key = HashUnknownToBlock { asking: 303, parent, asked: 299, transaction: B256::ZERO };
+        assert!(first_time(&key), "a quiet execution neither logs nor counts as said");
+        let other = name(failure(ProviderError::BestBlockNotFound), 303, parent, false).to_string();
         assert_eq!(other, failure(ProviderError::BestBlockNotFound).to_string());
     }
 }

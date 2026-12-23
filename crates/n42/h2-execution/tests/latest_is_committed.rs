@@ -324,3 +324,25 @@ async fn a_commit_replayed_after_a_failed_own_import_starts_no_held_build() {
     assert_eq!(builds_on(&el, own), 0, "the block is not imported here: the held build stays held");
     gate.add_permits(64);
 }
+
+/// A proposal extends its justify QC, so a block may be built on a parent
+/// that is certified and whose commit was not heard here. The parent is the
+/// head of that forkchoice, as the Engine API asks; it is neither safe nor
+/// finalized.
+#[tokio::test]
+async fn a_certified_parent_is_the_head_of_a_build_and_neither_safe_nor_finalized() {
+    use n42_h2_execution::SettlementTags;
+    for tags in [SettlementTags::Split, SettlementTags::Legacy] {
+        let (el, mut driver) = with_own_block_imported(false).await;
+        driver.set_settlement_tags(tags);
+        assert!(!driver.is_committed(&OWN));
+        driver.build_block_on(OWN, attrs(2), 201).await.expect("built");
+        let state = el.calls().into_iter().find_map(|call| match call {
+            ElCall::ForkchoiceUpdatedWithAttrs(state) => Some(state),
+            _ => None,
+        });
+        let state = state.expect("a build forkchoice");
+        assert_eq!(state.head_block_hash, OWN);
+        assert!(state.safe_block_hash != OWN && state.finalized_block_hash != OWN, "{tags:?}: {state:?}");
+    }
+}

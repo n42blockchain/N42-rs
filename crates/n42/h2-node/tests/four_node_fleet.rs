@@ -892,15 +892,18 @@ async fn a_fleet_started_from_one_bundle_with_nobody_ahead_commits_above_its_flo
     assert!(below.is_empty(), "R1 votes at or below the floor {floor}: {below:?}");
 }
 
-/// Coordinator ruling F1: `latest` is the committed head. Under leader
-/// tenures with the build ahead on, a leader asks for the next build when its
-/// own block's import lands, which is before that block's `CommitQC`; the
-/// build's forkchoice names its parent the head, and the execution layer
-/// serves the head as `latest`. So no forkchoice that starts a build may name
-/// a block this member's driver has not sent a commit forkchoice for first
-/// (round mxb2: an uncertifiable own block was `latest` for 38 s).
+/// Only committed blocks are named safe or finalized. Under leader tenures
+/// with the build ahead on, a leader asks for the next build when its own
+/// block's import lands, which is before that block's `CommitQC`. The head of
+/// a build's forkchoice is its parent, and that one may be certified alone: a
+/// view that ends between `PrepareQC` and `CommitQC` is followed by a block on
+/// it. Safe and finalized stay on blocks this member's driver has sent a
+/// commit forkchoice for, and every one of those is a commit of the fleet:
+/// the test waits until each was told of.
+/// That a build *ahead* waits for its parent's commit is shown in
+/// `n42-h2-execution`'s `latest_is_committed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn under_leader_tenures_a_build_ahead_never_names_an_uncommitted_head() {
+async fn under_leader_tenures_only_committed_blocks_are_safe_or_finalized() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
@@ -917,19 +920,36 @@ async fn under_leader_tenures_a_build_ahead_never_names_an_uncommitted_head() {
             build_node_prepared(index, key, &validator_set, identity, first_addr.clone(), true, false, None, false, &tenure)
                 .await;
         let Node { service, el } = node;
+        // A member that has not imported its parent yet does not build.
+        el.set_behaviour(n42_h2_execution::MockBehaviour {
+            syncing_above: Some(identity.genesis_hash),
+            ..Default::default()
+        });
         els.push(el.clone());
         if first_addr.is_none() {
             first_addr = Some(addr);
         }
         handles.push(spawn_node(index, Node { service: service.with_build_ahead(true), el }, tx.clone()));
     }
-    // Past a tenure handover and well into the second tenure.
-    let reached = tokio::time::timeout(Duration::from_secs(90), async {
+    // Past a tenure handover and well into the second tenure, and until the
+    // members have told of every commit those calls name: the event comes
+    // after the forkchoice.
+    let mut commits = std::collections::HashSet::new();
+    let calls = tokio::time::timeout(Duration::from_secs(90), async {
+        let mut calls: Vec<Vec<n42_h2_execution::ElCall>> = Vec::new();
         while let Some((_, event)) = rx.recv().await {
-            if let ServiceEvent::Committed { view, .. } = event
-                && view >= 10
-            {
-                return view;
+            if let ServiceEvent::Committed { view, block_hash, .. } = event {
+                commits.insert(block_hash);
+                if view >= 10 && calls.is_empty() {
+                    calls = els.iter().map(|el| el.calls()).collect();
+                }
+                let told = |call: &n42_h2_execution::ElCall| match call {
+                    n42_h2_execution::ElCall::ForkchoiceUpdated(state) => commits.contains(&state.head_block_hash),
+                    _ => true,
+                };
+                if !calls.is_empty() && calls.iter().flatten().all(told) {
+                    return calls;
+                }
             }
         }
         panic!("event channel closed");
@@ -938,25 +958,25 @@ async fn under_leader_tenures_a_build_ahead_never_names_an_uncommitted_head() {
     for handle in handles {
         handle.abort();
     }
-    reached.expect("the fleet commits through two tenures");
+    let calls = calls.expect("the fleet commits through two tenures");
 
     let mut builds = 0;
-    for (index, el) in els.iter().enumerate() {
-        let mut committed = std::collections::HashSet::from([identity.genesis_hash]);
-        for call in el.calls() {
-            match call {
-                n42_h2_execution::ElCall::ForkchoiceUpdated(state) => {
-                    committed.insert(state.head_block_hash);
-                }
-                n42_h2_execution::ElCall::ForkchoiceUpdatedWithAttrs(state) => {
-                    builds += 1;
-                    assert!(
-                        committed.contains(&state.head_block_hash),
-                        "member {index}: a build forkchoice named {} the head before any commit of it",
-                        state.head_block_hash
-                    );
-                }
-                _ => {}
+    for (index, calls) in calls.into_iter().enumerate() {
+        // Zero says "unchanged".
+        let mut committed = std::collections::HashSet::from([identity.genesis_hash, B256::ZERO]);
+        for call in calls {
+            let (state, build) = match call {
+                n42_h2_execution::ElCall::ForkchoiceUpdated(state) => (state, false),
+                n42_h2_execution::ElCall::ForkchoiceUpdatedWithAttrs(state) => (state, true),
+                _ => continue,
+            };
+            if build {
+                builds += 1;
+            } else {
+                committed.insert(state.head_block_hash);
+            }
+            for tag in [state.safe_block_hash, state.finalized_block_hash] {
+                assert!(committed.contains(&tag), "member {index}: safe or finalized before its commit: {state:?}");
             }
         }
     }

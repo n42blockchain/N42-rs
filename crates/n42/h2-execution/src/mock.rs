@@ -63,6 +63,10 @@ pub struct MockBehaviour {
     pub new_payload_status: PayloadStatusEnum,
     /// Whether a build request yields a payload id.
     pub start_builds: bool,
+    /// The genesis block. When set, a build on any other block this mock does
+    /// not hold is answered SYNCING, as an execution layer does; otherwise the
+    /// mock builds and numbers the block by its own count.
+    pub syncing_above: Option<B256>,
     /// Whether `new_payload` errors outright.
     pub new_payload_error: Option<String>,
     /// Status returned by `forkchoiceUpdated` without attributes (a commit):
@@ -135,6 +139,7 @@ impl Default for MockBehaviour {
             executed_ago_error: None,
             new_payload_status: PayloadStatusEnum::Valid,
             start_builds: true,
+            syncing_above: None,
             new_payload_error: None,
             forkchoice_status: PayloadStatusEnum::Valid,
             forkchoice_error: None,
@@ -593,6 +598,12 @@ impl ExecutionLayer for MockExecutionLayer {
         _attrs: PayloadAttributes,
     ) -> Result<ForkchoiceUpdated, ElError> {
         self.record(ElCall::ForkchoiceUpdatedWithAttrs(state));
+        let genesis = self.behaviour.lock().expect("mock behaviour lock").syncing_above;
+        if genesis.is_some_and(|genesis| state.head_block_hash != genesis)
+            && !self.state.lock().expect("mock state lock").by_hash.contains_key(&state.head_block_hash)
+        {
+            return Ok(ForkchoiceUpdated::from_status(PayloadStatusEnum::Syncing));
+        }
         self.state.lock().expect("mock state lock").next_parent = state.head_block_hash;
         let start = self.behaviour.lock().expect("mock behaviour lock").start_builds;
         Ok(ForkchoiceUpdated {

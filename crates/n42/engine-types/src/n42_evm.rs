@@ -17,7 +17,7 @@
 
 use alloy_consensus::BlockHeader as _;
 use alloy_eips::{eip7840::BlobParams, Decodable2718};
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_rpc_types_engine::ExecutionData;
 use evm2::{env::BlockEnvExt, SpecId};
 use n42_header::N42Header as Header;
@@ -63,12 +63,22 @@ impl ReceiptBuilder for N42ReceiptBuilder {
 pub struct N42BlockExecutor<'a, T: evm2::EvmTypes<Tx: alloy_eips::eip2718::Typed2718, TxResultExt: Send + Sync>> {
     inner: EthBlockExecutor<'a, T, &'a N42ReceiptBuilder>,
     pending_fold: Option<crate::graft_fold::MergedBatches>,
+    /// The executing block's parent, for what is said about a failure.
+    parent_hash: B256,
 }
 
 impl<'a, T: evm2::EvmTypes<Tx: alloy_eips::eip2718::Typed2718, TxResultExt: Send + Sync>> N42BlockExecutor<'a, T> {
-    /// Wraps `inner` with no pending fold.
-    pub const fn new(inner: EthBlockExecutor<'a, T, &'a N42ReceiptBuilder>) -> Self {
-        Self { inner, pending_fold: None }
+    /// Wraps `inner`, which executes a block on `parent_hash`, with no pending
+    /// fold.
+    pub const fn new(inner: EthBlockExecutor<'a, T, &'a N42ReceiptBuilder>, parent_hash: B256) -> Self {
+        Self { inner, pending_fold: None, parent_hash }
+    }
+
+    /// `err` with the executing block's number and parent when a transaction
+    /// asked for a block hash this node does not know ([`crate::unknown_hash`]);
+    /// any other error as it is.
+    fn naming_the_block(&self, err: reth_evm::BlockExecutionError) -> reth_evm::BlockExecutionError {
+        crate::unknown_hash::name(err, self.inner.inner.evm.block().number.saturating_to(), self.parent_hash)
     }
 
     /// Hands over the batches' merge for `finish` to fold into the block's
@@ -170,13 +180,13 @@ impl<'a, T: evm2::EvmTypes<Tx: alloy_eips::eip2718::Typed2718, TxResultExt: Send
         f: impl FnOnce(&evm2::TxResult<T>, evm2::TxStateChanges<'_>) -> reth_evm::CommitChanges,
     ) -> Result<Option<reth_evm::GasOutput>, reth_evm::BlockExecutionError> {
         // The inner executor's own path (it commits without detaching).
-        self.inner.execute_transaction_with_commit_condition(transaction, f)
+        self.inner.execute_transaction_with_commit_condition(transaction, f).map_err(|err| self.naming_the_block(err))
     }
     fn execute_transaction_without_commit(
         &mut self,
         transaction: impl reth_evm::execute::ExecutorTx<Self>,
     ) -> Result<Self::TransactionResultWithState, reth_evm::BlockExecutionError> {
-        self.inner.execute_transaction_without_commit(transaction)
+        self.inner.execute_transaction_without_commit(transaction).map_err(|err| self.naming_the_block(err))
     }
     fn commit_transaction(
         &mut self,
@@ -274,6 +284,7 @@ where
     where
         Self: 'a,
     {
+        let parent_hash = ctx.parent_hash;
         let mut inner = EthBlockExecutor::new(evm, ctx, self.chain_spec.as_ref(), &self.receipt_builder);
         // No EIP-8282 builder-request calls on an N42-native chain (standard
         // B8 / D2, gov5 `UsesEIP8282BuilderRequests`); evm2 alone makes them
@@ -285,7 +296,7 @@ where
         let native = *self.native.get_or_init(|| reth_chainspec::qmdb::is_n42_native(self.chain_spec.genesis()));
         // `eip8282_builder_requests_active`, from the factory's cached nativeness.
         inner.inner.set_eip8282_builder_requests(!native);
-        N42BlockExecutor::new(inner)
+        N42BlockExecutor::new(inner, parent_hash)
     }
 
     fn evm_factory(&self) -> &Self::EvmFactory {

@@ -345,7 +345,8 @@ fn an_unknown_hash_makes_the_run_unavailable() {
     let run = &blocks[300..];
     let (out, handed) = rig.import(base.hash(), run);
     assert_eq!(out.refused, None, "no verdict on the block");
-    assert!(out.unavailable.as_ref().is_some_and(|why| why.contains("299")), "{out:?}");
+    let why = out.unavailable.clone().unwrap_or_default();
+    assert!(why.contains("block 303 (on parent") && why.contains("asks for the hash of block 299"), "both blocks are named: {why}");
     assert_eq!((out.imported, handed.len()), (0, 0));
     rig.assert_no_trace_of(run);
 }

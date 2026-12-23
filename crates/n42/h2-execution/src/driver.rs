@@ -16,7 +16,7 @@
 //! accepted the block. That is what stops a validator from endorsing a block it
 //! cannot execute.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::{
@@ -61,8 +61,9 @@ pub enum ImportVerdict {
     /// The execution layer has not executed it (SYNCING/ACCEPTED), or the
     /// exchange failed (a timeout, a dropped connection, a task that died):
     /// no verdict on the block, which is executed again after a pause from
-    /// what the driver holds (audit 2026-10 round 2, R2-R3).
-    NoVerdict,
+    /// what the driver holds (audit 2026-10 round 2, R2-R3). With what went
+    /// wrong, when the exchange or the execution layer said.
+    NoVerdict(Option<String>),
     /// The execution layer called it INVALID, or this driver dropped it (a
     /// held import whose parent lost its height).
     Invalid(String),
@@ -78,15 +79,14 @@ impl ImportVerdict {
         match outcome {
             Ok(status) => match status.status {
                 PayloadStatusEnum::Valid => Self::Imported,
-                PayloadStatusEnum::Syncing | PayloadStatusEnum::Accepted => Self::NoVerdict,
+                PayloadStatusEnum::Syncing | PayloadStatusEnum::Accepted => Self::NoVerdict(None),
                 // The execution layer could only say INVALID; the text says
                 // the carried ancestor's result is not known there yet (AM25):
                 // no verdict, executed again after a pause.
                 PayloadStatusEnum::Invalid { validation_error }
                     if n42_h2_consensus::is_no_verdict_parent_unknown(&validation_error) =>
                 {
-                    warn!(target: "n42.h2.el", %validation_error, "the execution layer does not know the parent's result yet; executing again");
-                    Self::NoVerdict
+                    Self::NoVerdict(Some(validation_error))
                 }
                 PayloadStatusEnum::Invalid { validation_error } => Self::Invalid(validation_error.to_string()),
             },
@@ -97,10 +97,7 @@ impl ImportVerdict {
             // valid block's evidence and dropped its payload; gov5 marks a
             // block bad only on a deterministic execution failure and
             // retries every other error (audit 2026-10 B-5).
-            Err(error) => {
-                warn!(target: "n42.h2.el", %error, "the import failed without a verdict; executing it again");
-                Self::NoVerdict
-            }
+            Err(error) => Self::NoVerdict(Some(error.to_string())),
         }
     }
 }
@@ -114,7 +111,7 @@ mod import_verdict_tests {
     fn an_unknown_parent_result_is_no_verdict() {
         let invalid = |text: String| Ok(PayloadStatus::from_status(PayloadStatusEnum::Invalid { validation_error: text }));
         let unknown = format!("{} parent 0x7e's executed requests hash is not known here yet", n42_h2_consensus::NO_VERDICT_PARENT_UNKNOWN);
-        assert!(matches!(ImportVerdict::of(invalid(unknown)), ImportVerdict::NoVerdict));
+        assert!(matches!(ImportVerdict::of(invalid(unknown)), ImportVerdict::NoVerdict(Some(_))));
         assert!(matches!(ImportVerdict::of(invalid("block gas used mismatch".into())), ImportVerdict::Invalid(_)));
     }
 }
@@ -140,8 +137,8 @@ impl Drop for ReportGuard {
         // about the block, and INVALID withdrew the evidence for a block
         // that may be valid (audit 2026-10 round 2, R2-I7).
         if let Some(report) = self.report.take() {
-            warn!(target: "n42.h2.el", block = ?self.block_hash, "an import task ended without a verdict; executing it again");
-            let _ = report.send(ImportReport::Done(self.block_hash, ImportVerdict::NoVerdict));
+            let why = "the import task ended without a verdict".to_owned();
+            let _ = report.send(ImportReport::Done(self.block_hash, ImportVerdict::NoVerdict(Some(why))));
         }
     }
 }
@@ -759,7 +756,7 @@ fn own_verdict(outcome: &Result<alloy_rpc_types_engine::PayloadStatus, ElError>)
     match ImportVerdict::of(Ok(outcome.as_ref().ok()?.clone())) {
         ImportVerdict::Imported => Some(Ok(())),
         ImportVerdict::Invalid(reason) => Some(Err(reason)),
-        ImportVerdict::NotYet | ImportVerdict::NoVerdict | ImportVerdict::NeedTxns(_) => None,
+        ImportVerdict::NotYet | ImportVerdict::NoVerdict(_) | ImportVerdict::NeedTxns(_) => None,
     }
 }
 
@@ -846,6 +843,9 @@ pub struct ExecutionDriver<E> {
     import_retry_backoff: Vec<std::time::Duration>,
     /// Retries taken so far, by block.
     import_retries: HashMap<B256, usize>,
+    /// What was said of blocks without a verdict
+    /// ([`Self::first_no_verdict`]).
+    no_verdict_said: VecDeque<(B256, String)>,
     /// Imports to run again, and when.
     import_retry_due: Vec<(std::time::Instant, B256)>,
     /// **Bench only** (`N42_VOTE_BEFORE_IMPORT=1`): a follower's import runs
@@ -1187,6 +1187,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             own_import_backoff: OWN_IMPORT_BACKOFF.into(),
             import_retry_backoff: OWN_IMPORT_BACKOFF.into(),
             import_retries: HashMap::new(),
+            no_verdict_said: VecDeque::new(),
             import_retry_due: Vec::new(),
             spawn_imports: false,
             deferred_execution_time: None,
@@ -2371,8 +2372,13 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// so asking the fleet for it would only bring a duplicate nothing
     /// executes, and a compact body would be given up for a whole one
     /// (audit 2026-10 round 2, R2-R3). Asked for again once the pauses run
-    /// out.
-    fn schedule_import_retry(&mut self, block_hash: B256) -> DriverAction {
+    /// out. `why` is what the execution layer or the exchange said.
+    fn schedule_import_retry(&mut self, block_hash: B256, why: Option<String>) -> DriverAction {
+        if let Some(why) = why
+            && self.first_no_verdict(block_hash, &why)
+        {
+            warn!(target: "n42.h2.el", block = ?block_hash, error = %why, "the import ended without a verdict; executing it again (said once for this block and reason)");
+        }
         let attempt = self.import_retries.entry(block_hash).or_insert(0);
         match self.import_retry_backoff.get(*attempt) {
             Some(pause) => {
@@ -2386,6 +2392,27 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                 DriverAction::PayloadMissing { block_hash }
             }
         }
+    }
+
+    /// Whether `why` is said for the first time about `block_hash`: a block
+    /// this node cannot execute is tried every few seconds for as long as
+    /// that lasts, and a line per try hides the one that matters.
+    fn first_no_verdict(&mut self, block_hash: B256, why: &str) -> bool {
+        const KEPT: usize = 64;
+        if self.no_verdict_said.iter().any(|(block, said)| *block == block_hash && said == why) {
+            return false;
+        }
+        if self.no_verdict_said.len() >= KEPT {
+            self.no_verdict_said.pop_front();
+        }
+        self.no_verdict_said.push_back((block_hash, why.to_owned()));
+        true
+    }
+
+    /// The blocks the log names as without a verdict, each with the reason
+    /// said, oldest first.
+    pub fn no_verdict_said(&self) -> impl Iterator<Item = (&B256, &str)> {
+        self.no_verdict_said.iter().map(|(block, why)| (block, why.as_str()))
     }
 
     /// Runs the imports whose pause has passed (see
@@ -3225,7 +3252,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             // Not executed: asked for again, as the awaited path does. A
             // commit that waited keeps waiting for the import that follows.
             ImportVerdict::NotYet => DriverAction::PayloadMissing { block_hash },
-            ImportVerdict::NoVerdict => self.schedule_import_retry(block_hash),
+            ImportVerdict::NoVerdict(why) => self.schedule_import_retry(block_hash, why),
             ImportVerdict::NeedTxns(indices) => DriverAction::TransactionsMissing { block_hash, indices },
             ImportVerdict::Invalid(reason) => {
                 self.import_retries.remove(&block_hash);
@@ -3464,14 +3491,13 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                 // SYNCING/ACCEPTED are not a verdict: the EL has not executed the
                 // block yet, so voting now would be voting blind. Treat it the
                 // same as a missing payload — the caller retries.
-                PayloadStatusEnum::Syncing | PayloadStatusEnum::Accepted => self.schedule_import_retry(block_hash),
+                PayloadStatusEnum::Syncing | PayloadStatusEnum::Accepted => self.schedule_import_retry(block_hash, None),
                 // Not a verdict either (see `ImportVerdict::of`): the carried
                 // ancestor's result is not known there yet.
                 PayloadStatusEnum::Invalid { validation_error }
                     if n42_h2_consensus::is_no_verdict_parent_unknown(&validation_error) =>
                 {
-                    warn!(target: "n42.h2.el", block = ?block_hash, %validation_error, "the execution layer does not know the parent's result yet; executing again");
-                    self.schedule_import_retry(block_hash)
+                    self.schedule_import_retry(block_hash, Some(validation_error))
                 }
                 PayloadStatusEnum::Invalid { validation_error } => {
                     self.import_retries.remove(&block_hash);
@@ -3479,10 +3505,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                 }
             },
             // No verdict on the block: executed again, as above.
-            Err(error) => {
-                warn!(target: "n42.h2.el", block = ?block_hash, %error, "the import failed without a verdict; executing it again");
-                self.schedule_import_retry(block_hash)
-            }
+            Err(error) => self.schedule_import_retry(block_hash, Some(error.to_string())),
         }
     }
 
@@ -3997,6 +4020,6 @@ mod report_guard_tests {
         drop(ReportGuard { block_hash: B256::repeat_byte(7), report: Some(report) });
         let Ok(ImportReport::Done(hash, verdict)) = reports.try_recv() else { panic!("a report") };
         assert_eq!(hash, B256::repeat_byte(7));
-        assert!(matches!(verdict, ImportVerdict::NoVerdict), "{verdict:?}");
+        assert!(matches!(verdict, ImportVerdict::NoVerdict(Some(_))), "{verdict:?}");
     }
 }

@@ -33,6 +33,22 @@ pub trait EvmStateProvider {
     }
 }
 
+/// N42: `BLOCKHASH` named a block whose hash this node does not know. The
+/// provider does not know which block asks; the block executor adds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownBlockHash {
+    /// The number of the block asked for.
+    pub asked: BlockNumber,
+}
+
+impl core::fmt::Display for UnknownBlockHash {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the hash of block {} is not known here", self.asked)
+    }
+}
+
+impl core::error::Error for UnknownBlockHash {}
+
 /// Type-erased provider for EVM execution.
 pub type EvmStateProviderBox = Box<dyn EvmStateProvider + Send>;
 
@@ -66,7 +82,7 @@ impl<P: StateProvider> EvmStateProvider for EvmStateProviderAdapter<P> {
     fn block_hash(&self, number: BlockNumber) -> ProviderResult<Option<B256>> {
         match self.0.block_hash(number)? {
             Some(hash) if !hash.is_zero() => Ok(Some(hash)),
-            _ => Err(ProviderError::HeaderNotFound(number.into())),
+            _ => Err(ProviderError::other(UnknownBlockHash { asked: number })),
         }
     }
 

@@ -39,7 +39,10 @@
 #                         the V1 genesis_8s.json with the AM39 configDigest in extraData)
 #   P1_GENESIS_NOW=1      init copies the genesis with "timestamp" = now (only that
 #                         field; the hash changes); 0 uses P1_GENESIS byte for byte
-#   P1_EXTRA_PEERS="<multiaddr> ..."  more static peers (the other client's validators)
+#   P1_EXTRA_PEERS="<multiaddr> ..."  more static peers (the other client's validators).
+#                         A binary that requires the connection allowlist on profile 1
+#                         accepts the listed members only: name every foreign member here,
+#                         with /p2p/<id>. One without an id: --p2p.open for all
 #   P1_DIR=<run dir>      everything lives here (default /data/n42-build/p1-round)
 #   P1_BIN=<dir>          release dir holding n42 and examples/h2_validator, h2_keygen
 #   P1_CPUS=<list>        taskset CPU list (default skips the faulty core 99/227)
@@ -189,6 +192,18 @@ vote_floor_args() {
   if [ -e "$d/.fresh-floor0" ] && [ ! -e "$d/consensus/vote-log.bin" ]; then echo "--consensus.vote-floor 0"; fi
 }
 
+# The connection flag for a validator with the `--peer` arguments $@ (none for a
+# binary that does not require one on profile 1): the allowlist when every peer
+# is given with its id, else --p2p.open, which is for test networks only.
+p2p_flag() {
+  "$VAL" --help 2>&1 | /usr/bin/grep -q -- --p2p.open || return 0
+  local a flag=--p2p.open
+  for a in "$@"; do
+    case $a in --peer) ;; */p2p/?*) flag=--p2p.allowlist ;; *) flag=--p2p.open; break ;; esac
+  done
+  echo "$flag"
+}
+
 # Refuses to start a round on a nearly full disk: on 2026-11-25 /data reached
 # 100% mid-round and two members died (MDBX I/O error, ENOSPC on a state save).
 need_free_disk() {
@@ -242,6 +257,7 @@ cmd_up() {
     local d peers=() j; d=$(mdir "$i")
     for j in $all; do [ "$j" = "$i" ] || peers+=(--peer "$(maddr "$j")"); done
     for j in $P1_EXTRA_PEERS; do peers+=(--peer "$j"); done
+    peers+=($(p2p_flag "${peers[@]}"))
     local floor; floor=$(vote_floor_args "$d")
     # shellcheck disable=SC2086
     env ${P1_MEMBER_ENV:-} RUST_LOG=${P1_RUST_LOG:-info,n42=debug} setsid taskset -c "$P1_CPUS" "$VAL" --datadir "$d/consensus" \

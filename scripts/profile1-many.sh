@@ -31,7 +31,10 @@
 #                   v<i>/.fresh-floor0, no vote-log.bin), nothing on a restart
 #   P1M_SKIP="0 1 ..."  validator indices another client runs (mixed gate 5): not
 #                       started here, not dialled by index (their peer ids are foreign)
-#   P1M_EXTRA_PEERS="<multiaddr> ..."  foreign members every validator here dials
+#   P1M_EXTRA_PEERS="<multiaddr> ..."  foreign members every validator here dials; a
+#                   binary that requires the connection allowlist on profile 1 accepts the
+#                   listed members only: name them all, with /p2p/<id> (one without an id:
+#                   --p2p.open for all)
 #   P1M_GENESIS_NOW=0   init uses P1M_GENESIS byte for byte (a shared mixed-round
 #                       genesis); default 1 stamps "timestamp" = now
 #
@@ -153,6 +156,18 @@ vote_floor_args() {
   elif [ -e "$1/.fresh-floor0" ] && [ ! -e "$1/consensus/vote-log.bin" ]; then echo "--consensus.vote-floor 0"; fi
 }
 
+# The connection flag for a validator with the `--peer` arguments $@ (none for a
+# binary that does not require one on profile 1): the allowlist when every peer
+# is given with its id, else --p2p.open, which is for test networks only.
+p2p_flag() {
+  "$VAL" --help 2>&1 | /usr/bin/grep -q -- --p2p.open || return 0
+  local a flag=--p2p.open
+  for a in "$@"; do
+    case $a in --peer) ;; */p2p/?*) flag=--p2p.allowlist ;; *) flag=--p2p.open; break ;; esac
+  done
+  echo "$flag"
+}
+
 # Refuses to start a round on a nearly full disk: on 2026-11-25 /data reached
 # 100% mid-round and two members died (MDBX I/O error, ENOSPC on a state save).
 need_free_disk() {
@@ -203,6 +218,7 @@ cmd_up() {
     local peers=() j; d=$(vdir "$i"); e=$(layer_of "$i")
     for j in $(seq 0 $((P1M_N - 1))); do [ "$j" = "$i" ] || skipped "$j" || peers+=(--peer "${addrs[$j]}"); done
     peers+=("${extra[@]}")
+    peers+=($(p2p_flag "${peers[@]}"))
     local floor; floor=$(vote_floor_args "$d")
     # shellcheck disable=SC2086
     RUST_LOG=$P1M_RUST_LOG setsid taskset -c "$P1M_CPUS" "$VAL" --datadir "$d/consensus" \

@@ -2020,6 +2020,12 @@ impl ConsensusEngine {
         }
     }
 
+    /// Whether a commit vote held in this view waits for `block_hash`.
+    pub fn holds_vote_for_durable(&self, block_hash: &B256) -> bool {
+        self.held_prepare_qc.as_ref().is_some_and(|held| held.block_hash == *block_hash)
+            || self.held_leader_commit.as_ref().is_some_and(|(_, held)| held == block_hash)
+    }
+
     fn lock_is_durable(&self, lock: &QuorumCertificate) -> bool {
         !self.vote_rules.commit_vote_needs_durable_block()
             || lock.view == 0

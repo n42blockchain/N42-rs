@@ -133,12 +133,22 @@ pub async fn poll_persisted_once<T: JsonRpcTransport>(transport: &T, gauge: &InM
 }
 
 /// How long a reading must hold before the persistence watch speaks again,
-/// and how long the unpersisted count must stay over [`LAG_BLOCKS`] before it
-/// is called a lag.
+/// and how long the unpersisted count must stand at [`LAG_BLOCKS`] or more, with
+/// the persisted block not moving, before it is called a lag.
 const WATCH_INTERVAL: Duration = Duration::from_secs(10);
 
-/// The unpersisted-block count past which the execution layer's persistence
-/// is said to lag (the engine persists past a threshold of 2-8 blocks).
+/// The unpersisted-block count from which the execution layer's persistence is
+/// said to lag. Far above what a chain that saves holds (0 to 1 on profile 1, 6
+/// to 14 off it) and far below the count at which the engine takes no more
+/// messages while a save runs (100 by default, on top of the in-memory buffer
+/// target; `--engine.persistence-backpressure-threshold`), so a save that doesn't
+/// end is named well before the member stops.
+///
+/// The count alone says little: a healthy catch-up puts up to about 256 blocks
+/// into one save and stands over this for as long as it lasts. There the
+/// persisted block moves with every save, which restarts the clock. An execution
+/// layer without [`PERSISTED_BLOCK_METHOD`] never restarts it, so a long catch-up
+/// there is called a lag.
 const LAG_BLOCKS: u64 = 16;
 
 /// What the persistence watch has to say about one reading.
@@ -146,24 +156,28 @@ const LAG_BLOCKS: u64 = 16;
 enum WatchEvent {
     /// The persisted block moved from `from` to `to`.
     Advanced { from: u64, to: u64, unpersisted: Option<u64> },
-    /// More than [`LAG_BLOCKS`] blocks have stood unpersisted for `for_secs`.
+    /// At least [`LAG_BLOCKS`] blocks have stood unpersisted for `for_secs`, and the
+    /// persisted block hasn't moved in that time.
     Lagging { persisted: Option<u64>, unpersisted: u64, for_secs: u64 },
 }
 
 /// Turns the poller's readings into rate-limited operator lines: the
 /// persisted block advancing (at most one line per [`WATCH_INTERVAL`],
 /// naming the whole move since the last one) and the unpersisted count
-/// standing over [`LAG_BLOCKS`] for longer than [`WATCH_INTERVAL`] (repeated
-/// once per interval while it lasts). Without these a run shows only the
-/// first reading, and an execution layer that persists nothing for minutes
-/// looks exactly like a healthy one.
+/// standing at [`LAG_BLOCKS`] or more for [`WATCH_INTERVAL`] while the persisted
+/// block doesn't move (repeated once per interval while it lasts). Without
+/// these a run shows only the first reading, and an execution layer that
+/// persists nothing for minutes looks exactly like a healthy one.
 #[derive(Debug, Default)]
 struct PersistenceWatch {
     /// The persisted block the last advance line named (or the first seen).
     logged: Option<u64>,
     /// When the last advance line was written.
     advanced_at: Option<std::time::Instant>,
-    /// When the unpersisted count went over the lag bound, if it is over.
+    /// The last persisted block read.
+    persisted: Option<u64>,
+    /// Since when the unpersisted count has stood at the lag bound or over it
+    /// without the persisted block moving, if it does.
     lag_since: Option<std::time::Instant>,
     /// When the last lag line was written.
     lag_logged_at: Option<std::time::Instant>,
@@ -184,8 +198,14 @@ impl PersistenceWatch {
                 Some(_) => {}
             }
         }
+        // The persisted block moved: something is being saved, and a lag starts anew.
+        if persisted.is_some() && persisted != self.persisted {
+            self.persisted = persisted;
+            self.lag_since = None;
+            self.lag_logged_at = None;
+        }
         match unpersisted {
-            Some(count) if count > LAG_BLOCKS => {
+            Some(count) if count >= LAG_BLOCKS => {
                 let since = *self.lag_since.get_or_insert(now);
                 let held = now.duration_since(since);
                 if held >= WATCH_INTERVAL && due(self.lag_logged_at) {
@@ -193,8 +213,8 @@ impl PersistenceWatch {
                     self.lag_logged_at = Some(now);
                 }
             }
-            // Unknown leaves the lag clock as it is; a count at or under the
-            // bound ends the lag.
+            // Unknown leaves the lag clock as it is; a count under the bound
+            // ends the lag.
             None => {}
             Some(_) => {
                 self.lag_since = None;
@@ -213,7 +233,7 @@ fn log_watch_event(event: WatchEvent) {
         }
         WatchEvent::Lagging { persisted, unpersisted, for_secs } => {
             let head = persisted.map(|number| number.saturating_add(unpersisted));
-            info!(
+            warn!(
                 target: "n42.h2.el",
                 ?head, ?persisted, unpersisted, for_secs,
                 "persistence lagging: head={} persisted={} unpersisted={unpersisted}",
@@ -338,8 +358,9 @@ mod tests {
             vec![WatchEvent::Advanced { from: 4, to: 9, unpersisted: Some(1) }],
             "the line names the whole move since the last one"
         );
-        // Over the bound: silent until it has held for the interval.
-        assert!(watch.observe(at(20), Some(9), Some(17)).is_empty());
+        // At the bound: silent until it has held for the interval.
+        assert!(watch.observe(at(19), Some(9), Some(15)).is_empty());
+        assert!(watch.observe(at(20), Some(9), Some(16)).is_empty());
         assert!(watch.observe(at(29), Some(9), Some(25)).is_empty());
         assert_eq!(
             watch.observe(at(30), Some(9), Some(26)),
@@ -356,6 +377,50 @@ mod tests {
         assert!(watch.observe(at(45), Some(40), Some(20)).is_empty());
         assert!(watch.observe(at(54), Some(40), Some(20)).is_empty());
         assert_eq!(watch.observe(at(55), Some(40), Some(20)).len(), 1);
+    }
+
+    /// A count that reaches [`LAG_BLOCKS`] and stands exactly there, with the persisted
+    /// block not moving, is a lag: the bound itself counts.
+    #[test]
+    fn a_count_standing_at_the_lag_bound_is_a_lag() {
+        let start = std::time::Instant::now();
+        let mut watch = PersistenceWatch::default();
+        let mut lines = Vec::new();
+        // One block every 8 s, read every second; block 100 is the last one saved.
+        for secs in 0..=150u64 {
+            let unpersisted = (secs / 8).min(16);
+            for event in watch.observe(start + Duration::from_secs(secs), Some(100), Some(unpersisted)) {
+                lines.push((secs, event));
+            }
+        }
+        let lagging = |for_secs| WatchEvent::Lagging { persisted: Some(100), unpersisted: 16, for_secs };
+        assert_eq!(lines, vec![(138, lagging(10)), (148, lagging(20))]);
+    }
+
+    /// A catch-up puts up to 256 blocks into one save. The count then stands far over
+    /// the bound for minutes, but the persisted block moves with every save.
+    #[test]
+    fn a_healthy_catch_up_is_not_a_lag() {
+        let start = std::time::Instant::now();
+        let mut watch = PersistenceWatch::default();
+        let mut persisted = 0u64;
+        // A save of 256 blocks every 9 s, read every 50 ms, never seen under the bound.
+        for tick in 0..(180 * 20u64) {
+            persisted = tick / (9 * 20) * 256;
+            let head = persisted + 256 + tick % 32;
+            let events =
+                watch.observe(start + Duration::from_millis(50 * tick), Some(persisted), Some(head - persisted));
+            assert!(
+                !events.iter().any(|event| matches!(event, WatchEvent::Lagging { .. })),
+                "at tick {tick}: {events:?}"
+            );
+        }
+        // The same count with no save ending is one.
+        let later = start + Duration::from_secs(200);
+        assert_eq!(
+            watch.observe(later, Some(persisted), Some(256)).last(),
+            Some(&WatchEvent::Lagging { persisted: Some(persisted), unpersisted: 256, for_secs: 29 })
+        );
     }
 
     #[tokio::test]

@@ -34,6 +34,12 @@
 //!   QC as its entry certificate before anything else is done (the repair is
 //!   durable: the next `load` takes the journalled entry view), with `c`
 //!   reset (1.6: L or C set the restart view). Nothing is signed.
+//!
+//! The journalled entry certificate counts too (ruling 57): a build without
+//! AM48 entered a TC's VAT although its HighQC was at or above it. The node
+//! enters what the certificate enters, journalled first, before the block of
+//! that HighQC may be fetched and journalled: no journalled block is of a view
+//! the vote log does not hold.
 
 use n42_h2_primitives::consensus::{EntryCertificate, QuorumCertificate, ViewNumber};
 
@@ -51,6 +57,9 @@ pub struct RestartRepair {
     pub lock_view: ViewNumber,
     /// The last committed QC's view at the restart.
     pub committed_view: ViewNumber,
+    /// The view was set by the journalled entry certificate (ruling 57), not
+    /// by the lock or the last committed QC.
+    pub by_entry: bool,
 }
 
 impl ConsensusEngine {
@@ -67,7 +76,7 @@ impl ConsensusEngine {
         let above: Vec<(&'static str, &QuorumCertificate)> =
             [("lock", &lock), ("last committed QC", &committed)].into_iter().filter(|(_, qc)| qc.view > view).collect();
         if above.is_empty() {
-            return Ok(None);
+            return self.enter_by_journalled_entry(view, &lock, &committed);
         }
         let mut checked = Vec::new();
         for (what, qc) in &above {
@@ -93,14 +102,37 @@ impl ConsensusEngine {
             }
         }
         let Some(best) = checked.into_iter().max_by_key(|qc| qc.view).cloned() else {
-            return Ok(None);
+            return self.enter_by_journalled_entry(view, &lock, &committed);
         };
         let to = best.view.saturating_add(1);
         tracing::warn!(target: "n42::cl::restart", from = view, to, lock_view = lock.view, committed_view = committed.view,
             "AM48 1.5b: the persisted lock / committed QC is above the restart view; re-verified, entering the view after it");
         let lock_after = (lock.view > view).then(|| lock.clone());
         self.advance_to_view_adopting(to, EntryCertificate::Qc(best), lock_after, true)?;
-        Ok(Some(RestartRepair { from: view, to, lock_view: lock.view, committed_view: committed.view }))
+        let further = self.enter_by_journalled_entry(view, &lock, &committed)?;
+        Ok(further.or(Some(RestartRepair { from: view, to, lock_view: lock.view, committed_view: committed.view, by_entry: false })))
+    }
+
+    /// Enters the view that the journalled entry certificate enters when it is
+    /// above the current one. The certificate was verified when it was
+    /// restored. The lock is not touched: whether its QC may become the lock
+    /// is decided by its block (rulings 49 and 52). Nor is the vote floor: a
+    /// member that abstains goes on abstaining.
+    fn enter_by_journalled_entry(
+        &mut self,
+        from: ViewNumber,
+        lock: &QuorumCertificate,
+        committed: &QuorumCertificate,
+    ) -> ConsensusResult<Option<RestartRepair>> {
+        let view = self.round_state.current_view();
+        let to = self.journalled_enter();
+        let Some(entry) = self.journalled_entry().cloned().filter(|_| to > view) else {
+            return Ok(None);
+        };
+        tracing::warn!(target: "n42::cl::restart", from = view, to, kind = entry.kind_name(), entry_view = entry.view(),
+            "the journalled entry certificate enters a view above the restart view; entering it");
+        self.advance_to_view_adopting(to, entry, None, false)?;
+        Ok(Some(RestartRepair { from, to, lock_view: lock.view, committed_view: committed.view, by_entry: true }))
     }
 
     /// Why a committed QC that did not re-verify could not be checked at all

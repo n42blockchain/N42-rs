@@ -141,13 +141,17 @@ impl EntryCertificate {
     }
 
     /// `enter(cert)` under `vat`, the chain's `ViewAfterTimeout`. A QC
-    /// saturates at the last view; a TC of view 0 (refused everywhere it
-    /// could come from) enters 1.
+    /// saturates at the last view. A TC enters `max(VAT(tc.view),
+    /// high_qc.view + 1)` (ruling 57, as AM48 1.3 for the entry itself): a
+    /// verified HighQC enters by itself what it enters inside a TC. A TC of
+    /// view 0 is refused everywhere it could come from; its VAT is taken as 1.
     pub fn enter(&self, vat: impl Fn(ViewNumber) -> ViewNumber) -> ViewNumber {
         match self {
             Self::Qc(qc) => qc.view.saturating_add(1),
-            Self::Tc(tc) if tc.view == 0 => 1,
-            Self::Tc(tc) => vat(tc.view),
+            Self::Tc(tc) => {
+                let after_timeout = if tc.view == 0 { 1 } else { vat(tc.view) };
+                after_timeout.max(tc.high_qc.view.saturating_add(1))
+            }
             Self::Jc(jc) => jc.min_view(),
         }
     }
@@ -247,6 +251,25 @@ mod tests {
         // At tenure 1 QC(12) enters 13 and wins.
         let best = EntryCertificate::maximal(&held, vat1).expect("one");
         assert!(matches!(best, EntryCertificate::Qc(q) if q.view == 12));
+    }
+
+    fn tc_with_high_qc(view: u64, high: u64) -> EntryCertificate {
+        let EntryCertificate::Qc(high_qc) = qc(high) else { unreachable!() };
+        let EntryCertificate::Tc(tc) = tc(view) else { unreachable!() };
+        EntryCertificate::Tc(TimeoutCertificate { high_qc, ..tc })
+    }
+
+    /// Ruling 57: a TC enters the higher of its VAT and its HighQC's next
+    /// view, and the choice between two TCs turns with it.
+    #[test]
+    fn a_tc_s_high_qc_counts_for_the_view_it_enters() {
+        for (high, enters) in [(8, 16), (9, 16), (15, 16), (16, 17), (30, 31)] {
+            assert_eq!(tc_with_high_qc(9, high).enter(vat8), enters, "TC(9) with HighQC({high})");
+        }
+        // By VAT alone TC(17) (24) is above TC(9) (16).
+        let held = [tc_with_high_qc(17, 8), tc_with_high_qc(9, 30)];
+        let best = EntryCertificate::maximal(&held, vat8).expect("one");
+        assert!(matches!(best, EntryCertificate::Tc(tc) if tc.view == 9));
     }
 
     /// Ties: the higher view, then QC over TC over JC.

@@ -206,8 +206,8 @@ impl ConsensusEngine {
 
     /// Verifies a journalled entry certificate as a requester of a view
     /// report would (`super::view_report`, check 4): its aggregate against
-    /// the set of its exact view, and a TC's HighQC, which must be below the
-    /// TC. Returns the domain its QC verified in ([`QcDomain::Unknown`] for a
+    /// the set of its exact view, and a TC's HighQC, whatever its view
+    /// (ruling 57). A TC of view 0 is none. Returns the domain its QC verified in ([`QcDomain::Unknown`] for a
     /// JC). What the engine already holds is not taken as verified.
     fn verify_restored_entry(&self, cert: &EntryCertificate, tag: QcDomain) -> ConsensusResult<QcDomain> {
         let unknown_set = |view| ConsensusError::InvalidTC {
@@ -217,17 +217,14 @@ impl ConsensusEngine {
         match cert {
             EntryCertificate::Qc(qc) => self.verify_restored_qc(qc, tag),
             EntryCertificate::Tc(tc) => {
+                if tc.view == 0 {
+                    return Err(ConsensusError::InvalidTC { view: 0, reason: "a TC of view 0".to_owned() });
+                }
                 let set = self
                     .epoch_manager
                     .known_validator_set_for_view(tc.view)
                     .ok_or_else(|| unknown_set(tc.view))?;
                 super::quorum::verify_tc_with_profile(tc, set, self.signing_profile)?;
-                if tc.high_qc.view >= tc.view {
-                    return Err(ConsensusError::InvalidTC {
-                        view: tc.view,
-                        reason: format!("HighQC of view {} is not below it", tc.high_qc.view),
-                    });
-                }
                 self.verify_restored_qc(&tc.high_qc, tag)
             }
             EntryCertificate::Jc(jc) => {

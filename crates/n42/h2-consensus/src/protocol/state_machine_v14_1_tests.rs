@@ -533,9 +533,8 @@ fn a_restored_certificate_that_does_not_verify_is_dropped() {
     // The TC's own aggregate is right, its HighQC's is not.
     let mut bad_high = tc_by(&probe, &sks, &vs, 10, &[1, 2, 3]);
     bad_high.high_qc = bad_qc.clone();
-    // Its own aggregate and its HighQC are right, but the HighQC is not below it.
-    let mut high_above = tc_by(&probe, &sks, &vs, 10, &[1, 2, 3]);
-    high_above.high_qc = super::profile1_tests::prepare_qc(&probe, &sks, &vs, 10, B256::repeat_byte(9));
+    // Right in itself, of view 0: refused by a check of its own.
+    let view_0 = tc_by(&probe, &sks, &vs, 0, &[1, 2, 3]);
     let mut not_genesis = tc_by(&probe, &sks, &vs, 10, &[1, 2, 3]);
     not_genesis.high_qc.block_hash = B256::repeat_byte(1);
     let bad_jc = JoinCertificate::new(vec![(1, 11), (2, 12)], bad_tc.aggregate_signature.clone());
@@ -543,7 +542,7 @@ fn a_restored_certificate_that_does_not_verify_is_dropped() {
         ("TC", EntryCertificate::Tc(bad_tc)),
         ("QC", EntryCertificate::Qc(bad_qc)),
         ("HighQC", EntryCertificate::Tc(bad_high)),
-        ("HighQC not below", EntryCertificate::Tc(high_above)),
+        ("view 0", EntryCertificate::Tc(view_0)),
         ("view-0 HighQC", EntryCertificate::Tc(not_genesis)),
         ("JC", EntryCertificate::Jc(bad_jc)),
     ] {
@@ -561,4 +560,51 @@ fn a_restored_certificate_that_does_not_verify_is_dropped() {
             assert_eq!((cert.view(), v_m), (5, 6), "{what}");
         }
     }
+}
+
+/// Ruling 57: a TC whose HighQC is of the TC's view or above is restored,
+/// offered by the responder and counted by the requester, both by
+/// `max(VAT(tc.view), high_qc.view + 1)`. With two TCs, the one that enters
+/// further by its HighQC is chosen over the one of the higher view.
+#[test]
+fn a_tc_with_a_high_qc_at_or_above_it_is_offered_and_counted() {
+    let (probe, sks, vs, _rx, _log) = recovered(0, 6, 0);
+    let tc_with = |view, high| {
+        let mut tc = tc_by(&probe, &sks, &vs, view, &[1, 2, 3]);
+        tc.high_qc = super::profile1_tests::prepare_qc(&probe, &sks, &vs, high, B256::repeat_byte(9));
+        tc
+    };
+    let vat = |view| probe.view_after_tc(view);
+    let above = vat(9) + 5;
+    for (certs, view, enters) in [
+        (vec![tc_with(9, 9)], 9, vat(9)),
+        (vec![tc_with(9, above)], 9, above + 1),
+        (vec![tc_with(vat(9), 8), tc_with(9, vat(vat(9)) + 1)], 9, vat(vat(9)) + 2),
+    ] {
+        let (mut e, ..) = recovered(1, enters, 0);
+        e.restore_entry_certificates(certs.into_iter().map(EntryCertificate::Tc));
+        assert_eq!((e.journalled_entry().map(EntryCertificate::view), e.journalled_enter()), (Some(view), enters));
+        let body = e.view_report(NONCE).expect("offered");
+        let report = probe.check_view_report(&body, NONCE).expect("counted");
+        assert_eq!((report.enter, report.v_m), (enters, enters));
+    }
+}
+
+/// Ruling 57 at a restart: a build without AM48 entered the TC's VAT only. The
+/// node enters what the certificate enters, once, and leaves the lock alone.
+#[test]
+fn a_restart_enters_what_the_journalled_certificate_enters() {
+    let (probe, sks, vs, _rx, _log) = recovered(0, 6, 0);
+    let mut tc = tc_by(&probe, &sks, &vs, 9, &[1, 2, 3]);
+    let vat = probe.view_after_tc(9);
+    tc.high_qc = super::profile1_tests::prepare_qc(&probe, &sks, &vs, vat + 5, B256::repeat_byte(9));
+    let (mut e, _, _, _outputs, _) = recovered(0, vat, 0);
+    e.restore_entry_certificates([EntryCertificate::Tc(tc)]);
+    e.abstain_without_floor();
+    let lock = e.locked_qc().view;
+    let repair = e.repair_restart_view().expect("written").expect("moved");
+    assert_eq!((repair.from, repair.to, e.current_view()), (vat, vat + 6, vat + 6));
+    assert_eq!(e.locked_qc().view, lock);
+    assert!(e.vote_floor().is_abstaining(), "it goes on abstaining");
+    assert!(e.repair_restart_view().expect("nothing to write").is_none());
 }

@@ -210,8 +210,9 @@ pub fn check_view_report(
                 .check_changes_hash(report.changes_hash)
                 .map_err(|_| ViewReportRefusal::Decode(ViewReportError::NonZeroChangesHash(CERT_KIND_TC)))?;
             super::quorum::verify_tc_with_profile(&tc, set, profile).map_err(|_| ViewReportRefusal::TcAggregate)?;
-            // A TC of view 0 fails here: no HighQC is below view 0.
-            if wire.high_qc.view >= wire.view {
+            // Ruling 57: no relation between the HighQC's view and the TC's;
+            // a TC of view 0 is refused by a check of its own.
+            if wire.view == 0 {
                 return Err(ViewReportRefusal::TcHighQc);
             }
             let domain = if wire_bridge::is_genesis_qc(&wire.high_qc) {
@@ -225,7 +226,7 @@ pub fn check_view_report(
                 super::quorum::verify_qc_domain_with_profile(&tc.high_qc, set, &report.changes_hash, profile)
                     .map_err(|_| ViewReportRefusal::TcHighQc)?
             };
-            (vat(wire.view), domain)
+            (vat(wire.view).max(wire.high_qc.view.saturating_add(1)), domain)
         }
         ViewReportCert::Jc(jc) => {
             super::quorum::verify_jc_with_profile(jc, set, profile).map_err(|_| ViewReportRefusal::JcAggregate)?;

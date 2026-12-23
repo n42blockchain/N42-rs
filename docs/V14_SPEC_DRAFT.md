@@ -177,7 +177,7 @@ Check ids (one per refusal path; each is also given where its check is defined):
 | `cert_encoding` | check 4, canonical encoding and strict decode (kinds 1-3) | the QC or TC does not decode strictly or does not re-encode to the same bytes (padding bit, trailing byte, wrong lengths) |
 | `qc_aggregate` | check 4 (kinds 1-2) | kind 1: not the genesis QC and the aggregate fails in the Vote domain; kind 2: the aggregate fails in the Commit domain with the carried changes_hash, or view 0 |
 | `tc_aggregate` | check 4 (kind 3) | the TC aggregate fails over `base(4, tc.view)` |
-| `tc_high_qc` | check 4 (kind 3) | `high_qc.view ≥ tc.view`, which includes every TC of view 0 (its HighQC cannot be below 0), or the HighQC is not admissible as an embedded QC |
+| `tc_high_qc` | check 4 (kind 3) | `tc.view` is 0, or the HighQC is not admissible as an embedded QC; its view has no relation to the TC's (ruling 57) |
 | `jc_length` | JC encoding | the JC ends inside its layout, or bytes follow the aggregate |
 | `jc_no_group` | JC encoding | g = 0 |
 | `jc_empty_group` | JC encoding | a group with count 0 |
@@ -311,11 +311,13 @@ if all hold:
    - kind 1: changes_hash is zero (`changes_hash`); the QC is the genesis QC, or its aggregate verifies in the Vote
      domain (`qc_aggregate`);
    - kind 2: the aggregate verifies in the Commit domain with the carried changes_hash (view > 0) (`qc_aggregate`);
-   - kind 3: the TC aggregate verifies over `base(4, tc.view)` (`tc_aggregate`); its HighQC has
-     `high_qc.view < tc.view` and is admissible as an embedded QC (genesis, Vote, or Commit with the carried
-     changes_hash) (`tc_high_qc`). **A TC of view 0 is refused** by this rule (`tc_high_qc`): no HighQC is below
-     view 0, so no separate view-0 check is needed (gov5 dropped its own), and `enter()` is never evaluated at t = 0
-     (vector `refuse_tc_view_0`);
+   - kind 3: the TC aggregate verifies over `base(4, tc.view)` (`tc_aggregate`); its HighQC is
+     admissible as an embedded QC (genesis, Vote, or Commit with the carried changes_hash) (`tc_high_qc`).
+     **Ruling 57: there is no relation between `high_qc.view` and `tc.view`.** A member that holds the PrepareQC of
+     its view and then times out signs a Timeout whose HighQC is of that very view, so an honest TC can carry
+     `high_qc.view = tc.view`. The rule holds for `/rpc/view_report/1` and `/rpc/view_cert/1` alike, and for a
+     certificate restored from the own journal. A responder OFFERS such a TC. **A TC of view 0 is refused** by a
+     check of its own (`tc_high_qc`, vector `refuse_tc_view_0`), so `enter()` is never evaluated at t = 0;
    - kind 4: changes_hash is zero (`changes_hash`); the JC decodes canonically against the set (see "Join
      certificate", ids `jc_length` to `jc_view_zero`) and its aggregate verifies (`jc_aggregate`); its view is
      `min(view_i) − 1`;
@@ -339,8 +341,12 @@ the next tenure window, not to t + 1. So the view a certificate lets its holder 
 | Certificate | `enter(cert)` |
 |---|---|
 | QC of view c (Vote or Commit domain) | c + 1; the genesis QC gives 1 |
-| TC of view t (t ≥ 1; a TC of view 0 is refused at check 4, `tc_high_qc`) | `VAT(t) = ViewAfterTimeout(t, leaderTenure, epochLength)` |
+| TC of view t (t ≥ 1; a TC of view 0 is refused at check 4, `tc_high_qc`) | `max(VAT(t), high_qc.view + 1)`, `VAT(t) = ViewAfterTimeout(t, leaderTenure, epochLength)` (ruling 57). Responder and requester both choose the best certificate by this value |
 | JC | `min(view_i)` (= JC.view + 1) |
+
+This value says what a report may carry and how the best certificate is chosen; it does not change which TC moves a
+running member, which stays with AM48 1.3 on purpose: a TC whose VAT is not above the current view moves no view, and
+its HighQC goes the way of AM48 1.2 (in place at or below the view, entering when above it).
 
 **`ViewAfterTimeout` (VAT)** is the sync standard's section 10.4 rule (N42-SYNC-SPEC "Leader rotation on timeout";
 gov5 `ViewAfterTimeout`, `internal/consensus/hotstuff/validator.go`; n42-rs `LeaderSelector::view_after_timeout`,

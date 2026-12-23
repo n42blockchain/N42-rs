@@ -1112,6 +1112,40 @@ mod tests {
         assert_eq!(ACTIVATIONS.len(), 14);
     }
 
+    /// Profile 1 always signs H2-v4 (A14): its genesis does not carry
+    /// `interopV4`, and one that does is refused when it is parsed, whatever
+    /// the value and in either place. `h2_validator` parses it before it
+    /// opens its datadir, so there is no profile-1 start under gov5's legacy
+    /// signing. Without `n42Profile` the key decides, and its absence means
+    /// legacy.
+    #[test]
+    fn profile1_signs_h2_v4_and_refuses_the_interop_key() {
+        let raw = std::fs::read_to_string(draft_path()).expect("the draft");
+        let draft: Value = serde_json::from_str(&raw).expect("JSON");
+        assert!(draft["config"][HOTSTUFF_KEY].get("interopV4").is_none());
+        let signs_v4 = |genesis: &Value| {
+            let genesis: Genesis = serde_json::from_value(genesis.clone()).expect("a genesis");
+            HotStuffGenesisConfig::from_genesis(&genesis).expect("a hotstuff block").interop_v4
+        };
+        assert!(signs_v4(&draft));
+
+        for value in [true, false] {
+            let mut in_hotstuff = draft.clone();
+            in_hotstuff["config"][HOTSTUFF_KEY]["interopV4"] = value.into();
+            let mut in_config = draft.clone();
+            in_config["config"]["interopV4"] = value.into();
+            for (genesis, path) in [(in_hotstuff, "config.hotstuff.interopV4"), (in_config, "config.interopV4")] {
+                let err = crate::N42ChainSpecParser::parse(&genesis.to_string()).expect_err("refused");
+                let text = format!("{err:#}");
+                assert!(text.contains(path) && text.contains("H2-v4 is the only signing profile"), "{text}");
+            }
+        }
+
+        let mut pre_profile = draft;
+        pre_profile["config"].as_object_mut().expect("an object").remove(N42_PROFILE_KEY);
+        assert!(!signs_v4(&pre_profile));
+    }
+
     /// A genesis without `n42Profile` is not a profile-1 genesis and none of
     /// this applies to it: every shipped file still reads `None` here (the
     /// parser test in `chainspec.rs` loads each one).

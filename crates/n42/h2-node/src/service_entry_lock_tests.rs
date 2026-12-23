@@ -452,6 +452,10 @@ async fn the_end_of_the_wish_names_the_refusal() {
     let (_, _, body) = block(2, block(1, ID.genesis_hash).0);
     rig.svc.remember_body(b, body);
 
+    // With a single subscriber alive, a callsite first reached on another
+    // test's thread asks that thread's default (none) and is off for good;
+    // with a second one alive every subscriber is asked.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let log = Log::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();

@@ -4,11 +4,13 @@
 //! Ruling 49: a restart locks on the journalled entry certificate's QC only
 //! when its block, with every ancestor, is durable and verified on this node.
 //! An ordinary datadir (no anchor file): the lock on disk is at view 10, the
-//! entry QC of view 20 certifies block B (2) on block A (1).
+//! entry QC of view 20 certifies block B (2) on block A (1). A `PrepareQC`
+//! unless a test says otherwise: a `CommitQC` raises the lock in every case.
 
 use super::halt_tests::commit_qc_for;
 use super::*;
-use crate::cp1_anchor::{seed_from_anchor, AnchorSeed};
+use super::net_tests::prepare_qc;
+use crate::cp1_anchor::{lock_from_entry_commit, seed_from_anchor, AnchorSeed};
 use n42_h2_execution::{MockBehaviour, PersistedHeight};
 use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, TimeoutCertificate};
 
@@ -29,6 +31,10 @@ struct Found {
     entry_view: u64,
     /// The view was entered by a TC whose high QC is the entry QC.
     by_tc: bool,
+    /// The entry QC is a `CommitQC`.
+    commit: bool,
+    /// Whom the restarted node dials.
+    dial: Option<libp2p::Multiaddr>,
 }
 
 impl Default for Found {
@@ -41,6 +47,8 @@ impl Default for Found {
             behaviour: MockBehaviour::default(),
             entry_view: ENTRY,
             by_tc: false,
+            commit: false,
+            dial: None,
         }
     }
 }
@@ -60,7 +68,7 @@ async fn restart(found: Found) -> (Rig, B256, u64) {
             journal.append(*number, *hash, *parent, body).expect("append");
         }
     }
-    let mut rig = node(4, 0, None).await;
+    let mut rig = node(4, 0, found.dial).await;
     rig.el.set_behaviour(found.behaviour);
     for number in found.in_layer {
         let header = blocks[*number as usize - 1].2.clone();
@@ -73,8 +81,15 @@ async fn restart(found: Found) -> (Rig, B256, u64) {
     }
 
     let low = commit_qc_for(&rig, &[1, 2, 3], LOCK, B256::repeat_byte(0x10));
-    let entry = commit_qc_for(&rig, &[1, 2, 3], found.entry_view, b);
+    let entry = if found.commit {
+        commit_qc_for(&rig, &[1, 2, 3], found.entry_view, b)
+    } else {
+        let wire = prepare_qc(&rig.svc, &rig.keys, &[1, 2, 3], found.entry_view, b);
+        let wire = n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC");
+        wire_bridge::qc_to_engine(&wire, 4, "test").expect("an engine QC")
+    };
     let (tx, rx) = mpsc::channel(256);
+    rig.svc.outputs = rx;
     let mut engine = ConsensusEngine::with_recovered_state_and_vote_log(
         0,
         rig.keys[0].clone(),
@@ -101,9 +116,11 @@ async fn restart(found: Found) -> (Rig, B256, u64) {
     } else {
         EntryCertificate::Qc(entry)
     };
-    engine.restore_entry_certificates_with_domains([(cert, QcDomain::Commit(B256::ZERO))]);
+    engine.restore_entry_certificates_with_domains([(cert, if found.commit { QcDomain::Commit(B256::ZERO) } else { QcDomain::Vote })]);
     assert_eq!(seed_from_anchor(&mut engine, None, true, None), AnchorSeed::JournalPresent);
-    assert_eq!(engine.locked_qc().view, LOCK, "the seed proves nothing about the block: the restored lock stands");
+    assert_eq!(engine.locked_qc().view, LOCK, "the seed alone leaves the restored lock");
+    let raised = found.commit && found.entry_view > LOCK;
+    assert_eq!(lock_from_entry_commit(&mut engine), raised.then_some(found.entry_view));
 
     rig.svc.engine = engine;
     let svc = rig.svc;
@@ -121,7 +138,6 @@ async fn restart(found: Found) -> (Rig, B256, u64) {
         }
     }));
     within(rig.svc.restore_block_journal()).await.expect("restore");
-    drop(rx);
     let lock = rig.svc.engine.locked_qc().view;
     (rig, b, lock)
 }
@@ -206,9 +222,59 @@ async fn an_entry_block_the_layer_persisted_is_the_lock_unless_a_snapshot_brough
     }
 }
 
-/// An entry QC below the restored lock never lowers it.
+/// An entry QC at or below the restored lock never lowers it. Each guard on
+/// its own, so that one of them missing is seen: the entry is not offered,
+/// and an adoption of a lower QC changes nothing.
 #[tokio::test]
 async fn an_entry_below_the_restored_lock_never_lowers_it() {
-    let (_, _, lock) = restart(Found { journalled: &[1, 2], entry_view: LOCK - 1, ..Found::default() }).await;
-    assert_eq!(lock, LOCK);
+    for (entry_view, commit) in [(LOCK - 1, false), (LOCK - 1, true), (LOCK, false), (LOCK, true)] {
+        let (mut rig, b, lock) = restart(Found { journalled: &[1, 2], entry_view, commit, ..Found::default() }).await;
+        assert_eq!(lock, LOCK, "entry {entry_view}, commit {commit}");
+        assert_eq!(rig.svc.engine.entry_qc_above_lock(), None, "entry {entry_view}: not offered");
+        let lower = commit_qc_for(&rig, &[1, 2, 3], entry_view, b);
+        let before = rig.svc.engine.locked_qc().clone();
+        let adoption = rig.svc.engine.adopt_verified_qc_by(&lower, n42_h2_consensus::QcCarrier::AboveView).expect("nothing to write");
+        assert_eq!(adoption, n42_h2_consensus::QcAdoption::Unchanged, "entry {entry_view}");
+        assert_eq!(*rig.svc.engine.locked_qc(), before);
+    }
+}
+
+/// Ruling 49 (b): an entry `CommitQC` is the lock although its block is not
+/// here, and the block is asked for by hash as soon as a peer is connected,
+/// taken from it and imported.
+#[tokio::test]
+async fn an_entry_commit_qc_is_the_lock_and_its_absent_block_is_fetched() {
+    let mut peer = node(4, 1, None).await;
+    let (a, header_a, body_a) = block(1, ID.genesis_hash);
+    let (b, header_b, body_b) = block(2, a);
+    for (hash, header, body) in [(a, header_a, body_a), (b, header_b, body_b)] {
+        peer.svc.remember_block(hash, &header);
+        peer.svc.remember_body(hash, body);
+    }
+    for by_tc in [false, true] {
+        let found = Found { journalled: &[1], commit: true, by_tc, dial: Some(peer.addr.clone()), ..Found::default() };
+        let (mut rig, wanted, lock) = restart(found).await;
+        assert_eq!((wanted, lock), (b, ENTRY), "by_tc {by_tc}");
+        assert_eq!(rig.svc.engine.persistable_lock().view, LOCK, "not written as the lock before the block is durable");
+        assert_eq!(rig.svc.restored_lock_block, Some(b));
+        let mut asked = false;
+        within(async {
+            let fetch = async {
+                while !rig.svc.imported.contains(&b) {
+                    asked |= rig.svc.step().await.expect("a step").iter()
+                        .any(|event| matches!(event, ServiceEvent::PayloadMissing { block_hash } if *block_hash == b));
+                }
+            };
+            let serve = async { while peer.svc.step().await.is_ok() {} };
+            tokio::select! {
+                () = fetch => {}
+                () = serve => panic!("the peer stopped"),
+            }
+        })
+        .await;
+        assert!(asked, "by_tc {by_tc}: asked for by hash");
+        let mut events = Vec::new();
+        rig.svc.request_restored_lock_block(&mut events);
+        assert!(events.is_empty() && rig.svc.restored_lock_block.is_none(), "here: not asked for again");
+    }
 }

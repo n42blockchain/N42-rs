@@ -808,6 +808,9 @@ pub struct H2Service<E> {
     /// The CP1 anchor this node was seeded from at start: verified and bound
     /// to the snapshot; its QC and headers, a committed-head source.
     start_anchor: Option<(QuorumCertificate, Vec<(B256, Header)>)>,
+    /// The restored lock's block while it is not held here (see
+    /// `service_lock_fetch.rs`).
+    restored_lock_block: Option<B256>,
     /// The highest pulled block the anchored import released for execution:
     /// with the committed head, where the next pull starts.
     sync_head: Option<(u64, B256)>,
@@ -2558,6 +2561,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             committed_head_marker_written: None,
             committed_head_wait: None,
             start_anchor: None,
+            restored_lock_block: None,
             sync_head: None,
             range_buckets: std::collections::HashMap::new(),
             range_rate: (RANGE_RATE_BYTES, RANGE_BURST_BYTES),
@@ -7190,6 +7194,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
         }
         self.request_missing_held_parent(events);
+        self.request_restored_lock_block(events);
         self.redrive_standing_proposal(events);
         self.announce_view_if_due();
         // A pull's last imports are reported before another starts: the
@@ -9723,6 +9728,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.engine.process_event(event)?;
             }
         }
+        self.want_restored_lock_block().await;
         Ok(imported)
     }
 
@@ -11830,6 +11836,9 @@ mod committed_head;
 
 #[path = "service_entry_lock.rs"]
 mod entry_lock;
+
+#[path = "service_lock_fetch.rs"]
+mod lock_fetch;
 
 /// Whether a build that came back as a JSON `getPayload` envelope (no
 /// header: the execution layer does not answer `n42Engine_getPayloadRaw`)

@@ -673,7 +673,10 @@ where
         let (prefetch, inserts, forkchoice) = (prefetch.clone(), inserts.clone(), forkchoice.clone());
         let one_at_a_time = one_at_a_time.clone();
         Box::pin(async move {
-            let _one = one_at_a_time.lock().await;
+            // Held by the call and by its run: a caller that goes away drops
+            // the call, and the run goes on by itself.
+            let one = Arc::new(one_at_a_time.lock_owned().await);
+            let running = Arc::clone(&one);
             let Some(forkchoice) = forkchoice() else {
                 return RangeImport { unavailable: Some("the engine is not running yet".to_string()), ..Default::default() };
             };
@@ -695,6 +698,7 @@ where
             }
             let txs: usize = payloads.iter().map(|data| data.payload.as_v1().transactions.len()).sum();
             let run = tokio::task::spawn_blocking(move || {
+                let _running = running;
                 let mut times = [0u64; 7];
                 let at = std::time::Instant::now();
                 let given = payloads.len();
@@ -798,6 +802,7 @@ where
                 unavailable = out.unavailable.as_deref(),
                 "range import"
             );
+            drop(one);
             out
         })
     })

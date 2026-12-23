@@ -158,7 +158,9 @@ impl Rig {
         let root = if deferred {
             self.qmdb.insert_block_operations(genesis, block.hash(), 1, ops)
         } else {
-            self.qmdb.validate_block_operations(genesis, block.hash(), 1, ops, block.state_root)
+            // As `QmdbStateRootStrategy` does for a `newPayload`.
+            let changes = n42_qmdb_reth::changes_from_execution(&output.state, prague);
+            self.qmdb.validate_block(genesis, block.hash(), 1, &changes, block.state_root)
         }
         .expect("filed");
         executed_fields::remember_receipts(block.hash(), B256::ZERO, Default::default(), output.result.gas_used);
@@ -687,4 +689,60 @@ async fn a_call_takes_every_block_but_those_left_to_the_caller() {
             }
         }
     }
+}
+
+/// A caller that goes away does not stop its run, which goes on by itself:
+/// the next call's run starts when that one has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_waits_for_the_run_of_a_caller_that_went_away() {
+    use reth_payload_primitives::PayloadTypes as _;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let rig = Rig::new("gone");
+    let blocks = chain(rig.genesis.hash(), 81, 4, |_| None);
+    let (entered, released) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let lean = {
+        let (entered, released) = (Arc::clone(&entered), Arc::clone(&released));
+        During {
+            at: 1,
+            during: move || {
+                entered.fetch_add(1, SeqCst);
+                let started = std::time::Instant::now();
+                while !released.load(SeqCst) && started.elapsed() < std::time::Duration::from_secs(60) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            },
+        }
+    };
+    let (inserts, mut taken) = tokio::sync::mpsc::unbounded_channel::<reth_node_builder::executed_inserts::ExecutedInsert>();
+    tokio::spawn(async move {
+        while let Some(insert) = taken.recv().await {
+            let _ = insert.done.send(true);
+        }
+    });
+    let forkchoice: Forkchoice = Arc::new(|_| Box::pin(async { Ok(()) }));
+    let call = serve(
+        rig.provider.clone(),
+        rig.evm_config(),
+        rig.qmdb.clone(),
+        RunRules { lean: Arc::new(lean), ..Rig::rules() },
+        Arc::clone(&rig.chain),
+        inserts,
+        move || Some(forkchoice.clone()),
+    );
+    let payloads = || blocks.iter().map(|block| n42_engine_types::N42EngineTypes::block_to_payload(block.clone(), None)).collect();
+    let first = tokio::spawn(call(payloads()));
+    while entered.load(SeqCst) == 0 {
+        assert!(!first.is_finished(), "the first run reaches its first header");
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    first.abort();
+    assert!(first.await.is_err_and(|err| err.is_cancelled()), "the caller went away");
+    let second = tokio::spawn(call(payloads()));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let beside = entered.load(SeqCst) - 1;
+    released.store(true, SeqCst);
+    let out = second.await.expect("the second call");
+    assert_eq!(beside, 0, "a second run beside the first");
+    assert_eq!((out.refused, out.unavailable, out.imported), (None, None, 3));
+    assert_eq!(entered.load(SeqCst), 2);
 }

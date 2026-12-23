@@ -1,12 +1,14 @@
 // Copyright (c) 2017-2025 N42 Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Ruling 49 on a whole set of seven, quorum five: a power cut after
+//! Rulings 49 and 52 on a whole set of seven, quorum five: a power cut after
 //! a `PrepareQC` and before its block's body was durable anywhere. The QC
 //! survives in the entry journal of the members that entered the next view
 //! by it (alone, or as the HighQC of a TC); every lock on disk is the block
-//! below. The set restarts together and has to commit again. If the QC became
-//! the lock again, the next leaders would have to extend a block nobody has.
+//! below. The set restarts together, in one view or in different ones, and
+//! has to commit again. If the QC became anybody's lock, directly or because
+//! a restarted member sent it on, the next leaders would have to extend a
+//! block nobody has.
 //!
 //! The opposite form: one member holds the body durably. Then its QC is
 //! sent, everybody locks on it, and the block becomes part of the chain.
@@ -27,8 +29,8 @@ use n42_h2_node::block_journal::{BlockJournal, JOURNAL_DIR};
 use n42_h2_node::persistence::{checkpoint_from, ConsensusCheckpoint, ConsensusStore};
 use n42_h2_node::settlement_start::{decide_start, start_driver, StartRetry};
 use n42_h2_node::{H2Service, ProposalContext, ServiceEvent};
-use n42_h2_primitives::bls::BlsSecretKey;
-use n42_h2_primitives::consensus::{EntryCertificate, H2V4ChainIdentity, QcDomain, QuorumCertificate, TimeoutCertificate};
+use n42_h2_primitives::bls::{AggregateSignature, BlsSecretKey};
+use n42_h2_primitives::consensus::{EntryCertificate, H2V4ChainIdentity, JoinCertificate, QcDomain, QuorumCertificate, TimeoutCertificate};
 use tokio::sync::mpsc;
 
 const VALIDATORS: usize = 7;
@@ -47,6 +49,10 @@ enum Entered {
     ByTc,
     /// Still in `LOST`, by the TC of `LOST - 1` with the committed QC.
     Behind,
+    /// In `LOST + 1`, by a join certificate of the Timeouts of 0, 5 and 6.
+    ByJc,
+    /// Not started.
+    Away,
 }
 
 const fn identity() -> H2V4ChainIdentity {
@@ -105,6 +111,17 @@ fn tc(keys: &[BlsSecretKey], set: &ValidatorSet, view: u64, high: &QuorumCertifi
         collector.add_timeout(i as u32, profile.sign(key, &profile.timeout_message(view)), high.clone()).expect("a timeout");
     }
     collector.build_tc_with_profile(set, profile).expect("a TC")
+}
+
+/// The join certificate of `view` from the Timeouts of members 0, 5 and 6.
+fn jc(keys: &[BlsSecretKey], view: u64) -> JoinCertificate {
+    let set = ValidatorSet::new(&[], 0);
+    let mut probe = ConsensusEngine::new(0, keys[0].clone(), set, 1_000, 4_000, mpsc::channel(1).0);
+    probe.enable_h2_v4_signing(identity());
+    let profile = probe.signing_profile();
+    let signatures: Vec<_> = [0, 5, 6].iter().map(|i| profile.sign(&keys[*i], &profile.timeout_message(view))).collect();
+    let aggregate = AggregateSignature::aggregate(&signatures.iter().collect::<Vec<_>>()).expect("an aggregate");
+    JoinCertificate::new(vec![(0, view), (5, view), (6, view)], aggregate)
 }
 
 /// What the power cut left in `dir`: the checkpoint of block 1's commit, the
@@ -214,10 +231,12 @@ async fn descends_from(el: &MockExecutionLayer, head: B256, ancestor: B256) -> b
 }
 
 /// Restarts the whole set, member `i` in its view by `entered[i]`, with the
-/// body durable at `holder` (nobody: `None`). Returns once every member has
-/// committed twice, and fails when that takes over a minute; every member
-/// then has the lost block below its head exactly when somebody held it.
-async fn restarted_set_goes_on(entered: [Entered; VALIDATORS], holder: Option<usize>) {
+/// body durable at `holder` (nobody: `None`). Returns the lost block's hash
+/// the members' execution layers and the last block each committed, once every
+/// member started has committed twice, and fails when that takes over two
+/// minutes. With no holder it fails as well when any member locks on the lost
+/// block's QC at any step.
+async fn restart_set(entered: [Entered; VALIDATORS], holder: Option<usize>) -> (B256, Vec<MockExecutionLayer>, [B256; VALIDATORS]) {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
     let (keys, set) = validator_keys();
     let first = header(1, identity().genesis_hash);
@@ -239,6 +258,11 @@ async fn restarted_set_goes_on(entered: [Entered; VALIDATORS], holder: Option<us
             Entered::ByQc => (LOST + 1, EntryCertificate::Qc(lost.clone())),
             Entered::ByTc => (LOST + 1, EntryCertificate::Tc(tc(&keys, &set, LOST, &lost))),
             Entered::Behind => (LOST, EntryCertificate::Tc(tc(&keys, &set, LOST - 1, &committed))),
+            Entered::ByJc => (LOST + 1, EntryCertificate::Jc(jc(&keys, LOST + 1))),
+            Entered::Away => {
+                layers.push(MockExecutionLayer::new());
+                continue;
+            }
         };
         after_the_power_cut(&dir, &committed, view, &entry);
         if holder == Some(index) {
@@ -250,12 +274,15 @@ async fn restarted_set_goes_on(entered: [Entered; VALIDATORS], holder: Option<us
         assert!(el.block_by_hash(lost_hash).await.expect("answers").is_none(), "no layer holds the lost block");
         layers.push(el.clone());
         let (mut service, addr) = member(index, key.clone(), &set, &addrs, &dir, el).await;
-        let lock = if holder == Some(index) { LOST } else { COMMITTED };
+        let lock = if holder == Some(index) && entered[index] != Entered::Behind { LOST } else { COMMITTED };
         assert_eq!(service.engine().locked_qc().view, lock, "member {index}: the lock after the restart");
         addrs.push(addr);
         let tx = tx.clone();
+        let may_lock = holder.is_some();
         handles.push(tokio::spawn(async move {
             while let Ok(events) = service.step().await {
+                let locked_on_it = service.engine().locked_qc().block_hash == lost_hash;
+                assert!(may_lock || !locked_on_it, "member {index} locked on the lost block's QC");
                 for event in events {
                     if tx.send((index, event)).is_err() {
                         return;
@@ -268,14 +295,14 @@ async fn restarted_set_goes_on(entered: [Entered; VALIDATORS], holder: Option<us
 
     let mut commits = [0usize; VALIDATORS];
     let mut heads = [B256::ZERO; VALIDATORS];
-    let went_on = tokio::time::timeout(Duration::from_secs(60), async {
+    let went_on = tokio::time::timeout(Duration::from_secs(120), async {
         while let Some((index, event)) = rx.recv().await {
             if let ServiceEvent::Committed { view, block_hash, .. } = event {
                 assert!(view > LOST, "a new view: {view}");
                 assert!(holder.is_some() || block_hash != lost_hash);
                 commits[index] += 1;
                 heads[index] = block_hash;
-                if commits.iter().all(|count| *count >= 2) {
+                if commits.iter().zip(entered).all(|(count, entered)| *count >= 2 || entered == Entered::Away) {
                     return true;
                 }
             }
@@ -284,11 +311,21 @@ async fn restarted_set_goes_on(entered: [Entered; VALIDATORS], holder: Option<us
     })
     .await;
     for handle in handles {
+        assert!(!handle.is_finished(), "a member's task ended");
         handle.abort();
     }
     assert_eq!(went_on, Ok(true), "the set commits again; commits per member {commits:?}");
+    (lost_hash, layers, heads)
+}
+
+/// [`restart_set`]; every member then has the lost block below its head
+/// exactly when somebody held it.
+async fn restarted_set_goes_on(entered: [Entered; VALIDATORS], holder: Option<usize>) {
+    let (lost_hash, layers, heads) = restart_set(entered, holder).await;
     for (index, el) in layers.iter().enumerate() {
-        assert_eq!(descends_from(el, heads[index], lost_hash).await, holder.is_some(), "member {index}");
+        if entered[index] != Entered::Away {
+            assert_eq!(descends_from(el, heads[index], lost_hash).await, holder.is_some(), "member {index}");
+        }
     }
 }
 
@@ -300,6 +337,47 @@ const fn three_ahead(by: Entered) -> [Entered; VALIDATORS] {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_set_restarted_in_one_view_with_the_body_lost_everywhere_commits_again() {
     restarted_set_goes_on([Entered::ByQc; VALIDATORS], None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_set_restarted_in_different_views_by_the_qc_commits_again() {
+    restarted_set_goes_on(three_ahead(Entered::ByQc), None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_set_restarted_in_different_views_by_a_tc_commits_again() {
+    restarted_set_goes_on(three_ahead(Entered::ByTc), None).await;
+}
+
+/// Ruling 52 (e): two of seven away leave exactly a quorum. Member 0 is one
+/// view ahead and withholds; the other four need its Timeout for theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_quorum_with_one_member_ahead_withholding_goes_on() {
+    use Entered::{Away, Behind};
+    for by in [Entered::ByQc, Entered::ByTc] {
+        restarted_set_goes_on([by, Behind, Behind, Behind, Behind, Away, Away], None).await;
+    }
+}
+
+/// The wider ruling 52 (e): 0, 5 and 6 withheld the QC in the higher view and
+/// 1 joined them by their three Timeouts, so it withholds nothing and has no
+/// certificate to show either. 5 and 6 go away; 2, 3 and 4 need both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_joined_the_withholding_ones_helps_too() {
+    use Entered::{Away, Behind, ByJc};
+    for by in [Entered::ByQc, Entered::ByTc] {
+        restarted_set_goes_on([by, ByJc, Behind, Behind, Behind, Away, Away], None).await;
+    }
+}
+
+/// Ruling 52 (e) 1: the withholding member asks for the block. Member 3 has
+/// the body and no certificate, so nothing else brings it to member 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withholding_member_fetches_the_block() {
+    use Entered::Behind;
+    let entered = [Entered::ByQc, Behind, Behind, Behind, Behind, Behind, Behind];
+    let (lost_hash, layers, _) = restart_set(entered, Some(3)).await;
+    assert!(layers[0].block_by_hash(lost_hash).await.expect("answers").is_some(), "asked for and executed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -97,6 +97,24 @@ height (pruned on every commit at `n42Engine_persistedBlock`), normally one or t
   before the body reached any disk could leave more than f members locked on a block nobody has. The verified CP1
   anchor `CommitQC` is a separate case and always raises the lock (`cp1_anchor::lock_from_anchor`).
   Test on a whole set: `tests/lost_body_restart.rs`.
+- **A certificate that did not raise the lock is not sent on** (ruling 52, `ConsensusEngine::withheld_entry`).
+  While the QC of a restored certificate, or the HighQC of a restored TC, is not proven, neither it nor the QC
+  inside it leaves the node, from process start on (so the replay is covered): the `view_cert/1` reply offers the
+  next best certificate, no signed view report is sent, and a Timeout, a `NewView` and a proposal carry the lock.
+  A TC is held back whole and never altered. The member still enters the view with it. Exempt is a QC that
+  verifies in the commit domain (ruling 49 (b)): at least f + 1 sound members hold its block durably. The
+  withholding ends when a peer's message makes that very QC the lock, when the next view entry replaces the
+  certificate, or when the block arrives after all; a higher lock on another block does not end it. For the last
+  one the service (`recheck_withheld_entry`, on its drains) asks its peers for the block by hash, journals it once
+  it is imported, repeats the proof above at most twice a second and raises the lock.
+- **Members behind one that has no certificate to show** (ruling 52 (e), `protocol/views_behind.rs`). With f
+  members away the rest need every Timeout. A member that does not abstain answers a valid Timeout for a view `w`
+  it has left with its own Timeout for `w` when it can show no QC or TC that leads past `w`: it withholds one, or
+  it joined f + 1 Timeouts (a join certificate is not sent as a `view_cert/1`). `w` is above its lock (and so
+  above its last commit vote) and its vote floor, at most 50 views back, and covered by both vote watermarks. The
+  HighQC is the durable lock; the same message goes out again when asked again, at most once per base timeout. A
+  receiver counts it beside a Timeout for a higher view from the same sender. A member with a certificate to show
+  answers as before and signs nothing for it.
 - **Pruning** (on every `BlockCommitted(C)`), also by hash: the walk from C by parent hash names the
   committed chain; its journalled blocks at or below the layer's persisted height go (the layer holds
   them), and so do journalled blocks at or below C's height that are not on it (siblings no certificate

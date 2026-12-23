@@ -360,6 +360,40 @@ per-block verdict), `import_range_is_null_when_not_offered_*`,
 `an_import_range_answer_is_read`; end to end, the catch-up legs below, which
 check the joiner's head hash against the servers'.
 
+Since 2026-12-22 the method is not offered on any chain with deferred execution
+(profile 1 included), whatever the variable says: `catchup_import::offered`,
+one log line at start. A run executed over its first parent's provider read
+zero for the `BLOCKHASH` of a block inside the run, and a run's last block has
+no header in the run that carries its result (chain 1210, block 192677). The
+road itself is repaired -- the run's own hashes are read, a run refused before
+its hand-off leaves neither roots nor filed fields, and the last block (at
+depth 2, the last two) is checked but left to the caller -- and stays off there
+until it is decided otherwise.
+
+**To be closed before the method is ever offered under deferred execution.**
+There a run can file a root that is wrong, since no header it has seen carries
+it; without deferred execution it files only a root equal to the header's, and
+neither point applies.
+
+1. *A discard that fails.* The refusal of a run removes the records the run
+   alone filed (`FilingRun`, `QmdbForest::discard_run`). When the tree cannot
+   leave the run's blocks, the records stay, marked: nobody is answered from
+   them, but a right execution of such a block gets `OtherRoot` on every try
+   until a restart, so the member stands still. A cure has to let an ordinary
+   caller replace a marked record without taking it from a run that is about to
+   hand its blocks over.
+2. *A queued rename onto a run's record.* With `N42_QMDB_RENAME_DEFER=1` (off
+   by default, but set by `N42_PROFILE=x22`) the rename of this node's own
+   block from its builder's hash to the sealed one is queued while the forest's
+   lock is held, and the hand-off to the engine goes on. If a run has filed the
+   sealed hash with another root, the rename fails later with a WARN only
+   (`drain_renames`), and no alias is kept because the sealed hash is held. The
+   block becomes the head on the run's wrong record; the run's refusal keeps
+   the head and takes its mark off, and the next blocks inherit the root. The
+   direct rename fails at once and the hand-off falls back to the ordinary
+   import. Possible cure: `set_canonical*` refuses a record that is still
+   marked, so that the block is computed first.
+
 **Only small blocks go in runs** (`BATCH_BLOCK_MAX_BYTES`, 16 KiB of
 transactions). Per block, `newPayload` was as fast as or faster than the run
 on small, medium and large blocks: the engine overlaps execution with its

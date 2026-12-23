@@ -344,12 +344,16 @@ fn the_operations_api_computes_the_same_roots_as_the_changes_api_and_files_only_
     assert_eq!(again, expected, "the filed block answers without recomputing");
     assert!(state.take_root_split(&block).is_some(), "the split is keyed by the block");
 
-    // insert_block_operations files unconditionally and is idempotent.
+    // insert_block_operations files whatever the header says and is idempotent.
     let second = hash_of(2);
     let second_root = state.insert_block_operations(parent, second, 1, changes_for(2).operations()).expect("insert");
     assert_ne!(second_root, expected);
     assert_eq!(state.root_of(&second), Some(second_root));
-    assert_eq!(state.insert_block_operations(parent, second, 1, changes_for(9).operations()).expect("again"), second_root);
+    assert_eq!(state.insert_block_operations(parent, second, 1, changes_for(2).operations()).expect("again"), second_root);
+    // Another execution's root for the same block is an error, not a silent keep.
+    let other = state.insert_block_operations(parent, second, 1, changes_for(9).operations()).expect_err("another root");
+    assert!(matches!(other, NodeStateError::State(StateError::OtherRoot { held, .. }) if held == second_root), "{other}");
+    assert_eq!(state.root_of(&second), Some(second_root));
 
     // The changes-API validation has the same two outcomes.
     let third = hash_of(3);
@@ -2378,4 +2382,172 @@ fn a_sibling_root_on_the_apply_pool_never_waits_under_the_lease() {
     let (plain, _plain_view, _) = switched("sibling-on-apply-pool-plain", true, false);
     assert_eq!(plain.compute_operations(genesis, changes_for(101).ops()).expect("plain").root, first);
     assert_eq!(plain.compute_operations(genesis, changes_for(102).ops()).expect("plain").root, second);
+}
+
+/// Block 2 as executed rightly and wrongly on block 1: a run files one of them
+/// after a live caller looked for the block and found nothing. The caller is
+/// answered from its own execution or not at all.
+#[test]
+fn a_caller_is_never_answered_a_runs_uncompared_root() {
+    for offlock in [false, true] {
+        let name = |what: &str| format!("run-uncompared-{offlock}-{what}");
+        let (reference, _, genesis) = switched(&name("ref"), offlock, offlock);
+        file_from_operations(&reference, 1, genesis);
+        let right = file_from_operations_of(&reference, 2, 2).expect("right");
+        for (executed, agrees) in [(9, false), (2, true)] {
+            let (state, _view, _) = switched(&name(&executed.to_string()), offlock, offlock);
+            file_from_operations(&state, 1, genesis);
+            let run = state.filing_run();
+            let (looked, wait_looked) = std::sync::mpsc::channel();
+            let (go, wait_go) = std::sync::mpsc::channel::<()>();
+            state.set_after_look(Box::new(move || {
+                looked.send(()).expect("looked");
+                let _ = wait_go.recv();
+            }));
+            let live = {
+                let state = state.clone();
+                std::thread::spawn(move || file_from_operations_of(&state, 2, 2))
+            };
+            wait_looked.recv().expect("the live caller looked");
+            let ran = run.insert_block_operations(hash_of(1), hash_of(2), 2, changes_for(executed).ops()).expect("run");
+            assert_eq!(ran == right, agrees);
+            assert!(state.is_filed_by_run_only(&hash_of(2)));
+            assert_eq!(state.root_of(&hash_of(2)), None, "a run's record is no answer");
+            go.send(()).expect("go");
+            let answered = live.join().expect("live");
+            if agrees {
+                assert_eq!(answered.expect("compared"), right, "off-lock {offlock}");
+                assert_eq!(state.root_of(&hash_of(2)), Some(right));
+            } else {
+                let refused = answered.expect_err("the run's root is not the caller's");
+                assert!(matches!(refused, NodeStateError::State(StateError::OtherRoot { .. })), "off-lock {offlock}: {refused}");
+            }
+            drop(run);
+            assert_eq!(state.root_of(&hash_of(2)), agrees.then_some(right), "off-lock {offlock}: what outlives the refused run");
+            assert_eq!(file_from_operations_of(&state, 2, 2).expect("again"), right, "off-lock {offlock}");
+        }
+    }
+}
+
+/// Files block `number` on block `number - 1` with the operations of `seed`.
+fn file_from_operations_of(state: &QmdbNodeState, number: u64, seed: u64) -> Result<B256, NodeStateError> {
+    state.insert_block_operations(hash_of(number - 1), hash_of(number), number, changes_for(seed).ops())
+}
+
+/// Nobody but the run builds on what it filed, by any way of asking, until the
+/// run is kept or the caller has filed the parent itself.
+#[test]
+fn nobody_else_builds_on_a_runs_block() {
+    for offlock in [false, true] {
+        for keep in [false, true] {
+            let (state, _view, genesis) = switched(&format!("run-parent-{offlock}-{keep}"), offlock, offlock);
+            file_from_operations(&state, 1, genesis);
+            let run = state.filing_run();
+            for number in 2..=3 {
+                run.insert_block_operations(hash_of(number - 1), hash_of(number), number, changes_for(number).ops()).expect("run");
+            }
+            let refused = |what: &str, err: Option<NodeStateError>| {
+                assert!(
+                    matches!(err, Some(NodeStateError::State(StateError::UncheckedParent(parent))) if parent == hash_of(2)),
+                    "off-lock {offlock}, {what}: {err:?}"
+                );
+            };
+            let (two, ops) = (hash_of(2), || changes_for(3).ops());
+            refused("a sibling", state.insert_block_operations(two, hash_of(33), 3, ops()).err());
+            refused("the same block", state.insert_block_operations(two, hash_of(3), 3, ops()).err());
+            refused("validated", state.validate_block_operations(two, hash_of(3), 3, ops(), B256::ZERO).err());
+            refused("validated from changes", state.validate_block(two, hash_of(3), 3, &changes_for(3), B256::ZERO).err());
+            refused("a build", state.compute_operations(two, ops()).err());
+            refused("a build from changes", state.compute(two, &changes_for(3)).err());
+            if keep {
+                run.keep().expect("kept");
+            } else {
+                file_from_operations_of(&state, 2, 2).expect("the same block 2");
+            }
+            state.insert_block_operations(two, hash_of(33), 3, ops()).expect("a sibling on block 2");
+            drop(run);
+            assert!(state.root_of(&hash_of(2)).is_some() && state.root_of(&hash_of(33)).is_some());
+            assert_eq!(state.root_of(&hash_of(3)).is_some(), keep, "off-lock {offlock}");
+        }
+    }
+}
+
+/// A run that ends in a panic leaves neither records nor fields.
+#[test]
+fn a_run_that_panics_leaves_nothing() {
+    use crate::executed_fields::{in_run, missing_half, remember_state_root};
+    for offlock in [false, true] {
+        let (state, _view, genesis) = switched(&format!("run-panic-{offlock}"), offlock, offlock);
+        let block = B256::repeat_byte(if offlock { 0xd1 } else { 0xd0 });
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let run = state.filing_run();
+            let root = run.insert_block_operations(genesis, block, 1, changes_for(1).ops()).expect("run");
+            in_run(run.id(), || {
+                remember_state_root(block, root);
+                assert_eq!(missing_half(&block), "receipts", "the run reads its own half");
+                panic!("in the run");
+            });
+        }));
+        assert!(ended.is_err());
+        assert!(!state.is_filed_by_run_only(&block), "off-lock {offlock}: the record is gone");
+        assert_eq!((state.root_of(&block), missing_half(&block)), (None, "both"), "off-lock {offlock}");
+        state.insert_block_operations(genesis, block, 1, changes_for(1).ops()).expect("filed anew");
+    }
+}
+
+/// Block 2 is filed by a run, then passed by the engine's own import, which
+/// goes through `validate_block` where a header carries its block's own root.
+/// The block is the engine's from then on: its child is imported while the run
+/// lasts, and the run's refusal leaves both, whether or not block 2 is the head.
+#[test]
+fn a_block_the_engine_passed_outlives_the_refused_run() {
+    for offlock in [false, true] {
+        for head in [false, true] {
+            let what = format!("off-lock {offlock}, head {head}");
+            let (reference, _, genesis) = switched(&format!("run-passed-ref-{offlock}-{head}"), offlock, offlock);
+            let roots: Vec<B256> = (1..=4).map(|number| {
+                let parent = if number == 1 { genesis } else { hash_of(number - 1) };
+                file_from_operations(&reference, number, parent)
+            }).collect();
+            let root = |number: u64| roots[number as usize - 1];
+            let (state, _view, _) = switched(&format!("run-passed-{offlock}-{head}"), offlock, offlock);
+            file_from_operations(&state, 1, genesis);
+            let run = state.filing_run();
+            let passed = run.validate_block_operations(hash_of(1), hash_of(2), 2, changes_for(2).ops(), root(2)).expect("run");
+            assert_eq!(passed, root(2));
+            assert!(state.is_filed_by_run_only(&hash_of(2)));
+            let engine = |number: u64| {
+                state.validate_block(hash_of(number - 1), hash_of(number), number, &changes_for(number), root(number))
+            };
+            assert_eq!(engine(2).expect("the engine's import"), root(2), "{what}");
+            assert!(!state.is_filed_by_run_only(&hash_of(2)), "{what}: the engine's now");
+            if head {
+                state.on_canonical(hash_of(2)).expect("canonical");
+            }
+            assert_eq!(engine(3).expect("the child, beside the run"), root(3), "{what}");
+            drop(run);
+            assert_eq!([2, 3].map(|number| state.root_of(&hash_of(number))), [Some(root(2)), Some(root(3))], "{what}");
+            state.on_canonical(hash_of(3)).unwrap_or_else(|err| panic!("{what}: canonical: {err}"));
+            assert_eq!(engine(4).expect("the chain goes on"), root(4), "{what}");
+        }
+    }
+}
+
+/// A head only a run has filed is kept by the refusal, and is an ordinary
+/// block after it: a member whose head stayed marked could import nothing.
+#[test]
+fn a_head_only_a_refused_run_filed_can_be_built_on() {
+    for offlock in [false, true] {
+        let (state, _view, genesis) = switched(&format!("run-head-{offlock}"), offlock, offlock);
+        file_from_operations(&state, 1, genesis);
+        let run = state.filing_run();
+        for number in 2..=3 {
+            run.insert_block_operations(hash_of(number - 1), hash_of(number), number, changes_for(number).ops()).expect("run");
+        }
+        state.on_canonical(hash_of(2)).expect("canonical");
+        drop(run);
+        assert!(state.root_of(&hash_of(2)).is_some(), "off-lock {offlock}: the head answers");
+        assert_eq!(state.root_of(&hash_of(3)), None);
+        file_from_operations_of(&state, 3, 3).unwrap_or_else(|err| panic!("off-lock {offlock}: the head's child: {err}"));
+    }
 }

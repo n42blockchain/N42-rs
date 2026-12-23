@@ -5,7 +5,7 @@ use alloc::boxed::Box;
 use alloy_primitives::{Address, BlockNumber, StorageKey, StorageValue, B256};
 use core::ops::Deref;
 use reth_primitives_traits::{Account, Bytecode};
-use reth_storage_errors::provider::ProviderResult;
+use reth_storage_errors::provider::{ProviderError, ProviderResult};
 
 /// Provides the state necessary for EVM execution.
 #[auto_impl::auto_impl(&, Arc, Box)]
@@ -33,6 +33,22 @@ pub trait EvmStateProvider {
     }
 }
 
+/// N42: `BLOCKHASH` named a block whose hash this node does not know. The
+/// provider does not know which block asks; the block executor adds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownBlockHash {
+    /// The number of the block asked for.
+    pub asked: BlockNumber,
+}
+
+impl core::fmt::Display for UnknownBlockHash {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the hash of block {} is not known here", self.asked)
+    }
+}
+
+impl core::error::Error for UnknownBlockHash {}
+
 /// Type-erased provider for EVM execution.
 pub type EvmStateProviderBox = Box<dyn EvmStateProvider + Send>;
 
@@ -57,8 +73,17 @@ impl<P: StateProvider> EvmStateProvider for EvmStateProviderAdapter<P> {
         self.0.n42_prefetch_account(address)
     }
 
+    /// N42: a hash that is not known here is an error, never `None`. The
+    /// `BLOCKHASH` opcode asks only for the 256 blocks below the executing
+    /// one, all of which exist, and the database above turns `None` into the
+    /// zero hash: the block would execute on a wrong value and file a wrong
+    /// root. An error is internal, so no block is judged by it. The zero hash
+    /// is what a placeholder header below a snapshot's window holds.
     fn block_hash(&self, number: BlockNumber) -> ProviderResult<Option<B256>> {
-        self.0.block_hash(number)
+        match self.0.block_hash(number)? {
+            Some(hash) if !hash.is_zero() => Ok(Some(hash)),
+            _ => Err(ProviderError::other(UnknownBlockHash { asked: number })),
+        }
     }
 
     fn bytecode_by_hash(&self, code_hash: &B256) -> ProviderResult<Option<Bytecode>> {

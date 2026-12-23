@@ -131,8 +131,7 @@ impl FrameLayout {
     /// The layout of frames of these sizes, in body order.
     pub fn from_sizes(sizes: impl IntoIterator<Item = usize>) -> Result<Self, FrameLayoutError> {
         let mut runs: Vec<FrameRun> = Vec::new();
-        let mut frames = 0u64;
-        for size in sizes {
+        for (frames, size) in sizes.into_iter().enumerate() {
             let size = size as u64;
             if size == 0 {
                 return Err(FrameLayoutError::Zero);
@@ -140,10 +139,9 @@ impl FrameLayout {
             if size > LAYOUT_MAX_FRAME_TXS {
                 return Err(FrameLayoutError::FrameTooLarge);
             }
-            if frames == LAYOUT_MAX_FRAMES {
+            if frames as u64 == LAYOUT_MAX_FRAMES {
                 return Err(FrameLayoutError::TooManyFrames);
             }
-            frames += 1;
             let held = runs.len();
             match runs.last_mut() {
                 Some(last) if last.size == size => last.count += 1,

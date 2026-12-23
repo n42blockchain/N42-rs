@@ -130,6 +130,11 @@ impl ValidatorSet {
             .collect()
     }
 
+    /// Whether a member of the set has the network id `peer_id`.
+    pub fn names_peer(&self, peer_id: &str) -> bool {
+        self.validators.iter().any(|entry| entry.p2p_peer_id.as_deref() == Some(peer_id))
+    }
+
     /// Gets the BLS public key for a validator by index.
     pub fn get_public_key(&self, index: u32) -> ConsensusResult<&BlsPublicKey> {
         self.validators

@@ -1209,13 +1209,11 @@ mod tests {
         (envelope, bytes)
     }
 
-    /// Review #2: a Timeout with a bad signature but a valid `HighQC`. The rpc
-    /// path answers 1 and changes nothing (ruling 1); gossip's validator
-    /// accepts it (AM36 does not check signatures) and its engine refuses
-    /// the Timeout but raises its lock to the `HighQC` (AM38 item 1). Parity
-    /// is in decode and the AM36 verdict, not in this lock raise.
+    /// Review #2: a Timeout with a bad signature but a valid `HighQC`: refused
+    /// on both paths, and its `HighQC` raises no lock. The rpc path answers 1
+    /// (ruling 1); on gossip the engine refuses it.
     #[test]
-    fn a_bad_signature_timeout_is_refused_on_rpc_and_raises_the_lock_on_gossip() {
+    fn a_bad_signature_timeout_is_refused_on_both_paths_and_raises_no_lock() {
         let identity = chain94(&v13());
         let rpc_engine = engine(identity);
         let mut gossip_engine = engine(identity);
@@ -1231,7 +1229,7 @@ mod tests {
         assert_eq!(consensus_verdict_for(&envelope.message, 4, 0), GossipVerdict::Accept);
         let result = gossip_engine.process_event(ConsensusEvent::Message(wire_bridge::to_engine(&envelope, 4).expect("engine")));
         assert!(result.is_err(), "the engine refuses the Timeout: {result:?}");
-        assert_eq!(gossip_engine.locked_qc().view, view, "and adopts its QC");
+        assert_eq!(gossip_engine.locked_qc().view, 0, "and takes nothing of it");
     }
 
     /// Review #2: a Timeout below the latest commit view. Both paths give

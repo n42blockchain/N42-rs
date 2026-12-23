@@ -63,7 +63,7 @@ impl QcAdoption {
 impl ConsensusEngine {
     /// Whether `qc` would change anything under AM48 1.2 with this carrier:
     /// it is above the lock, or it moves the view.
-    fn qc_would_act(&self, qc: &QuorumCertificate, carrier: QcCarrier) -> bool {
+    pub(super) fn qc_would_act(&self, qc: &QuorumCertificate, carrier: QcCarrier) -> bool {
         let view = self.round_state.current_view();
         qc.view > self.round_state.locked_qc().view
             || qc.view > view

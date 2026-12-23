@@ -1,6 +1,7 @@
 use n42_h2_primitives::consensus::{
-    ConsensusMessage, EntryCertificate, JoinCertificate, NewView, TimeoutCertificate, TimeoutMessage,
+    ConsensusMessage, EntryCertificate, JoinCertificate, NewView, Proposal, TimeoutCertificate, TimeoutMessage, ViewNumber,
 };
+use n42_h2_primitives::BlsSignature;
 
 use alloy_primitives::B256;
 use super::quorum::TimeoutCollector;
@@ -33,7 +34,72 @@ impl TimeoutSignatureCheck {
     }
 }
 
+/// What a message's own signature says about the sender it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SenderSignature {
+    /// It is the sender's.
+    Good,
+    /// It is not, or the sender is no member (for a proposal: not the leader)
+    /// of the message's view.
+    False,
+    /// The validator set of the message's view is not known exactly.
+    UnknownSet,
+}
+
 impl ConsensusEngine {
+    /// The signature of a Timeout, against the set known exactly for its view.
+    pub(super) fn timeout_sender(&self, timeout: &TimeoutMessage) -> SenderSignature {
+        self.sender_signature(timeout.view, timeout.sender, &timeout.signature, || {
+            self.signing_profile.timeout_message(timeout.view)
+        })
+    }
+
+    /// The same for a NewView.
+    pub(super) fn new_view_sender(&self, nv: &NewView) -> SenderSignature {
+        self.sender_signature(nv.view, nv.leader, &nv.signature, || self.signing_profile.new_view_message(nv.view))
+    }
+
+    /// The same for a Proposal, whose proposer has to lead its view.
+    pub(super) fn proposal_sender(&self, proposal: &Proposal) -> SenderSignature {
+        let Some(set) = self.epoch_manager.known_validator_set_for_view(proposal.view) else {
+            return SenderSignature::UnknownSet;
+        };
+        if proposal.proposer != LeaderSelector::leader_for_view_with_tenure(proposal.view, self.leader_tenure, set) {
+            return SenderSignature::False;
+        }
+        self.sender_signature(proposal.view, proposal.proposer, &proposal.signature, || {
+            self.signing_profile.proposal_message(proposal.view, proposal.block_hash, &proposal.validator_changes)
+        })
+    }
+
+    fn sender_signature<M: AsRef<[u8]>>(
+        &self,
+        view: ViewNumber,
+        sender: u32,
+        signature: &BlsSignature,
+        message: impl FnOnce() -> M,
+    ) -> SenderSignature {
+        let Some(set) = self.epoch_manager.known_validator_set_for_view(view) else {
+            return SenderSignature::UnknownSet;
+        };
+        let good = set
+            .get_public_key(sender)
+            .is_ok_and(|key| self.signing_profile.verify_single(key, message().as_ref(), signature));
+        if good { SenderSignature::Good } else { SenderSignature::False }
+    }
+
+    /// Whether `signature` is a false one; the message is then flagged
+    /// unauthenticated (`what`), for the caller to count who brought it. A set
+    /// not known yet is this node's gap, not the sender's fault: the message's
+    /// certificate is then judged by itself.
+    pub(super) fn sender_is_false(&mut self, view: ViewNumber, signature: SenderSignature, what: &'static str) -> bool {
+        let is_false = signature == SenderSignature::False;
+        if is_false {
+            self.unauthenticated = Some((view, what));
+        }
+        is_false
+    }
+
     /// Whether `timeout`'s own signature is its sender's over the timeout
     /// message of its view, under this engine's signing profile and the
     /// validator set for that view. Changes nothing: the AM42 transport's
@@ -125,14 +191,8 @@ impl ConsensusEngine {
             .signing_profile
             .verify_single(pk, &msg, &timeout.signature)
         {
-            // AM38 item 1 (v1.3.1 R4a): the Timeout is not counted, but its
-            // high QC authenticates itself and is still adopted by AM48 1.2.
-            // Its view is what the failed signature leaves unauthenticated,
-            // so it is not taken as a higher-view carrier: a QC above the
-            // view enters the view after it, one at the view is raised in
-            // place (an unauthenticated message never moves the node out of
-            // V on QC(V); review of a4881a706, finding 1).
-            self.adopt_qc_by(&timeout.high_qc, QcCarrier::AtOrBelowView)?;
+            // Nothing of a message with a false signature is used, its
+            // certificate neither.
             return Err(ConsensusError::InvalidSignature {
                 view: timeout.view,
                 validator_index: timeout.sender,
@@ -360,7 +420,16 @@ impl ConsensusEngine {
     /// AM48 1.2: the late Timeout is a message for a view below this one, so
     /// a QC at or below the view is raised in place and one above it enters
     /// `qc.view + 1` (a relay can attach a newer QC to an old Timeout).
-    pub(super) fn adopt_timeout_qc(&mut self, timeout: &TimeoutMessage) -> ConsensusResult<()> {
+    ///
+    /// The sender's signature is looked at first, and only when the QC would
+    /// act. Returns whether the message may be used further: `false` only
+    /// when its signature is false, which is then flagged unauthenticated.
+    pub(super) fn adopt_timeout_qc(&mut self, timeout: &TimeoutMessage) -> ConsensusResult<bool> {
+        if self.qc_would_act(&timeout.high_qc, QcCarrier::AtOrBelowView)
+            && self.sender_is_false(timeout.view, self.timeout_sender(timeout), "late timeout signature")
+        {
+            return Ok(false);
+        }
         match self.adopt_qc_by(&timeout.high_qc, QcCarrier::AtOrBelowView)? {
             QcAdoption::Unchanged => {}
             QcAdoption::RaisedInPlace => tracing::info!(target: "n42::cl::timeout",
@@ -373,7 +442,7 @@ impl ConsensusEngine {
                 timeout_view = timeout.view, sender = timeout.sender, qc_view = timeout.high_qc.view,
                 "a late timeout's QC does not verify; ignored"),
         }
-        Ok(())
+        Ok(true)
     }
 
     /// A further copy of a Timeout already counted, for this view or a later
@@ -383,6 +452,11 @@ impl ConsensusEngine {
     /// buffered copy the replay reads, and in the lock (AM38 item 1, AM48
     /// 1.2). The sender stays counted once and the copy is not relayed. A
     /// copy whose QC is not higher costs no BLS check and changes nothing.
+    /// A copy under another signature is false and changes nothing either.
+    ///
+    /// On profile 1 the copy was checked beside the loop before it came here
+    /// ([`super::message_check`]): who brought a false one paid there, and the
+    /// QC's check is found in memory, not made again.
     fn take_higher_timeout_qc(&mut self, timeout: &TimeoutMessage, carrier: QcCarrier) -> ConsensusResult<()> {
         let current = timeout.view == self.round_state.current_view();
         let collector =
@@ -712,9 +786,15 @@ impl ConsensusEngine {
             return Ok(());
         }
         self.stale_timeout_answered.retain(|(_, view)| *view >= current);
-        if !self.stale_timeout_answered.insert((timeout.sender, current)) {
+        if self.stale_timeout_answered.contains(&(timeout.sender, current)) {
             return Ok(());
         }
+        // One answer per member and view: a message that is not that
+        // member's must not use it up.
+        if self.sender_is_false(timeout.view, self.timeout_sender(timeout), "late timeout signature") {
+            return Ok(());
+        }
+        self.stale_timeout_answered.insert((timeout.sender, current));
         tracing::info!(target: "n42::cl::timeout", sender = timeout.sender, sender_view = timeout.view, own_timeout_view = own,
             current_view = current, "AM42: a member behind this node; answering its stale timeout with ours");
         let answer = self.own_timeout_message(own);
@@ -815,8 +895,7 @@ impl ConsensusEngine {
 
         if timeout.view < view {
             // AM38 item 1: a timeout for a view this node has left (the TC
-            // formed without it) still carries its sender's lock. Only its QC
-            // is evidence; the timeout's own signature adds nothing to it.
+            // formed without it) still carries its sender's lock.
             self.adopt_timeout_qc(&timeout)?;
             return Ok(());
         }
@@ -851,11 +930,8 @@ impl ConsensusEngine {
             .signing_profile
             .verify_single(pk, &msg, &timeout.signature)
         {
-            // AM38 item 1 (v1.3.1 R4a): the Timeout is not counted, but its
-            // high QC authenticates itself and is still adopted (AM48 1.2: a
-            // current-view carrier, so in place at or below the view, an
-            // entry above it).
-            self.adopt_qc_by(&timeout.high_qc, QcCarrier::AtOrBelowView)?;
+            // Nothing of a message with a false signature is used, its
+            // certificate neither.
             return Err(ConsensusError::InvalidSignature {
                 view,
                 validator_index: timeout.sender,
@@ -970,6 +1046,12 @@ impl ConsensusEngine {
             // AM38 item 1 (v1.3.1 R4a): the TC's high QC is still adopted.
             // AM48 1.3: a stale TC moves no view by itself; its HighQC is a
             // 1.2 source (in place at or below the view, an entry above it).
+            // The leader's signature first, when the QC would act.
+            if self.qc_would_act(&nv.timeout_cert.high_qc, QcCarrier::AtOrBelowView)
+                && self.sender_is_false(nv.view, self.new_view_sender(&nv), "late NewView signature")
+            {
+                return Ok(());
+            }
             self.adopt_qc_by(&nv.timeout_cert.high_qc, QcCarrier::AtOrBelowView)?;
             return Ok(());
         }

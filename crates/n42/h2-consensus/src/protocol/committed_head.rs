@@ -351,6 +351,19 @@ impl CommittedHeadRule {
         }
     }
 
+    /// Whether `block` is known not to be on the chain that ends in `tip`.
+    pub(super) fn is_off_chain(&self, block: B256, tip: B256, imported_parents: &HashMap<B256, B256>) -> bool {
+        let (Some((height, _)), Some((tip_height, _))) =
+            (self.step(block, Some(imported_parents)), self.step(tip, Some(imported_parents)))
+        else {
+            return false;
+        };
+        matches!(
+            self.relation_with(tip, tip_height, block, height, VOTE_WALK_BOUND, Some(imported_parents)),
+            Relation::Ancestor | Relation::Conflict
+        )
+    }
+
     /// The first block whose header link the rule lacks on the way from
     /// `from` down to C's height (or `from` itself when C is not known):
     /// what the service fetches from the execution layer so a wait can end.

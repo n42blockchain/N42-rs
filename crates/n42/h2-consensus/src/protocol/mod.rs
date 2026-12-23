@@ -5,6 +5,7 @@ mod decision;
 mod entry_cert;
 pub mod equivocation;
 pub mod member_equivocation;
+pub mod message_check;
 mod own_verdict;
 #[cfg(test)]
 mod member_equivocation_tests;
@@ -18,6 +19,7 @@ pub mod state_machine;
 #[cfg(feature = "test-hooks")]
 pub mod test_equivocation;
 mod timeout;
+mod verified;
 mod vote_batch;
 pub mod vote_floor;
 pub mod view_cert;

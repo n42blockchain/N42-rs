@@ -66,6 +66,9 @@ impl ConsensusEngine {
     ///   consecutive-timeout counter, no vote;
     /// - `qc.view <= L`: nothing, not even a verification.
     ///
+    /// The proposer's signature is looked at first, when the QC would act: a
+    /// proposal with a false one gives nothing and is flagged unauthenticated.
+    ///
     /// Only this hand-off splits at `V`; `jump_by_carried_qc` keeps its
     /// `qc.view >= V` jump for its other callers. A QC checked on either
     /// road that does not verify is not adopted, and when its set is known
@@ -74,6 +77,11 @@ impl ConsensusEngine {
     fn hand_refused_proposal_qc_to_standalone_path(&mut self, proposal: &Proposal) -> ConsensusResult<()> {
         const WHAT: &str = "justify QC of a proposal refused for its justify view";
         let qc = &proposal.justify_qc;
+        if !self.qc_would_act(qc, super::adoption::QcCarrier::AtOrBelowView)
+            || self.sender_is_false(proposal.view, self.proposal_sender(proposal), "signature of a refused proposal")
+        {
+            return Ok(());
+        }
         if qc.view > self.round_state.current_view() {
             self.jump_by_carried_qc(qc, super::view_cert::CarriedQc::AnyDomain, proposal.view, WHAT)?;
             return Ok(());
@@ -592,6 +600,9 @@ impl ConsensusEngine {
             && (self.round_state.phase() == Phase::TimedOut || !self.round_state.may_vote_in(view))
         {
             tracing::debug!(target: "n42::cl::proposal", view, block_hash = %proposal.block_hash, "a repeat of the proposal already taken; dropped");
+            // The justify is not under the signature: the copy taken first
+            // may have carried an older one than the leader sent.
+            self.adopt_qc_by(&proposal.justify_qc, super::adoption::QcCarrier::AtOrBelowView)?;
             return Ok(());
         }
         // edition-2021: N42-26 writes this as a let-chain; filtering the

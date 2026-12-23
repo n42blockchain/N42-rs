@@ -665,7 +665,8 @@ fn a_deferred_vote_rechecks_the_lock_when_it_is_cast() {
 /// v1.3.1 R4(a), AM38 item 1: a verified QC from any message raises the lock,
 /// late or refused. A node in view 10 with the genesis lock is handed a QC of
 /// view 5 on each path that used to drop it; each raises the lock to 5. A QC
-/// that does not verify (its view rewritten) raises nothing.
+/// that does not verify (its view rewritten) raises nothing, nor does one
+/// beside a false signature of the message's sender.
 #[test]
 fn late_and_refused_messages_still_raise_the_lock_with_their_verified_qcs() {
     use n42_h2_primitives::consensus::{Decide, NewView, TimeoutCertificate, TimeoutMessage};
@@ -683,8 +684,8 @@ fn late_and_refused_messages_still_raise_the_lock_with_their_verified_qcs() {
             "late NewView" => ConsensusMessage::NewView(NewView {
                 view: 6,
                 timeout_cert: TimeoutCertificate { view: 5, aggregate_signature: qc.aggregate_signature.clone(), signers: qc.signers.clone(), high_qc: qc.clone() },
-                leader: 0,
-                signature: qc.aggregate_signature.clone(),
+                leader: e.leader_index_for_view(6),
+                signature: e.signing_profile.sign(&sks[e.leader_index_for_view(6) as usize], &e.signing_profile.new_view_message(6)),
             }),
             "late PrepareQC" => ConsensusMessage::PrepareQC(PrepareQC { view: 5, block_hash: block, qc: qc.clone() }),
             "late Proposal justify" => ConsensusMessage::Proposal(proposal(&e, &sks, 6, B256::repeat_byte(0xB6), qc.clone())),
@@ -711,7 +712,7 @@ fn late_and_refused_messages_still_raise_the_lock_with_their_verified_qcs() {
             }
         };
         let _ = e.process_event(ConsensusEvent::Message(msg));
-        let want = if case == "forged QC" { 0 } else { 5 };
+        let want = if matches!(case, "forged QC" | "Timeout with a bad sender signature") { 0 } else { 5 };
         if e.round_state.locked_qc().view != want {
             wrong.push(case);
         }

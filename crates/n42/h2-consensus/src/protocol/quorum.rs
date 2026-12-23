@@ -149,12 +149,17 @@ impl ConsensusSigningProfile {
         signature: &BlsSignature,
     ) -> bool {
         match self {
-            Self::Native => public_key.verify_prevalidated(message, signature),
-            Self::H2V4(_) | Self::Gov5Legacy => {
-                public_key.verify_h2_v4_prevalidated(message, signature)
-            }
+            Self::Native => public_key.verify_prevalidated(message, signature).is_ok(),
+            // A check that held is not made again (see `verified`).
+            Self::H2V4(_) | Self::Gov5Legacy => super::verified::check(message, signature, &[public_key], || {
+                public_key.verify_h2_v4_prevalidated(message, signature).is_ok()
+            }),
         }
-        .is_ok()
+    }
+
+    /// Whether this exact signature has been checked here and held.
+    pub(super) fn is_known_single(self, public_key: &BlsPublicKey, message: &[u8], signature: &BlsSignature) -> bool {
+        self.is_gov5() && super::verified::is_known(message, signature, &[public_key])
     }
 
     /// Batch-verifies distinct (message, signature, key) tuples, returning the
@@ -186,7 +191,20 @@ impl ConsensusSigningProfile {
         match self {
             Self::Native => verify_same_message_with_fallback(message, signatures, public_keys),
             Self::H2V4(_) | Self::Gov5Legacy => {
-                verify_same_message_h2_v4_with_fallback(message, signatures, public_keys)
+                // Those checked before the engine saw them need no batch.
+                let open: Vec<usize> = (0..signatures.len().min(public_keys.len()))
+                    .filter(|at| !self.is_known_single(public_keys[*at], message, signatures[*at]))
+                    .collect();
+                if open.is_empty() && !signatures.is_empty() {
+                    return SameMessageOutcome::default();
+                }
+                let signatures: Vec<_> = open.iter().map(|at| signatures[*at]).collect();
+                let public_keys: Vec<_> = open.iter().map(|at| public_keys[*at]).collect();
+                let mut outcome = verify_same_message_h2_v4_with_fallback(message, &signatures, &public_keys);
+                for bad in &mut outcome.bad {
+                    *bad = open[*bad];
+                }
+                outcome
             }
         }
     }
@@ -198,12 +216,15 @@ impl ConsensusSigningProfile {
         public_keys: &[&BlsPublicKey],
     ) -> bool {
         match self {
-            Self::Native => AggregateSignature::verify_aggregate(message, signature, public_keys),
-            Self::H2V4(_) | Self::Gov5Legacy => {
-                AggregateSignature::verify_h2_v4_aggregate(message, signature, public_keys)
-            }
+            Self::Native => AggregateSignature::verify_aggregate(message, signature, public_keys).is_ok(),
+            Self::H2V4(_) | Self::Gov5Legacy => super::verified::check(message, signature, public_keys, || {
+                AggregateSignature::verify_h2_v4_aggregate(message, signature, public_keys).is_ok()
+            }),
         }
-        .is_ok()
+    }
+
+    fn is_known_aggregate(self, message: &[u8], signature: &BlsSignature, public_keys: &[&BlsPublicKey]) -> bool {
+        self.is_gov5() && super::verified::is_known(message, signature, public_keys)
     }
 }
 
@@ -786,13 +807,16 @@ pub fn verify_qc_domain_with_profile(
     )?;
 
     // Try prepare (Round 1) message format first (most common path).
+    // Not when the other is known to hold: a QC verifies in one domain only.
     let prepare_msg = signing_profile.vote_message(qc.view, qc.block_hash);
-    if signing_profile.verify_aggregate(&prepare_msg, &qc.aggregate_signature, &signer_pks) {
+    let commit_msg = signing_profile.commit_message(qc.view, qc.block_hash, *changes_hash);
+    if !signing_profile.is_known_aggregate(&commit_msg, &qc.aggregate_signature, &signer_pks)
+        && signing_profile.verify_aggregate(&prepare_msg, &qc.aggregate_signature, &signer_pks)
+    {
         return Ok(QcDomain::Vote);
     }
 
     // Fall back to commit (Round 2) message format.
-    let commit_msg = signing_profile.commit_message(qc.view, qc.block_hash, *changes_hash);
     signing_profile
         .verify_aggregate(&commit_msg, &qc.aggregate_signature, &signer_pks)
         .then_some(signing_profile.commit_domain(*changes_hash))

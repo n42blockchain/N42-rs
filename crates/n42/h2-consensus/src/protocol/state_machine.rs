@@ -16,6 +16,7 @@ use super::quorum::{ConsensusSigningProfile, TimeoutCollector, VoteCollector};
 #[cfg(test)]
 use super::quorum::{commit_signing_message, signing_message, timeout_signing_message};
 use super::round::{Phase, RoundState};
+use super::timeout::SenderSignature;
 use crate::error::{ConsensusError, ConsensusResult};
 use crate::validator::{EpochManager, LeaderSelector, ValidatorSet};
 use crate::vote_log::{NoopVoteLog, VoteLogWriter};
@@ -2340,8 +2341,10 @@ impl ConsensusEngine {
         if let Some(view) = stale_msg_view {
             // edition-2021: N42-26 writes this as a let-chain.
             // AM38 item 1 (v1.3.1 R4a): a late message's QCs still raise the
-            // lock. A QC authenticates itself, whoever relays it; verified only
-            // when it is above the lock, so stale relays cost no BLS work.
+            // lock. Looked at only when a QC would act, so stale relays cost no
+            // BLS work: the sender's signature first (nothing of a message
+            // with a false one is used), then the QC. A PrepareQC has no
+            // sender: it is its certificate.
             // AM48 1.2: a late carrier, so a QC at or below the view is
             // raised in place and one above it (a relay's newer QC) enters
             // the view after it.
@@ -2350,6 +2353,11 @@ impl ConsensusEngine {
                     self.adopt_qc_by(&pqc.qc, QcCarrier::AtOrBelowView)?;
                 }
                 ConsensusMessage::Proposal(ref proposal) => {
+                    let acts = self.qc_would_act(&proposal.justify_qc, QcCarrier::AtOrBelowView)
+                        || proposal.prepare_qc.as_ref().is_some_and(|qc| self.qc_would_act(qc, QcCarrier::AtOrBelowView));
+                    if acts && self.sender_is_false(view, self.proposal_sender(proposal), "late proposal signature") {
+                        return Ok(());
+                    }
                     self.adopt_qc_by(&proposal.justify_qc, QcCarrier::AtOrBelowView)?;
                     if let Some(ref piggybacked) = proposal.prepare_qc {
                         self.adopt_qc_by(piggybacked, QcCarrier::AtOrBelowView)?;
@@ -2377,7 +2385,9 @@ impl ConsensusEngine {
             // AM38 item 1: a late timeout still carries its sender's lock --
             // the hidden lock a TC formed without it did not.
             if let ConsensusMessage::Timeout(ref timeout) = msg {
-                self.adopt_timeout_qc(timeout)?;
+                if !self.adopt_timeout_qc(timeout)? {
+                    return Ok(());
+                }
                 self.answer_stale_timeout(timeout)?;
                 self.note_view_behind(timeout)?;
             }
@@ -2798,15 +2808,25 @@ impl ConsensusEngine {
         };
         // AM48 1.2: only an authenticated higher-view carrier takes the node
         // from V to V + 1 on QC(V). A PrepareQC carrier must name its own
-        // QC's view, and a Timeout or Proposal must carry a valid signature
-        // of its sender for its view; otherwise its QC is adopted as from a
-        // carrier at or below the view (QC(V) in place, a QC above the view
-        // still enters after it). A badly signed message never moves the
-        // node out of V on QC(V) (second review of a2665ad48, F1).
+        // QC's view; one that does not is adopted as from a carrier at or
+        // below the view (QC(V) in place, a QC above the view still enters
+        // after it). A Timeout's or Proposal's own signature is looked at
+        // first: nothing of a message with a false one is used, and it takes
+        // no buffer slot. Under a set not known yet QC(V) is taken in place
+        // only (second review of a2665ad48, F1).
+        let current = self.round_state.current_view();
+        let sender = match msg {
+            // A QC below the view moves nothing here: no signature to pay for.
+            ConsensusMessage::Timeout(_) | ConsensusMessage::Proposal(_) if qc.view < current => return Ok(false),
+            ConsensusMessage::Timeout(t) => self.timeout_sender(t),
+            ConsensusMessage::Proposal(p) => self.proposal_sender(p),
+            _ => SenderSignature::Good,
+        };
+        if self.sender_is_false(msg_view, sender, "signature of a message ahead of this node") {
+            return Ok(false);
+        }
         let mismatched_pqc = matches!(msg, ConsensusMessage::PrepareQC(pqc) if pqc.qc.view != pqc.view);
-        if mismatched_pqc
-            || (qc.view == self.round_state.current_view() && !self.carrier_signature_verifies(msg))
-        {
+        if mismatched_pqc || (qc.view == current && sender == SenderSignature::UnknownSet) {
             return Ok(match self.adopt_qc_by(&qc, QcCarrier::AtOrBelowView)? {
                 super::adoption::QcAdoption::Entered => true,
                 super::adoption::QcAdoption::Unverified => {
@@ -2835,34 +2855,6 @@ impl ConsensusEngine {
             ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_) => return Ok(false),
         };
         Ok(self.jump_by_carried_qc(&qc, carried, msg_view, "QC carried for a view jump")?.entered())
-    }
-
-    /// Whether a future-view carrier's own signature verifies: a Timeout's
-    /// sender over its view, a Proposal's proposer (the leader of its view)
-    /// over its view, block and changes, each against the set known exactly
-    /// for that view. Anything else, or an unknown set, is `false`.
-    fn carrier_signature_verifies(&self, msg: &ConsensusMessage) -> bool {
-        match msg {
-            ConsensusMessage::Timeout(t) => self
-                .epoch_manager
-                .known_validator_set_for_view(t.view)
-                .and_then(|set| set.get_public_key(t.sender).ok())
-                .is_some_and(|pk| {
-                    self.signing_profile.verify_single(pk, &self.signing_profile.timeout_message(t.view), &t.signature)
-                }),
-            ConsensusMessage::Proposal(p) => {
-                let Some(set) = self.epoch_manager.known_validator_set_for_view(p.view) else {
-                    return false;
-                };
-                if p.proposer != LeaderSelector::leader_for_view_with_tenure(p.view, self.leader_tenure, set) {
-                    return false;
-                }
-                let message = self.signing_profile.proposal_message(p.view, p.block_hash, &p.validator_changes);
-                set.get_public_key(p.proposer)
-                    .is_ok_and(|pk| self.signing_profile.verify_single(pk, &message, &p.signature))
-            }
-            _ => false,
-        }
     }
 
     /// The QC view jump for a QC carried by something that is not itself a
@@ -7429,6 +7421,7 @@ mod tests {
 
         let qc_view = 99u64;
         let forged_message_view = qc_view + 1_000;
+        let leader = engine.leader_index_for_view(forged_message_view);
         let block_hash = B256::repeat_byte(0xF6);
         let justify_qc =
             build_test_prepare_qc(qc_view, B256::repeat_byte(0xF7), &sks, &vs, &[0, 1, 2]);
@@ -7441,8 +7434,8 @@ mod tests {
             view: forged_message_view,
             block_hash,
             justify_qc,
-            proposer: 0,
-            signature: sks[0].sign(&msg),
+            proposer: leader,
+            signature: sks[leader as usize].sign(&msg),
             prepare_qc: None,
             tx_root_hash: None,
             validator_changes: None,
@@ -8954,6 +8947,10 @@ mod p1_effective_timer_tests;
 #[cfg(test)]
 #[path = "state_machine_rebroadcast_tests.rs"]
 mod rebroadcast_tests;
+
+#[cfg(test)]
+#[path = "state_machine_message_check_tests.rs"]
+mod message_check_tests;
 #[cfg(test)]
 #[path = "state_machine_am46_tests.rs"]
 mod am46_tests;

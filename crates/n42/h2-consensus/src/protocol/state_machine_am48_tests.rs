@@ -191,7 +191,7 @@ fn am48_1_2_a_qc_above_the_view_enters_the_view_after_it() {
     e.process_event(timeout(&e, &sks, 3, other(0, 0), q9)).expect("the late Timeout");
     assert_eq!(state(&e), (10, 9, 0), "a late carrier with a QC above the view still enters");
 
-    // A Timeout whose own signature fails: not counted, its QC still enters.
+    // A Timeout whose own signature fails: nothing of it is used.
     let (mut e, sks, vs, _rx, _log) = at_view_timed_out(0, 6);
     let q9 = qc(&e, &sks, &vs, 9);
     let ConsensusEvent::Message(ConsensusMessage::Timeout(mut bad)) = timeout(&e, &sks, 6, other(0, 0), q9) else {
@@ -199,7 +199,7 @@ fn am48_1_2_a_qc_above_the_view_enters_the_view_after_it() {
     };
     bad.signature = e.signing_profile.sign(&sks[0], b"not the timeout message");
     assert!(e.process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(bad))).is_err(), "the Timeout is refused");
-    assert_eq!(state(&e), (10, 9, 0), "its QC is still adopted by 1.2");
+    assert_eq!(state(&e), (6, 0, 1), "nor is its QC");
 
     // A Decide for a view above the current one: committed, the lock follows
     // the entry of the view after it.
@@ -426,9 +426,8 @@ fn am48_1_1_no_road_leaves_the_lock_above_the_view() {
 // Review of a4881a706: the remaining roads
 // ---------------------------------------------------------------------------
 
-/// A future Timeout whose own signature fails (finding 1): its QC is
-/// adopted as from a carrier at or below the view: QC(V) is raised in place
-/// and does not move the node; a QC above the view still enters after it.
+/// A future Timeout whose own signature fails (finding 1): its QC is not
+/// used, be it of this view or of one above.
 #[test]
 fn am48_a_bad_signature_future_timeout_never_moves_the_node_on_qc_v() {
     fn bad(e: &ConsensusEngine, sks: &Keys, view: u64, high: QuorumCertificate) -> ConsensusEvent {
@@ -441,13 +440,13 @@ fn am48_a_bad_signature_future_timeout_never_moves_the_node_on_qc_v() {
     let (mut e, sks, vs, _rx, log) = at_view_timed_out(0, 6);
     let q6 = qc(&e, &sks, &vs, 6);
     assert!(e.process_event(bad(&e, &sks, 7, q6)).is_err(), "refused");
-    assert_eq!(state(&e), (6, 6, 1), "QC(V): in place, no view move");
+    assert_eq!(state(&e), (6, 0, 1), "QC(V): no lock, no view move");
     assert!(!log.entered(7));
 
     let (mut e, sks, vs, _rx, _log) = at_view_timed_out(0, 6);
     let q9 = qc(&e, &sks, &vs, 9);
     assert!(e.process_event(bad(&e, &sks, 7, q9)).is_err(), "refused");
-    assert_eq!(state(&e), (10, 9, 0), "a QC above the view still enters after it");
+    assert_eq!(state(&e), (6, 0, 1), "nor a QC above the view");
 }
 
 /// A stale TC in a `view_cert/1` reply (finding 2, 1.3 and the section-6
@@ -564,7 +563,8 @@ fn am48_a_forged_qc_at_or_above_the_view_changes_nothing() {
 /// F1: QC(V) wrapped in a higher-view carrier whose own authentication
 /// fails (a Proposal with a garbage signature, a badly signed Timeout
 /// beyond the window, a PrepareQC whose view is not its QC's) does not move
-/// the node; the QC is raised in place. A validly signed carrier still
+/// the node. A PrepareQC has no sender, so its QC is raised in place; a QC
+/// beside a false signature is not used. A validly signed carrier still
 /// moves it to V + 1 (control).
 #[test]
 fn am48_f1_a_keyless_carrier_never_moves_the_node_on_qc_v() {
@@ -576,7 +576,7 @@ fn am48_f1_a_keyless_carrier_never_moves_the_node_on_qc_v() {
     let mut p = proposal(&e, &sks, 7, B256::repeat_byte(0x71), qc(&e, &sks, &vs, 6));
     p.signature = garbage(&e, &sks);
     let _ = e.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(p)));
-    assert_eq!(state(&e), (6, 6, 1), "(a) stays, lock raised in place");
+    assert_eq!(state(&e), (6, 0, 1), "(a) nothing changes");
     assert!(!log.entered(7));
 
     // (b) Timeout(66, hqc QC(6)), bad signature, beyond the window.
@@ -587,7 +587,7 @@ fn am48_f1_a_keyless_carrier_never_moves_the_node_on_qc_v() {
     };
     t.signature = garbage(&e, &sks);
     let _ = e.process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(t)));
-    assert_eq!(state(&e), (6, 6, 1), "(b) stays");
+    assert_eq!(state(&e), (6, 0, 1), "(b) nothing changes");
     assert!(!log.entered(7));
 
     // (c) PrepareQC{view 7, qc QC(6)}.
@@ -607,12 +607,116 @@ fn am48_f1_a_keyless_carrier_never_moves_the_node_on_qc_v() {
     let _ = e.process_event(timeout(&e, &sks, 66, other(me, 0), qc(&e, &sks, &vs, 6)));
     assert_eq!((e.current_view(), e.locked_qc().view), (7, 6), "a signed Timeout moves it");
 
-    // A keyless carrier with a QC above the view still enters after it (1.2).
+    // Nor does a QC above the view beside a false signature.
     let (mut e, sks, vs, _rx, _log) = at_view_timed_out(me, 6);
     let mut p = proposal(&e, &sks, 7, B256::repeat_byte(0x72), qc(&e, &sks, &vs, 8));
     p.signature = garbage(&e, &sks);
     let _ = e.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(p)));
-    assert_eq!(state(&e), (9, 8, 0));
+    assert_eq!(state(&e), (6, 0, 1));
+}
+
+/// Every road on which a signed message hands over a certificate, at view 6
+/// with the lock at genesis: a true QC beside a false signature changes
+/// nothing and the message is reported as refused; beside the right
+/// signature the same QC acts as before.
+#[test]
+fn a_certificate_is_used_only_beside_a_right_signature() {
+    let me = follower_of(&[5, 6, 7]);
+    type Build = fn(&ConsensusEngine, &Keys, &ValidatorSet) -> ConsensusMessage;
+    fn a_timeout(e: &ConsensusEngine, sks: &Keys, vs: &ValidatorSet, view: u64, high: u64) -> ConsensusMessage {
+        let ConsensusEvent::Message(message) = timeout(e, sks, view, other(e.my_index(), 0), qc(e, sks, vs, high)) else {
+            unreachable!("a Timeout")
+        };
+        message
+    }
+    fn a_proposal(e: &ConsensusEngine, sks: &Keys, vs: &ValidatorSet, view: u64, justify: u64) -> ConsensusMessage {
+        ConsensusMessage::Proposal(proposal(e, sks, view, B256::repeat_byte(0x73), qc(e, sks, vs, justify)))
+    }
+    fn a_new_view(e: &ConsensusEngine, sks: &Keys, vs: &ValidatorSet, high: u64) -> ConsensusMessage {
+        let leader = e.leader_index_for_view(5);
+        ConsensusMessage::NewView(NewView {
+            view: 5,
+            timeout_cert: tc(e, sks, 4, qc(e, sks, vs, high)),
+            leader,
+            signature: e.signing_profile.sign(&sks[leader as usize], &e.signing_profile.new_view_message(5)),
+        })
+    }
+    // The road, the message, and (view, lock) with the right signature.
+    let roads: [(&str, Build, (u64, u64)); 12] = [
+        ("late Timeout, QC below the view", |e, k, v| a_timeout(e, k, v, 3, 5), (6, 5)),
+        ("late Timeout, QC above the view", |e, k, v| a_timeout(e, k, v, 3, 9), (10, 9)),
+        ("current Timeout", |e, k, v| a_timeout(e, k, v, 6, 5), (6, 5)),
+        ("current Timeout, QC above the view", |e, k, v| a_timeout(e, k, v, 6, 9), (10, 9)),
+        ("Timeout ahead, QC of the view", |e, k, v| a_timeout(e, k, v, 7, 6), (7, 6)),
+        ("Timeout beyond the window", |e, k, v| a_timeout(e, k, v, 66, 9), (10, 9)),
+        ("late NewView", |e, k, v| a_new_view(e, k, v, 5), (6, 5)),
+        ("late NewView, QC above the view", |e, k, v| a_new_view(e, k, v, 8), (9, 8)),
+        ("late Proposal", |e, k, v| a_proposal(e, k, v, 5, 4), (6, 4)),
+        ("Proposal ahead", |e, k, v| a_proposal(e, k, v, 7, 6), (7, 6)),
+        ("Proposal beyond the window", |e, k, v| a_proposal(e, k, v, 66, 9), (10, 9)),
+        ("Proposal refused for its justify view", |e, k, v| a_proposal(e, k, v, 5, 9), (10, 9)),
+    ];
+    for (road, build, right) in roads {
+        let (mut e, sks, vs, _rx, _log) = at_view_timed_out(me, 6);
+        let mut message = build(&e, &sks, &vs);
+        let _ = e.process_event(ConsensusEvent::Message(message.clone()));
+        assert_eq!((e.current_view(), e.locked_qc().view), right, "{road}: the right signature");
+
+        let (mut e, sks, _vs, _rx, log) = at_view_timed_out(me, 6);
+        let entries = log.last();
+        let garbage = e.signing_profile.sign(&sks[me as usize], b"garbage");
+        match &mut message {
+            ConsensusMessage::Timeout(t) => t.signature = garbage,
+            ConsensusMessage::Proposal(p) => p.signature = garbage,
+            ConsensusMessage::NewView(nv) => nv.signature = garbage,
+            _ => unreachable!("a signed message with a certificate"),
+        }
+        assert!(e.process_event(ConsensusEvent::Message(message)).is_err(), "{road}: refused, and the caller is told");
+        assert_eq!(state(&e), (6, 0, 1), "{road}: a false signature");
+        assert_eq!(log.last(), entries, "{road}: nothing journalled");
+    }
+}
+
+/// A late proposal's piggybacked PrepareQC takes the same look first.
+#[test]
+fn a_late_proposals_second_certificate_waits_for_the_signature_too() {
+    let me = follower_of(&[5]);
+    for right in [true, false] {
+        let (mut e, sks, vs, _rx, _log) = at_view_timed_out(me, 6);
+        let mut p = proposal(&e, &sks, 5, B256::repeat_byte(0x74), QuorumCertificate::genesis());
+        p.prepare_qc = Some(qc(&e, &sks, &vs, 5));
+        if !right {
+            p.signature = e.signing_profile.sign(&sks[me as usize], b"garbage");
+        }
+        let _ = e.process_event(ConsensusEvent::Message(ConsensusMessage::Proposal(p)));
+        assert_eq!(state(&e), (6, if right { 5 } else { 0 }, 1), "right signature: {right}");
+    }
+}
+
+/// A stale Timeout is answered once per member and view: one with a false
+/// signature gets no answer and does not use the member's up.
+#[test]
+fn a_false_stale_timeout_does_not_use_up_the_members_answer() {
+    let (mut e, sks, _vs, mut rx, _log) = at_view_timed_out(0, 6);
+    let member = other(0, 0);
+    let ConsensusEvent::Message(ConsensusMessage::Timeout(right)) = timeout(&e, &sks, 3, member, QuorumCertificate::genesis())
+    else {
+        unreachable!("a Timeout")
+    };
+    let mut bad = right.clone();
+    bad.signature = e.signing_profile.sign(&sks[0], b"garbage");
+    let answers = |rx: &mut mpsc::Receiver<EngineOutput>| {
+        outputs(rx)
+            .iter()
+            .filter(|o| matches!(o, EngineOutput::SendToValidator(to, ConsensusMessage::Timeout(t)) if *to == member && t.view == 6))
+            .count()
+    };
+    assert!(e.process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(bad))).is_err(), "the caller is told");
+    assert_eq!(answers(&mut rx), 0);
+    e.process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(right.clone()))).expect("the member's own");
+    assert_eq!(answers(&mut rx), 1);
+    e.process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(right))).expect("again");
+    assert_eq!(answers(&mut rx), 0, "once per member and view");
 }
 
 /// F2: after a Decide(9) whose entry write failed (C = 9 above the view), a

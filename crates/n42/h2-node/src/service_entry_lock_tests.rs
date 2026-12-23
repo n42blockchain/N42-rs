@@ -10,6 +10,7 @@
 use super::halt_tests::commit_qc_for;
 use super::*;
 use super::net_tests::prepare_qc;
+use crate::service::lock_fetch::LockBlockWish;
 use crate::cp1_anchor::{lock_from_entry_commit, seed_from_anchor, AnchorSeed};
 use n42_h2_execution::{MockBehaviour, PersistedHeight};
 use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, TimeoutCertificate};
@@ -256,13 +257,14 @@ async fn an_entry_commit_qc_is_the_lock_and_its_absent_block_is_fetched() {
         let (mut rig, wanted, lock) = restart(found).await;
         assert_eq!((wanted, lock), (b, ENTRY), "by_tc {by_tc}");
         assert_eq!(rig.svc.engine.persistable_lock().view, LOCK, "not written as the lock before the block is durable");
-        assert_eq!(rig.svc.restored_lock_block, Some(b));
-        let mut asked = false;
+        assert_eq!(rig.svc.restored_lock_block, Some(LockBlockWish::new(b)));
+        let (mut asks, mut no_body) = (0, false);
         within(async {
             let fetch = async {
                 while !rig.svc.imported.contains(&b) {
-                    asked |= rig.svc.step().await.expect("a step").iter()
+                    no_body |= rig.svc.step().await.expect("a step").iter()
                         .any(|event| matches!(event, ServiceEvent::PayloadMissing { block_hash } if *block_hash == b));
+                    asks = rig.svc.restored_lock_block.map_or(asks, |wish| wish.asks);
                 }
             };
             let serve = async { while peer.svc.step().await.is_ok() {} };
@@ -272,9 +274,158 @@ async fn an_entry_commit_qc_is_the_lock_and_its_absent_block_is_fetched() {
             }
         })
         .await;
-        assert!(asked, "by_tc {by_tc}: asked for by hash");
-        let mut events = Vec::new();
-        rig.svc.request_restored_lock_block(&mut events);
-        assert!(events.is_empty() && rig.svc.restored_lock_block.is_none(), "here: not asked for again");
+        assert!(asks > 0, "by_tc {by_tc}: asked for by hash");
+        assert!(!no_body, "no vote waits for it: not reported as a missing body");
+        rig.svc.request_restored_lock_block(std::time::Instant::now());
+        assert_eq!(rig.svc.restored_lock_block, None, "here: not wanted any more");
     }
+}
+
+/// A restarted node locked on B by its entry `CommitQC`, connected to a peer
+/// that holds nothing, the wish for B not asked yet. Returns B's hash too.
+async fn wanting() -> (Rig, Rig, B256) {
+    let mut peer = node(4, 1, None).await;
+    let (mut rig, b, lock) =
+        restart(Found { journalled: &[1], commit: true, dial: Some(peer.addr.clone()), ..Found::default() }).await;
+    assert_eq!(lock, ENTRY);
+    within(async {
+        let connect = async {
+            while rig.svc.transport.connected_peer_ids().is_empty() {
+                rig.svc.step().await.expect("a step");
+            }
+        };
+        let serve = async { while peer.svc.step().await.is_ok() {} };
+        tokio::select! {
+            () = connect => {}
+            () = serve => panic!("the peer stopped"),
+        }
+    })
+    .await;
+    rig.svc.restored_lock_block = Some(LockBlockWish::new(b));
+    rig.svc.body_requested_at.clear();
+    (rig, peer, b)
+}
+
+fn asks(rig: &Rig) -> Option<u64> {
+    rig.svc.restored_lock_block.map(|wish| wish.asks)
+}
+
+/// Nobody has the block: the pauses double from 750 ms to 30 s, so an hour
+/// takes 125 asks (4,801 without them); a newly connected peer is asked at
+/// once and the pauses start again.
+#[tokio::test]
+async fn a_lock_block_nobody_has_is_asked_for_less_and_less() {
+    let (mut rig, peer, _) = Box::pin(wanting()).await;
+    let start = std::time::Instant::now();
+    let mut at = Vec::new();
+    for tick in 0..=(3_600 * 4) {
+        let before = asks(&rig);
+        rig.svc.request_restored_lock_block(start + Duration::from_millis(250) * tick);
+        if asks(&rig) != before {
+            at.push(tick * 250);
+        }
+    }
+    assert_eq!(at[..9], [0, 750, 2_250, 5_250, 11_250, 23_250, 47_250, 77_250, 107_250]);
+    assert_eq!((at.len(), asks(&rig)), (125, Some(125)));
+
+    let later = start + Duration::from_secs(3_601);
+    rig.svc.request_restored_lock_block(later);
+    assert_eq!(asks(&rig), Some(125), "not due");
+    let connected = TransportEvent::PeerConnected(*peer.svc.transport.local_peer_id());
+    rig.svc.handle_transport_event(connected).expect("handled");
+    for (after, want) in [(0, 126), (500, 126), (750, 127), (1_500, 127), (2_250, 128)] {
+        rig.svc.request_restored_lock_block(later + Duration::from_millis(after));
+        assert_eq!(asks(&rig), Some(want), "{after} ms after the peer connected");
+    }
+}
+
+/// The wish ends when the lock is on another block and when a commit at its
+/// height is known; a pull only suspends it.
+#[tokio::test]
+async fn the_wish_for_the_lock_block_ends_and_waits_for_a_pull() {
+    let (mut rig, peer, b) = Box::pin(wanting()).await;
+    let now = std::time::Instant::now();
+    let peer_id = *peer.svc.transport.local_peer_id();
+
+    rig.svc.catch_up = Some(CatchUp::new(peer_id, 1, 9));
+    rig.svc.request_restored_lock_block(now);
+    assert_eq!(asks(&rig), Some(0), "the pull brings it");
+    rig.svc.catch_up = None;
+    rig.svc.request_restored_lock_block(now);
+    assert_eq!(asks(&rig), Some(1), "asked for once the pull is over");
+
+    // A commit at its height: B's header is known, a block at 2 committed.
+    let header = block(2, block(1, ID.genesis_hash).0).1;
+    rig.svc.remember_block(b, &header);
+    rig.svc.committed_height = Some(1);
+    rig.svc.request_restored_lock_block(now);
+    assert_eq!(asks(&rig), Some(1), "committed below it only");
+    rig.svc.committed_height = Some(2);
+    rig.svc.request_restored_lock_block(now);
+    assert_eq!(asks(&rig), None);
+    rig.svc.committed_height = Some(1);
+
+    // The lock moves on.
+    rig.svc.restored_lock_block = Some(LockBlockWish::new(b));
+    let next = commit_qc_for(&rig, &[1, 2, 3], ENTRY + 1, B256::repeat_byte(0x33));
+    rig.svc.engine.adopt_verified_qc_by(&next, n42_h2_consensus::QcCarrier::AboveView).expect("adopted");
+    rig.svc.request_restored_lock_block(now + Duration::from_secs(1));
+    assert_eq!(asks(&rig), None);
+}
+
+/// A node halted on a conflicting commit asks for nothing.
+#[tokio::test]
+async fn a_halt_ends_the_wish_for_the_lock_block() {
+    let (mut rig, _peer, b) = Box::pin(wanting()).await;
+    let one = crate::sync_safety::Certified {
+        hash: b,
+        number: Some(2),
+        qc: commit_qc_for(&rig, &[1, 2, 3], ENTRY, b),
+        origin: crate::sync_safety::Origin::Committed,
+    };
+    let halt = crate::sync_safety::SyncHalt { kind: crate::sync_safety::HaltKind::Conflict, first: one.clone(), second: one };
+    rig.svc.enter_safety_halt(&halt, "test", None);
+    rig.svc.request_restored_lock_block(std::time::Instant::now());
+    assert_eq!(asks(&rig), None);
+}
+
+/// The execution layer calls the block INVALID: it is executed once and not
+/// fetched again. A refused body with other transactions than the header's is
+/// a forgery and leaves the wish.
+#[tokio::test]
+async fn an_invalid_lock_block_is_fetched_once() {
+    let (mut rig, mut peer, b) = Box::pin(wanting()).await;
+    let (_, header, body) = block(2, block(1, ID.genesis_hash).0);
+    let mut forged = rig.svc.decode_body(&body).expect("decodes");
+    forged.transactions.push(vec![1, 2, 3].into());
+    rig.svc.note_refused_body(&forged, "bad", false);
+    assert_eq!(asks(&rig), Some(0), "a forgery");
+
+    peer.svc.remember_block(b, &header);
+    peer.svc.remember_body(b, body);
+    let invalid = alloy_rpc_types_engine::PayloadStatusEnum::Invalid { validation_error: "bad".to_owned() };
+    rig.el.set_behaviour(MockBehaviour { new_payload_status: invalid, ..Default::default() });
+    let before = new_payloads(&rig);
+    within(async {
+        let refuse = async {
+            while asks(&rig).is_some() {
+                rig.svc.step().await.expect("a step");
+            }
+            // Longer than the first pauses together.
+            let until = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::timeout_at(until, rig.svc.step()).await.is_ok() {}
+        };
+        let serve = async { while peer.svc.step().await.is_ok() {} };
+        tokio::select! {
+            () = refuse => {}
+            () = serve => panic!("the peer stopped"),
+        }
+    })
+    .await;
+    assert!(!rig.svc.imported.contains(&b));
+    assert_eq!(new_payloads(&rig) - before, 1);
+}
+
+fn new_payloads(rig: &Rig) -> usize {
+    rig.el.calls().iter().filter(|call| format!("{call:?}").starts_with("NewPayload")).count()
 }

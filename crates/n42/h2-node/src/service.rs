@@ -810,7 +810,7 @@ pub struct H2Service<E> {
     start_anchor: Option<(QuorumCertificate, Vec<(B256, Header)>)>,
     /// The restored lock's block while it is not held here (see
     /// `service_lock_fetch.rs`).
-    restored_lock_block: Option<B256>,
+    restored_lock_block: Option<lock_fetch::LockBlockWish>,
     /// The highest pulled block the anchored import released for execution:
     /// with the committed head, where the next pull starts.
     sync_head: Option<(u64, B256)>,
@@ -3135,6 +3135,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// hash names the header alone, and a forged body under it must not halt
     /// this node (the rewards were checked when the body was decoded).
     fn note_refused_body(&mut self, block: &n42_h2_net::RawGossipBlock, reason: &str, certified: bool) {
+        self.lock_wish_refused(block);
         let own = n42_h2_consensus::header_view(&block.header)
             .is_ok_and(|view| self.engine.leader_of_view(view) == self.engine.my_index());
         if own
@@ -4925,6 +4926,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 debug!(target: "n42.h2.node", %peer, "peer connected");
                 self.send_vote_hello(peer);
                 self.view_cert_peer_up(peer);
+                self.lock_wish_peer_up();
             }
             TransportEvent::PeerDisconnected(peer) => {
                 self.direct_votes.forget_peer(&peer);
@@ -6893,7 +6895,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Whether this block's body may be asked of the fleet again, recording
     /// the ask if so.
     fn body_request_due(&mut self, block_hash: B256) -> bool {
-        let now = std::time::Instant::now();
+        self.body_request_due_at(block_hash, std::time::Instant::now())
+    }
+
+    fn body_request_due_at(&mut self, block_hash: B256, now: std::time::Instant) -> bool {
         if let Some(last) = self.body_requested_at.get(&block_hash)
             && now.duration_since(*last) < BODY_REQUEST_INTERVAL
         {
@@ -7194,7 +7199,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
         }
         self.request_missing_held_parent(events);
-        self.request_restored_lock_block(events);
+        self.request_restored_lock_block(std::time::Instant::now());
         self.redrive_standing_proposal(events);
         self.announce_view_if_due();
         // A pull's last imports are reported before another starts: the

@@ -1,3 +1,4 @@
+use alloy_primitives::B256;
 use n42_h2_primitives::consensus::{QuorumCertificate, ViewNumber};
 
 /// The phase within a consensus round (view).
@@ -28,6 +29,8 @@ pub struct RoundState {
     /// The highest QC this node has seen (safety lock).
     /// Nodes only vote for proposals that extend this QC (justify_qc.view >= locked_qc.view).
     locked_qc: QuorumCertificate,
+    /// View and block of a QC waited for as the lock ([`Self::await_lock`]).
+    awaited_lock: Option<(ViewNumber, B256)>,
     last_committed_qc: QuorumCertificate,
     consecutive_timeouts: u32,
     /// The last view in which this node cast a Round-1 vote.
@@ -52,6 +55,7 @@ impl RoundState {
             current_view: 1,
             phase: Phase::WaitingForProposal,
             locked_qc: genesis_qc.clone(),
+            awaited_lock: None,
             last_committed_qc: genesis_qc,
             consecutive_timeouts: 0,
             last_voted_view: 0,
@@ -76,6 +80,7 @@ impl RoundState {
             current_view: view,
             phase: Phase::WaitingForProposal,
             locked_qc,
+            awaited_lock: None,
             last_committed_qc,
             consecutive_timeouts,
             last_voted_view,
@@ -263,7 +268,7 @@ impl RoundState {
     pub fn commit(&mut self, commit_qc: QuorumCertificate) {
         self.phase = Phase::Committed;
         if commit_qc.view > self.locked_qc.view && commit_qc.view <= self.current_view {
-            self.locked_qc = commit_qc.clone();
+            self.set_lock(&commit_qc);
         }
         // Enforce monotonicity: last_committed_qc should never regress.
         if commit_qc.view >= self.last_committed_qc.view {
@@ -302,8 +307,27 @@ impl RoundState {
     /// Updates the locked QC if the given QC has a higher view.
     pub fn update_locked_qc(&mut self, qc: &QuorumCertificate) {
         if qc.view > self.locked_qc.view {
-            self.locked_qc = qc.clone();
+            self.set_lock(qc);
         }
+    }
+
+    fn set_lock(&mut self, qc: &QuorumCertificate) {
+        if self.awaited_lock == Some((qc.view, qc.block_hash)) {
+            self.awaited_lock = None;
+        }
+        self.locked_qc = qc.clone();
+    }
+
+    /// Waits for the QC of this view and block to be the lock, or no longer
+    /// for any (`None`). Once it was the lock the wait is over, whatever the
+    /// lock is later.
+    pub(super) const fn await_lock(&mut self, qc: Option<(ViewNumber, B256)>) {
+        self.awaited_lock = qc;
+    }
+
+    /// Whether the QC of [`Self::await_lock`] has not been the lock yet.
+    pub(super) const fn awaits_lock(&self) -> bool {
+        self.awaited_lock.is_some()
     }
 
     /// HotStuff-2 safety rule: a proposal is safe to vote on if its

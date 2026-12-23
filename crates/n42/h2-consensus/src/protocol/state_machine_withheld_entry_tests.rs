@@ -226,6 +226,23 @@ fn a_higher_lock_does_not_release_it() {
     assert_eq!(replied(&r.e, 0), Some(bytes(&r.cert)));
 }
 
+/// Released once, released for good: the certificate has gone out, so a
+/// later lock on another block does not take it back.
+#[test]
+fn a_release_is_kept_when_the_lock_moves_on() {
+    for by_tc in [false, true] {
+        let mut r = restarted(0, by_tc);
+        assert!(r.e.adopt_qc(&r.qc));
+        assert!(r.e.view_report_certificate().is_some(), "by_tc {by_tc}: reported");
+        let next = prepare_qc(&r.e, &r.sks, &r.vs, r.qc.view + 1, B256::repeat_byte(0x23));
+        let adoption = r.e.adopt_qc_by(&next, crate::QcCarrier::AtOrBelowView).expect("nothing to write");
+        assert_eq!(adoption, crate::QcAdoption::RaisedInPlace, "by_tc {by_tc}");
+        assert_eq!((r.e.current_view(), r.e.journalled_entry()), (NOW, Some(&r.cert)), "by_tc {by_tc}");
+        assert!(!r.e.withheld_entry(), "by_tc {by_tc}");
+        assert!(r.e.view_report_certificate().is_some(), "by_tc {by_tc}: reports go on");
+    }
+}
+
 /// A certificate this process entered a view by replaces the restored one
 /// and is not held back.
 #[test]

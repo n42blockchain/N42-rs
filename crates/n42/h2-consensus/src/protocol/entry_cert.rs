@@ -62,10 +62,6 @@ pub struct EntryState {
     /// The maximal certificate in the journal (written by this process, or
     /// restored at start).
     journalled: Option<EntryCertificate>,
-    /// `journalled` was restored at start with a QC above the lock that is no
-    /// commit QC, and neither its block's proof nor an entry of this process
-    /// has ended that yet ([`ConsensusEngine::withheld_entry`]).
-    withheld: bool,
     /// Ruling 52 (e): the views behind this one a valid Timeout arrived for
     /// ([`super::views_behind`]).
     pub(super) views_behind: std::collections::BTreeMap<ViewNumber, super::views_behind::Wish>,
@@ -152,7 +148,7 @@ impl ConsensusEngine {
                 let domain = self.entry_qc_domain(&cert);
                 self.vote_log.record_view_entry_with_timeouts(new_view, &cert, domain, timeouts)?;
                 self.entry.journalled = Some(cert);
-                self.entry.withheld = false;
+                self.round_state.await_lock(None);
                 Ok(())
             }
             None => self.vote_log.record_view_with_timeouts(new_view, timeouts),
@@ -203,7 +199,8 @@ impl ConsensusEngine {
             }
         }
         self.entry.journalled = best;
-        self.entry.withheld = self.entry_qc_above_lock().is_some_and(|qc| !self.is_commit_qc(qc));
+        let withheld = self.entry_qc_above_lock().filter(|qc| !self.is_commit_qc(qc)).map(|qc| (qc.view, qc.block_hash));
+        self.round_state.await_lock(withheld);
         let (enter, signed) = (self.journalled_enter(), self.highest_signed_view());
         if enter < signed {
             tracing::warn!(target: "n42::cl::entry", enter, signed,
@@ -253,12 +250,12 @@ impl ConsensusEngine {
     }
 
     /// The QC a withheld certificate carries (ruling 52): restored at start
-    /// above the lock, no commit QC, and not the lock by now. A higher lock on
+    /// above the lock, no commit QC, and never the lock since. A higher lock on
     /// another block does not end it: this QC still names a block that may
-    /// be nowhere.
+    /// be nowhere. Once ended it stays ended for this certificate
+    /// ([`super::round::RoundState::await_lock`]).
     pub fn withheld_entry_qc(&self) -> Option<&QuorumCertificate> {
-        let lock = self.round_state.locked_qc();
-        self.entry_qc().filter(|qc| self.entry.withheld && (qc.view, qc.block_hash) != (lock.view, lock.block_hash))
+        self.entry_qc().filter(|_| self.round_state.awaits_lock())
     }
 
     /// Whether the journalled certificate is withheld: it is not sent on.
@@ -270,7 +267,7 @@ impl ConsensusEngine {
     /// block of the certificate's QC, is durable and verified on this node.
     pub fn release_withheld_entry(&mut self, held: B256) {
         if self.entry_qc().is_some_and(|qc| qc.block_hash == held) {
-            self.entry.withheld = false;
+            self.round_state.await_lock(None);
         }
     }
 

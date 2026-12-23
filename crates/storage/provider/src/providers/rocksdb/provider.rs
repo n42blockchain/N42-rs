@@ -1750,9 +1750,10 @@ impl RocksDBProvider {
         // as storage history does; one address at a time this was ~147,000
         // serial point reads per persisted block at the fleet's tier.
         let phase = Instant::now();
+        let runs = crate::providers::n42_persist::history_runs();
         let shard_puts = account_history
             .into_par_iter()
-            .map(|(address, indices)| self.account_history_shards_to_put(address, indices))
+            .map(|(address, indices)| self.account_history_shards_to_put(address, indices, runs))
             .collect::<ProviderResult<Vec<_>>>()?;
         timers.save_blocks_account_history_reads.record(phase.elapsed());
 
@@ -1770,10 +1771,14 @@ impl RocksDBProvider {
 
     /// Prepares account history shard writes by reading the current last shard and appending
     /// indices: [`Self::storage_history_shards_to_put`] for accounts.
+    ///
+    /// N42: with `runs` (`N42_HISTORY_RUNS=1`) consecutive blocks are stored as one run. The
+    /// block numbers and the shard layout are the same, and every reader takes both forms.
     fn account_history_shards_to_put(
         &self,
         address: Address,
         indices: Vec<u64>,
+        runs: bool,
     ) -> ProviderResult<Vec<(ShardedKey<Address>, BlockNumberList)>> {
         if indices.is_empty() {
             return Ok(Vec::new());
@@ -1792,6 +1797,9 @@ impl RocksDBProvider {
         last_shard.append(indices).map_err(ProviderError::other)?;
 
         if last_shard.len() <= NUM_OF_INDICES_IN_SHARD as u64 {
+            if runs {
+                last_shard.0.optimize();
+            }
             return Ok(vec![(last_key, last_shard)]);
         }
 
@@ -1800,7 +1808,10 @@ impl RocksDBProvider {
         let mut shards = Vec::new();
 
         while let Some(chunk) = chunks_peekable.next() {
-            let shard = BlockNumberList::new_pre_sorted(chunk);
+            let mut shard = BlockNumberList::new_pre_sorted(chunk);
+            if runs {
+                shard.0.optimize();
+            }
             let highest_block_number = if chunks_peekable.peek().is_some() {
                 shard.iter().next_back().expect("`chunks` does not return empty list")
             } else {
@@ -4264,6 +4275,67 @@ mod tests {
         let result =
             provider.snapshot().account_history_info(address, 150, Some(100), 150).unwrap();
         assert_eq!(result, HistoryInfo::MaybeInPlainState);
+    }
+
+    /// N42: shards stored as runs hold the same blocks under the same keys, answer the same
+    /// lookups and unwind the same way; an account that changes in every block stays a few bytes.
+    #[test]
+    fn n42_history_runs_change_only_the_size_of_a_shard() {
+        let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+        let [plain, runs] = dirs.each_ref().map(|dir| {
+            RocksDBBuilder::new(dir.path()).with_default_tables().build().unwrap()
+        });
+        let every = Address::repeat_byte(0x11);
+        let gaps = Address::repeat_byte(0x22);
+        let append = |provider: &RocksDBProvider, as_runs: bool, address, indices: Vec<u64>| {
+            let shards =
+                provider.account_history_shards_to_put(address, indices, as_runs).unwrap();
+            for (key, shard) in shards {
+                provider.put::<tables::AccountsHistory>(key, &shard).unwrap();
+            }
+        };
+        // More than one shard, in batches of three blocks; the switch turned on half way for one
+        // address, so runs are appended to a shard written without them.
+        for first in (1..=2_400u64).step_by(3) {
+            let blocks = first..first + 3;
+            for (provider, as_runs) in [(&plain, false), (&runs, true)] {
+                append(provider, as_runs, every, blocks.clone().collect());
+                let sparse: Vec<_> = blocks.clone().filter(|b| b % 7 < 3).collect();
+                append(provider, as_runs && first > 1_200, gaps, sparse);
+            }
+        }
+        for address in [every, gaps] {
+            assert_eq!(
+                plain.account_history_shards(address).unwrap().iter().map(|(k, v)| (k.clone(), v.iter().collect::<Vec<_>>())).collect::<Vec<_>>(),
+                runs.account_history_shards(address).unwrap().iter().map(|(k, v)| (k.clone(), v.iter().collect::<Vec<_>>())).collect::<Vec<_>>(),
+            );
+            for block in [1, 2, 3, 1_199, 1_200, 1_999, 2_000, 2_001, 2_399, 2_400, 2_401] {
+                for tip in [1_500, 2_400] {
+                    assert_eq!(
+                        plain.snapshot().account_history_info(address, block, None, tip).unwrap(),
+                        runs.snapshot().account_history_info(address, block, None, tip).unwrap(),
+                        "{address} at {block}, tip {tip}"
+                    );
+                }
+            }
+        }
+        let size = |provider: &RocksDBProvider| -> usize {
+            provider.account_history_shards(every).unwrap().iter().map(|(_, v)| v.to_bytes().len()).sum()
+        };
+        assert!(size(&plain) > 4_000, "two bytes a block: {}", size(&plain));
+        assert!(size(&runs) < 100, "one run a shard: {}", size(&runs));
+
+        for provider in [&plain, &runs] {
+            let batch = provider.unwind_account_history_indices(&[(every, 1_001), (gaps, 1_001)]).unwrap();
+            provider.commit_batch(batch).unwrap();
+        }
+        for address in [every, gaps] {
+            let blocks = |provider: &RocksDBProvider| -> Vec<u64> {
+                provider.account_history_shards(address).unwrap().iter().flat_map(|(_, v)| v.iter().collect::<Vec<_>>()).collect()
+            };
+            assert_eq!(blocks(&plain), blocks(&runs));
+            assert_eq!(blocks(&runs).last().copied().map(|b| b <= 1_000), Some(true));
+        }
     }
 
     #[test]

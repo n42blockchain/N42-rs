@@ -231,6 +231,16 @@ pub(crate) fn account_history_off() -> bool {
     })
 }
 
+/// Whether account-history shards are stored run-length encoded (`N42_HISTORY_RUNS=1`). Read once.
+///
+/// A shard is rewritten whole whenever its account changes and costs about two bytes a block as a
+/// plain list; an account that changes in every block is one run of a few bytes. The encoding is
+/// the roaring format's own, so any reader takes either form.
+pub(crate) fn history_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("N42_HISTORY_RUNS").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Test helper: overrides `N42_ACCOUNT_HISTORY=off` on this thread (`None` restores the env).
 #[cfg(test)]
 pub(crate) fn set_account_history_off_override(value: Option<bool>) {

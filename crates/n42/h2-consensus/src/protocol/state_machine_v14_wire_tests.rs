@@ -111,7 +111,7 @@ fn an_unknown_domain_is_resolved_by_verification_never_assumed() {
 }
 
 /// The journal gets the domain of the entry's QC (a TC's HighQC's); a
-/// restore seeds it back without verifying, a missing one reads Unknown.
+/// restore records the domain that verifies, whatever the tag.
 #[test]
 fn entries_are_journalled_and_restored_with_their_qc_domain() {
     let (mut e, sks, vs, _rx) = engine(0, true, VoteRules::PROFILE1);
@@ -133,16 +133,20 @@ fn entries_are_journalled_and_restored_with_their_qc_domain() {
         ]
     );
 
-    // A restart: the journalled domain is recorded as is (no verification:
-    // a forged one could only make the requester refuse this node's report).
+    // A restart: verified, and recorded in the domain that verified,
+    // whatever the journal's tag says (none in an old journal).
+    for tag in [QcDomain::Vote, QcDomain::Unknown, QcDomain::Commit(B256::ZERO)] {
+        let (mut restarted, ..) = engine(0, true, VoteRules::PROFILE1);
+        restarted.restore_entry_certificates_with_domains(vec![(EntryCertificate::Qc(unseen.clone()), tag)]);
+        assert_eq!(restarted.qc_domain(&unseen), QcDomain::Vote, "tagged {tag:?}");
+    }
+    // One that does not verify leaves no record at all.
     let (mut restarted, ..) = engine(0, true, VoteRules::PROFILE1);
-    let mut stored = unseen;
-    stored.view = 30;
-    restarted.restore_entry_certificates_with_domains(vec![(EntryCertificate::Qc(stored.clone()), QcDomain::Vote)]);
-    assert_eq!(restarted.qc_domain(&stored), QcDomain::Vote);
-    let (mut old_journal, ..) = engine(0, true, VoteRules::PROFILE1);
-    old_journal.restore_entry_certificates_with_domains(vec![(EntryCertificate::Qc(stored.clone()), QcDomain::Unknown)]);
-    assert_eq!(old_journal.qc_domain(&stored), QcDomain::Unknown, "a journal without the tag");
+    let mut forged = unseen;
+    forged.view = 30;
+    restarted.restore_entry_certificates_with_domains(vec![(EntryCertificate::Qc(forged.clone()), QcDomain::Vote)]);
+    assert_eq!(restarted.qc_domain(&forged), QcDomain::Unknown);
+    assert!(restarted.journalled_entry().is_none());
 }
 
 /// Under H2-v4 every Commit QC signs the zero changes_hash
@@ -284,8 +288,9 @@ fn a_member_that_joined_by_a_jc_reports_kind_four() {
 fn a_wrong_kind_is_refused_as_forged() {
     let (mut es, sks, vs, _rxs) = engines();
     let commit = commit_qc(&es[2], &sks, &vs, 7, B256::repeat_byte(0x67), B256::ZERO);
-    // A journal that (wrongly) says Vote: restored without verification.
-    es[2].restore_entry_certificates_with_domains(vec![(EntryCertificate::Qc(commit), QcDomain::Vote)]);
+    // A memo that (wrongly) says Vote.
+    es[2].note_qc_domain(&commit, QcDomain::Vote);
+    es[2].entry_journal_for_tests(EntryCertificate::Qc(commit));
     es[2].advance_to_view(8).expect("view 8");
     let nonce = B256::repeat_byte(0x24);
     let body = es[2].view_report(nonce).expect("a report");
@@ -293,6 +298,20 @@ fn a_wrong_kind_is_refused_as_forged() {
     let refusal = es[0].check_view_report(&body, nonce).expect_err("refused");
     assert_eq!(refusal.check(), "qc_aggregate");
     assert!(refusal.is_forged());
+}
+
+/// A journal whose tag is wrong is put right by the check at start: the
+/// report carries the kind that verifies, and it counts.
+#[test]
+fn a_wrong_tag_in_the_journal_is_corrected_at_start() {
+    let (mut es, sks, vs, _rxs) = engines();
+    let commit = commit_qc(&es[2], &sks, &vs, 7, B256::repeat_byte(0x67), B256::ZERO);
+    es[2].restore_entry_certificates_with_domains(vec![(EntryCertificate::Qc(commit), QcDomain::Vote)]);
+    es[2].advance_to_view(8).expect("view 8");
+    let nonce = B256::repeat_byte(0x26);
+    let body = es[2].view_report(nonce).expect("a report");
+    assert_eq!(kind_and_v_m(&body), (CERT_KIND_COMMIT_QC, 8));
+    es[0].check_view_report(&body, nonce).expect("counts");
 }
 
 /// The E < S silence on the responder: no body at all, then a body once an

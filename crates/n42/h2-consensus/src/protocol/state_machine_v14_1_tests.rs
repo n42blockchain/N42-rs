@@ -514,3 +514,51 @@ fn an_ordinary_stall_does_not_silence_the_members() {
     }
     assert_eq!(floor, Some(24));
 }
+
+// ---------------------------------------------------------------------------
+// E: only certificates that verify again at start
+// ---------------------------------------------------------------------------
+
+/// A journalled certificate of each kind with a bad signature (its slot's
+/// checksum is right): it does not count in E, it is not sent, and a lower
+/// one that verifies is used in its place.
+#[test]
+fn a_restored_certificate_that_does_not_verify_is_dropped() {
+    let (probe, sks, vs, _rx, _log) = recovered(0, 6, 0);
+    let good = EntryCertificate::Tc(tc_by(&probe, &sks, &vs, 5, &[1, 2, 3]));
+    let mut bad_tc = tc_by(&probe, &sks, &vs, 9, &[1, 2, 3]);
+    bad_tc.view = 10;
+    let mut bad_qc = super::profile1_tests::prepare_qc(&probe, &sks, &vs, 9, B256::repeat_byte(9));
+    bad_qc.block_hash = B256::repeat_byte(10);
+    // The TC's own aggregate is right, its HighQC's is not.
+    let mut bad_high = tc_by(&probe, &sks, &vs, 10, &[1, 2, 3]);
+    bad_high.high_qc = bad_qc.clone();
+    // Its own aggregate and its HighQC are right, but the HighQC is not below it.
+    let mut high_above = tc_by(&probe, &sks, &vs, 10, &[1, 2, 3]);
+    high_above.high_qc = super::profile1_tests::prepare_qc(&probe, &sks, &vs, 10, B256::repeat_byte(9));
+    let mut not_genesis = tc_by(&probe, &sks, &vs, 10, &[1, 2, 3]);
+    not_genesis.high_qc.block_hash = B256::repeat_byte(1);
+    let bad_jc = JoinCertificate::new(vec![(1, 11), (2, 12)], bad_tc.aggregate_signature.clone());
+    for (what, bad) in [
+        ("TC", EntryCertificate::Tc(bad_tc)),
+        ("QC", EntryCertificate::Qc(bad_qc)),
+        ("HighQC", EntryCertificate::Tc(bad_high)),
+        ("HighQC not below", EntryCertificate::Tc(high_above)),
+        ("view-0 HighQC", EntryCertificate::Tc(not_genesis)),
+        ("JC", EntryCertificate::Jc(bad_jc)),
+    ] {
+        let (mut e, ..) = recovered(0, 6, 6);
+        e.restore_entry_certificates(vec![bad.clone()]);
+        assert!(e.journalled_entry().is_none(), "{what}: held");
+        assert_eq!(e.journalled_enter(), 1, "{what}");
+        assert!(e.view_report(NONCE).is_none(), "{what}: E = 1 < S = 6");
+        // Beside a valid lower one, in either slot order.
+        for slots in [vec![bad.clone(), good.clone()], vec![good.clone(), bad]] {
+            let (mut e, ..) = recovered(0, 6, 6);
+            e.restore_entry_certificates(slots);
+            assert_eq!(e.journalled_entry().map(EntryCertificate::view), Some(5), "{what}");
+            let (cert, v_m) = e.view_report_certificate().expect("answers by the valid one");
+            assert_eq!((cert.view(), v_m), (5, 6), "{what}");
+        }
+    }
+}

@@ -252,7 +252,7 @@ impl ViewReports {
             enter = counted.enter, counted = c.w0.counted() + 1, "view report counted");
         let outcome = engine.count_view_report(&mut c.w0, nonce, &counted)?;
         let responders: Vec<String> = c.responders.iter().map(|(member, peer)| format!("{member}@{peer}")).collect();
-        self.due = Some(DueFloor { outcome: outcome.clone(), responders: responders.join(","), round: c.w0.rounds() as u64 });
+        self.due = Some(DueFloor { outcome: outcome.clone(), responders: responders.join(","), round: c.w0.rounds() });
         Some(outcome)
     }
 

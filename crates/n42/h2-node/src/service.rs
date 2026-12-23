@@ -318,6 +318,8 @@ pub struct H2Service<E> {
     /// refuses to publish before a mesh forms, which is the normal state of a
     /// node that started before its fleet, so these are retried rather than lost.
     outbox: Vec<n42_h2_primitives::consensus::ConsensusMessage>,
+    /// Messages refused with every peer's send queue full.
+    lost_publish: crate::lost_publish::LostMessages,
     /// Builds the payload attributes for a block this node proposes. `None`
     /// means this node never proposes — see the module docs.
     ///
@@ -2417,6 +2419,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             identity,
             validator_count,
             outbox: Vec::new(),
+            lost_publish: crate::lost_publish::LostMessages::default(),
             payload_attributes: None,
             chain_seal_key: None,
             header_qc: Arc::default(),
@@ -2872,6 +2875,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.engine.halt_voting("commit_conflict");
         self.driver.halt();
         self.outbox.clear();
+        self.lost_publish.clear();
         self.body_outbox.clear();
         self.ready_bodies.clear();
         self.held_bodies.clear();
@@ -7063,6 +7067,18 @@ impl<E: ExecutionLayer> H2Service<E> {
         events: &mut Vec<ServiceEvent>,
         duplicate_timeout: DuplicateTimeout,
     ) {
+        self.publish_or_keep(message, events, duplicate_timeout, false);
+    }
+
+    /// [`Self::publish_with`]; `was_lost`: gossipsub noted these bytes as
+    /// published once and nobody got them, so a duplicate is no success.
+    fn publish_or_keep(
+        &mut self,
+        message: n42_h2_primitives::consensus::ConsensusMessage,
+        events: &mut Vec<ServiceEvent>,
+        duplicate_timeout: DuplicateTimeout,
+        was_lost: bool,
+    ) {
         let view = message.view();
         if self.safety_halt.is_some() {
             debug!(target: "n42.h2.node", kind = message_kind(&message), view, "safety halt: consensus message not sent");
@@ -7117,36 +7133,22 @@ impl<E: ExecutionLayer> H2Service<E> {
             // A duplicate is already on the wire — engines re-broadcast by
             // design, and gov5's message id is a hash of the payload.
             Ok(_) => events.push(ServiceEvent::Published { view }),
+            Err(err) if was_lost && err.is_already_published() => {
+                self.send_timeout_directly(&message, &envelope, duplicate_timeout, rpc_peers.is_some());
+                self.lost_publish.keep_again(message, std::time::Instant::now());
+            }
             Err(err) if err.is_already_published() => {
                 // Local gossip de-duplication does not mean late subscribers
                 // received this timeout. Retries must remain deliverable after
                 // the gossip history has expired while its id is still cached.
-                if duplicate_timeout != DuplicateTimeout::Drop
-                    && matches!(message, n42_h2_primitives::consensus::ConsensusMessage::Timeout(_))
-                {
-                    let peers = duplicate_timeout_peers(
-                        duplicate_timeout,
-                        |index| self.direct_votes.peer_of(index),
-                        self.transport.connected_peer_ids(),
-                    );
-                    // A peer that took it over the AM42 transport needs no
-                    // second copy; the others (older n42-rs pins) keep the
-                    // vote-protocol fallback during the roll-out.
-                    let peers = match &rpc_peers {
-                        Some(_) => self.consensus_msgs.fallback_peers(&peers),
-                        None => peers,
-                    };
-                    debug!(target: "n42.h2.node", view, peers = peers.len(),
-                           "duplicate timeout gossip; retransmitting directly");
-                    // Bind RPC retries to the full chain identity even when
-                    // normal consensus gossip uses the native topic.
-                    if let Ok(bytes) = n42_h2_wire::h2_v4::encode_gossip(&envelope) {
-                        for peer in peers {
-                            self.transport.send_vote(peer, n42_h2_net::VoteRequest::Envelope(bytes.clone()));
-                        }
-                    }
-                }
+                self.send_timeout_directly(&message, &envelope, duplicate_timeout, rpc_peers.is_some());
                 events.push(ServiceEvent::Published { view });
+            }
+            Err(err) if err.is_lost_to_full_queues() => {
+                warn!(target: "n42.h2.node", kind = message_kind(&message), view, waiting = self.lost_publish.len(),
+                      "every peer's send queue is full; nobody got the message, kept for a later publish");
+                self.send_timeout_directly(&message, &envelope, duplicate_timeout, rpc_peers.is_some());
+                self.lost_publish.keep(message, std::time::Instant::now());
             }
             Err(err) if err.is_transient() => {
                 debug!(target: "n42.h2.node", view, "mesh not ready; queueing");
@@ -7154,6 +7156,40 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             Err(err) => {
                 warn!(target: "n42.h2.node", %err, view, "publish failed");
+            }
+        }
+    }
+
+    /// Hands a Timeout gossip does not carry now to the peers directly, over
+    /// the vote protocol; any other message, and a relayed one, is left.
+    fn send_timeout_directly(
+        &mut self,
+        message: &n42_h2_primitives::consensus::ConsensusMessage,
+        envelope: &H2V4Envelope,
+        to: DuplicateTimeout,
+        sent_by_rpc: bool,
+    ) {
+        if to == DuplicateTimeout::Drop
+            || !matches!(message, n42_h2_primitives::consensus::ConsensusMessage::Timeout(_))
+        {
+            return;
+        }
+        let peers = duplicate_timeout_peers(
+            to,
+            |index| self.direct_votes.peer_of(index),
+            self.transport.connected_peer_ids(),
+        );
+        // A peer that took it over the AM42 transport needs no second copy;
+        // the others (older n42-rs pins) keep the vote-protocol fallback
+        // during the roll-out.
+        let peers = if sent_by_rpc { self.consensus_msgs.fallback_peers(&peers) } else { peers };
+        debug!(target: "n42.h2.node", view = message.view(), peers = peers.len(),
+               "duplicate timeout gossip; retransmitting directly");
+        // Bind RPC retries to the full chain identity even when normal
+        // consensus gossip uses the native topic.
+        if let Ok(bytes) = n42_h2_wire::h2_v4::encode_gossip(envelope) {
+            for peer in peers {
+                self.transport.send_vote(peer, n42_h2_net::VoteRequest::Envelope(bytes.clone()));
             }
         }
     }
@@ -11163,8 +11199,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         if consensus_mesh == 0 {
             return;
         }
+        let lost = self.lost_publish.take_due(std::time::Instant::now(), self.engine.current_view());
         for message in std::mem::take(&mut self.outbox) {
             self.publish(message, events);
+        }
+        for message in lost {
+            self.publish_or_keep(message, events, DuplicateTimeout::AllPeers, true);
         }
     }
 

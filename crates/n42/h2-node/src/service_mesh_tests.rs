@@ -591,3 +591,64 @@ async fn a_fleet_copy_of_a_locally_admitted_transaction_answered_already_known_i
     settle(&mut a, &mut b, 300).await;
     assert_eq!(Vec::from(a.svc.inbound_transactions.clone()), vec![u], "T was not echoed");
 }
+
+/// Under load: `a`'s send queue to its only peer is full, so what `a`
+/// publishes reaches nobody, while gossipsub calls the same bytes a repeat
+/// for 30 s, and longer while nothing else passes. Each kind is kept until it
+/// really goes out, and a Timeout goes directly at once. Runs 40 s:
+/// gossipsub's clock cannot be moved.
+#[tokio::test]
+async fn a_message_refused_with_full_queues_arrives_later() {
+    use n42_h2_primitives::consensus::{CommitVote, ConsensusMessage, QuorumCertificate, TimeoutMessage, Vote};
+    let (mut a, mut b) = meshed().await;
+    let view = a.svc.engine.current_view();
+    let signature = a.keys[0].sign(b"not looked at by the transport");
+    let block_hash = B256::repeat_byte(0x77);
+    let messages = [
+        ConsensusMessage::Vote(Vote { view, block_hash, voter: 0, signature: signature.clone() }),
+        ConsensusMessage::CommitVote(CommitVote { view, block_hash, voter: 0, signature: signature.clone() }),
+        ConsensusMessage::Timeout(TimeoutMessage { view, high_qc: QuorumCertificate::genesis(), sender: 0, signature }),
+    ];
+    // Nothing is sent while the transport is not polled: the queue fills.
+    let mut full = false;
+    for n in 0..20_000u32 {
+        match a.svc.transport.publish_transactions(n.to_be_bytes().to_vec()) {
+            Ok(_) => {}
+            Err(err) => {
+                assert!(err.is_lost_to_full_queues(), "{err}");
+                full = true;
+                break;
+            }
+        }
+    }
+    assert!(full, "the send queue has a bound");
+    b.seen.clear();
+    let mut events = Vec::new();
+    for message in &messages {
+        a.svc.publish(message.clone(), &mut events);
+        let envelope = wire_bridge::to_wire(message, ID, B256::ZERO).expect("encodes");
+        assert!(a.svc.transport.publish(&envelope).expect_err("refused").is_already_published(), "gossipsub's claim");
+    }
+    assert!(events.is_empty(), "nothing is reported as published");
+    assert_eq!((a.svc.lost_publish.len(), a.svc.outbox.len()), (messages.len(), 0));
+
+    settle(&mut a, &mut b, 6_000).await;
+    a.svc.flush_outbox(&mut events);
+    assert_eq!(a.svc.lost_publish.len(), messages.len(), "not before the seen time is over");
+    assert!(b.seen.contains(&"direct_vote"), "the Timeout went directly");
+    assert!(!b.seen.contains(&"envelope"), "by gossip nothing came");
+
+    settle(&mut a, &mut b, 26_000).await;
+    a.svc.flush_outbox(&mut events);
+    assert_eq!(a.svc.lost_publish.len(), messages.len(), "a silent network: the old ids are still noted");
+    assert!(events.is_empty(), "and that is not taken for a success");
+
+    // Anything else that passes makes gossipsub forget what has expired.
+    a.svc.transport.publish_transactions(b"something else".to_vec()).expect("published");
+    settle(&mut a, &mut b, 2_500).await;
+    a.svc.flush_outbox(&mut events);
+    assert_eq!(a.svc.lost_publish.len(), 0);
+    assert_eq!(events.len(), messages.len(), "each is published now");
+    settle(&mut a, &mut b, 3_000).await;
+    assert_eq!(b.seen.iter().filter(|kind| **kind == "envelope").count(), messages.len(), "and arrives once");
+}

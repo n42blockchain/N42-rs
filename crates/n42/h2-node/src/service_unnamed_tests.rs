@@ -10,6 +10,7 @@ use super::net_tests::pump;
 use super::*;
 use n42_h2_consensus::ProposerSchedule;
 use n42_h2_primitives::bls::AggregateSignature;
+use n42_h2_primitives::consensus::{EntryCertificate, QcDomain};
 use n42_h2_wire::h2_v4::{commit_signing_message, proposal_signing_message, timeout_signing_message, vote_signing_message};
 use n42_h2_wire::h2_wire::{H2Proposal, H2QuorumCertificate, H2Timeout, H2TimeoutCertificate};
 
@@ -1715,4 +1716,68 @@ async fn a_waiting_block_is_served_by_hash() {
     .await;
     assert_eq!(reply.expect("a reply").expect("served").rlp, blocks[1].2);
     assert!(holder.waits(&blocks[1]) && !holder.executed().contains(&blocks[1].0));
+}
+
+/// A member restarted with an entry certificate for `block` that it holds
+/// back, recorded in `domain`; `damaged`: its signature does not hold.
+async fn holding_back(domain: QcDomain, damaged: bool, dir: &std::path::Path) -> (Stage, Block) {
+    let stage = Stage::at_view_2(1).await;
+    let block = stage.block_on(&stage.base.1, 1, 7);
+    let mut qc = stage.qc(4, block.0);
+    if damaged {
+        qc.aggregate_signature = stage.quorum(b"another message");
+    }
+    let qc = wire_bridge::qc_to_engine(&qc, 4, "test").expect("a QC");
+    let Stage { mut rig, schedule, base } = stage;
+    rig.svc = rig.svc.with_block_journal(crate::block_journal::BlockJournal::open(dir).expect("journal"));
+    rig.svc.engine.restore_entry_certificates_with_domains([(EntryCertificate::Qc(qc), domain)]);
+    assert!(rig.svc.engine.withheld_entry());
+    (Stage { rig, schedule, base }, block)
+}
+
+/// The block of an entry certificate that is held back is named by it,
+/// whether or not the journal kept the certificate's domain: fetched and
+/// executed. One that does not verify names nothing.
+#[tokio::test]
+async fn the_block_of_a_withheld_entry_certificate_is_fetched_and_executed() {
+    for (domain, damaged) in [(QcDomain::Vote, false), (QcDomain::Unknown, false), (QcDomain::Unknown, true)] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut stage, block) = Box::pin(holding_back(domain, damaged, dir.path())).await;
+        let mut peer = server(&mut stage, std::slice::from_ref(&block)).await;
+        let time = Duration::from_secs(if damaged { 2 } else { 10 });
+        Box::pin(drive(&mut stage, &mut [&mut peer], time, |stage, _| stage.rig.svc.imported.contains(&block.0))).await;
+        assert_eq!(stage.executed().contains(&block.0), !damaged, "{domain:?}, damaged {damaged}");
+    }
+}
+
+/// Its body may be in the store alone, with nothing in the driver: it is
+/// executed from there, with no peer at all.
+#[tokio::test]
+async fn a_withheld_block_only_the_store_has_is_executed() {
+    for domain in [QcDomain::Vote, QcDomain::Unknown] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut stage, block) = Box::pin(holding_back(domain, false, dir.path())).await;
+        stage.rig.svc.remember_block(block.0, &block.1);
+        stage.rig.svc.remember_body(block.0, block.2.clone());
+        for _ in 0..3 {
+            within(stage.rig.svc.recheck_withheld_entry()).await;
+            stage.drain().await;
+        }
+        assert!(stage.rig.svc.imported.contains(&block.0), "{domain:?}");
+        assert_eq!(executions(&stage, block.0), 1, "{domain:?}: started by one road");
+    }
+}
+
+/// Its parent may be in the execution layer without this service knowing:
+/// the block is executed all the same.
+#[tokio::test]
+async fn a_withheld_block_whose_parent_only_the_layer_has_is_executed() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let (mut stage, block) = Box::pin(holding_back(QcDomain::Unknown, false, dir.path())).await;
+    stage.rig.svc.imported.remove(&stage.base.0);
+    stage.rig.svc.remember_block(block.0, &block.1);
+    stage.rig.svc.remember_body(block.0, block.2.clone());
+    within(stage.rig.svc.recheck_withheld_entry()).await;
+    stage.drain().await;
+    assert!(stage.executed().contains(&block.0));
 }

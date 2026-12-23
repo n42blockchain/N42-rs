@@ -217,8 +217,16 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         }
         if self.body_is_here(&block) {
+            // At the pause every road to an open block shares, when the block
+            // or an ancestor whose body is here can run on an imported parent.
+            if self.gates_unnamed() && self.importable_ancestor(block).is_some() {
+                self.start_at_a_pause(block);
+                return;
+            }
+            // Else the execution layer may know the parent: it is asked.
             let parent = self.block_headers.get(&block).map(|header| header.parent_hash);
             if StandingRedrive::due(&mut self.withheld_entry.redrive, block, parent, now) {
+                self.payload_from_store(block);
                 self.ready_bodies.push(block);
             }
             return;

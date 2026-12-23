@@ -53,6 +53,9 @@ pub struct NamedBlocks {
     proposed: BTreeMap<ViewNumber, B256>,
     /// The lowest view of `proposed` that names the block.
     proposed_at: HashMap<B256, ViewNumber>,
+    /// The withheld entry certificate's QC as last looked at, and whether it
+    /// verifies.
+    withheld: Option<(QuorumCertificate, bool)>,
 }
 
 impl NamedBlocks {
@@ -193,7 +196,11 @@ impl ConsensusEngine {
         if names.certified.contains_key(block) {
             return Some(BlockName::Certified);
         }
-        names.proposed_at.get(block).is_some_and(|view| *view <= last).then_some(BlockName::Proposed)
+        drop(names);
+        if self.withheld_entry_names(block) {
+            return Some(BlockName::Certified);
+        }
+        self.names().proposed_at.get(block).is_some_and(|view| *view <= last).then_some(BlockName::Proposed)
     }
 
     /// Whether every view whose first proposal is `block` ended more than
@@ -204,6 +211,27 @@ impl ConsensusEngine {
     pub fn proposals_are_over(&self, block: &B256) -> bool {
         let first = self.current_view().saturating_sub(super::equivocation::LATE_WINDOW);
         !self.names().proposed.range(first..).any(|(_, named)| named == block)
+    }
+
+    /// Whether `block` is the one of the restored entry certificate that is
+    /// held back ([`Self::withheld_entry_qc`]) and that QC verifies here: the
+    /// journal's record may not say in which domain it was verified. Checked
+    /// once for each QC.
+    fn withheld_entry_names(&self, block: &B256) -> bool {
+        let Some(qc) = self.withheld_entry_qc().filter(|qc| qc.block_hash == *block) else { return false };
+        if let Some((seen, holds)) = &self.names().withheld
+            && seen == qc
+        {
+            return *holds;
+        }
+        // Without the set of its view nothing is known of it yet.
+        if self.resolve_qc_validator_set(qc).is_err() {
+            return false;
+        }
+        // Not under the lock on the names: the check may name the block.
+        let holds = self.verify_embedded_qc(qc).is_ok();
+        self.names().withheld = Some((qc.clone(), holds));
+        holds
     }
 
     /// The blocks certificates named since the last call.

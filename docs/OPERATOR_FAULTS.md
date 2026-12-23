@@ -175,8 +175,17 @@ entry that carries it could not be journalled), `h2_validator` prints
 `cp1 anchor   : REFUSING TO START: the restored lock is at view <L>, below this
 datadir's verified anchor CommitQC of view <A>, and adopting it failed` and
 exits with code **1**. Started anyway, it could vote for a proposal the anchor
-forbids. An anchor file that does not decode or verify never causes this: it is
-logged and ignored.
+forbids. An anchor file that does not decode or verify never causes this: the
+start prints `cp1 anchor   : NOT VERIFIED (<reason>)` (`NOT READ (<error>)` for a
+file that cannot be read) and goes on. The lock is then raised from the
+`CommitQC` in the consensus store's entry record when that is higher, printed as
+`entry lock   : raised at this restart to the journalled entry's CommitQC of view <n>`.
+Either `NOT` line is a fault of the datadir: keep the file, report it.
+
+The other lines of a restart with an anchor file:
+`cp1 anchor   : lock raised at this restart to the anchor CommitQC of view <A>;`
+(no higher lock was durable yet) and `cp1 anchor   : present, not used (the
+consensus journal decides the start);` (the lock is at or above the anchor's).
 
 Operator: do not let a supervisor loop on it, and do not delete or move the
 anchor file to get past it. Read the warning before the line (`the CP1 anchor

@@ -1345,8 +1345,12 @@ impl Drop for FilingRun<'_> {
         // Records that cannot be removed stay marked as the run's: they are
         // nobody's answer, and a caller that computes the block compares.
         // Of a wrong root (deferred execution only) that caller then gets
-        // `OtherRoot` until a restart. Not replaced here: what is left is a
-        // poisoned forest or an entry file that cannot be read.
+        // `OtherRoot` until a restart. Not replaced here: the discard fails
+        // where the tree cannot leave the run's block, from which nothing
+        // else can be computed either. That is a poisoned forest, but also a
+        // failure that poisons nothing: an undo refused before it began (a
+        // twig that cannot be read back, a record that does not fit), or
+        // no way back (`NotApplied`, `Unreachable`).
         if let Err(err) = self.discard() {
             error!(target: "n42.qmdb", %err, "the roots of a refused run could not be removed; nobody is answered from them");
         }

@@ -31,6 +31,7 @@ pub mod safety_halt;
 pub mod secret_file;
 pub mod service;
 pub mod settlement_start;
+pub mod start_report;
 pub mod straggler;
 pub mod sync_anchor;
 pub mod sync_pipeline;

@@ -73,7 +73,9 @@ pub const CATCHUP_IMPORT_ENV: &str = "N42_CATCHUP_IMPORT";
 /// there a block's own state root is carried by its child, so a run whose
 /// last block executed wrongly is handed to the engine with nothing to refuse
 /// it, and the run's `BLOCKHASH` did not see the run's own blocks. The method
-/// then answers `null` and the validator imports block by block.
+/// then answers `null` and the validator imports block by block. Before this
+/// is ever relaxed, close the two conditions `docs/P1_CATCHUP_PERF.md` names
+/// under step 6: a discard that fails, and a queued rename onto a run's record.
 pub fn offered(genesis: &alloy_genesis::Genesis, asked: bool) -> bool {
     asked && reth_chainspec::qmdb::deferred_execution_time(genesis).is_none()
 }

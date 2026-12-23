@@ -2476,6 +2476,7 @@ fn nobody_else_builds_on_a_runs_block() {
 #[test]
 fn a_run_that_panics_leaves_nothing() {
     use crate::executed_fields::{in_run, missing_half, remember_state_root};
+    let _serial = crate::executed_fields::tests::serialized();
     for offlock in [false, true] {
         let (state, _view, genesis) = switched(&format!("run-panic-{offlock}"), offlock, offlock);
         let block = B256::repeat_byte(if offlock { 0xd1 } else { 0xd0 });

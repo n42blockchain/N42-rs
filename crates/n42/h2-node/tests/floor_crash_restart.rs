@@ -435,7 +435,11 @@ fn request_a_kill_before_the_floor_start_refuses_a_lower_or_no_floor() {
     run_and_kill_child(&dir.0, "request");
     assert_eq!(ConsensusStore::open(&dir.0).expect("open").vote_floor().expect("floor"), VoteFloorRecord::Absent);
     assert_refused(&dir.0, None, None);
-    assert_refused(&dir.0, Some(VOTED), None);
+    // Below the record itself (view 7): ruling 2 refuses it before the request does.
+    let err = store_start(&dir.0, Some(VOTED)).expect_err("below the record");
+    assert!(matches!(err, StoreError::FloorBelowRecord { floor: VOTED, view: RESUME, .. }), "{err}");
+    assert_eq!(read_request(&dir.0), Some(FLOOR), "the request stays");
+    assert_refused(&dir.0, Some(RESUME), None);
     assert_refused(&dir.0, Some(FLOOR - 1), None);
     assert_eq!(store_start(&dir.0, Some(FLOOR)).expect("the same floor"), (FloorStart::Floor(FLOOR), VoteFloorRecord::Set(FLOOR)));
     assert_eq!(read_request(&dir.0), None, "the request is gone once journalled");

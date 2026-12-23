@@ -741,10 +741,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("vote record  : LOST: abstaining for good, no vote, commit vote or proposal: this chain collects no view reports and no --consensus.vote-floor is accepted here. The way out is a new data directory with a floor (docs/OPERATOR_FAULTS.md, section 8)");
             }
         }
-        match (floor_start, operator_vote_floor) {
-            (n42_h2_node::FloorStart::Floor(floor), _) => {
+        match (floor_start, floor_start.floor_in_force(operator_vote_floor, store.is_some())) {
+            // Without a datadir an observer still signs nothing.
+            (_, Some(floor)) if !(observer && store.is_none()) => {
                 engine.set_vote_floor(floor)?;
-                println!("vote floor   : {floor} (no vote at or below it)");
+                println!("vote floor   : {floor} (no vote at or below it{})", if store.is_none() { "; kept in memory only" } else { "" });
             }
             (floor, _) if observer && floor.abstains() => {
                 engine.abstain_without_floor();
@@ -753,18 +754,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (n42_h2_node::FloorStart::Abstain | n42_h2_node::FloorStart::AbstainAfterLoss(_), _) => {
                 engine.abstain_without_floor();
                 if hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some()) {
-                    println!("vote floor   : journal missing, no floor source, abstaining until 2f+1 signed view reports give N0 (V14-1; or pass --consensus.vote-floor)");
+                    println!("vote floor   : journal missing, no floor source, abstaining until 2f+1 signed view reports give N0 (V14-1; or pass --consensus.vote-floor). Timeouts are still signed (ruling 52 (h) is not built)");
                 } else {
                     println!("vote floor   : journal missing, no floor source, abstaining (Timeouts only; pass --consensus.vote-floor)");
                 }
             }
-            // No datadir, so nothing was checked and nothing is recorded: the
-            // operator's floor is all this member has.
-            (n42_h2_node::FloorStart::None, Some(floor)) if store.is_none() && !observer => {
-                engine.set_vote_floor(floor)?;
-                println!("vote floor   : {floor} (no vote at or below it; kept in memory only)");
-            }
-            (n42_h2_node::FloorStart::None, _) => {}
+            _ => {}
         }
         // Without this the node signs under the native profile and every fleet
         // member rejects its votes.

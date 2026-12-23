@@ -358,6 +358,7 @@ fn an_operator_floor_is_persisted_and_survives_a_restart() {
 
     let log = store.vote_log().expect("log");
     log.record_vote(9, &QuorumCertificate::genesis()).expect("vote");
+    log.record_commit_vote(9, &QuorumCertificate::genesis()).expect("commit vote");
     log.record_vote_floor(3).expect("a lower floor is not written");
     store.save(&checkpoint(9, 9)).expect("save");
     drop(log);
@@ -397,7 +398,9 @@ fn the_operator_floor_is_taken_directly_and_never_lowers_a_journal_floor() {
     let loaded = store.load().expect("load");
     assert!(loaded.is_some());
     assert_eq!(store.floor_start(None, ElHead::GENESIS).expect("start"), FloorStart::None);
-    assert_eq!(store.floor_start(Some(2), ElHead::GENESIS).expect("start"), FloorStart::Floor(2));
+    let err = store.floor_start(Some(2), ElHead::GENESIS).expect_err("below the vote in view 6 (ruling 2)");
+    assert!(matches!(err, StoreError::FloorBelowRecord { floor: 2, view: 6, .. }), "{err}");
+    assert_eq!(store.floor_start(Some(6), ElHead::GENESIS).expect("start"), FloorStart::Floor(6));
 }
 
 /// Test (c): a journal that is only partly there takes no operator floor and

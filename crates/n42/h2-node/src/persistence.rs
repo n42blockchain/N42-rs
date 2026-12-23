@@ -434,6 +434,17 @@ pub enum FloorStart {
 }
 
 impl FloorStart {
+    /// The floor the engine starts with. `operator` counts here only for a
+    /// member that keeps no store (no datadir): nothing was checked then, and
+    /// the operator's floor is all it has. With a store it is in `self`.
+    pub const fn floor_in_force(self, operator: Option<u64>, stored: bool) -> Option<u64> {
+        match self {
+            Self::Floor(floor) => Some(floor),
+            Self::None if !stored => operator,
+            _ => None,
+        }
+    }
+
     /// Whether the member abstains.
     pub const fn abstains(&self) -> bool {
         matches!(self, Self::Abstain | Self::AbstainAfterLoss(_))

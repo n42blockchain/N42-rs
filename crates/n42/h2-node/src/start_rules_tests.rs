@@ -171,7 +171,9 @@ fn a_lost_vote_record_takes_no_operator_floor() {
             // S1: the floor is kept twice; a floor file that is lost, or an
             // older one put back, does not lower it.
             for older in [None, Some(0u64)] {
-                std::fs::remove_file(dir.path().join(FLOOR)).expect("the floor file");
+                if older.is_none() {
+                    std::fs::remove_file(dir.path().join(FLOOR)).expect("the floor file");
+                }
                 if let Some(floor) = older {
                     let other = self::dir();
                     start(other.path(), Some(floor), GENESIS).expect("a new chain");
@@ -471,4 +473,16 @@ fn an_observer_start_refuses_nothing() {
     let plan = store.observer_start().expect("starts");
     store.begin_start(&plan).expect("written");
     assert_eq!(plan.floor, FloorStart::AbstainAfterLoss(0));
+}
+
+/// Without a datadir nothing is checked, and the operator's floor applies as it
+/// is; with one, the start table alone decides.
+#[test]
+fn an_operator_floor_without_a_datadir_is_in_force() {
+    assert_eq!(FloorStart::None.floor_in_force(Some(100), false), Some(100));
+    assert_eq!(FloorStart::None.floor_in_force(None, false), None);
+    assert_eq!(FloorStart::Floor(7).floor_in_force(Some(5), true), Some(7));
+    for start in [FloorStart::None, FloorStart::Abstain, FloorStart::AbstainAfterLoss(3)] {
+        assert_eq!(start.floor_in_force(Some(100), true), None, "{start:?}");
+    }
 }

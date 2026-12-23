@@ -16,6 +16,13 @@
 //! nor starve a member. No global limit ("Serve load"). The silence is
 //! looked at before the limiter, so a silent node spends no peer's turn.
 //!
+//! After the safety halt (`crate::safety_halt`) the service answers none, also
+//! after a restart: two conflicting commits prove that the quorum rules were
+//! broken or that this node's chain is wrong, so its certificates are no base
+//! for another member's floor. A halt because the own execution layer refuses
+//! a committed block (`commit_invalid`) silences nothing: the certificates are
+//! valid and S still holds.
+//!
 //! **Collecting.** Until a round completes the node keeps the v1.3
 //! behaviour (Timeouts only). The floor goes through
 //! `ConsensusEngine::set_vote_floor`, which persists it before it takes
@@ -45,6 +52,8 @@ pub enum NoReply {
     /// The E < S silence: no journalled certificate enters the highest view
     /// this key may have signed in (the vote record's, or the vote floor).
     Silenced,
+    /// The safety halt: a conflicting commit is proven here.
+    SafetyHalt,
     /// Answered within the last second.
     Limited,
     /// Nothing the engine can report (off H2-v4, or a certificate it cannot

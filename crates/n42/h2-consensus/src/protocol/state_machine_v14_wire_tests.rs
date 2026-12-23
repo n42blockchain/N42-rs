@@ -203,16 +203,17 @@ fn kind_and_v_m(body: &[u8]) -> (u8, u64) {
     (report.cert_kind, report.v_m)
 }
 
-/// The one signature a halted member still gives: its view report.
+/// The one signature a member still gives after its execution layer refused
+/// a committed block: its view report. After the safety halt the service
+/// answers none (`h2-node`, `service_view_report_tests`); the engine keeps
+/// only the first halt's reason, so it does not decide that.
 #[test]
-fn a_halted_member_still_reports_its_view() {
-    for reason in ["commit_invalid", "commit_conflict"] {
-        let (mut es, _sks, _vs, _rxs) = engines();
-        let nonce = B256::repeat_byte(0x12);
-        es[1].halt_voting(reason);
-        let body = es[1].view_report(nonce).expect("a report");
-        assert!(es[0].check_view_report(&body, nonce).is_ok(), "{reason}: it counts");
-    }
+fn a_member_halted_on_an_invalid_commit_still_reports_its_view() {
+    let (mut es, _sks, _vs, _rxs) = engines();
+    let nonce = B256::repeat_byte(0x12);
+    es[1].halt_voting("commit_invalid");
+    let body = es[1].view_report(nonce).expect("a report");
+    assert!(es[0].check_view_report(&body, nonce).is_ok(), "it counts");
 }
 
 #[test]

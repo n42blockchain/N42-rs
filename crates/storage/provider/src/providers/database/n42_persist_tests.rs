@@ -491,3 +491,7 @@ fn without_a_qmdb_reader_an_unwind_computes_and_writes_trie_reverts() {
     assert!(reth_storage_api::n42_state::trie_revert_computes() > computes, "trie reverts computed");
     assert!(provider.tx_ref().entries::<tables::StoragesTrie>().unwrap() > 0, "and written");
 }
+
+// N42: tests of `N42_ACCOUNT_HISTORY_LAG`.
+#[path = "n42_history_lag_tests.rs"]
+mod n42_history_lag_tests;

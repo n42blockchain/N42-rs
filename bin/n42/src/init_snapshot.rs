@@ -257,10 +257,20 @@ impl TryFrom<StrictDumpLine> for DumpLine {
     }
 }
 
+/// Refuses a strict dump's line that is not a JSON object: a struct is read
+/// from an array of its values too.
+fn check_object(line: &str) -> eyre::Result<()> {
+    if !line.trim_start().starts_with('{') {
+        bail!("not a JSON object");
+    }
+    Ok(())
+}
+
 /// One line of the dump after the first; `None` for an empty line, which a
 /// strict dump does not have.
 fn dump_line(line: &str, strict: bool) -> eyre::Result<Option<DumpLine>> {
     if strict {
+        check_object(line).wrap_err("account line")?;
         let row: StrictDumpLine = serde_json::from_str(line).wrap_err("account line")?;
         return row.try_into().map(Some).wrap_err("account line");
     }
@@ -331,6 +341,7 @@ fn root_of_line(line: &str, strict: bool) -> eyre::Result<B256> {
     if !strict {
         return Ok(serde_json::from_str::<RootLine>(line)?.root);
     }
+    check_object(line)?;
     let StrictRootLine { root } = serde_json::from_str(line)?;
     bundle::hash_text(&root).ok_or_else(|| eyre::eyre!("the root {root:?} is not 0x and 64 hex digits"))
 }

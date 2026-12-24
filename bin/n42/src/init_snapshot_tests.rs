@@ -2591,6 +2591,23 @@ fn the_first_format_passes_over_the_seconds_parts() {
     init_bundle(&genesis, &scratch.path("fourth"), &dir).expect("none: the first format takes it");
 }
 
+/// A strict line is a JSON object; the first format's root line may be an
+/// array as well.
+#[test]
+fn a_strict_line_is_an_object() {
+    let (address, root) = (Address::repeat_byte(5), B256::repeat_byte(7));
+    let row = format!(r#"["{address}","0x1","0x1","0x",{{}}]"#);
+    let err = dump_line(&row, true).expect_err("a row as an array");
+    assert!(format!("{err:#}").contains("account line: not a JSON object"), "{err:#}");
+    assert!(dump_line(&format!(r#"{{"address":"{address}","balance":"0x1"}}"#), true).unwrap().is_some());
+
+    let first = format!(r#"["{root}"]"#);
+    let err = root_of_line(&first, true).expect_err("the root as an array");
+    assert!(format!("{err:#}").contains("not a JSON object"), "{err:#}");
+    assert_eq!(root_of_line(&format!(r#"{{"root":"{root}"}}"#), true).unwrap(), root);
+    assert_eq!(root_of_line(&first, false).unwrap(), root);
+}
+
 /// A strict row takes the five names in any order, each at most once, and
 /// only values in their written form; an absent one is none.
 #[test]

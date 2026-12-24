@@ -453,6 +453,26 @@ async fn a_stop_after_the_record_still_waits() {
     assert!(!ended(&rig) && rig.svc.engine.collected_floor_secured().is_none());
 }
 
+/// The same stop of a member that has signed nothing itself: beside an empty log
+/// the message counts as the sign of a lost record. The member abstains, and no
+/// floor of the command changes that.
+#[tokio::test]
+async fn a_stop_after_the_record_beside_an_empty_log_is_a_loss() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = signing(dir.path()).await;
+    let message = commit_vote(&rig, 40);
+    write_cut::after(Some(1));
+    hears(&mut rig, message).await;
+    write_cut::after(None);
+    drop(rig);
+    assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Set(0), "the floor was not written");
+    assert_eq!(heard(dir.path()), Some((OwnKeyState::Waits, 40)));
+    let started = start(dir.path(), None).expect("starts");
+    assert!(matches!(started, FloorStart::AbstainAfterLoss(_)), "{started:?}");
+    let with_a_floor = start(dir.path(), Some(60));
+    assert!(!matches!(with_a_floor, Ok(FloorStart::None | FloorStart::Floor(_))), "{with_a_floor:?}");
+}
+
 /// A record that cannot be read refuses the start.
 #[tokio::test]
 async fn a_damaged_record_refuses_the_start() {

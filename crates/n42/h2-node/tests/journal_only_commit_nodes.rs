@@ -237,6 +237,14 @@ impl Nodes {
         from
     }
 
+    /// The ports these processes and the forwarders listen on.
+    fn ports(&self) -> usize {
+        let out = Command::new("ss").args(["-ltnuHp"]).output().expect("ss");
+        let pids: Vec<String> =
+            self.children.iter().map(|(_, child)| child.id()).chain([std::process::id()]).map(|pid| format!("pid={pid},")).collect();
+        String::from_utf8_lossy(&out.stdout).lines().filter(|line| pids.iter().any(|pid| line.contains(pid.as_str()))).count()
+    }
+
     /// SIGKILL to every process, the execution layers first.
     fn kill_all(&mut self) {
         for (_, child) in &mut self.children {
@@ -318,6 +326,9 @@ fn a_commit_that_only_the_journals_hold_is_carried_on_after_all_were_killed() {
         let views: Option<Vec<u64>> = (0..MEMBERS).map(|m| n.record(m).map(|r| r.last_committed_qc.view)).collect();
         views.filter(|views| views.iter().all(|view| *view >= 4 && *view == views[0])).map(|views| views[0])
     });
+    let ports = nodes.ports();
+    println!("{ports} ports");
+    assert!(ports <= 25, "{ports} ports");
     // Between two blocks: the next one is built on a head the layers have.
     std::thread::sleep(Duration::from_secs(1));
     nodes.heads.lock().expect("the heads").refuse_new = true;

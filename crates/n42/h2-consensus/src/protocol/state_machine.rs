@@ -2013,9 +2013,14 @@ impl ConsensusEngine {
     }
 
     /// Whether this node signs no vote, Timeout, proposal or `NewView`:
-    /// voting is halted, or two verified commits are on different chains.
-    pub(super) const fn signs_nothing(&self) -> bool {
-        self.voting_halted.is_some() || self.committed_head.conflict().is_some()
+    /// voting is halted, two verified commits are on different chains, or the
+    /// process is being ended.
+    pub(super) fn signs_nothing(&self) -> bool {
+        self.voting_halted.is_some() || self.committed_head.conflict().is_some() || self.is_being_ended()
+    }
+
+    fn is_being_ended(&self) -> bool {
+        self.signing_stop.as_ref().is_some_and(|stop| stop.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// Counts one vote-log write's outcome. A success resets the run of
@@ -2026,6 +2031,10 @@ impl ConsensusEngine {
     pub(super) fn note_vote_log(&mut self, logged: ConsensusResult<()>) -> ConsensusResult<()> {
         let Err(err) = logged else {
             self.vote_log_failures_in_a_row = 0;
+            // The write may have taken long: asked again before the signature.
+            if self.is_being_ended() {
+                return Err(ConsensusError::VoteLogFsync("recorded, but the process is being ended: not signed".into()));
+            }
             return Ok(());
         };
         self.vote_log_failures_total = self.vote_log_failures_total.saturating_add(1);

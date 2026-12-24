@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tracing::error;
+use tracing::{error, warn};
 
 /// The limit in MiB where `--room` says nothing. A full block of 30M gas takes
 /// about 0.55 MB, a checkpoint of the state tree about 20 MB.
@@ -103,12 +103,27 @@ impl Guard {
 
     /// The warning for those places, once a minute at most.
     fn tell(&mut self) -> Option<String> {
-        None
+        if self.told.1.is_some_and(|said| said.elapsed() < SAY_FAILED_EVERY) {
+            return None;
+        }
+        let line = self.told.0.iter().find_map(|place| {
+            let found = match (self.probe)(place) {
+                Ok(free) if free >= self.limit => return None,
+                Ok(free) => format!("has {} MiB free", free >> 20),
+                Err(err) => format!("can't be looked at: {err}"),
+            };
+            Some(format!("disk space: {} {found}; only the debug log is there, this member goes on", place.display()))
+        })?;
+        self.told.1 = Some(Instant::now());
+        Some(line)
     }
 
     /// Looks before anything is opened: an error is the last line of a start
     /// that is refused, for too little room or a disk that can't be looked at.
     pub fn check_start(&mut self) -> Result<(), String> {
+        if let Some(line) = self.tell() {
+            say_last(&format!("WARN {line}"));
+        }
         let (least, failed) = self.look_at_all();
         if let Some((place, err)) = failed {
             return Err(format!(
@@ -127,6 +142,9 @@ impl Guard {
     /// looked at ends nothing: a signature waits for its record on the disk, so
     /// it is named, once a minute at most.
     pub fn look(&mut self) -> Option<Room> {
+        if let Some(line) = self.tell() {
+            warn!(target: "n42.room", "{line}");
+        }
         let (least, failed) = self.look_at_all();
         let failed = failed.map(|(place, err)| (place.to_owned(), err));
         if let Some((place, err)) = failed

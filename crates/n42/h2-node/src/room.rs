@@ -6,7 +6,7 @@
 //! may lie elsewhere. The validator ends first for either; the layer waits for
 //! it (`bin/n42/src/room.rs`).
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use n42_disk_room::{Guard, Room};
@@ -50,10 +50,11 @@ pub async fn too_little<T: JsonRpcTransport>(mut guard: Guard, mut layer: Option
 
 /// The end where the loop doesn't take the last line in time: `stop` tells the
 /// engine to sign nothing more, then `say` gives the last line, however long
-/// the output takes it.
+/// the output takes it. A signature the engine was making leaves meanwhile.
 pub fn end_late(stop: &AtomicBool, say: impl FnOnce()) {
+    stop.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(100));
     say();
-    let _ = stop;
 }
 
 /// Runs [`too_little`] on a thread of its own, whatever the validator's loop

@@ -1316,7 +1316,7 @@ impl ConsensusEngine {
         let mut written = Ok(());
         if let Some(new_view) = new_view.filter(|_| !self.signs_nothing()) {
             written = self.write_lock();
-            if written.is_ok() {
+            if written.is_ok() && !self.signs_nothing() {
                 super::own_key::log_own_signature("new_view", new_view.view, None);
                 self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::NewView(
                     new_view,

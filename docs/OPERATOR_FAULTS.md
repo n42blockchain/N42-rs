@@ -836,8 +836,9 @@ ever while the disk stays broken: bound the retries (`StartLimitIntervalSec=` an
 ### Free room on the disks (`--room <MiB>`, exit 6)
 
 `h2_validator` and `n42 node` look at the disks they write to before a start opens
-anything, and every 10 s: datadir, static files, RocksDB, QMDB, log directory, and the
-standard output and error where those are files. Below 4 GiB an error line says so.
+anything, and every 10 s: datadir, static files, RocksDB, QMDB, and the
+standard output and error where those are files. The directory of `n42`'s debug log
+(`--log.file.directory`) only gets a warning, once a minute at most. Below 4 GiB an error line says so.
 Below the limit (default 1024 MiB, `0` turns it off) the member writes the reason to
 `stop_reason.txt` in its data directory, signs nothing more, writes its lock and ends. Its last
 line, on stderr and in the log, is

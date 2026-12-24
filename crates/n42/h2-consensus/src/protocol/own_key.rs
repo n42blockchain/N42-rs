@@ -89,6 +89,14 @@ const SAY_EVERY: Duration = Duration::from_secs(60);
 /// and at a start that shows it.
 pub const LINE_OWN_KEY_HALT: &str = "OWN KEY HALT";
 
+/// The line of a signature this key gave, once its record is on the disk. The
+/// text is common to all clients and stands in the message, free of what a
+/// log format does to fields.
+pub fn log_own_signature(kind: &str, view: ViewNumber, block: Option<B256>) {
+    let block = block.map_or_else(|| "none".to_owned(), |hash| hash.to_string());
+    tracing::info!(target: "n42::cl::signature", "own signature kind={kind} view={view} block={block}");
+}
+
 /// The kind of a signed message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -355,9 +363,17 @@ impl ConsensusEngine {
         });
     }
 
-    /// Keeps the block of a signature given here, to compare with what comes
-    /// back.
+    /// Logs a signature given here and keeps its block, to compare with what
+    /// comes back.
     pub(super) fn note_own_signature(&mut self, kind: OwnKind, view: ViewNumber, block_hash: B256) {
+        let name = match kind {
+            OwnKind::Proposal => "proposal",
+            OwnKind::Vote => "vote",
+            OwnKind::CommitVote => "commit_vote",
+            OwnKind::Timeout => "timeout",
+            OwnKind::NewView => "new_view",
+        };
+        log_own_signature(name, view, Some(block_hash));
         let own = &mut self.entry.own_key;
         if !own.watched {
             return;

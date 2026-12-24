@@ -3730,7 +3730,12 @@ impl<E: ExecutionLayer> H2Service<E> {
                     n42_h2_consensus::normalize_to_gov5_h2_with_header_with_qc(payload, view, &qc, Some(&key))
                 }
             }
-            .map(|(data, header)| (data, Some(header)))
+            .map(|(data, header)| {
+                // Sealed only in its view, whose vote is on record
+                // (`SEAL_AHEAD`, `ConsensusEngine::reserve_proposal`).
+                n42_h2_consensus::log_own_signature("seal", view, Some(header.hash_slow()));
+                (data, Some(header))
+            })
             .map_err(|e| e.to_string())
         });
         // The body of a block sealed ahead is encoded ahead too, with the

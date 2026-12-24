@@ -767,6 +767,10 @@ impl ConsensusEngine {
             .record_timeout(view, &lock)
             .inspect_err(|_| self.round_state.rollback_timeout(previous));
         self.note_vote_log(logged)?;
+        // Said once: a repeat is the same signature.
+        if self.last_own_timeout_view != Some(view) {
+            super::own_key::log_own_signature("timeout", view, None);
+        }
         self.last_own_timeout_view = Some(self.last_own_timeout_view.map_or(view, |at| at.max(view)));
         Ok(self.own_timeout_message(view))
     }
@@ -1313,6 +1317,7 @@ impl ConsensusEngine {
         if let Some(new_view) = new_view.filter(|_| !self.signs_nothing()) {
             written = self.write_lock();
             if written.is_ok() {
+                super::own_key::log_own_signature("new_view", new_view.view, None);
                 self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::NewView(
                     new_view,
                 )))?;

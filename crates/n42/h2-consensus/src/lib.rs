@@ -99,7 +99,7 @@ pub use protocol::state_machine::{
 pub use protocol::adoption::{QcAdoption, QcCarrier};
 pub use protocol::committed_head::{ChConflict, ChVerdict, CommittedHead, ComparedCommit, HeldBack};
 pub use protocol::RestartRepair;
-pub use protocol::own_key::{BarredFloor, HandedRange, OwnKeyRecord, OwnKeyState, OwnKind, OwnMessage, LINE_OWN_KEY_HALT};
+pub use protocol::own_key::{log_own_signature, BarredFloor, HandedRange, OwnKeyRecord, OwnKeyState, OwnKind, OwnMessage, LINE_OWN_KEY_HALT};
 pub use protocol::equivocation::{EquivocationEvidence, EquivocationKind, SignedValue};
 pub use protocol::member_equivocation::side_verification_budget;
 #[cfg(feature = "test-hooks")]

@@ -158,6 +158,7 @@ impl ConsensusEngine {
                 Some((timeout, _)) => timeout,
                 None => {
                     let mut timeout = self.own_timeout_message(view);
+                    super::own_key::log_own_signature("timeout", view, None);
                     timeout.high_qc = self.persistable_lock().clone();
                     tracing::info!(target: "n42::cl::timeout", view, current_view = self.round_state.current_view(),
                         high_qc_view = timeout.high_qc.view,

@@ -9,12 +9,25 @@ use crate::{
         static_file::manager::{StaticFileProviderBuilder, StaticFileWriter},
         StaticFileProvider,
     },
+    test_utils::create_test_provider_factory,
     ProviderResult,
 };
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256, U256};
+use reth_db::{
+    models::{AccountBeforeTx, StorageBeforeTx},
+    tables,
+};
+use reth_db_api::{
+    models::{StorageSettings, StoredBlockBodyIndices},
+    transaction::DbTxMut,
+};
 use reth_ethereum_primitives::EthPrimitives;
+use reth_stages_types::{StageCheckpoint, StageId};
 use reth_static_file_types::StaticFileSegment;
-use reth_storage_api::TransactionsProvider;
+use reth_storage_api::{
+    ChangeSetReader, DBProvider, DatabaseProviderFactory, StageCheckpointWriter,
+    StorageChangeSetReader, StorageSettingsCache, TransactionsProvider,
+};
 use std::{collections::BTreeMap, path::Path};
 
 type P = StaticFileProvider<EthPrimitives>;
@@ -38,6 +51,45 @@ fn write(p: &P, first: u64, last: u64) {
     }
     senders.commit().unwrap();
     receipts.commit().unwrap();
+}
+
+const ACCOUNTS: StaticFileSegment = StaticFileSegment::AccountChangeSets;
+const STORAGES: StaticFileSegment = StaticFileSegment::StorageChangeSets;
+
+/// Two changed accounts and one changed slot in `block`; `salt` tells two writings apart.
+fn changes(block: u64, salt: u8) -> (Vec<AccountBeforeTx>, Vec<StorageBeforeTx>) {
+    let account = |i| AccountBeforeTx { address: Address::new([i; 20]), info: None };
+    let slot = StorageBeforeTx {
+        address: Address::new([salt; 20]),
+        key: B256::with_last_byte(block as u8),
+        value: U256::from(block),
+    };
+    (vec![account(block as u8), account(100 + salt)], vec![slot])
+}
+
+fn write_changes(p: &P, first: u64, last: u64, salt: u8) {
+    let mut accounts = p.get_writer(first, ACCOUNTS).unwrap();
+    let mut storages = p.get_writer(first, STORAGES).unwrap();
+    for block in first..=last {
+        let (account, storage) = changes(block, salt);
+        accounts.append_account_changeset(account, block).unwrap();
+        storages.append_storage_changeset(storage, block).unwrap();
+    }
+    accounts.commit().unwrap();
+    storages.commit().unwrap();
+}
+
+fn assert_changes(p: &P, first: u64, last: u64, salt: u8) {
+    for block in first..=last {
+        let (account, storage) = changes(block, salt);
+        assert_eq!(p.account_block_changeset(block).unwrap(), account, "block {block}");
+        let slots = p.storage_changeset(block).unwrap();
+        let slots: Vec<_> =
+            slots.into_iter().map(|(at, slot)| (at.address(), slot.key, slot.value)).collect();
+        let want: Vec<_> =
+            storage.iter().map(|slot| (slot.address, slot.key, slot.value)).collect();
+        assert_eq!(slots, want, "block {block}");
+    }
 }
 
 fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -152,4 +204,57 @@ fn a_read_only_open_moves_nothing() {
     // The file may be the one a running node is just making.
     assert!(StaticFileProviderBuilder::read_only(dir.path()).build::<EthPrimitives>().is_err());
     assert_eq!(files(dir.path()), before);
+}
+
+/// The state a kill at a file border leaves: the full files are ahead of the
+/// database, which has the blocks to 7 only, and the next files are unfinished.
+#[test]
+fn a_start_with_the_database_behind_the_full_file_goes_on() {
+    let all = [SENDERS, StaticFileSegment::Receipts, ACCOUNTS, STORAGES];
+    let factory = create_test_provider_factory();
+    factory.set_storage_settings_cache(StorageSettings::v2());
+    let provider = factory.database_provider_rw().unwrap();
+    for block in 0..=7 {
+        let indices = StoredBlockBodyIndices { first_tx_num: block, tx_count: 1 };
+        provider.tx_ref().put::<tables::BlockBodyIndices>(block, indices).unwrap();
+    }
+    for stage in [StageId::Execution, StageId::SenderRecovery] {
+        provider.save_stage_checkpoint(stage, StageCheckpoint::new(7)).unwrap();
+    }
+    provider.commit().unwrap();
+    let database = factory.provider().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = open(dir.path()).unwrap();
+    write(&p, 0, 9);
+    write_changes(&p, 0, 9, 1);
+    drop(p);
+    for segment in all {
+        let name = dir.path().join(format!("static_file_{}_10_19", segment.as_str()));
+        std::fs::write(&name, b"").unwrap();
+        std::fs::write(name.with_extension("off"), FRESH_OFFSETS).unwrap();
+        // The `.conf` is written under this name first.
+        std::fs::write(name.with_extension("tmp"), b"half").unwrap();
+    }
+
+    let p = open(dir.path()).unwrap();
+    assert!(all.iter().all(|segment| p.get_highest_static_file_block(*segment) == Some(9)));
+    assert_eq!(p.check_consistency(&database).unwrap(), None, "no unwind is asked for");
+    assert!(all.iter().all(|segment| p.get_highest_static_file_block(*segment) == Some(7)));
+
+    // The same blocks again, with other changes, and on over the border.
+    write(&p, 8, 9);
+    write(&p, 10, 12);
+    write_changes(&p, 8, 9, 2);
+    write_changes(&p, 10, 12, 2);
+    drop(p);
+    let p = open(dir.path()).unwrap();
+    assert!(all.iter().all(|segment| p.get_highest_static_file_block(*segment) == Some(12)));
+    assert_changes(&p, 0, 7, 1);
+    assert_changes(&p, 8, 12, 2);
+    for tx in 0..=12 {
+        assert_eq!(p.transaction_sender(tx).unwrap(), Some(Address::with_last_byte(tx as u8)));
+    }
+    let left = files(dir.path()).into_keys().filter(|name| name.ends_with(".tmp")).count();
+    assert_eq!(left, 0, "the next `.conf` takes the place of the leftover");
 }

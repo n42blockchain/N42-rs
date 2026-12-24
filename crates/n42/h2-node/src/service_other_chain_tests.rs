@@ -2692,8 +2692,8 @@ async fn an_answer_counts_only_for_what_was_asked() {
                 rig.svc.engine.note_verified_commit(unknown.0, qc).expect("noted");
             }
             "a halt" => {
-                let (ours, theirs) = (commit_qc(&rig, 12, B256::repeat_byte(1)), commit_qc(&rig, 12, B256::repeat_byte(2)));
-                for qc in [ours, theirs] {
+                for block in [1, 2] {
+                    let qc = commit_qc(&rig, 12, B256::repeat_byte(block));
                     let _ = rig.svc.engine.note_verified_commit(qc.block_hash, qc);
                 }
                 rig.svc.halt_on_found_conflict();

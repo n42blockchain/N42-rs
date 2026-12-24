@@ -462,10 +462,10 @@ fn a_view_behind_is_answered_once_the_lock_is_written() {
     assert_eq!(views(&timeouts(&mut r)), vec![(ENTRY, LOCK)]);
 }
 
-/// The process is being ended while the lock is written: the Timeout stays
-/// unsigned.
+/// The process is being ended while the lock is written: no Timeout is signed
+/// after that, neither for the view behind nor again for a later one.
 #[test]
-fn a_stop_during_the_lock_write_leaves_a_view_behind_unanswered() {
+fn a_stop_during_the_lock_write_leaves_a_late_timeout_unanswered() {
     #[derive(Debug)]
     struct StopsMeanwhile(Arc<std::sync::atomic::AtomicBool>);
     impl crate::vote_log::VoteLogWriter for StopsMeanwhile {
@@ -480,14 +480,26 @@ fn a_stop_during_the_lock_write_leaves_a_view_behind_unanswered() {
             Ok(())
         }
     }
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut r = gave_up_now(true);
-    r.e.vote_log = Arc::new(StopsMeanwhile(Arc::clone(&stop)));
-    r.e.stop_signing_on(Arc::clone(&stop));
-    behind(&mut r, ENTRY, 1);
-    assert!(stop.load(std::sync::atomic::Ordering::SeqCst), "the lock was written");
-    assert_eq!(timeouts(&mut r), []);
-    assert!(r.e.entry.views_behind_sent.is_empty(), "none counts as sent");
+    for announced in [false, true] {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut r = restarted(0, false);
+        if announced {
+            // This member's own Timeout of its view answers a late one.
+            r.e.on_timeout().expect("the timer");
+        } else {
+            r.e.round_state.record_timeout(NOW);
+        }
+        outputs(&mut r.rx);
+        r.e.vote_log = Arc::new(StopsMeanwhile(Arc::clone(&stop)));
+        r.e.stop_signing_on(Arc::clone(&stop));
+        behind(&mut r, ENTRY, 1);
+        assert!(stop.load(std::sync::atomic::Ordering::SeqCst), "the lock was written");
+        let signed = |o: &&EngineOutput| {
+            matches!(o, EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(_)) | EngineOutput::SendToValidator(_, ConsensusMessage::Timeout(_)))
+        };
+        assert_eq!(outputs(&mut r.rx).iter().filter(signed).count(), 0, "announced: {announced}");
+        assert!(r.e.entry.views_behind_sent.is_empty(), "none counts as sent");
+    }
 }
 
 /// Twenty wishes at once: the own view's Timeout, then the four highest;

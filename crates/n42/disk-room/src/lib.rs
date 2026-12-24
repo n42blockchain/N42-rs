@@ -170,7 +170,7 @@ impl Guard {
             && self.failed_said.is_none_or(|said| said.elapsed() >= SAY_FAILED_EVERY)
         {
             self.failed_said = Some(Instant::now());
-            let _ = line;
+            lines.push((true, line));
         }
         if let Some(room) = least.as_ref().filter(|room| !room.is_too_little() && room.free_bytes < LITTLE_ROOM) {
             let (free, limit) = (room.free_bytes >> 20, room.limit_bytes >> 20);

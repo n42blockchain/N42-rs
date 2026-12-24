@@ -19,6 +19,19 @@ thread_local! {
     /// The genesis accounts beside `0x01` that [`genesis_json`] writes on this
     /// test's thread, as members of its `alloc`.
     static GENESIS_ALLOC: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Called on this test's thread at each named step of `init`, with the
+    /// QMDB directory.
+    static AT_STEP: std::cell::RefCell<Option<StepHook>> = const { std::cell::RefCell::new(None) };
+}
+
+type StepHook = Box<dyn FnMut(&str, &std::path::Path)>;
+
+pub(super) fn at_step(step: &str, qmdb_dir: &std::path::Path) {
+    AT_STEP.with_borrow_mut(|hook| {
+        if let Some(hook) = hook {
+            hook(step, qmdb_dir);
+        }
+    });
 }
 
 /// A unique scratch directory under the system temp dir, removed on drop.
@@ -1079,6 +1092,12 @@ fn init_refuses_a_datadir_already_at_the_head() {
     run_init(&scratch).expect("the first init");
     let err = run_init(&scratch).unwrap_err();
     assert!(format!("{err:#}").contains("init needs an empty datadir"), "{err:#}");
+    // Nor without its tree; and what was found is left as it was.
+    let qmdb = scratch.path("datadir").join("qmdb");
+    fs::remove_dir_all(&qmdb).unwrap();
+    let err = run_init(&scratch).unwrap_err();
+    assert!(format!("{err:#}").contains("the datadir is at block"), "{err:#}");
+    assert!(import_sign::check_startable(&qmdb).is_ok());
 }
 
 /// CP1 start: the validator's copy of the checked `commit-qc.bin` bytes,
@@ -2216,4 +2235,146 @@ fn the_block_after_the_pivot_writes_its_leaves_even_unchanged() {
     let changed = ops.to_operations().into_iter().filter(|op| !again.contains(&op.key)).collect::<Vec<_>>();
     assert_ne!(B256::from(changed_only.apply_sorted_ops(changed).expect("applies")), expected);
     assert_eq!(whole.next_slot(), changed_only.next_slot() + 3);
+}
+
+/// The files `init` reads, for a head at block 7 with two accounts.
+fn write_good_snapshot(scratch: &Scratch) -> Header {
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let header = write_snapshot_files(scratch, alice, bob, &code);
+    let dump = format!(
+        "{}{}\n{}\n{}\n",
+        root_line(header.state_root),
+        account_line(alice, 1_000, None, &[]),
+        account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+        empty_line(EMPTY)
+    );
+    fs::write(scratch.path("state.jsonl"), dump).unwrap();
+    header
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+/// An import that stops at any step leaves a datadir no node starts on, at
+/// the head or at genesis, and no second import takes; the finished one
+/// starts at the head.
+#[test]
+fn an_import_stopped_at_any_step_leaves_nothing_a_node_starts_on() {
+    for file_mode in [false, true] {
+        FILE_MODE.set(Some(file_mode));
+        let scratch = Scratch::new();
+        let header = write_good_snapshot(&scratch);
+        let copies = scratch.path("copies");
+        let to = copies.clone();
+        AT_STEP.set(Some(Box::new(move |step, qmdb_dir| copy_dir(qmdb_dir, &to.join(step)))));
+        run_init(&scratch).expect("init");
+        AT_STEP.set(None);
+
+        let chain = init_args(&scratch, Some("qmdb")).env.chain;
+        let start = |dir: &std::path::Path, head| {
+            QmdbNodeState::new_with_entry_file(chain.inner().clone(), dir, file_mode).initialize(head)
+        };
+        let (head, genesis) = ((header.number, header.hash_slow()), (0, chain.genesis_hash()));
+        let mut steps = vec!["begun", "genesis", "head", "written", "anchored"];
+        if file_mode {
+            steps.push("state");
+        }
+        assert_eq!(fs::read_dir(&copies).unwrap().count(), steps.len(), "file mode {file_mode}");
+        for step in steps {
+            let dir = copies.join(step);
+            for at in [head, genesis] {
+                let err = start(&dir, at).expect_err(step).to_string();
+                assert!(err.contains("did not finish") && err.contains("new empty directory"), "{step}: {err}");
+            }
+            // The same directory under a datadir: refused as not empty.
+            let again = Scratch::new();
+            write_good_snapshot(&again);
+            copy_dir(&dir, &again.path("datadir").join("qmdb"));
+            let err = run_init(&again).expect_err(step);
+            assert!(format!("{err:#}").contains("init needs an empty datadir"), "{step}: {err:#}");
+        }
+        let done = scratch.path("datadir").join("qmdb");
+        assert_eq!(import_sign::read(&done), Ok(Some(import_sign::ImportSign::Imported(head.0, head.1))));
+        start(&done, head).expect("the finished import starts");
+    }
+    FILE_MODE.set(None);
+}
+
+/// What was written is loaded again before `init` calls itself done: a
+/// record damaged on the way to the disk, or a root record that is not
+/// there, is refused, and the refused datadir starts nothing.
+#[test]
+fn init_refuses_what_does_not_load_back_from_disk() {
+    let damage: [(&str, fn(&std::path::Path)); 3] = [
+        ("does not load back", |dir| {
+            let name = if dir.join("entries.log").exists() { "entries.log" } else { "forest.bin" };
+            let mut bytes = fs::read(dir.join(name)).unwrap();
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 0xff;
+            fs::write(dir.join(name), bytes).unwrap();
+        }),
+        ("no checkpoint", |dir| {
+            let _ = fs::remove_file(dir.join("forest.ckpt"));
+            let _ = fs::remove_file(dir.join("forest.bin"));
+        }),
+        ("for its root", |dir| fs::remove_file(dir.join("forest.roots")).unwrap()),
+    ];
+    for file_mode in [false, true] {
+        FILE_MODE.set(Some(file_mode));
+        for (what, damage) in damage {
+            let scratch = Scratch::new();
+            let header = write_good_snapshot(&scratch);
+            AT_STEP.set(Some(Box::new(move |step, dir| {
+                if step == "written" {
+                    damage(dir);
+                }
+            })));
+            let result = run_init(&scratch);
+            AT_STEP.set(None);
+            let err = format!("{:#}", result.expect_err(what));
+            // The heap checkpoint may fail to decode before its root differs.
+            assert!(err.contains(what) || (!file_mode && what == "does not load back"), "file mode {file_mode}: {err}");
+            let dir = scratch.path("datadir").join("qmdb");
+            assert!(!dir.join("entries.log").exists() && !dir.join("forest.ckpt").exists());
+            assert!(!dir.join("forest.bin").exists());
+            // The refusal alone refuses the start, without the sign too.
+            fs::remove_file(dir.join(import_sign::SIGN_FILE)).unwrap();
+            let chain = init_args(&scratch, Some("qmdb")).env.chain;
+            let node = QmdbNodeState::new_with_entry_file(chain.inner().clone(), &dir, file_mode);
+            for at in [(header.number, header.hash_slow()), (0, chain.genesis_hash())] {
+                let err = node.initialize(at).expect_err(what).to_string();
+                assert!(err.contains("was refused") && err.contains("new empty directory"), "{err}");
+            }
+        }
+    }
+    FILE_MODE.set(None);
+}
+
+/// A root record that cannot be written ends the import.
+#[test]
+fn an_import_ends_when_the_root_record_cannot_be_written() {
+    FILE_MODE.set(Some(true));
+    let scratch = Scratch::new();
+    write_good_snapshot(&scratch);
+    AT_STEP.set(Some(Box::new(|step, dir| {
+        match step {
+            "state" => fs::create_dir(dir.join("forest.roots")).unwrap(),
+            "written" => panic!("the import went on without the record"),
+            _ => {}
+        }
+    })));
+    let result = run_init(&scratch);
+    AT_STEP.set(None);
+    FILE_MODE.set(None);
+    let err = format!("{:#}", result.expect_err("no record, no import"));
+    assert!(err.contains("forest.roots"), "{err}");
+    let dir = scratch.path("datadir").join("qmdb");
+    assert!(!dir.join("forest.ckpt").exists(), "no checkpoint without the record");
+    assert!(import_sign::check_startable(&dir).is_err());
 }

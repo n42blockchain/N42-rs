@@ -74,3 +74,25 @@ fn init_and_node_refuse_before_the_datadir_exists() {
     assert!(ok, "init with the allowlist: {stderr}");
     assert!(datadir.exists(), "init with the allowlist wrote no datadir");
 }
+
+/// A datadir whose import did not finish, or was refused, starts nothing:
+/// the node stops before it writes a genesis there.
+#[test]
+fn the_node_refuses_a_datadir_whose_import_did_not_end_well() {
+    let genesis = genesis();
+    for (file, text, want) in [("IMPORT-STATE", "unfinished\n", "did not finish"), ("INIT-REFUSED", "why\n", "was refused")] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let datadir = dir.path().join("datadir");
+        std::fs::create_dir_all(datadir.join("qmdb")).expect("qmdb dir");
+        std::fs::write(datadir.join("qmdb").join(file), text).expect("sign");
+        let (genesis, datadir_str) = (genesis.to_str().expect("utf-8"), datadir.to_str().expect("utf-8"));
+        let ports = ["--authrpc.port", "0", "--port", "0", "--disable-discovery"];
+        let args = [&["node", "--chain", genesis, "--datadir", datadir_str], &ports[..]].concat();
+        let output =
+            Command::new(env!("CARGO_BIN_EXE_n42")).args(args).env_clear().env("HOME", datadir_str).output().expect("n42 runs");
+        let said = String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned();
+        assert!(!output.status.success() && said.contains(want) && said.contains("new empty directory"), "{file}: {said}");
+        let written = std::fs::read_dir(datadir.join("static_files")).map_or(0, Iterator::count);
+        assert_eq!(written, 0, "{file}: a genesis was written");
+    }
+}

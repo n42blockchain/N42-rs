@@ -28,7 +28,7 @@ use clap::{Parser, Subcommand};
 use eyre::{bail, Context as _};
 use n42::snapshot_bundle as bundle;
 use n42_engine_types::N42Node;
-use n42_qmdb_reth::{state_scheme, N42ChainSpecParser, QmdbNodeState, StateScheme};
+use n42_qmdb_reth::{import_sign, state_scheme, N42ChainSpecParser, QmdbNodeState, StateScheme};
 use n42_twig_core::qmdb_compat::{
     encode_gov5_account_value, gov5_account_key, gov5_storage_key, import_portable_stream, remove_entry_files,
     PortableFormat, QmdbCompatTree, QmdbPortableTree, verify_portable_stream, verify_portable_stream_with,
@@ -397,11 +397,25 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         check_bundle_position(&qmdb_path, &chain, manifest)?;
     }
 
+    // CP1: only an empty datadir. One that holds a tree is a node's, or an
+    // earlier import's, and is left as it is.
+    let qmdb_dir = args.env.datadir.clone().resolve_datadir(chain.chain()).data_dir().join("qmdb");
+    if fs::read_dir(&qmdb_dir).is_ok_and(|mut files| files.next().is_some()) {
+        bail!("{} is not empty; init needs an empty datadir (wipe it first)", qmdb_dir.display());
+    }
+
     // Every refusal the inputs decide alone is above: only now is the datadir
     // opened, so a refused init leaves it as it was (absent, or empty) and a
     // retry with good inputs is not met by the non-empty-datadir refusal.
-    let Environment { provider_factory, data_dir, .. } =
+    // From here to the last step it is marked as under import, so whatever
+    // ends the import on the way leaves nothing a node would start on.
+    import_sign::begin(&qmdb_dir).wrap_err("import marker")?;
+    #[cfg(test)]
+    tests::at_step("begun", &qmdb_dir);
+    let Environment { provider_factory, .. } =
         args.env.init::<N42Node>(AccessRights::RW, runtime)?;
+    #[cfg(test)]
+    tests::at_step("genesis", &qmdb_dir);
 
     // The chain up to the head: dummy headers below it, the head itself, and
     // every stage checkpointed there.
@@ -410,6 +424,8 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         let last = provider_rw.last_block_number()?;
         // CP1: only an empty datadir; one already at the head is refused too.
         if last != 0 {
+            // Nothing was written: the datadir stays as it was found.
+            fs::remove_file(qmdb_dir.join(import_sign::SIGN_FILE)).wrap_err("import marker")?;
             bail!("the datadir is at block {last}; init needs an empty datadir (wipe it first)");
         }
         if number > 0 {
@@ -426,6 +442,8 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         }
         provider_rw.commit()?;
     }
+    #[cfg(test)]
+    tests::at_step("head", &qmdb_dir);
 
     // The state. reth 2.5's storage keeps state hashed, with the changesets in
     // static files and the history indices in RocksDB; the plain tables are
@@ -453,7 +471,7 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         #[cfg(not(test))]
         n42_env::flag("N42_QMDB_ENTRY_FILE", false)
     };
-    let qmdb = QmdbNodeState::new_with_entry_file(chain.inner().clone(), data_dir.data_dir().join("qmdb"), file_mode);
+    let qmdb = QmdbNodeState::new_with_entry_file(chain.inner().clone(), qmdb_dir.clone(), file_mode);
     if file_mode {
         // CP1: the snapshot is streamed into the entry file and the dump
         // checked against it, neither held whole. A refusal removes what
@@ -477,8 +495,8 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     if let Some(anchor) = anchor {
         let mut rlp = Vec::new();
         alloy_rlp::Encodable::encode(&anchor, &mut rlp);
-        let path = n42::snapshot_anchor::anchor_path(&data_dir.data_dir().join("qmdb"));
-        fs::write(&path, &rlp).wrap_err("anchor file")?;
+        let path = n42::snapshot_anchor::anchor_path(&qmdb_dir);
+        import_sign::write_synced(&path, &rlp).wrap_err("anchor file")?;
         println!("anchor: block {} {} -> {}", anchor.number, anchor.hash_slow(), path.display());
     }
     if let (Some(bytes), Some(consensus)) = (&checked_commit_qc, &args.consensus_datadir) {
@@ -491,6 +509,9 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         write_consensus_file(CONSENSUS_ANCHOR_FILE, bytes, consensus)?;
         write_committed_head_marker(bytes, consensus)?;
     }
+    #[cfg(test)]
+    tests::at_step("anchored", &qmdb_dir);
+    import_sign::finish(&qmdb_dir, (number, hash)).wrap_err("import marker")?;
     println!("QMDB forest restored at block {number}; the node can start");
     Ok(())
 }
@@ -633,7 +654,7 @@ fn read_portable_format(path: &std::path::Path) -> eyre::Result<Option<PortableF
 const STREAM_BUFFER: usize = 8 << 20;
 
 /// Where a refused `init` leaves its reason, in the QMDB directory.
-const REFUSED_MARKER: &str = "INIT-REFUSED";
+const REFUSED_MARKER: &str = import_sign::REFUSED_FILE;
 
 /// The CP1 import: the portable snapshot streamed once, straight into the
 /// node's entry file, its root recomputed and compared with the header's;
@@ -706,8 +727,11 @@ where
             InitCounts::new(accounts, slots, tree.len() as u64, empty),
         )?;
     }
+    let next_slot = tree.next_slot();
+    #[cfg(test)]
+    tests::at_step("state", &entry_path.with_file_name(""));
     qmdb.initialize_from_imported_tree(tree, head, root)?;
-    Ok(())
+    check_reloaded(qmdb, head, root, next_slot)
 }
 
 /// [`init_streamed`] with the snapshot and its tree held whole, for the
@@ -739,7 +763,7 @@ where
     let mut check = DumpCheck::new(&tree, retained_empty_accounts(&tree));
     let (accounts, slots) = write_state_v2(provider_factory, head.0, lines, |address, account| check.row(address, account))?;
     let empty = check.finish()?;
-    let live = tree.len() as u64;
+    let (live, next_slot) = (tree.len() as u64, tree.next_slot());
     drop(tree);
     println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
     empty.print();
@@ -748,7 +772,7 @@ where
     }
     // The forest, from the portable snapshot, checked against the header.
     qmdb.initialize_from_portable(&portable, chain.chain().id(), chain.genesis_hash(), head, root)?;
-    Ok(())
+    check_reloaded(qmdb, head, root, next_slot)
 }
 
 /// After a refused streamed import: the QMDB files it wrote are removed (so
@@ -759,6 +783,7 @@ fn refuse_datadir(qmdb: &QmdbNodeState, err: &eyre::Report) {
         eprintln!("could not remove {}: {remove}", entry_path.display());
     }
     let _ = fs::remove_file(qmdb.ckpt_path());
+    let _ = fs::remove_file(qmdb.snapshot_path());
     if let Some(dir) = entry_path.parent() {
         // A heap-mode refusal may come before the QMDB directory exists.
         let _ = fs::create_dir_all(dir);
@@ -968,6 +993,20 @@ fn check_bundle_position(path: &std::path::Path, chain: &n42_header::N42ChainSpe
     let verified = verify_portable_stream(reader, chain.chain().id(), &chain.genesis_hash().0)
         .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
     check_append_position(Some(manifest), verified.next_slot)
+}
+
+/// Loads the QMDB just written back from disk, compares its root and append
+/// position with what was imported, and says so.
+fn check_reloaded(qmdb: &QmdbNodeState, head: (u64, B256), root: B256, next_slot: u64) -> eyre::Result<()> {
+    #[cfg(test)]
+    tests::at_step("written", &qmdb.entry_file_path().with_file_name(""));
+    let started = std::time::Instant::now();
+    qmdb.check_import(head, root, next_slot)?;
+    println!(
+        "loaded again from disk: root {root}, append position {next_slot}, as imported ({:.1}s)",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 /// The snapshot's append position (the slot the next write takes) must be
@@ -1526,6 +1565,7 @@ fn export(args: ExportArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     require_qmdb(&chain)?;
     let Environment { provider_factory, data_dir, .. } =
         args.env.init::<N42Node>(AccessRights::RO, runtime)?;
+    import_sign::check_startable(&data_dir.data_dir().join("qmdb")).map_err(|err| eyre::eyre!(err))?;
     let provider = provider_factory.provider()?;
     let number = provider.last_block_number()?;
     let header = provider

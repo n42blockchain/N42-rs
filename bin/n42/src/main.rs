@@ -444,6 +444,9 @@ fn main() {
                 StateScheme::Qmdb => {
                     let dir = builder.config().datadir().data_dir().join("qmdb");
                     info!(target: "reth::cli", dir = %dir.display(), "chain declares the QMDB state commitment");
+                    // Before the launch writes a genesis: a datadir whose
+                    // import did not finish, or was refused, starts nothing.
+                    n42_qmdb_reth::import_sign::check_startable(&dir).map_err(|err| eyre::eyre!(err))?;
                     let state = QmdbNodeState::new(chain, dir);
                     // `--qmdb.history` overrides `N42_QMDB_HISTORY` (an
                     // invalid value of either refuses to start).

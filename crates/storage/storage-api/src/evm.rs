@@ -64,6 +64,20 @@ impl core::fmt::Display for UnknownCode {
 
 impl core::error::Error for UnknownCode {}
 
+/// N42: `code` as it was read for `code_hash`, or [`UnknownCode`] when there
+/// is none for a hash other than that of empty code and zero.
+pub(crate) fn known_code(
+    code_hash: &B256,
+    code: Option<Bytecode>,
+) -> ProviderResult<Option<Bytecode>> {
+    match code {
+        None if *code_hash != KECCAK256_EMPTY && !code_hash.is_zero() => {
+            Err(ProviderError::other(UnknownCode { code_hash: *code_hash }))
+        }
+        code => Ok(code),
+    }
+}
+
 /// Type-erased provider for EVM execution.
 pub type EvmStateProviderBox = Box<dyn EvmStateProvider + Send>;
 
@@ -106,12 +120,7 @@ impl<P: StateProvider> EvmStateProvider for EvmStateProviderAdapter<P> {
     /// the zero hash (no code recorded) have none. An error is internal, so
     /// no block is judged by it, and the caches above keep nothing for it.
     fn bytecode_by_hash(&self, code_hash: &B256) -> ProviderResult<Option<Bytecode>> {
-        match self.0.bytecode_by_hash(code_hash)? {
-            None if *code_hash != KECCAK256_EMPTY && !code_hash.is_zero() => {
-                Err(ProviderError::other(UnknownCode { code_hash: *code_hash }))
-            }
-            code => Ok(code),
-        }
+        known_code(code_hash, self.0.bytecode_by_hash(code_hash)?)
     }
 
     fn storage(

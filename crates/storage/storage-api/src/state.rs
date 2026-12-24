@@ -51,6 +51,8 @@ pub trait StateProvider:
     /// Get account code by its address.
     ///
     /// Returns `None` if the account doesn't exist or account is not a contract
+    ///
+    /// N42: a code hash without bytecode here is an error, so `eth_getCode` does not answer `0x`.
     fn account_code(&self, addr: &Address) -> ProviderResult<Option<Bytecode>> {
         // Get basic account information
         // Returns None if acc doesn't exist
@@ -64,7 +66,7 @@ pub trait StateProvider:
                 return Ok(None)
             }
             // Get the code from the code hash
-            return self.bytecode_by_hash(&code_hash)
+            return crate::evm::known_code(&code_hash, self.bytecode_by_hash(&code_hash)?)
         }
 
         // Return `None` if no code hash is set

@@ -162,3 +162,16 @@ fn the_parallel_import_does_not_take_a_missing_code_for_none() {
     let refused = import(&provider(without_its_code()));
     assert!(refused.is_err(), "{refused:?}");
 }
+
+/// What `eth_getCode` reads: an error instead of no code.
+#[test]
+fn the_code_of_an_account_is_an_error_when_it_is_missing() {
+    let read = |target: ExtendedAccount| provider(target).latest().expect("state").account_code(&TARGET);
+    let err = read(without_its_code()).expect_err("no answer");
+    assert!(err.to_string().contains(&keccak256(CODE).to_string()), "{err}");
+    assert_eq!(read(with_code()).expect("reads").expect("code").original_bytes(), Bytes::from_static(&CODE));
+    let plain = || ExtendedAccount::new(1, U256::ZERO);
+    for target in [plain(), plain().with_code_hash(KECCAK256_EMPTY), plain().with_code_hash(B256::ZERO)] {
+        assert_eq!(read(target).expect("reads"), None);
+    }
+}

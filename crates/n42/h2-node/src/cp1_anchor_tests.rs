@@ -750,6 +750,8 @@ fn hdr_rules_an_anchor_lock_survives_a_restart_before_the_first_commit() {
             match (floor_start, floor) {
                 (crate::FloorStart::Floor(f), _) | (crate::FloorStart::None, Some(f)) => e.set_vote_floor(f).expect("floor"),
                 (crate::FloorStart::Abstain | crate::FloorStart::AbstainAfterLoss(_), _) => e.abstain_without_floor(),
+                (crate::FloorStart::AbstainUnder(f), _) => e.abstain_under_given_floor(f).expect("floor"),
+                (crate::FloorStart::AbstainForLock(f), _) => e.wait_for_handed_lock(f).expect("floor"),
                 (crate::FloorStart::None, None) => {}
             }
             e.enable_h2_v4_signing(ID);
@@ -818,6 +820,8 @@ fn start_on(
     match (floor_start, floor) {
         (crate::FloorStart::Floor(f), _) | (crate::FloorStart::None, Some(f)) => e.set_vote_floor(f).expect("floor"),
         (crate::FloorStart::Abstain | crate::FloorStart::AbstainAfterLoss(_), _) => e.abstain_without_floor(),
+        (crate::FloorStart::AbstainUnder(f), _) => e.abstain_under_given_floor(f).expect("floor"),
+        (crate::FloorStart::AbstainForLock(f), _) => e.wait_for_handed_lock(f).expect("floor"),
         (crate::FloorStart::None, None) => {}
     }
     e.enable_h2_v4_signing(ID);

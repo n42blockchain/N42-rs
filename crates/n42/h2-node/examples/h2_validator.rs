@@ -681,6 +681,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tenure: leader_tenure,
                 rotate_from: rotate_on_timeout_view,
                 epoch_length: hotstuff_config.as_ref().map_or(0, |config| config.epoch_length),
+                profile1: false,
             })
         });
         // The execution layer's head has to be recovered alongside the view. A
@@ -832,7 +833,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 engine.abstain_without_floor();
                 println!("vote floor   : none; an observer signs nothing");
             }
-            (n42_h2_node::FloorStart::Abstain | n42_h2_node::FloorStart::AbstainAfterLoss(_), _) => {
+            (floor, _) if floor.abstains() => {
                 engine.abstain_without_floor();
                 if hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some()) {
                     println!("vote floor   : journal missing, no floor source, abstaining, nothing is signed until 2f+1 signed view reports give N0 and a commit above the floor is durable here (V14-1; or pass --consensus.vote-floor)");

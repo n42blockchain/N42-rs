@@ -105,6 +105,7 @@ impl StartRecord {
     /// | 0 | whole, or new: the operator says that the key never signed |
     /// | above 0 | may be lost: a floor covers votes no record here shows |
     /// | abstaining | may be lost: there was no record and no floor |
+    /// | abstaining under a given floor, or for a handed lock | may be lost, as above 0 |
     /// | abstaining after a loss | lost |
     ///
     /// Without a directory nothing is known to be lost, and nothing is whole.
@@ -112,7 +113,11 @@ impl StartRecord {
         let lost = stored
             && match floor {
                 FloorStart::None | FloorStart::Floor(0) => false,
-                FloorStart::Floor(_) | FloorStart::Abstain | FloorStart::AbstainAfterLoss(_) => true,
+                FloorStart::Floor(_)
+                | FloorStart::Abstain
+                | FloorStart::AbstainAfterLoss(_)
+                | FloorStart::AbstainUnder(_)
+                | FloorStart::AbstainForLock(_) => true,
             };
         Self { intact: stored && journal && !lost, lost, anchor_file }
     }

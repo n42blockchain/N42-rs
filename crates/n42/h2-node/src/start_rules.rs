@@ -23,8 +23,44 @@
 //! | D | empty | a floor k, and a trace or a head from k on | refused | abstain, loss recorded |
 //! | E | empty or records | "no floor" | above every view named here | abstain |
 //! | F | any | a recorded loss | refused | abstain |
-//! | G | records | a floor, or none | refused below any view named here or k, else taken | k, or none |
+//! | G | records | a floor, or none | not below any view named here and k: taken. Else left out if the record has passed it, or refused | k, or none |
 //! | H | records, older than a file beside it | any | refused | abstain, loss recorded |
+//!
+//! On profile 1 a floor above 0 from the operator does not end an abstention by
+//! itself: in rows A and E the member goes on abstaining under it, also over
+//! later starts, until a commit above it is durable here
+//! ([`FloorStart::AbstainUnder`]). Two rows more:
+//!
+//! | | L | floor record | an operator's floor | none given |
+//! |---|---|---|---|---|
+//! | I | empty or records | a given floor k | k or lower: k. Higher: as E | abstain under k |
+//! | J | records without a signature of this key | none | as E | abstain |
+//! | K | records | a floor k beside a handed lock | k or lower: k. Higher: as E | abstain until that lock's block is durable |
+//! | M | no signature of this key | a floor k above 0 of an earlier build | refused | abstain, loss recorded |
+//! | N | records without a signature of this key | the floor 0 of an earlier build | as E | abstain |
+//!
+//! A given floor that is barred (a message was lost before it was looked at) is
+//! row E, and no floor below k is taken. 0 is refused beside any floor k, and
+//! beside what a start with a handover file leaves: that key has signed. Row J
+//! is not a loss: the record is whole and does not show what the key signed.
+//!
+//! Over all rows: where a message of the member's key was heard that its record
+//! did not hold (`own-key.json`, `n42_h2_consensus::protocol::own_key`), every
+//! start abstains until a commit above that view, without regard to a handed
+//! lock, and an operator's floor in the command does nothing, but for the start
+//! that a handover file has begun (`crate::handover::start`). While the member
+//! has halted on such messages (`own-key-halt.json`) [`decide`] refuses every
+//! start, as a safety halt does; a plain one goes on halted and signs nothing
+//! (`ConsensusStore::check_plain_start`). Where its key has signed two blocks of one view the record says so itself, and
+//! moving the halt file changes nothing.
+//!
+//! A floor that this build puts in force carries the sign that a lock came with
+//! it (`VoteFloorRecord::Set`), and keeps it when it is raised. With it the record
+//! of a new key (k = 0) binds also while L is empty and the execution layer has
+//! blocks: rows C and D look at the head and the traces only above 0. What is
+//! journalled counts all the same (`ConsensusStore::older_log`). An earlier build wrote no
+//! such sign (`VoteFloorRecord::SetAlone`); beside a signature of this key it
+//! binds as before.
 //!
 //! An empty L beside a trace counts as B unless a floor k is there (then D).
 //! H is a log that an old copy was put back for: it lacks what is written to it
@@ -32,6 +68,9 @@
 //! A start that is refused changes nothing on the disk.
 
 use std::path::PathBuf;
+
+use alloy_primitives::B256;
+use n42_h2_consensus::{OwnKeyRecord, OwnKeyState};
 
 use crate::persistence::{FloorStart, StoreError, VoteFloorRecord};
 
@@ -92,6 +131,21 @@ pub struct StartEvidence {
     pub unreadable: Option<String>,
     /// Why the vote log is older than the files beside it, if it is.
     pub stale: Option<String>,
+    /// What shows that the key has signed, although no view is named: a start
+    /// with a handover file, begun or finished.
+    pub taken: Option<&'static str>,
+    /// What was heard of this member's key that its record did not hold.
+    pub own_key: Option<OwnKeyRecord>,
+    /// The halt on such messages, while its file is there.
+    pub own_halt: Option<OwnKeyRecord>,
+    /// The highest view the record shows a signature of this member's key in, 0
+    /// for none.
+    pub signed: u64,
+    /// The highest view that a start on this record casts no vote in and seals no
+    /// block of: its floor in force, or the last view it has left.
+    pub passed: u64,
+    /// The view and block of the highest lock on record.
+    pub lock: Option<(u64, B256)>,
     /// The height in the committed-head marker.
     pub committed_height: Option<u64>,
 }
@@ -106,6 +160,36 @@ impl StartEvidence {
     pub fn least_floor(&self, el: ElHead) -> u64 {
         let named = self.highest().map_or(0, |(_, view)| view);
         named.max(self.floor.unwrap_or(0)).max(el.view.unwrap_or(0))
+    }
+
+    /// The view that a commit has to be above before this member signs, because
+    /// its key was heard signing there.
+    pub fn heard_elsewhere(&self) -> Option<u64> {
+        self.own_key.as_ref().filter(|heard| heard.state == OwnKeyState::Waits).map(|heard| heard.view)
+    }
+
+    /// The halt on messages of this member's key: by the record, or by the halt
+    /// file, which is one whatever it says.
+    pub fn own_key_halt(&self) -> Option<OwnKeyRecord> {
+        if let Some(record) = self.own_key.as_ref().filter(|record| record.state.is_halt()) {
+            return Some(record.clone());
+        }
+        let halt = self.own_halt.as_ref()?;
+        let state = if halt.state == OwnKeyState::DoubleSigned { halt.state } else { OwnKeyState::SecondSigner };
+        Some(OwnKeyRecord { state, view: self.heard_up_to(halt.view), counted: true, messages: halt.messages.clone() })
+    }
+
+    /// `view`, or the highest one heard of this member's key if that is above it.
+    pub fn heard_up_to(&self, view: u64) -> u64 {
+        self.own_key.as_ref().map_or(view, |record| record.view.max(view))
+    }
+
+    /// Whether a record that has moved shows no signature of this member's key,
+    /// and no floor that came with its lock and would say what it may have signed:
+    /// it is no base for a vote. A record that is empty has not moved.
+    pub fn shows_no_signature(&self, profile1: bool) -> bool {
+        let unsaid = matches!(self.record, VoteFloorRecord::Absent | VoteFloorRecord::SetAlone(_));
+        profile1 && self.log == LogState::Records && unsaid && self.signed == 0
     }
 
     /// The warning for a vote record that is older than the execution
@@ -127,8 +211,45 @@ impl StartEvidence {
 }
 
 /// The row of the table in the module docs for `operator`
-/// (`--consensus.vote-floor`). Decides only; nothing is read or written.
-pub fn decide(evidence: &StartEvidence, operator: Option<u64>, el: ElHead) -> Result<FloorStart, StoreError> {
+/// (`--consensus.vote-floor`), and over all rows what was heard of the
+/// member's key. Decides only; nothing is read or written.
+pub fn decide(
+    evidence: &StartEvidence,
+    operator: Option<u64>,
+    el: ElHead,
+    profile1: bool,
+) -> Result<FloorStart, StoreError> {
+    for (file, record) in [("own-key-halt.json", &evidence.own_halt), ("own-key.json", &evidence.own_key)] {
+        let Some(record) = record.as_ref() else { continue };
+        let (path, view) = (evidence.dir.join(file), evidence.heard_up_to(record.view));
+        match record.state {
+            OwnKeyState::DoubleSigned => return Err(StoreError::DoubleSigned { path, view }),
+            OwnKeyState::Waits | OwnKeyState::CameBack if file == "own-key.json" => {}
+            // The halt file is a halt, whatever it says.
+            _ => return Err(StoreError::SecondSigner { path, view }),
+        }
+    }
+    let Some(view) = evidence.heard_elsewhere() else { return by_the_record(evidence, operator, el, profile1) };
+    // The view takes the place of the floor: none is asked for, and one in the
+    // command does nothing.
+    let start = by_the_record(evidence, None, el, profile1)?;
+    Ok(match start {
+        FloorStart::None => FloorStart::AbstainUnder(view),
+        FloorStart::Floor(floor) | FloorStart::AbstainUnder(floor) | FloorStart::AbstainForLock(floor) => {
+            FloorStart::AbstainUnder(floor.max(view))
+        }
+        FloorStart::Abstain => FloorStart::Abstain,
+        FloorStart::AbstainAfterLoss(floor) => FloorStart::AbstainAfterLoss(floor.max(view)),
+    })
+}
+
+/// The table alone.
+pub(crate) fn by_the_record(
+    evidence: &StartEvidence,
+    operator: Option<u64>,
+    el: ElHead,
+    profile1: bool,
+) -> Result<FloorStart, StoreError> {
     let (log, traced) = (evidence.log, !evidence.traces.is_empty());
     let held = evidence.floor.unwrap_or(0);
     // A head whose view cannot be read does not show that it is below k.
@@ -136,24 +257,56 @@ pub fn decide(evidence: &StartEvidence, operator: Option<u64>, el: ElHead) -> Re
     let gone = matches!(log, LogState::Missing | LogState::Cut);
     let lost = match evidence.record {
         VoteFloorRecord::Lost(_) | VoteFloorRecord::Collected { lost: true, .. } => true,
-        VoteFloorRecord::Set(floor) => gone || (log == LogState::Empty && (traced || head_from(floor))),
-        VoteFloorRecord::NoFloor | VoteFloorRecord::Collected { .. } => gone || (log == LogState::Empty && traced),
+        // The mark of a new key: the log is there and holds nothing, so nothing
+        // was signed, whatever the execution layer has. A block of this key's
+        // seal, a journalled block or a checkpoint of a view above 1, or a
+        // checkpoint that names a vote makes the log an older one.
+        VoteFloorRecord::Set(0) => gone || (log == LogState::Empty && evidence.own_key.is_some()),
+        // A floor above 0 without a sign of its lock, beside no signature.
+        VoteFloorRecord::SetAlone(floor) if profile1 && floor > 0 && evidence.signed == 0 => true,
+        VoteFloorRecord::Set(floor) | VoteFloorRecord::SetAlone(floor) => gone || (log == LogState::Empty && (traced || head_from(floor))),
+        VoteFloorRecord::NoFloor | VoteFloorRecord::Collected { .. } | VoteFloorRecord::Given { .. } | VoteFloorRecord::Handed(_) => gone || (log == LogState::Empty && traced),
         VoteFloorRecord::Absent => log != LogState::Records && traced,
     } || evidence.stale.is_some();
     if lost {
         return operator.map_or(Ok(FloorStart::AbstainAfterLoss(held)), |floor| Err(after_loss(evidence, floor)));
     }
-    if log == LogState::Records && matches!(evidence.record, VoteFloorRecord::Set(_) | VoteFloorRecord::Absent) {
+    let silent = evidence.shows_no_signature(profile1);
+    if log == LogState::Records && !silent && matches!(evidence.record, VoteFloorRecord::Set(_) | VoteFloorRecord::SetAlone(_) | VoteFloorRecord::Absent) {
         not_below_the_record(evidence, operator)?;
     }
     match (evidence.record, operator) {
         (VoteFloorRecord::Set(floor), operator) => Ok(FloorStart::Floor(operator.map_or(floor, |op| op.max(floor)))),
-        (VoteFloorRecord::Absent, None) if log == LogState::Records => Ok(FloorStart::None),
-        (VoteFloorRecord::Absent, Some(floor)) if log == LogState::Records => Ok(FloorStart::Floor(floor)),
+        (VoteFloorRecord::SetAlone(floor), operator) if !silent => Ok(FloorStart::Floor(operator.map_or(floor, |op| op.max(floor)))),
+        (VoteFloorRecord::Absent, None) if log == LogState::Records && !silent => Ok(FloorStart::None),
+        (VoteFloorRecord::Absent, Some(floor)) if log == LogState::Records && !silent => Ok(FloorStart::Floor(floor)),
+        (VoteFloorRecord::Given { floor, barred: false }, None) => Ok(FloorStart::AbstainUnder(floor)),
+        (VoteFloorRecord::Handed(floor), None) => Ok(FloorStart::AbstainForLock(floor)),
         (_, None) => Ok(FloorStart::Abstain),
+        (_, Some(0)) if profile1 && held > 0 => {
+            Err(StoreError::ZeroBesideFloor { held, least: least_accepted(evidence, 0, el)? })
+        }
+        (_, Some(0)) if profile1 && evidence.taken.is_some() => {
+            Err(StoreError::ZeroBesideHandover { what: evidence.taken.unwrap_or_default(), dir: evidence.dir.clone() })
+        }
+        // Nothing new is said, and the member may have followed the others
+        // above it since.
+        (VoteFloorRecord::Given { floor: given, barred: false }, Some(floor)) if floor <= given => {
+            Ok(FloorStart::AbstainUnder(given))
+        }
+        (VoteFloorRecord::Handed(handed), Some(floor)) if floor <= handed => Ok(FloorStart::AbstainForLock(handed)),
+        // The lock stays beside a higher one.
+        (VoteFloorRecord::Handed(_), Some(floor)) => {
+            above_everything(evidence, floor, el)?;
+            Ok(FloorStart::AbstainForLock(floor))
+        }
+        (VoteFloorRecord::Given { floor: given, barred: true }, Some(floor)) if floor < given => {
+            Err(StoreError::FloorBelowGiven { floor, held: given, least: least_accepted(evidence, floor, el)? })
+        }
         (_, Some(floor)) => {
             above_everything(evidence, floor, el)?;
-            Ok(FloorStart::Floor(floor.max(held)))
+            let floor = floor.max(held);
+            Ok(if profile1 && floor > 0 { FloorStart::AbstainUnder(floor) } else { FloorStart::Floor(floor) })
         }
     }
 }
@@ -172,25 +325,29 @@ fn not_below_the_record(evidence: &StartEvidence, operator: Option<u64>) -> Resu
 /// Rules 5a, 5c and 5e: the operator's floor of a member without a record,
 /// or of one that abstained, is above every view its disk names.
 fn above_everything(evidence: &StartEvidence, floor: u64, el: ElHead) -> Result<(), StoreError> {
+    let least = least_accepted(evidence, floor, el)?;
+    let head = el.view.map(|view| ("the execution layer's head", view));
+    match evidence.highest().into_iter().chain(head).max_by_key(|(_, view)| *view) {
+        Some((what, view)) if view > 0 && floor <= view => Err(StoreError::FloorTooLow { floor, view, what, least }),
+        _ => Ok(()),
+    }
+}
+
+/// The least floor that such a member takes: above every view named, and not
+/// below one it holds. An error when what is here cannot be compared with
+/// `floor`.
+pub(crate) fn least_accepted(evidence: &StartEvidence, floor: u64, el: ElHead) -> Result<u64, StoreError> {
     if let Some(what) = &evidence.unreadable {
         return Err(StoreError::FloorNotChecked { floor, reason: format!("the views in {what} cannot be read") });
     }
-    if let Some((what, view)) = evidence.highest().filter(|(_, view)| floor <= *view) {
-        return Err(StoreError::FloorTooLow { floor, view, what });
-    }
-    if el.number == 0 {
-        return Ok(());
-    }
-    match el.view.filter(|view| *view > 0) {
-        None => Err(StoreError::FloorNotChecked {
+    if el.number > 0 && el.view.is_none_or(|view| view == 0) {
+        return Err(StoreError::FloorNotChecked {
             floor,
             reason: format!("the execution layer's head, block {}, names no view", el.number),
-        }),
-        Some(view) if floor <= view => {
-            Err(StoreError::FloorTooLow { floor, view, what: "the execution layer's head" })
-        }
-        Some(_) => Ok(()),
+        });
     }
+    let named = evidence.highest().map_or(0, |(_, view)| view).max(el.view.unwrap_or(0));
+    Ok(named.saturating_add(1).max(evidence.floor.unwrap_or(0)))
 }
 
 fn after_loss(evidence: &StartEvidence, floor: u64) -> StoreError {
@@ -212,3 +369,7 @@ fn after_loss(evidence: &StartEvidence, floor: u64) -> StoreError {
 #[cfg(test)]
 #[path = "start_rules_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "start_given_tests.rs"]
+mod given_tests;

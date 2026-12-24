@@ -758,15 +758,16 @@ async fn ch_a_restart_starts_at_genesis_only_when_nothing_speaks_against_it() {
 /// What each decision about the vote floor says of the vote record.
 #[test]
 fn ch_the_record_is_whole_only_when_nothing_says_it_may_be_lost() {
-    use crate::FloorStart::{Abstain, AbstainAfterLoss, Floor, None as NoFloor};
+    use crate::FloorStart::{Abstain, AbstainAfterLoss, AbstainForLock, AbstainUnder, Floor, None as NoFloor};
     let row = |floor| {
         // A value added later has to be judged here too.
         match floor {
             NoFloor | Floor(0) => false,
-            Floor(_) | Abstain | AbstainAfterLoss(_) => true,
+            Floor(_) | Abstain | AbstainAfterLoss(_) | AbstainUnder(_) | AbstainForLock(_) => true,
         }
     };
-    for floor in [NoFloor, Floor(0), Floor(1), Floor(100), Abstain, AbstainAfterLoss(0), AbstainAfterLoss(100)] {
+    let waits = [Abstain, AbstainAfterLoss(0), AbstainAfterLoss(100), AbstainUnder(100), AbstainForLock(100)];
+    for floor in [NoFloor, Floor(0), Floor(1), Floor(100)].into_iter().chain(waits) {
         for journal in [false, true] {
             for anchor_file in [false, true] {
                 let lost = row(floor);

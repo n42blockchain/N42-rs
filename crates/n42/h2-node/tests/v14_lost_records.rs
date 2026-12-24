@@ -280,7 +280,10 @@ impl Fleet {
         };
         match floor {
             FloorStart::Floor(floor) => engine.set_vote_floor(floor).expect("the floor is on disk already"),
-            FloorStart::Abstain | FloorStart::AbstainAfterLoss(_) => engine.abstain_without_floor(),
+            FloorStart::Abstain
+            | FloorStart::AbstainAfterLoss(_)
+            | FloorStart::AbstainUnder(_)
+            | FloorStart::AbstainForLock(_) => engine.abstain_without_floor(),
             FloorStart::None => {}
         }
         engine.note_disk_view(plan.least_floor());

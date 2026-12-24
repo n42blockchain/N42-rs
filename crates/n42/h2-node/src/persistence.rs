@@ -105,14 +105,17 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use alloy_primitives::B256;
 use n42_h2_consensus::dir_lock::DirLock;
-use n42_h2_consensus::{committed_head_marker, first_commit_file, ConsensusError, ConsensusResult, VoteLogWriter};
+use n42_h2_consensus::{
+    committed_head_marker, first_commit_file, BarredFloor, ConsensusError, ConsensusResult, OwnKeyRecord, OwnKeyState, VoteLogWriter,
+};
 use n42_h2_primitives::bls::BlsPublicKey;
 use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, QuorumCertificate};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use crate::start_rules::{decide, ElHead, LogState, StartEvidence};
+use crate::start_rules::{by_the_record, decide, least_accepted, ElHead, LogState, StartEvidence};
 
 /// The pre-lock record: `[vote u64 LE][commit u64 LE][crc32 u32 LE]`. Still
 /// read, so a log written by an older build does not stop the node.
@@ -191,6 +194,172 @@ const ENTRY_SLOT_MAX: usize = ENTRY_SLOT_SIZE - ENTRY_SLOT_HEAD - 4;
 const VOTE_LOG_FILE: &str = "vote-log.bin";
 const CHECKPOINT_FILE: &str = "consensus-checkpoint.json";
 
+/// The first commit after a start without one, and the locks it is compared
+/// with, for as long as headers between them are missing.
+pub(crate) const FIRST_COMMIT_FILE: &str = "first-commit.bin";
+
+/// Written into a directory before its handover file is given out. No start
+/// takes a directory that holds it, whatever is in it.
+pub(crate) const HANDED_OVER_FILE: &str = "handed-over";
+
+/// Names the handover file that a start in this directory took, from before
+/// anything of it is taken over.
+pub(crate) const HANDOVER_START_FILE: &str = "handover-start.bin";
+const HANDOVER_START_MAGIC: &[u8; 8] = b"N42HSTR2";
+const HANDOVER_START_LEN: usize = 8 + 1 + 32 + 32 + 8 + 4;
+
+/// What the member does about messages of its key that its record did not hold
+/// ([`OwnKeyRecord`] as JSON).
+const OWN_KEY_FILE: &str = "own-key.json";
+
+/// Beside it while the member has halted on them: no start takes the directory.
+/// A copy of the record as it was at the halt.
+const OWN_KEY_HALT_FILE: &str = "own-key-halt.json";
+
+fn read_own_key(path: PathBuf) -> Result<Option<OwnKeyRecord>, StoreError> {
+    match std::fs::read(&path) {
+        Ok(raw) => serde_json::from_slice(&raw).map(Some).map_err(|source| StoreError::CorruptOwnKey { path, source }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io(&path)(error)),
+    }
+}
+
+/// The halt file. One that is there and cannot be decoded is a halt all the
+/// same; one that cannot be read is an error.
+fn read_own_halt(path: PathBuf) -> Result<Option<OwnKeyRecord>, StoreError> {
+    match read_own_key(path) {
+        Err(StoreError::CorruptOwnKey { .. }) => {
+            Ok(Some(OwnKeyRecord { state: OwnKeyState::SecondSigner, view: 0, counted: true, messages: Vec::new() }))
+        }
+        read => read,
+    }
+}
+
+/// Writes the record in `dir`, and what goes with its state. The record comes
+/// first and decides by itself:
+///
+/// * a member that waits: the view as its floor;
+/// * a halt: the halt file. After two signatures of one view the record goes on
+///   saying so. After a second signer it says from then on that the member
+///   waits, so that this is what a start finds once people have let it go on.
+fn write_own_key(dir: &Path, record: &OwnKeyRecord) -> Result<(), StoreError> {
+    let path = dir.join(OWN_KEY_FILE);
+    let raw = serde_json::to_vec_pretty(record).map_err(|error| io(&path)(std::io::Error::other(error)))?;
+    replace_durably(&path, &raw)?;
+    match record.state {
+        OwnKeyState::Waits => {}
+        OwnKeyState::CameBack => return Ok(()),
+        OwnKeyState::DoubleSigned => return replace_durably(&dir.join(OWN_KEY_HALT_FILE), &raw),
+        OwnKeyState::SecondSigner => {
+            replace_durably(&dir.join(OWN_KEY_HALT_FILE), &raw)?;
+            return write_own_key(dir, &OwnKeyRecord { state: OwnKeyState::Waits, ..record.clone() });
+        }
+    }
+    let lost = read_vote_floor(&dir.join(VOTE_ABSTAIN_FILE))?.is_loss();
+    match read_vote_floor(&dir.join(VOTE_FLOOR_FILE))? {
+        VoteFloorRecord::Absent
+        | VoteFloorRecord::Set(_)
+        | VoteFloorRecord::SetAlone(_)
+        | VoteFloorRecord::Handed(_)
+        | VoteFloorRecord::Given { barred: false, .. }
+            if !lost =>
+        {
+            record_given(dir, record.view)
+        }
+        _ => record_collected(dir, record.view),
+    }
+}
+
+/// The files that hold what this key signed and what it is bound by. The
+/// block journal is not one of them: it is checked block by block.
+pub(crate) const RECORD_FILES: [&str; 9] = [
+    VOTE_LOG_FILE,
+    CHECKPOINT_FILE,
+    VOTE_FLOOR_FILE,
+    VOTE_ABSTAIN_FILE,
+    VOTE_FLOOR_REQUEST_FILE,
+    committed_head_marker::MARKER_FILE,
+    FIRST_COMMIT_FILE,
+    HANDOVER_START_FILE,
+    OWN_KEY_FILE,
+];
+
+/// How far a start with a handover file has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandoverStep {
+    /// The token is drawn. The sealed directory may not name it yet: nothing of
+    /// the file is taken over, and nothing but the same start goes on.
+    Begun,
+    /// The sealed directory names this one. Blocks and lock may follow.
+    Noted,
+    /// The member had everything of the file, durably, and was about to end its
+    /// abstention. Until then nothing was signed here.
+    Finished,
+    /// A commit above the floor was about to end it, before the lock was taken.
+    FinishedByCommit,
+}
+
+impl HandoverStep {
+    /// Whether neither the file's sealed directory nor its note is needed.
+    pub(crate) const fn is_finished(self) -> bool {
+        matches!(self, Self::Finished | Self::FinishedByCommit)
+    }
+
+    const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Begun),
+            1 => Some(Self::Noted),
+            2 => Some(Self::Finished),
+            3 => Some(Self::FinishedByCommit),
+            _ => None,
+        }
+    }
+}
+
+/// What [`HANDOVER_START_FILE`] says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HandoverMark {
+    /// The SHA-256 of the handover file.
+    pub(crate) file: B256,
+    /// Drawn for this directory: the sealed one names it as the one that took
+    /// the file.
+    pub(crate) token: B256,
+    /// The floor of the command, the highest one so far.
+    pub(crate) floor: u64,
+    /// How far the start has come.
+    pub(crate) step: HandoverStep,
+}
+
+fn read_handover_mark(dir: &Path) -> Result<Option<HandoverMark>, StoreError> {
+    let path = dir.join(HANDOVER_START_FILE);
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io(&path)(error)),
+    };
+    let whole = raw.len() == HANDOVER_START_LEN
+        && raw[..8] == *HANDOVER_START_MAGIC
+        && raw[81..] == crc32(&raw[..81]).to_le_bytes();
+    let step = whole.then(|| HandoverStep::from_byte(raw[8])).flatten();
+    let Some(step) = step else {
+        return Err(io(&path)(std::io::Error::other("it does not name the handover file that this directory was started with")));
+    };
+    let mut floor = [0u8; 8];
+    floor.copy_from_slice(&raw[73..81]);
+    Ok(Some(HandoverMark { file: B256::from_slice(&raw[9..41]), token: B256::from_slice(&raw[41..73]), floor: u64::from_le_bytes(floor), step }))
+}
+
+pub(crate) fn write_handover_mark(dir: &Path, mark: HandoverMark) -> Result<(), StoreError> {
+    let mut buf = HANDOVER_START_MAGIC.to_vec();
+    buf.push(mark.step as u8);
+    buf.extend_from_slice(mark.file.as_slice());
+    buf.extend_from_slice(mark.token.as_slice());
+    buf.extend_from_slice(&mark.floor.to_le_bytes());
+    let crc = crc32(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    replace_durably(&dir.join(HANDOVER_START_FILE), &buf)
+}
+
 /// AM48 1.5b SAVE guard hits ([`ConsensusStore::save`]).
 static LOCK_ABOVE_VIEW_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -201,16 +370,36 @@ pub fn checkpoint_lock_above_view_refusals() -> u64 {
 }
 /// AM43: the vote floor of a node that started without its journal.
 const VOTE_FLOOR_FILE: &str = "vote-floor.bin";
+
+/// How an operator works out a floor above 0 for a key whose record is lost.
+/// Every text that asks for such a floor ends with it.
+pub const HOW_TO_WORK_OUT_A_FLOOR: &str = "How to work out the floor (docs/OPERATOR_FAULTS.md, section 10, \"Working out the floor\"): \
+     first stop the old process for good and see that no copy of it runs; only then read the numbers. Read at least 2f+1 OTHER members \
+     (n = 7: five); of each the higher one of its present view and the view its highest certificate enters. N = the HIGHEST SINGLE value \
+     among ALL that were read (never the view that five have reached). Not the committed view. The floor is \
+     at or above all of these: the view after a timeout of N; N + 8 (one tenure); one above every view found for this key in any record, \
+     log or message; every floor ever given to this key; a view that it entered without a certificate. With fewer than 2f+1 others there \
+     is no floor: wait, or ask. A higher floor is always safe and costs only waiting";
 /// Rule 5e (v): the abstention again, in the format of the vote-floor file.
 /// It says "no floor" or "lost" while a restart has to abstain. Then it holds
 /// the floor a second time and stays; a member that never abstained gets it so
 /// at its first start with a floor.
 const VOTE_ABSTAIN_FILE: &str = "vote-abstain.bin";
 /// `[magic 8][state u8][floor u64 LE][crc32 u32 LE over the 17 bytes before]`.
-/// States: 0 no floor, 1 settled, 2 lost, 3 collected, 4 collected after a loss
-/// (3 and 4 in the vote-floor file only). A build that does not know a state
+/// States: 0 no floor, 1 settled by an earlier build, 2 lost, 3 collected, 4 collected after a loss,
+/// 5 given by the operator, 6 given and barred, 7 handed over (3 to 7 in the vote-floor file only), 8 settled together with
+/// the lock, 9 a vote log with records and no floor, 10 no floor (as 0, which only earlier builds write), 11 a start has begun where
+/// there was no record. 9 and 11 are in the vote-floor file only and read as no file does; without its log a directory with 9 has
+/// lost it, one with 11 is still empty. Every start of this build leaves one of 2 to 10 there. A build that does not know a state
 /// refuses to start on it.
 const VOTE_FLOOR_MAGIC: &[u8; 8] = b"N42VFLR1";
+/// The first write of a start on a vote log with records, beside no floor file.
+const STATE_ORDINARY: u8 = 9;
+/// The same where the log holds no record yet and nothing else shows one. The
+/// start goes on to another state before the log gets its first entry.
+const STATE_BEGUN: u8 = 11;
+/// The highest state that an earlier build knows.
+const STATE_OF_EARLIER_BUILDS: u8 = 1;
 const VOTE_FLOOR_LEN: usize = 8 + 1 + 8 + 4;
 /// Amendment O: a floor an operator asked for that the journal may not hold
 /// yet (`N42-VOTE-FLOOR-REQUEST <view>\n`).
@@ -275,8 +464,8 @@ pub enum StoreError {
         "vote floor {floor} refused: this directory has lost its vote record ({dir}: vote log {log}), so no floor is accepted here. \
          {highest}; that is a least view, the key may have signed in later ones. Two ways out: \
          (1) start without --consensus.vote-floor: on profile 1 the member abstains until the view reports of 2f+1 other members give its floor; \
-         (2) if too few answer: a new data directory with an operator floor. Take the highest view in this member's own logs and the \
-         current view of every running member, add 24, round up to a tenure start. One member at a time"
+         (2) if too few answer: a new, empty data directory with an operator floor, one member at a time. {}",
+        HOW_TO_WORK_OUT_A_FLOOR
     )]
     FloorAfterLoss {
         /// The operator's floor.
@@ -291,8 +480,9 @@ pub enum StoreError {
     /// Rules 5a, 5c and 5e: a member without a record, or one that
     /// abstained, whose disk names a view at or above the floor.
     #[error(
-        "vote floor {floor} refused: {what} names view {view} at least. Give a floor above every view this key may have signed in, \
-         Timeouts included; a new key beside a snapshot needs a floor above the snapshot's view as well"
+        "vote floor {floor} refused: {what} names view {view} at least. The least floor accepted here is {least}; it has to be above every view this key \
+         may have signed in, Timeouts included; a new key beside a snapshot needs a floor above the snapshot's view as well. {}",
+        HOW_TO_WORK_OUT_A_FLOOR
     )]
     FloorTooLow {
         /// The operator's floor.
@@ -301,6 +491,8 @@ pub enum StoreError {
         view: u64,
         /// By what.
         what: &'static str,
+        /// The least floor that is taken here.
+        least: u64,
     },
     /// The member's own record is whole and names a view above the
     /// operator's floor, so the floor is a wrong or a leftover one.
@@ -316,6 +508,79 @@ pub enum StoreError {
         /// By what.
         what: &'static str,
     },
+    /// A handover file was written from the directory.
+    #[error(
+        "{path} is there: a handover file was written from this directory, and its member goes on in another one. This one is never started again"
+    )]
+    HandedOver {
+        /// The mark.
+        path: PathBuf,
+    },
+    /// The old directory took no note that its file is in use here.
+    #[error(
+        "{source}: the old directory {sealed} takes no note that its handover file is used. It has to be writable from here, on a file \
+         system with hard links and room. Nothing was taken over and nothing is signed: mend that, then start again with the same flags"
+    )]
+    NoNoteOfUse {
+        /// The old directory.
+        sealed: PathBuf,
+        /// Why.
+        source: Box<Self>,
+    },
+    /// Whether the member is halted cannot be told.
+    #[error(
+        "whether this node is halted cannot be read: {path}: {error}. It does not start, signs nothing and has written nothing. Move \
+         nothing, repair the disk or the permissions, start again (docs/OPERATOR_FAULTS.md, section 11)"
+    )]
+    HaltNotRead {
+        /// The file.
+        path: PathBuf,
+        /// The error of the read.
+        error: String,
+    },
+    /// The record of a safety halt is there, or a begun write of it.
+    #[error(
+        "{dir} holds the record of a safety halt ({}, or a file of it beside that one). Only a start without a handover file and \
+         without --consensus.first-start-head goes on, halted: it signs nothing and serves its peers. Keep the directory as it is and report it (docs/OPERATOR_FAULTS.md, section 11)",
+        crate::safety_halt::EVIDENCE_FILE
+    )]
+    HaltStands {
+        /// The store's directory.
+        dir: PathBuf,
+    },
+    /// The member's key was heard signing elsewhere a second time.
+    #[error(
+        "OWN KEY HALT, a second signer: this member's key has signed outside its own record again, up to view {view} ({path} holds the \
+         messages). Nothing is signed; only a start without a handover file and without --consensus.first-start-head goes on, halted. \
+         The other process, or the copied directory, has to be found first. Keep everything as it is and report it. Once the coordinator has let the member go on in writing it waits for a commit above \
+         view {view} before it signs (docs/OPERATOR_FAULTS.md, section 10)"
+    )]
+    SecondSigner {
+        /// The halt file.
+        path: PathBuf,
+        /// The highest view of the messages.
+        view: u64,
+    },
+    /// The member's key has signed two blocks of one view.
+    #[error(
+        "OWN KEY HALT, two signatures: this member's key has signed two blocks of view {view} ({path} names both). Nothing is signed any \
+         more, whichever file is moved; only a start without a handover file and without --consensus.first-start-head goes on, halted. Keep everything as it is and report it: what becomes of the key is the owner's decision \
+         (docs/OPERATOR_FAULTS.md, section 10)"
+    )]
+    DoubleSigned {
+        /// The record.
+        path: PathBuf,
+        /// The view.
+        view: u64,
+    },
+    /// The record of the own key's messages cannot be read.
+    #[error("{path} is unreadable ({source}); refusing to guess what this member's key signed elsewhere")]
+    CorruptOwnKey {
+        /// The file.
+        path: PathBuf,
+        /// The parse error.
+        source: serde_json::Error,
+    },
     /// The operator's floor cannot be compared with what is here.
     #[error("vote floor {floor} refused: there is no whole vote record here, and {reason}, so the floor cannot be checked")]
     FloorNotChecked {
@@ -323,6 +588,42 @@ pub enum StoreError {
         floor: u64,
         /// What could not be read.
         reason: String,
+    },
+    /// The record holds a floor, so this key is not one that never signed.
+    #[error(
+        "vote floor 0 refused: this directory holds the vote floor {held}, so its key may have signed. \
+         0 is for a key that never signed on this genesis; the least floor accepted here is {least}"
+    )]
+    ZeroBesideFloor {
+        /// The floor on record.
+        held: u64,
+        /// The least floor that is taken here.
+        least: u64,
+    },
+    /// The directory was begun with a handover file, so its key has signed.
+    #[error(
+        "vote floor 0 refused: {what} in {dir} shows that this directory was started with a handover file, so its key has signed. \
+         0 is for a key that never signed on this genesis"
+    )]
+    ZeroBesideHandover {
+        /// The file or directory.
+        what: &'static str,
+        /// The store's directory.
+        dir: PathBuf,
+    },
+    /// A given floor was barred: one given again is not below it.
+    #[error(
+        "vote floor {floor} refused: the floor {held} was given here before and a message was lost since. Work the floor out again; \
+         it is never lower than before, and the least one accepted here is {least}. {}",
+        HOW_TO_WORK_OUT_A_FLOOR
+    )]
+    FloorBelowGiven {
+        /// The operator's floor.
+        floor: u64,
+        /// The one given before.
+        held: u64,
+        /// The least floor that is taken here.
+        least: u64,
     },
     /// The vote-floor file failed its checksum or is not one.
     #[error("vote floor at {path} is unreadable; refusing to guess the floor")]
@@ -383,7 +684,20 @@ fn describe_floor(floor: &Option<u64>) -> String {
     floor.map_or_else(|| "none".to_owned(), |floor| floor.to_string())
 }
 
-fn io(path: &Path) -> impl Fn(std::io::Error) -> StoreError + '_ {
+fn in_use(dir: &Path, error: std::io::Error) -> StoreError {
+    match error.kind() {
+        std::io::ErrorKind::WouldBlock => StoreError::InUse { dir: dir.to_owned(), holder: error.to_string() },
+        _ => io(dir)(error),
+    }
+}
+
+/// Takes both locks of the consensus directory `dir` for a reader of it, which
+/// makes and changes no file ([`DirLock::take_as_it_is`]).
+pub(crate) fn take_as_it_is(dir: &Path) -> Result<DirLock, StoreError> {
+    DirLock::take_as_it_is(dir).map_err(|error| in_use(dir, error))
+}
+
+pub(crate) fn io(path: &Path) -> impl Fn(std::io::Error) -> StoreError + '_ {
     move |source| StoreError::Io {
         path: path.to_path_buf(),
         source,
@@ -412,12 +726,16 @@ pub struct StoreMember {
     pub rotate_from: Option<u64>,
     /// The chain's epoch length in views, 0 for none.
     pub epoch_length: u64,
+    /// The chain is profile 1: a floor above 0 from the operator ends no
+    /// abstention by itself, and a record that has moved without a signature of
+    /// this key abstains.
+    pub profile1: bool,
 }
 
 impl StoreMember {
     /// The view a TC of `view` enters by itself, as the engine has it
     /// (`ConsensusEngine::view_after_tc`).
-    fn view_after_tc(&self, view: u64) -> u64 {
+    pub(crate) fn view_after_tc(&self, view: u64) -> u64 {
         if !self.rotate_from.is_some_and(|from| view >= from) {
             return view.saturating_add(1);
         }
@@ -436,8 +754,14 @@ pub enum VoteFloorRecord {
     /// Started without a journal and without a floor: it abstained, and
     /// signed nothing under this record.
     NoFloor,
-    /// No vote of either phase at or below this view.
+    /// No vote of either phase at or below this view. In force together with the
+    /// member's lock: at the first start of a new key or of all members, or by a
+    /// commit above it, or once the block of a handed lock was here. A build that
+    /// does not know the state refuses the file.
     Set(u64),
+    /// The same floor as an earlier build wrote it, which does not say whether a
+    /// lock came with it.
+    SetAlone(u64),
     /// Abstaining after the vote record was lost (rule 5d); the floor that was
     /// in force before, 0 when there was none.
     Lost(u64),
@@ -451,14 +775,44 @@ pub enum VoteFloorRecord {
         /// The member abstained because its vote record was lost.
         lost: bool,
     },
+    /// In `vote-floor.bin` alone: a floor above 0 that the operator gave, or
+    /// reports have raised since, with no durable commit above it yet. A
+    /// restart abstains under the same floor, whatever the mark says. A build
+    /// that does not know the state refuses the file.
+    Given {
+        /// The floor.
+        floor: u64,
+        /// A message was lost before it was looked at: a commit above the
+        /// floor ends nothing any more. Reports are collected, or the operator
+        /// gives a floor again, which is not below this one.
+        barred: bool,
+    },
+    /// In `vote-floor.bin` alone: a floor given with a handover file, whose lock
+    /// is in the vote log since before this was written. A restart abstains
+    /// until the block of the lock in force is durable here, whatever the mark
+    /// says. A build that does not know the state refuses the file.
+    Handed(u64),
 }
 
 impl VoteFloorRecord {
     /// The floor it names.
     const fn floor(self) -> Option<u64> {
         match self {
-            Self::Set(floor) | Self::Lost(floor) | Self::Collected { floor, .. } => Some(floor),
+            Self::Set(floor)
+            | Self::SetAlone(floor)
+            | Self::Lost(floor)
+            | Self::Collected { floor, .. }
+            | Self::Given { floor, .. }
+            | Self::Handed(floor) => Some(floor),
             Self::Absent | Self::NoFloor => None,
+        }
+    }
+
+    /// The floor in force, if there is one.
+    pub(crate) const fn in_force(&self) -> Option<u64> {
+        match self {
+            Self::Set(floor) | Self::SetAlone(floor) => Some(*floor),
+            _ => None,
         }
     }
 
@@ -467,6 +821,11 @@ impl VoteFloorRecord {
         matches!(self, Self::Lost(_) | Self::Collected { lost: true, .. })
     }
 }
+
+/// The log line of a start on a record that has moved without a signature of
+/// this member's key ([`StartEvidence::shows_no_signature`]).
+const NO_SIGNATURE_SHOWN: &str = "this record shows no signature of this member's key; it does not show what the key signed. \
+     Abstaining until a commit above a collected or a given vote floor is durable here";
 
 /// What the engine does about the AM43 vote floor at start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,6 +838,14 @@ pub enum FloorStart {
     /// The vote record is lost: abstain, and take no operator floor. The
     /// floor that was in force before; a collected one is never below it.
     AbstainAfterLoss(u64),
+    /// Profile 1, no whole record, and a floor above 0 from the operator, of
+    /// this start or an earlier one: abstain under it until a commit above it is
+    /// durable here (`ConsensusEngine::abstain_under_given_floor`).
+    AbstainUnder(u64),
+    /// A floor an earlier start recorded together with the lock of a handover
+    /// file: abstain until the block of the lock in force is durable here
+    /// (`ConsensusEngine::wait_for_handed_lock`).
+    AbstainForLock(u64),
     /// A known floor: persisted earlier, or the operator's, never lowered
     /// (`ConsensusEngine::set_vote_floor`).
     Floor(u64),
@@ -498,8 +865,22 @@ impl FloorStart {
 
     /// Whether the member abstains.
     pub const fn abstains(&self) -> bool {
-        matches!(self, Self::Abstain | Self::AbstainAfterLoss(_))
+        matches!(self, Self::Abstain | Self::AbstainAfterLoss(_) | Self::AbstainUnder(_) | Self::AbstainForLock(_))
     }
+}
+
+/// The one use of a handover file, which a start notes in both directories.
+#[derive(Debug, Clone)]
+pub(crate) struct HandoverUse {
+    /// The sealed directory. `None` once the start is finished: no note is
+    /// needed any more.
+    pub(crate) sealed: Option<PathBuf>,
+    /// The SHA-256 of the file.
+    pub(crate) file: B256,
+    /// The token of the new directory.
+    pub(crate) token: B256,
+    /// The floor of the command.
+    pub(crate) floor: u64,
 }
 
 /// A start that was not refused, before anything is written
@@ -512,10 +893,189 @@ pub struct StartPlan {
     pub evidence: StartEvidence,
     /// The execution layer's head.
     pub el: ElHead,
+    /// The operator's floor where it is left out: the record has passed it.
+    pub left_out: Option<u64>,
+    /// The handover file that this start takes.
+    pub(crate) handover: Option<HandoverUse>,
+    /// The halt that the directory shows: the member starts and signs nothing.
+    halt: Option<Halt>,
     operator: Option<u64>,
+    /// A handover start has begun here and the sealed directory may not name it:
+    /// this start is not the one that goes on, and its abstention has no end.
+    held: bool,
+}
+
+/// The halts that a directory shows ([`ConsensusStore::standing_halts`]). Each
+/// stands by its own files, and none of them ends another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StandingHalts {
+    /// Two commits on different chains ([`crate::safety_halt`]).
+    pub(crate) safety: bool,
+    /// Messages of the member's key from elsewhere.
+    pub(crate) own_key: bool,
+}
+
+impl StandingHalts {
+    /// Why a start that takes a floor is refused for the first.
+    fn refusal(self, dir: &Path) -> Option<StoreError> {
+        self.safety.then(|| StoreError::HaltStands { dir: dir.to_owned() })
+    }
+}
+
+/// What a start shows of the halt it goes on in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Halt {
+    text: String,
+    /// It is a safety halt; the service reads its record itself.
+    safety: bool,
+    /// The halt on messages of the own key.
+    own_key: Option<OwnKeyRecord>,
 }
 
 impl StartPlan {
+    /// The start of [`ConsensusStore::check_first_start`]. No operator floor is
+    /// named: the floor record is the one write that decides, no request before
+    /// it.
+    pub(crate) const fn first_start(floor: FloorStart, evidence: StartEvidence, el: ElHead) -> Self {
+        Self { floor, evidence, el, left_out: None, handover: None, halt: None, operator: None, held: false }
+    }
+
+    /// Whether nothing ends the abstention of this start.
+    pub const fn is_held(&self) -> bool {
+        self.held && self.handover.is_none()
+    }
+
+    /// What to tell the operator of a member whose handover start was cut off
+    /// before the old directory named this one.
+    pub fn held_warning(&self) -> Option<String> {
+        self.is_held().then(|| {
+            // The same start goes on, with a floor above such a message.
+            if let Some(view) = self.evidence.heard_elsewhere() {
+                let least = least_accepted(&self.evidence, 0, self.el).unwrap_or_else(|_| view.saturating_add(1));
+                return format!(
+                    "{} began to take a handover file and was stopped before the old directory was seen to name it, and a message of this \
+                     member's key in view {view} was heard here since: nothing is signed here, whatever is committed, until the start with \
+                     the same --consensus.handover and --consensus.handover-sealed is made again with a higher --consensus.vote-floor: \
+                     {least} or higher, and never below one given before. After it a commit above that floor ends the wait. Look for a second \
+                     process or a copied directory first. Only where the sealed directory says that another one took the file is the way \
+                     that of a lost record (docs/OPERATOR_FAULTS.md, section 10)",
+                    self.evidence.dir.display()
+                );
+            }
+            format!(
+                "{} began to take a handover file and was stopped before the old directory was seen to name it: nothing is signed here, \
+                 whatever is committed, until the start with the same --consensus.handover, --consensus.handover-sealed and \
+                 --consensus.vote-floor is made again",
+                self.evidence.dir.display()
+            )
+        })
+    }
+
+    /// What to tell the operator about a `--consensus.vote-floor` that has no
+    /// effect at this start, or that binds beside an ordinary record.
+    pub fn floor_warning(&self) -> Option<String> {
+        if self.is_halted() {
+            let floor = self.operator?;
+            return Some(format!("--consensus.vote-floor {floor} does nothing here: this member is halted; remove the flag"));
+        }
+        if self.evidence.heard_elsewhere().is_some() {
+            return None;
+        }
+        if let Some(floor) = self.left_out {
+            let passed = self.evidence.passed;
+            return Some(format!("--consensus.vote-floor {floor} is left out: the vote record has passed view {passed}; remove the flag"));
+        }
+        let ordinary = self.evidence.record.in_force().is_some() || self.evidence.log == LogState::Records;
+        if let (FloorStart::Floor(_), Some(floor)) = (self.floor, self.operator)
+            && ordinary
+            && floor > self.evidence.passed
+        {
+            return Some(format!(
+                "--consensus.vote-floor {floor} binds beside this member's own record. Highest view signed on this record: {}. If \
+                 this directory is an older copy, or the key has signed elsewhere since, stop this member: its record counts as LOST",
+                self.evidence.signed
+            ));
+        }
+        let (VoteFloorRecord::Given { floor: held, barred: false } | VoteFloorRecord::Handed(held)) = self.evidence.record else {
+            return None;
+        };
+        let floor = self.operator.filter(|floor| *floor <= held && self.handover.is_none())?;
+        let until = if matches!(self.floor, FloorStart::AbstainForLock(_)) {
+            "the block of its handed lock is durable here with its ancestors"
+        } else {
+            "a commit above it is durable here"
+        };
+        Some(format!(
+            "--consensus.vote-floor {floor} is left out: this member already abstains under the vote floor {held}, and goes on \
+             until {until}; remove the flag"
+        ))
+    }
+
+    /// What to tell the operator of a floor far above every view named here: it
+    /// is never lowered, and one digit too many silences the member until then.
+    pub fn far_floor_warning(&self) -> Option<String> {
+        const FAR: u64 = 100_000;
+        if self.is_halted() || self.evidence.heard_elsewhere().is_some() {
+            return None;
+        }
+        let least = self.least_floor();
+        let floor = self.operator.filter(|floor| floor.saturating_sub(least) > FAR)?;
+        Some(format!(
+            "--consensus.vote-floor {floor} is {} views above the highest view named here ({least}). A floor is never lowered: this \
+             member gives no vote up to view {floor}",
+            floor - least
+        ))
+    }
+
+    /// What to tell the operator of a member that waits because its key signed
+    /// elsewhere.
+    pub fn own_key_warning(&self) -> Option<String> {
+        let view = self.evidence.heard_elsewhere().filter(|_| !self.is_halted())?;
+        let given = self.operator.map_or_else(String::new, |floor| {
+            format!(". --consensus.vote-floor {floor} does nothing here: remove the flag")
+        });
+        Some(format!(
+            "this key has signed elsewhere, in view {view} at least; look for a second process or a copied directory. Nothing is signed \
+             until a commit above that view is durable here{given}"
+        ))
+    }
+
+    /// Has the engine of a validator look at messages of its own key, with what
+    /// an earlier start left. Before any floor is set.
+    pub fn watch_own_key(&self, engine: &mut n42_h2_consensus::ConsensusEngine) {
+        let barred = match self.evidence.record {
+            VoteFloorRecord::Given { floor, barred: true } => Some(BarredFloor { floor, given: true }),
+            _ => None,
+        };
+        engine.watch_own_key(self.evidence.own_key.clone(), barred);
+    }
+
+    /// What to tell the operator of a member that starts halted.
+    pub fn halt_warning(&self) -> Option<&str> {
+        self.halt.as_ref().map(|halt| halt.text.as_str())
+    }
+
+    /// Whether this start goes on halted: no signature, and no vote floor.
+    pub const fn is_halted(&self) -> bool {
+        self.halt.is_some()
+    }
+
+    /// Halts `engine` where this start is a halted one: it signs nothing and
+    /// follows. Returns whether it is.
+    pub fn halt(&self, engine: &mut n42_h2_consensus::ConsensusEngine) -> bool {
+        let Some(halt) = &self.halt else { return false };
+        // With a halted record no message is looked at any more. In a safety
+        // halt alone none is, and what is on the disk stays as it is.
+        if halt.own_key.is_some() {
+            engine.watch_own_key(halt.own_key.clone(), None);
+        }
+        engine.abstain_without_floor();
+        if halt.safety {
+            engine.halt_voting("commit_conflict");
+        }
+        true
+    }
+
     /// The least floor a collected one is raised to.
     pub fn least_floor(&self) -> u64 {
         self.evidence.least_floor(self.el)
@@ -529,11 +1089,133 @@ impl ConsensusStore {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir).map_err(io(&dir))?;
-        let lock = DirLock::take(&dir).map_err(|error| match error.kind() {
-            std::io::ErrorKind::WouldBlock => StoreError::InUse { dir: dir.clone(), holder: error.to_string() },
-            _ => io(&dir)(error),
-        })?;
+        let lock = DirLock::take(&dir).map_err(|error| in_use(&dir, error))?;
         Ok(Self { dir, member: None, lock: Arc::new(lock) })
+    }
+
+    /// A store in `dir` as it is, for a reader: it takes the directory as
+    /// [`Self::open`] does, and nothing is created or changed.
+    pub(crate) fn existing(dir: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let dir = dir.into();
+        let lock = take_as_it_is(&dir)?;
+        Ok(Self { dir, member: None, lock: Arc::new(lock) })
+    }
+
+    /// The hold on the directory.
+    pub(crate) fn dir_lock(&self) -> &DirLock {
+        &self.lock
+    }
+
+    /// Refuses a directory that a handover file was written from.
+    pub(crate) fn check_not_handed_over(&self) -> Result<(), StoreError> {
+        let path = self.dir.join(HANDED_OVER_FILE);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => Err(StoreError::HandedOver { path }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io(&path)(error)),
+        }
+    }
+
+    /// Every halt that the directory shows. The one reader of the halt files for
+    /// each kind of start and for the export. Where one of a safety halt cannot be
+    /// read there is no answer, and no start.
+    pub(crate) fn standing_halts(&self) -> Result<StandingHalts, StoreError> {
+        let safety = crate::safety_halt::evidence_path(&self.dir);
+        if let Some((path, error)) = crate::safety_halt::not_read(&safety) {
+            return Err(StoreError::HaltNotRead { path, error });
+        }
+        Ok(StandingHalts {
+            safety: crate::safety_halt::stands(&safety),
+            own_key: read_own_halt(self.dir.join(OWN_KEY_HALT_FILE))?.is_some()
+                || read_own_key(self.dir.join(OWN_KEY_FILE))?.is_some_and(|record| record.state.is_halt()),
+        })
+    }
+
+    /// Refuses a directory that shows a safety halt of its member. A halt on messages of the own key is refused by the start table,
+    /// which names the view.
+    pub(crate) fn check_no_halt(&self) -> Result<(), StoreError> {
+        self.standing_halts()?.refusal(&self.dir).map_or(Ok(()), Err)
+    }
+
+    /// Writes what is missing of a halt on messages of the own key: a stop, or a
+    /// failed write, may have left the record alone. Written once the record has
+    /// shown the halt; a start that is refused for it writes nothing else.
+    pub(crate) fn finish_own_key_halt(&self) -> Result<(), StoreError> {
+        let Some(record) = read_own_key(self.dir.join(OWN_KEY_FILE))?.filter(|record| record.state.is_halt()) else { return Ok(()) };
+        if record.state == OwnKeyState::DoubleSigned && read_own_halt(self.dir.join(OWN_KEY_HALT_FILE))?.is_some() {
+            return Ok(());
+        }
+        write_own_key(&self.dir, &record)
+    }
+
+    /// The handover file that a start here took.
+    pub(crate) fn handover_mark(&self) -> Result<Option<HandoverMark>, StoreError> {
+        read_handover_mark(&self.dir)
+    }
+
+    /// Marks the directory as one that is never started again, durably, and
+    /// keeps the file `json` it gives.
+    pub(crate) fn mark_handed_over(&self, json: &[u8]) -> Result<(), StoreError> {
+        replace_durably(&self.dir.join(HANDED_OVER_FILE), &crate::handover::seal::mark_bytes(json))
+    }
+
+    /// Whether a handover start has begun here and the sealed directory may not
+    /// name it.
+    fn handover_is_held(&self) -> Result<bool, StoreError> {
+        Ok(self.handover_mark()?.is_some_and(|mark| mark.step == HandoverStep::Begun))
+    }
+
+    /// Notes here that this directory takes the handover file, before anything
+    /// else: file, token and the floor of the command. A higher floor goes to
+    /// the disk first, a lower one never.
+    fn begin_handover(&self, take: &HandoverUse) -> Result<(), StoreError> {
+        let HandoverUse { file, token, floor, .. } = *take;
+        let here = self.handover_mark()?;
+        let begun = here.unwrap_or(HandoverMark { file, token, floor, step: HandoverStep::Begun });
+        if (begun.file, begun.token) != (file, token) || floor < begun.floor {
+            return Err(io(&self.dir)(std::io::Error::other("this directory took another handover file, or this one with a higher floor")));
+        }
+        let mark = HandoverMark { floor, ..begun };
+        if here == Some(mark) { Ok(()) } else { write_handover_mark(&self.dir, mark) }
+    }
+
+    /// Has the sealed directory name this one, and then notes that here. Nothing
+    /// of the file is taken over before both are durable. The note of another
+    /// directory stands.
+    fn note_handover_use(&self, take: &HandoverUse) -> Result<(), StoreError> {
+        let Some(sealed) = &take.sealed else { return Ok(()) };
+        // Neither a member nor a second export or start has it meanwhile.
+        let no_note = |err| StoreError::NoNoteOfUse { sealed: sealed.clone(), source: Box::new(err) };
+        let _held = take_as_it_is(sealed).map_err(no_note)?;
+        let noted = crate::handover::seal::Used { file: take.file, token: take.token };
+        match crate::handover::seal::read_used(sealed)? {
+            None => crate::handover::seal::write_used(sealed, noted).map_err(no_note)?,
+            // A stop may have come before the name was durable.
+            Some(there) if there == noted => sync_parent(&sealed.join(crate::handover::seal::USED_FILE))?,
+            Some(_) => return Err(io(sealed)(std::io::Error::other("another directory has taken the handover file"))),
+        }
+        match self.handover_mark()? {
+            Some(mark) if mark.step == HandoverStep::Begun => {
+                write_handover_mark(&self.dir, HandoverMark { step: HandoverStep::Noted, ..mark })
+            }
+            Some(_) => Ok(()),
+            None => Err(io(&self.dir)(std::io::Error::other("the note of the handover file that was begun here is gone"))),
+        }
+    }
+
+    /// The vote log's record and the checkpoint, each as it is on the disk.
+    /// `None` for a file that is not there; a vote log of 0 bytes, or one
+    /// with a damaged extension or entry slot (which a start reads as absent),
+    /// is an error here.
+    pub(crate) fn raw_records(&self) -> Result<(Option<VoteRecord>, Option<ConsensusCheckpoint>), StoreError> {
+        let path = self.dir.join(VOTE_LOG_FILE);
+        let record = match std::fs::read(&path) {
+            Ok(raw) if raw.is_empty() || has_damaged_part(&raw) => return Err(StoreError::CorruptVoteLog { path }),
+            Ok(raw) => Some(decode_record(&path, &raw)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(io(&path)(error)),
+        };
+        Ok((record, self.read_checkpoint()?))
     }
 
     /// Tells the store whose directory it is. Without it a start does not look
@@ -545,6 +1227,21 @@ impl ConsensusStore {
         self
     }
 
+    /// The consensus directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The member this store is judged for, if it is known.
+    pub(crate) const fn member(&self) -> Option<&StoreMember> {
+        self.member.as_ref()
+    }
+
+    /// Whether the member is known to be of a profile 1 chain.
+    fn profile1(&self) -> bool {
+        self.member.as_ref().is_some_and(|member| member.profile1)
+    }
+
     /// The AM43 floor record: an abstention that the vote-floor file or
     /// `vote-abstain.bin` shows holds, whatever the other one says; of two
     /// floors the higher one.
@@ -554,12 +1251,17 @@ impl ConsensusStore {
 
     /// [`Self::vote_floor`], and a floor that was in force once.
     fn floor_record(&self) -> Result<(VoteFloorRecord, Option<u64>), StoreError> {
-        use VoteFloorRecord::{Collected, Lost, NoFloor, Set};
+        use VoteFloorRecord::{Absent, Collected, Given, Handed, Lost, NoFloor, Set, SetAlone};
         let (file, mark) =
             (read_vote_floor(&self.dir.join(VOTE_FLOOR_FILE))?, read_vote_floor(&self.dir.join(VOTE_ABSTAIN_FILE))?);
         let held = file.floor().max(mark.floor());
         let record = match (file, mark) {
             (file, mark) if file.is_loss() || mark.is_loss() => Lost(held.unwrap_or(0)),
+            // Given: the mark says "no floor", or nothing after a stop between
+            // the two writes. A settled one is an older copy, or this file is:
+            // the abstention holds.
+            (Given { barred, .. }, _) => Given { floor: held.unwrap_or(0), barred },
+            (Handed(_), _) => Handed(held.unwrap_or(0)),
             // An abstention, its floor collected or not, also when the mark is
             // gone or an older copy: the file is settled before the mark, so no
             // crash leaves "no floor" beside a settled mark. The mark's floor
@@ -567,10 +1269,19 @@ impl ConsensusStore {
             (NoFloor | Collected { .. }, _) | (_, NoFloor | Collected { .. }) => NoFloor,
             // The mark got its floor after the file did: a file that is gone, or
             // has a lower one, is an older copy.
-            (_, Set(_)) => Set(held.unwrap_or(0)),
+            // An earlier build may have written one of the two since: then the
+            // floor says nothing of a lock.
+            (Set(_) | Absent, Set(_)) | (Set(_), Absent) => Set(held.unwrap_or(0)),
+            (_, Set(_) | SetAlone(_)) | (Set(_) | SetAlone(_), _) => SetAlone(held.unwrap_or(0)),
             (file, _) => file,
         };
         Ok((record, held))
+    }
+
+    /// Whether the vote-floor file was written beside a log with records and no
+    /// floor.
+    fn was_ordinary(&self) -> Result<bool, StoreError> {
+        Ok(read_floor_state(&self.dir.join(VOTE_FLOOR_FILE))?.is_some_and(|(state, _)| state == STATE_ORDINARY))
     }
 
     /// Reads what this directory shows, writing nothing.
@@ -595,6 +1306,14 @@ impl ConsensusStore {
             .into_iter()
             .fold(0, u64::max),
         )];
+        let own_key = read_own_key(self.dir.join(OWN_KEY_FILE))?;
+        let own_halt = read_own_halt(self.dir.join(OWN_KEY_HALT_FILE))?;
+        if let Some(heard) = &own_key {
+            views.push(("a message of this key that its record did not hold", heard.view));
+        }
+        let taken = [HANDOVER_START_FILE, crate::handover::start::HANDED_DIR]
+            .into_iter()
+            .find(|name| std::fs::symlink_metadata(self.dir.join(name)).is_ok());
         let mut traces = Vec::new();
         let checkpoint = self.read_checkpoint()?;
         if let Some(held) = &checkpoint {
@@ -634,11 +1353,29 @@ impl ConsensusStore {
             traces.push("the block journal");
             views.push(("the block journal", blocks.highest));
         }
-        let stale = if log == LogState::Records {
+        // It was written beside a log with records.
+        if log != LogState::Records && self.was_ordinary()? {
+            traces.push("the vote-floor file of a vote log with records");
+        }
+        let stale = if matches!(record, VoteFloorRecord::Handed(_)) && logged.lock_view().is_none() {
+            Some("the vote floor was recorded after a handed lock, and the vote log holds no lock".to_owned())
+        } else if log == LogState::Records || (log == LogState::Empty && matches!(record, VoteFloorRecord::Set(_))) {
             self.older_log(&logged, floor.unwrap_or(0), checkpoint.as_ref(), &blocks.headers)
         } else {
             None
         };
+        // A Timeout, a vote of either round and an own proposal raise a mark
+        // before they are signed, so marks of 0 show that nothing was. A seal on
+        // a journalled block without its mark makes the log an older one.
+        // The view a restart resumes in ([`Self::load`]) is the first one it may
+        // vote in, unless both votes of it are given.
+        let votes = checkpoint.as_ref().map_or((0, 0), |held| (held.last_voted_view, held.last_commit_voted_view));
+        let (vote, commit) = (logged.last_vote_view.max(votes.0), logged.last_commit_vote_view.max(votes.1));
+        let resumed = vote.max(commit).max(logged.current_view).max(checkpoint.as_ref().map_or(0, |held| held.view));
+        let in_force = record.in_force().unwrap_or(0);
+        let passed = in_force.max(vote.min(commit)).max(resumed.saturating_sub(1));
+        let locks = logged.locked_qc.iter().chain(checkpoint.as_ref().map(|held| &held.locked_qc));
+        let lock = locks.map(|qc| (qc.view, qc.block_hash)).max_by_key(|(view, _)| *view);
         if let Some(file) = blocks.unreadable {
             unreadable = Some(format!("the block journal ({file})"));
         }
@@ -651,6 +1388,12 @@ impl ConsensusStore {
             views,
             unreadable,
             stale,
+            taken,
+            own_key,
+            own_halt,
+            signed: vote.max(commit),
+            passed,
+            lock,
             committed_height: marker.ok().flatten().and_then(|marker| marker.height),
         })
     }
@@ -672,7 +1415,10 @@ impl ConsensusStore {
     ///
     /// (c) leaves out view 1, which is entered without a write, and a log that
     /// holds no readable view (written before AM38 item 9, or cut off in the
-    /// rewrite of a later record). The checkpoint's lock and last committed QC
+    /// rewrite of a later record). An empty log counts: it is looked at beside a
+    /// floor of this build only, and a block is journalled only when it is
+    /// certified in the member's view, or came with the bundle whose view was
+    /// entered before. The checkpoint's lock and last committed QC
     /// do not count for it: after a failed entry write they may be above the
     /// view. A floor `floor` in force stands for all views up to it: a log
     /// that was made anew after a loss holds none of them.
@@ -700,7 +1446,9 @@ impl ConsensusStore {
         {
             return Some(format!("a journalled block of view {view} has this key's seal, the vote log names no vote above view {vote}"));
         }
-        if logged.current_view == 0 {
+        // An empty log beside a floor of this build is no such log: a view above 1
+        // is written there before the member does anything in it.
+        if logged.current_view == 0 && *logged != VoteRecord::EMPTY {
             return None;
         }
         let here = logged.entry_certificates().iter().map(|cert| self.enters(cert)).fold(vote.max(commit).max(logged.current_view), u64::max);
@@ -714,16 +1462,48 @@ impl ConsensusStore {
     /// The checks of a validator's start, before anything is written:
     /// `operator` is the operator's floor (`--consensus.vote-floor`, "this key
     /// signed nothing above this view"), `el` the execution layer's head. A
-    /// refusal leaves the directory as it was.
+    /// refusal leaves the directory as it was. A floor that the record has passed
+    /// is left out ([`StartPlan::left_out`]): it says nothing the record does not
+    /// hold to by itself. A member that halted is not started: its record comes
+    /// before every other file here.
     pub fn check_start(&self, operator: Option<u64>, el: ElHead) -> Result<StartPlan, StoreError> {
+        self.check_not_handed_over()?;
+        self.check_no_halt()?;
+        self.finish_own_key_halt()?;
         let evidence = self.start_evidence()?;
-        let floor = decide(&evidence, operator, el)?;
+        let (floor, left_out) = match decide(&evidence, operator, el, self.profile1()) {
+            Err(StoreError::FloorBelowRecord { floor, .. }) if floor <= evidence.passed => {
+                (decide(&evidence, None, el, self.profile1())?, Some(floor))
+            }
+            decided => (decided?, None),
+        };
         // Amendment O. A lost record takes no floor, so there a request left
         // by an earlier start does not stand in the way of abstaining.
         if !matches!(floor, FloorStart::AbstainAfterLoss(_)) {
             self.check_vote_floor_request(operator)?;
         }
-        Ok(StartPlan { floor, evidence, el, operator })
+        let held = self.handover_is_held()?;
+        Ok(StartPlan { floor, evidence, el, left_out, handover: None, halt: None, operator: operator.filter(|_| left_out.is_none()), held })
+    }
+
+    /// The start of a validator without a handover file and without the flag of
+    /// a first start: as [`Self::check_start`], but where the directory shows a
+    /// halt the member runs on halted. It signs nothing, serves its peers, and
+    /// takes no floor; one in the command does nothing.
+    pub fn check_plain_start(&self, operator: Option<u64>, el: ElHead) -> Result<StartPlan, StoreError> {
+        self.check_not_handed_over()?;
+        let halts = self.standing_halts()?;
+        let stands = halts.refusal(&self.dir);
+        self.finish_own_key_halt()?;
+        let evidence = self.start_evidence()?;
+        let own_key = evidence.own_key_halt();
+        let own_halt = own_key.as_ref().and_then(|_| decide(&evidence, None, el, self.profile1()).err());
+        let Some(text) = stands.as_ref().or(own_halt.as_ref()).map(ToString::to_string) else {
+            return self.check_start(operator, el);
+        };
+        let floor = by_the_record(&evidence, None, el, self.profile1())?;
+        let halt = Some(Halt { text, safety: halts.safety, own_key });
+        Ok(StartPlan { floor, evidence, el, left_out: None, handover: None, halt, operator, held: false })
     }
 
     /// An observer's start: it signs nothing, so nothing is refused, and no
@@ -731,16 +1511,58 @@ impl ConsensusStore {
     /// included, is recorded all the same: the directory may go back to the
     /// member, and the views an observer writes to the log would hide it.
     pub fn observer_start(&self) -> Result<StartPlan, StoreError> {
+        self.check_not_handed_over()?;
         let (evidence, el) = (self.start_evidence()?, ElHead::GENESIS);
-        Ok(StartPlan { floor: decide(&evidence, None, el)?, evidence, el, operator: None })
+        Ok(StartPlan { floor: by_the_record(&evidence, None, el, self.profile1())?, evidence, el, left_out: None, handover: None, halt: None, operator: None, held: false })
     }
 
-    /// Writes what `plan` decided, before the engine can sign: the request,
-    /// the vote log, the floor or its absence. The order leaves nothing after
-    /// a crash that reads as less than it was: a loss is recorded before a
+    /// The first write of every start, halted ones too: where the vote-floor file
+    /// is missing or an earlier build's it gets a state that no earlier build
+    /// takes, so none goes on in this directory. What the member may do does not
+    /// change by it: the new state reads as the old one did, or says already what
+    /// `plan` decided.
+    fn mark_started(&self, plan: &StartPlan) -> Result<(), StoreError> {
+        let path = self.dir.join(VOTE_FLOOR_FILE);
+        let state = read_floor_state(&path)?;
+        let ordinary = plan.evidence.log == LogState::Records;
+        // Beside a log with records the state of an empty directory is no longer true.
+        let outdated = |state| state <= STATE_OF_EARLIER_BUILDS || (state == STATE_BEGUN && ordinary);
+        if state.is_some_and(|(state, _)| !outdated(state)) {
+            return Ok(());
+        }
+        if let FloorStart::AbstainAfterLoss(held) = plan.floor {
+            return write_vote_floor(&path, VoteFloorRecord::Lost(held));
+        }
+        match (state, plan.floor) {
+            (None | Some((STATE_BEGUN, _)), _) => write_floor_state(&path, if ordinary { STATE_ORDINARY } else { STATE_BEGUN }, 0),
+            (Some((0, _)), _) => write_vote_floor(&path, VoteFloorRecord::NoFloor),
+            // A signature is beside it, or nothing was signed yet.
+            (Some((_, held)), FloorStart::None | FloorStart::Floor(_)) => write_vote_floor(&path, VoteFloorRecord::Set(held)),
+            (Some(_), FloorStart::AbstainUnder(at)) => record_given(&self.dir, at),
+            (Some((_, held)), _) => record_collected(&self.dir, held),
+        }
+    }
+
+    /// Writes what `plan` decided, before the engine can sign: the mark of this
+    /// build, the request, the vote log, the floor or its absence. The order
+    /// leaves nothing after a crash that reads as less than it was: a loss is recorded before a
     /// vote log exists again, and an abstention ends in the floor file first.
     pub fn begin_start(&self, plan: &StartPlan) -> Result<(), StoreError> {
         let (floor, abstain) = (self.dir.join(VOTE_FLOOR_FILE), self.dir.join(VOTE_ABSTAIN_FILE));
+        self.mark_started(plan)?;
+        // A handover file: the mark here, the floor, the note in the sealed
+        // directory, the mark again. Blocks and lock come after.
+        if let Some(take) = &plan.handover {
+            self.begin_handover(take)?;
+        }
+        // Halted: no floor and no request. Only a loss, or a record that shows
+        // nothing, is noted, which the views that are logged from now on would
+        // hide from a later start.
+        let hidden = matches!(plan.floor, FloorStart::AbstainAfterLoss(_))
+            || (plan.floor == FloorStart::Abstain && plan.evidence.record == VoteFloorRecord::Absent);
+        if plan.is_halted() && !hidden {
+            return Ok(());
+        }
         match plan.floor {
             FloorStart::None => {}
             FloorStart::Floor(at) => {
@@ -754,10 +1576,13 @@ impl ConsensusStore {
                 self.finish_vote_floor_request()?;
             }
             FloorStart::Abstain => {
+                if plan.evidence.shows_no_signature(self.profile1()) {
+                    warn!(target: "n42.h2.store", "{NO_SIGNATURE_SHOWN}");
+                }
                 create_vote_log(&self.dir.join(VOTE_LOG_FILE))?;
                 // A floor in the mark alone goes to the floor file first, in a
                 // state that leaves the member abstaining.
-                if let VoteFloorRecord::Set(held) = read_vote_floor(&abstain)? {
+                if let Some(held) = read_vote_floor(&abstain)?.in_force() {
                     record_collected(&self.dir, held)?;
                 }
                 write_vote_floor(&abstain, VoteFloorRecord::NoFloor)?;
@@ -766,9 +1591,36 @@ impl ConsensusStore {
                     write_vote_floor(&floor, VoteFloorRecord::NoFloor)?;
                 }
             }
+            FloorStart::AbstainUnder(at) => {
+                // No request is needed: a stop before the floor is written
+                // leaves a directory that abstains, and so does one after it.
+                create_vote_log(&self.dir.join(VOTE_LOG_FILE))?;
+                if let VoteFloorRecord::Given { floor: before, barred: true } = self.vote_floor()? {
+                    warn!(target: "n42.h2.store", before, floor = at,
+                        "a vote floor is given again after a message was lost: a commit above it ends the abstention. It has to be \
+                         worked out again. {HOW_TO_WORK_OUT_A_FLOOR}");
+                }
+                record_given(&self.dir, at)?;
+                if read_vote_floor(&abstain)? != VoteFloorRecord::NoFloor {
+                    write_vote_floor(&abstain, VoteFloorRecord::NoFloor)?;
+                }
+                self.finish_vote_floor_request()?;
+                if let Some(take) = &plan.handover {
+                    self.note_handover_use(take)?;
+                }
+            }
+            FloorStart::AbstainForLock(at) => {
+                record_handed(&self.dir, at)?;
+                if read_vote_floor(&abstain)? != VoteFloorRecord::NoFloor {
+                    write_vote_floor(&abstain, VoteFloorRecord::NoFloor)?;
+                }
+                self.finish_vote_floor_request()?;
+            }
             FloorStart::AbstainAfterLoss(held) => {
                 write_vote_floor(&abstain, VoteFloorRecord::Lost(held))?;
-                write_vote_floor(&floor, VoteFloorRecord::Lost(held))?;
+                if read_vote_floor(&floor)? != VoteFloorRecord::Lost(held) {
+                    write_vote_floor(&floor, VoteFloorRecord::Lost(held))?;
+                }
                 create_vote_log(&self.dir.join(VOTE_LOG_FILE))?;
                 remove_durably(&self.vote_floor_request_path())?;
             }
@@ -793,12 +1645,12 @@ impl ConsensusStore {
         self.dir.join(VOTE_FLOOR_REQUEST_FILE)
     }
 
-    /// The journal's floor: `vote-floor.bin` Set. "No floor" (the abstaining
-    /// sentinel) and no file are no floor.
+    /// The journal's floor: `vote-floor.bin` settled or given. "No floor" (the
+    /// abstaining sentinel) and no file are no floor.
     fn journal_floor(&self) -> Result<Option<u64>, StoreError> {
         Ok(match self.vote_floor()? {
-            VoteFloorRecord::Set(floor) => Some(floor),
-            _ => None,
+            VoteFloorRecord::Given { floor, .. } | VoteFloorRecord::Handed(floor) => Some(floor),
+            record => record.in_force(),
         })
     }
 
@@ -875,9 +1727,12 @@ impl ConsensusStore {
     /// [`Self::begin_start`] creates one there, once the loss is recorded.
     pub fn vote_log(&self) -> Result<FileVoteLog, StoreError> {
         let path = self.dir.join(VOTE_LOG_FILE);
-        if !path.exists()
-            && [CHECKPOINT_FILE, VOTE_FLOOR_FILE, VOTE_ABSTAIN_FILE].iter().any(|file| self.dir.join(file).exists())
-        {
+        let floors = || -> Result<bool, StoreError> {
+            Ok(read_vote_floor(&self.dir.join(VOTE_FLOOR_FILE))? != VoteFloorRecord::Absent
+                || read_vote_floor(&self.dir.join(VOTE_ABSTAIN_FILE))? != VoteFloorRecord::Absent
+                || self.was_ordinary()?)
+        };
+        if !path.exists() && (self.dir.join(CHECKPOINT_FILE).exists() || floors()?) {
             return Err(StoreError::PartialJournal {
                 dir: self.dir.clone(),
                 reason: "a checkpoint or a vote floor without its vote log",
@@ -1307,6 +2162,28 @@ fn decode_record(path: &Path, buf: &[u8]) -> Result<VoteRecord, StoreError> {
     })
 }
 
+/// Whether a part of the vote log that its record does not cover holds bytes
+/// that do not check: the view extension, or an entry slot.
+/// [`decode_record`] reads such a part as absent, so the view it named would be
+/// lost without a word.
+fn has_damaged_part(raw: &[u8]) -> bool {
+    let written = |from: usize, len: usize| raw.iter().skip(from).take(len).any(|byte| *byte != 0);
+    let torn_slot = decode_entry_slots(raw)
+        .iter()
+        .enumerate()
+        .any(|(index, slot)| slot.is_none() && written(ENTRY_SLOT_BASE + index * ENTRY_SLOT_SIZE, ENTRY_SLOT_SIZE));
+    let ext = raw
+        .get(16..20)
+        .and_then(|len| len.try_into().ok())
+        .map(|len| 20usize.saturating_add(u32::from_le_bytes(len) as usize).saturating_add(4))
+        .filter(|_| raw.len() != LEGACY_RECORD_LEN);
+    // The timeout count behind a view that checks is no fact about a
+    // signature, and may be left over from an earlier record.
+    let torn_ext = ext
+        .is_some_and(|at| at < ENTRY_SLOT_BASE && decode_view_ext(raw, at) == 0 && written(at, ENTRY_SLOT_BASE - at));
+    torn_slot || torn_ext
+}
+
 impl FileVoteLog {
     /// Writes the record (and `slot`, the entry slot that changed, at its
     /// fixed offset) and waits for both to reach the disk.
@@ -1551,11 +2428,28 @@ fn flip_entry_slot(slots: &[Option<EntrySlot>; 2], cert: Vec<u8>) -> ([Option<En
     (next, target)
 }
 
-/// Reads the vote-floor file at `path`.
+/// Reads the vote-floor file at `path`. One that says only that this build has
+/// started the directory reads as no file.
 pub(crate) fn read_vote_floor(path: &Path) -> Result<VoteFloorRecord, StoreError> {
+    let Some((state, floor)) = read_floor_state(path)? else { return Ok(VoteFloorRecord::Absent) };
+    match state {
+        STATE_ORDINARY | STATE_BEGUN if floor == 0 => Ok(VoteFloorRecord::Absent),
+        0 | 10 if floor == 0 => Ok(VoteFloorRecord::NoFloor),
+        1 => Ok(VoteFloorRecord::SetAlone(floor)),
+        2 => Ok(VoteFloorRecord::Lost(floor)),
+        3 | 4 => Ok(VoteFloorRecord::Collected { floor, lost: state == 4 }),
+        5 | 6 => Ok(VoteFloorRecord::Given { floor, barred: state == 6 }),
+        7 => Ok(VoteFloorRecord::Handed(floor)),
+        8 => Ok(VoteFloorRecord::Set(floor)),
+        _ => Err(StoreError::CorruptVoteFloor { path: path.to_path_buf() }),
+    }
+}
+
+/// The state and the floor in the file at `path`, `None` where there is none.
+fn read_floor_state(path: &Path) -> Result<Option<(u8, u64)>, StoreError> {
     let raw = match std::fs::read(path) {
         Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(VoteFloorRecord::Absent),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(io(path)(error)),
     };
     let corrupt = || StoreError::CorruptVoteFloor { path: path.to_path_buf() };
@@ -1566,26 +2460,33 @@ pub(crate) fn read_vote_floor(path: &Path) -> Result<VoteFloorRecord, StoreError
     if stored != crc32(&raw[..17]) {
         return Err(corrupt());
     }
-    let floor = u64::from_le_bytes(raw[9..17].try_into().expect("8 bytes"));
-    match raw[8] {
-        0 if floor == 0 => Ok(VoteFloorRecord::NoFloor),
-        1 => Ok(VoteFloorRecord::Set(floor)),
-        2 => Ok(VoteFloorRecord::Lost(floor)),
-        3 | 4 => Ok(VoteFloorRecord::Collected { floor, lost: raw[8] == 4 }),
-        _ => Err(corrupt()),
-    }
+    Ok(Some((raw[8], u64::from_le_bytes(raw[9..17].try_into().expect("8 bytes")))))
+}
+
+/// Whether an earlier build refuses the directory `dir` for its vote-floor file.
+#[cfg(test)]
+pub(crate) fn an_earlier_build_refuses(dir: &Path) -> bool {
+    read_floor_state(&dir.join(VOTE_FLOOR_FILE)).expect("readable").is_some_and(|(state, _)| state > STATE_OF_EARLIER_BUILDS)
 }
 
 /// Writes the vote-floor file: a temporary file, synced, renamed, and the
 /// directory synced, so a crash leaves the old record or the new one.
-fn write_vote_floor(path: &Path, record: VoteFloorRecord) -> Result<(), StoreError> {
+pub(crate) fn write_vote_floor(path: &Path, record: VoteFloorRecord) -> Result<(), StoreError> {
     let (state, floor) = match record {
         VoteFloorRecord::Absent => return Ok(()),
-        VoteFloorRecord::NoFloor => (0u8, 0u64),
-        VoteFloorRecord::Set(floor) => (1u8, floor),
+        VoteFloorRecord::NoFloor => (10u8, 0u64),
+        VoteFloorRecord::Set(floor) => (8u8, floor),
+        VoteFloorRecord::SetAlone(floor) => (1u8, floor),
         VoteFloorRecord::Lost(floor) => (2u8, floor),
         VoteFloorRecord::Collected { floor, lost } => (if lost { 4u8 } else { 3u8 }, floor),
+        VoteFloorRecord::Given { floor, barred } => (if barred { 6u8 } else { 5u8 }, floor),
+        VoteFloorRecord::Handed(floor) => (7u8, floor),
     };
+    write_floor_state(path, state, floor)
+}
+
+/// Writes `state` and `floor` as [`write_vote_floor`] does, whatever they say.
+pub(crate) fn write_floor_state(path: &Path, state: u8, floor: u64) -> Result<(), StoreError> {
     let mut buf = Vec::with_capacity(VOTE_FLOOR_LEN);
     buf.extend_from_slice(VOTE_FLOOR_MAGIC);
     buf.push(state);
@@ -1607,7 +2508,10 @@ fn replace_durably(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         file.sync_all().map_err(io(&temp))?;
     }
     std::fs::rename(&temp, path).map_err(io(path))?;
-    sync_parent(path)
+    sync_parent(path)?;
+    #[cfg(test)]
+    write_cut::written();
+    Ok(())
 }
 
 /// Removes `path`, if it is there, and syncs the directory.
@@ -1652,14 +2556,28 @@ pub(crate) fn looked_at<T>(dir: &Path, look: impl FnOnce(ConsensusStore) -> T) -
 pub(crate) mod write_cut {
     use std::cell::Cell;
 
-    thread_local!(static LEFT: Cell<Option<usize>> = const { Cell::new(None) });
+    thread_local! {
+        static LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+        static THEN: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    /// Runs `act` once, right after the next file of this thread is there.
+    pub(crate) fn then(act: impl FnOnce() + 'static) {
+        THEN.set(Some(Box::new(act)));
+    }
+
+    pub(super) fn written() {
+        if let Some(act) = THEN.take() {
+            act();
+        }
+    }
 
     /// Lets `writes` more durable writes of this thread through; `None` all.
     pub(crate) fn after(writes: Option<usize>) {
         LEFT.set(writes);
     }
 
-    pub(super) fn next(path: &std::path::Path) -> Result<(), super::StoreError> {
+    pub(crate) fn next(path: &std::path::Path) -> Result<(), super::StoreError> {
         match LEFT.get() {
             Some(0) => Err(super::io(path)(std::io::Error::other("cut off here"))),
             left => {
@@ -1670,7 +2588,7 @@ pub(crate) mod write_cut {
     }
 }
 
-fn sync_parent(path: &Path) -> Result<(), StoreError> {
+pub(crate) fn sync_parent(path: &Path) -> Result<(), StoreError> {
     match path.parent() {
         Some(dir) => File::open(dir).and_then(|dir| dir.sync_all()).map_err(io(dir)),
         None => Ok(()),
@@ -1691,10 +2609,24 @@ fn create_vote_log(path: &Path) -> Result<(), StoreError> {
 
 /// Records `floor` in `dir`, never lowering one that was in force, and then
 /// puts it in the place of the abstention mark: a floor file that is lost, or
-/// an older copy put back, later on does not lower it.
+/// an older copy put back, later on does not lower it. The first signature
+/// follows it, so a handover started here is finished before: whatever is lost
+/// later, its file is not taken a second time. One that has only begun settles
+/// nothing.
 fn settle_vote_floor(dir: &Path, floor: u64) -> Result<(), StoreError> {
     let path = dir.join(VOTE_FLOOR_FILE);
     let held = read_vote_floor(&path)?;
+    match read_handover_mark(dir)? {
+        Some(HandoverMark { step: HandoverStep::Begun, .. }) => {
+            return Err(io(dir)(std::io::Error::other("a start with a handover file has only begun here: no vote floor is in force")));
+        }
+        Some(mark) if mark.step == HandoverStep::Noted => {
+            let by_lock = matches!(held, VoteFloorRecord::Handed(_));
+            let step = if by_lock { HandoverStep::Finished } else { HandoverStep::FinishedByCommit };
+            write_handover_mark(dir, HandoverMark { step, ..mark })?;
+        }
+        _ => {}
+    }
     let settled = VoteFloorRecord::Set(held.floor().map_or(floor, |held| held.max(floor)));
     if held != settled {
         write_vote_floor(&path, settled)?;
@@ -1709,11 +2641,53 @@ fn settle_vote_floor(dir: &Path, floor: u64) -> Result<(), StoreError> {
 fn record_collected(dir: &Path, floor: u64) -> Result<(), StoreError> {
     let path = dir.join(VOTE_FLOOR_FILE);
     let held = read_vote_floor(&path)?;
-    let collected = VoteFloorRecord::Collected {
-        floor: held.floor().map_or(floor, |held| held.max(floor)),
-        lost: held.is_loss() || read_vote_floor(&dir.join(VOTE_ABSTAIN_FILE))?.is_loss(),
+    let least = held.floor().map_or(floor, |held| held.max(floor));
+    let lost = held.is_loss() || read_vote_floor(&dir.join(VOTE_ABSTAIN_FILE))?.is_loss();
+    let collected = match held {
+        // What the operator said of the lower one holds for a higher one too.
+        VoteFloorRecord::Given { barred, .. } if !lost => VoteFloorRecord::Given { floor: least, barred },
+        VoteFloorRecord::Handed(_) if !lost => VoteFloorRecord::Handed(least),
+        _ => VoteFloorRecord::Collected { floor: least, lost },
     };
     if held == collected { Ok(()) } else { write_vote_floor(&path, collected) }
+}
+
+/// Records a floor of the operator in the vote-floor file of `dir`, never
+/// lowering one that was in force, as one that does not end the abstention by
+/// itself. A lost record takes none.
+fn record_given(dir: &Path, floor: u64) -> Result<(), StoreError> {
+    let path = dir.join(VOTE_FLOOR_FILE);
+    let held = read_vote_floor(&path)?;
+    if held.is_loss() || read_vote_floor(&dir.join(VOTE_ABSTAIN_FILE))?.is_loss() {
+        return Err(io(&path)(std::io::Error::other("the vote record is lost: no floor of the operator is taken")));
+    }
+    let given = VoteFloorRecord::Given { floor: held.floor().map_or(floor, |held| held.max(floor)), barred: false };
+    if held == given { Ok(()) } else { write_vote_floor(&path, given) }
+}
+
+/// Records in `dir` that the lock of a handover file is in the vote log, which
+/// the caller has written, beside the given floor. Only where such a floor
+/// waits; it is never lowered.
+fn record_handed(dir: &Path, floor: u64) -> Result<(), StoreError> {
+    let path = dir.join(VOTE_FLOOR_FILE);
+    let held = read_vote_floor(&path)?;
+    let (VoteFloorRecord::Given { floor: before, barred: false } | VoteFloorRecord::Handed(before)) = held else {
+        return Err(io(&path)(std::io::Error::other("a handed lock counts only beside a given vote floor")));
+    };
+    let handed = VoteFloorRecord::Handed(before.max(floor));
+    if held == handed { Ok(()) } else { write_vote_floor(&path, handed) }
+}
+
+/// Records in `dir` that the floor given there ends no abstention any more.
+/// Nothing where no given floor waits.
+fn record_barred(dir: &Path) -> Result<(), StoreError> {
+    let path = dir.join(VOTE_FLOOR_FILE);
+    match read_vote_floor(&path)? {
+        VoteFloorRecord::Given { floor, barred: false } | VoteFloorRecord::Handed(floor) => {
+            write_vote_floor(&path, VoteFloorRecord::Given { floor, barred: true })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Reads the vote-floor request at `path`: `None` when there is none.
@@ -1777,6 +2751,28 @@ impl VoteLogWriter for FileVoteLog {
         record_collected(dir, floor).map_err(to_consensus_error).inspect_err(|error| {
             warn!(target: "n42.h2.store", %error, floor, "could not record the collected vote floor; it does not take effect");
         })
+    }
+
+    fn record_given_floor(&self, floor: u64) -> ConsensusResult<()> {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        record_given(dir, floor).map_err(to_consensus_error).inspect_err(|error| {
+            warn!(target: "n42.h2.store", %error, floor, "could not record the given vote floor; it does not take effect");
+        })
+    }
+
+    fn record_handed_floor(&self, floor: u64) -> ConsensusResult<()> {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        record_handed(dir, floor).map_err(to_consensus_error).inspect_err(|error| {
+            warn!(target: "n42.h2.store", %error, floor, "could not record the vote floor beside the handed lock; it does not take effect");
+        })
+    }
+
+    fn record_floor_barred(&self) -> ConsensusResult<()> {
+        record_barred(self.path.parent().unwrap_or_else(|| Path::new("."))).map_err(to_consensus_error)
+    }
+
+    fn record_own_key(&self, record: &OwnKeyRecord) -> ConsensusResult<()> {
+        write_own_key(self.path.parent().unwrap_or_else(|| Path::new(".")), record).map_err(to_consensus_error)
     }
 
     fn record_vote(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
@@ -1897,7 +2893,7 @@ fn vote_log_nosync() -> bool {
 /// checksum. It is here to tell a torn or partially-written record from a whole
 /// one, because those look identical otherwise and one of them causes a double
 /// vote or a lost lock.
-fn crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     const POLYNOMIAL: u32 = 0xEDB8_8320;
     let mut crc = u32::MAX;
     for &byte in bytes {

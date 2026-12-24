@@ -451,8 +451,7 @@ fn the_operator_floor_is_taken_directly_and_never_lowers_a_journal_floor() {
     let loaded = store.load().expect("load");
     assert!(loaded.is_some());
     assert_eq!(store.floor_start(None, ElHead::GENESIS).expect("start"), FloorStart::None);
-    let err = store.floor_start(Some(2), ElHead::GENESIS).expect_err("below the vote in view 6");
-    assert!(matches!(err, StoreError::FloorBelowRecord { floor: 2, view: 6, .. }), "{err}");
+    assert_eq!(store.floor_start(Some(2), ElHead::GENESIS).expect("left out"), FloorStart::None, "passed by the vote in view 6");
     assert_eq!(store.floor_start(Some(6), ElHead::GENESIS).expect("start"), FloorStart::Floor(6));
 }
 

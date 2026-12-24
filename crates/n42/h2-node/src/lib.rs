@@ -24,7 +24,9 @@ pub mod consensus_msgs;
 pub mod cp1_anchor;
 pub mod direct_votes;
 pub mod equivocations;
+pub mod handover;
 mod lost_publish;
+pub mod member_start;
 mod message_ledger;
 pub mod mobile;
 pub mod ops;
@@ -48,6 +50,7 @@ pub mod view_certs;
 pub mod view_reports;
 
 pub mod block_journal;
+pub mod first_start;
 pub mod body_channel;
 #[cfg(test)]
 mod view1_restart_tests;

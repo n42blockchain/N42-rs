@@ -222,6 +222,106 @@ async fn a_peer_that_never_pauses_does_not_hold_the_end_up() {
     assert!(sent.get() > 100, "the peer never paused: {}", sent.get());
 }
 
+/// How far apart the commits of [`ends_while_commits_come`] are.
+const APART: Duration = Duration::from_millis(200);
+
+/// The chain goes on: a peer never pauses, a commit comes every 200 ms, and
+/// its block is imported beforehand or `late` after it, before the next commit
+/// comes. The end comes all the same.
+/// On a transport of profile 1 a gossiped message goes to a check beside the
+/// loop; on another one it is applied while what had arrived is taken.
+async fn ends_while_commits_come(profile1: bool, late: Option<Duration>) {
+    let dir = tempfile::tempdir().expect("a dir");
+    super::set_profile1(profile1);
+    let mut rig = ready(dir.path()).await;
+    let mut parent = rig.svc.engine.last_committed_qc().block_hash;
+    let mut blocks = vec![parent];
+    let mut decides = Vec::new();
+    for n in 0..100_u64 {
+        let (hash, header, _) = block(n + 2, parent);
+        rig.svc.remember_block(hash, &header);
+        // The bodies come from the layer: there are more than the store keeps.
+        rig.el.hold_block(n42_h2_execution::ChainBlock { header, transactions: Vec::new(), withdrawals: Some(Vec::new()) });
+        let view = 34 + n;
+        let message = commit_signing_message(ID, view, hash, B256::ZERO);
+        let signatures: Vec<_> = rig.keys[..3].iter().map(|key| key.sign_h2_v4(&message)).collect();
+        let aggregate = n42_h2_primitives::bls::AggregateSignature::aggregate(&signatures.iter().collect::<Vec<_>>()).expect("aggregate");
+        let commit_qc = n42_h2_wire::h2_wire::H2QuorumCertificate { aggregate_signature: aggregate.to_bytes().to_vec(), ..qc(&rig, view, hash) };
+        decides.push(super::checks_tests::envelope(H2Message::Decide(n42_h2_wire::h2_wire::H2Decide { view, block_hash: hash, commit_qc })));
+        blocks.push(hash);
+        parent = hash;
+    }
+    // The block committed so far is late as well.
+    rig.svc.imported.clear();
+    let (keys, set) = super::view_report_tests::shared_keys();
+    let mut peer = super::node_in(&keys, &set, 1, None).await;
+    super::set_profile1(false);
+    super::view_report_tests::connect(&mut peer, &mut rig).await;
+    let to = *rig.svc.transport.local_peer_id();
+    // When each commit was sent, the one that is here first.
+    let sent_at = std::cell::RefCell::new(vec![tokio::time::Instant::now()]);
+    let sending = async {
+        for decide in decides {
+            // Refused until the two are meshed.
+            while peer.svc.transport.publish(&decide).is_err() {
+                let _ = tokio::time::timeout(Duration::from_millis(20), peer.svc.transport.next_event()).await;
+            }
+            sent_at.borrow_mut().push(tokio::time::Instant::now());
+            for tick in 0..10_u8 {
+                peer.svc.transport.request_view_report(to, B256::with_last_byte(tick));
+                let until = tokio::time::Instant::now() + APART / 10;
+                while tokio::time::timeout_at(until, peer.svc.transport.next_event()).await.is_ok() {}
+            }
+        }
+    };
+    // The first try once they come.
+    rig.svc.floor_tried = Some(std::time::Instant::now() + Duration::from_secs(2));
+    // Whole steps: a try that is cut off would not count.
+    let importing = async {
+        while !ended(&rig) {
+            let due = match late {
+                None => blocks.len(),
+                Some(late) => sent_at.borrow().iter().filter(|at| at.elapsed() >= late).count(),
+            };
+            for hash in &blocks[..due] {
+                rig.svc.remember_imported(*hash);
+            }
+            rig.svc.step().await.expect("a step");
+        }
+    };
+    tokio::select! {
+        () = importing => {}
+        () = sending => {}
+    }
+    let last = rig.svc.engine.last_committed_qc().clone();
+    assert!(ended(&rig), "imported {late:?} after the commit: still abstaining, last commit {}", last.view);
+    assert!(last.view > 34, "commits came");
+    // The step that ended it may have taken another commit since.
+    let floor = rig.svc.engine.vote_floor().floor().expect("a floor");
+    assert!((35..=last.view + 1).contains(&floor), "over a commit that came: {floor}, last commit {}", last.view);
+    assert_eq!(on_disk(dir.path()), (crate::persistence::VoteFloorRecord::Set(floor), Some(last.view)), "{late:?}");
+}
+
+#[tokio::test]
+async fn commits_that_keep_coming_do_not_hold_the_end_up() {
+    ends_while_commits_come(false, None).await;
+}
+
+#[tokio::test]
+async fn commits_whose_blocks_are_imported_late_do_not_hold_the_end_up() {
+    ends_while_commits_come(false, Some(APART / 2)).await;
+}
+
+#[tokio::test]
+async fn commits_that_keep_coming_on_profile_1_do_not_hold_the_end_up() {
+    ends_while_commits_come(true, None).await;
+}
+
+#[tokio::test]
+async fn commits_on_profile_1_whose_blocks_are_imported_late_do_not_hold_the_end_up() {
+    ends_while_commits_come(true, Some(APART / 2)).await;
+}
+
 /// A member's Timeout of a view far away, truly signed, changes neither the
 /// floor nor the end.
 #[tokio::test]

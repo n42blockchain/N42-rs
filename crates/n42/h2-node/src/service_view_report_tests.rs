@@ -42,9 +42,11 @@ pub(super) async fn recovered_node_from(
     held: crate::persistence::ConsensusCheckpoint,
     log: Arc<dyn n42_h2_consensus::VoteLogWriter>,
 ) -> Rig {
-    let mut transport =
-        H2V4Transport::new(TransportConfig::new(ID).with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().expect("addr")))
-            .expect("transport");
+    let mut config = TransportConfig::new(ID).with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().expect("addr"));
+    if PROFILE1.with(std::cell::Cell::get) {
+        config = config.with_profile1(n42_h2_net::Profile1Gossip::new(keys.len(), n42_h2_net::HeaderProfile::default()));
+    }
+    let mut transport = H2V4Transport::new(config).expect("transport");
     let listen = within(async {
         loop {
             match transport.next_event().await {

@@ -64,16 +64,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         self.floor_mark = None;
         self.floor_tried = Some(now);
-        if self.engine.collected_floor_secured().is_none() {
-            self.make_durable(block).await;
-        }
-        if self.engine.collected_floor_secured().is_none() {
-            return Ok(false);
-        }
-        // The engine remembers that the block was durable; the proof asks the
-        // journal and the execution layer as they are now.
-        if let Err(reason) = self.proven_durable(block).await {
-            debug!(target: "n42.h2.node", view, %block, reason, "the commit above the collected vote floor does not end the abstention yet");
+        if !self.is_secured(view, block).await {
             return Ok(false);
         }
         let mut moved = false;
@@ -98,8 +89,20 @@ impl<E: ExecutionLayer> H2Service<E> {
             warn!(target: "n42.h2.node", view, "too many certificates of waiting blocks do not verify; this member goes on abstaining");
             return Ok(moved);
         }
-        // A commit that came meanwhile goes the way of every commit first.
-        if self.engine.last_committed_qc().block_hash != block || self.engine.collected_floor_secured().is_none() {
+        // A chain that goes on commits while messages are taken: the later commit
+        // takes the place of the one before, once it is proven as that
+        // one was. While it is on its way here the mark stays, and what had
+        // arrived is not taken again. No mark stays once the floor is given up.
+        let Some(last) = self.commit_to_secure() else {
+            if self.engine.collected_floor().is_some() {
+                self.floor_mark = Some(Instant::now());
+            }
+            return Ok(moved);
+        };
+        if last != (view, block) && !self.is_secured(last.0, last.1).await {
+            return Ok(moved);
+        }
+        if self.commit_to_secure() != Some(last) || self.engine.collected_floor_secured().is_none() {
             return Ok(moved);
         }
         if let Err(error) = self.write_checkpoint() {
@@ -110,6 +113,24 @@ impl<E: ExecutionLayer> H2Service<E> {
             moved = true;
         }
         Ok(moved)
+    }
+
+    /// Whether `block`, the last commit's of `view`, is durable
+    /// here with its ancestors, for the engine and as the journal and the
+    /// execution layer are now. Takes no message.
+    async fn is_secured(&mut self, view: u64, block: B256) -> bool {
+        if self.engine.collected_floor_secured().is_none() {
+            self.make_durable(block).await;
+        }
+        if self.engine.collected_floor_secured().is_none() {
+            return false;
+        }
+        // The engine remembers that the block was durable.
+        if let Err(reason) = self.proven_durable(block).await {
+            debug!(target: "n42.h2.node", view, %block, reason, "the commit above the collected vote floor does not end the abstention yet");
+            return false;
+        }
+        true
     }
 
     /// A message that had arrived was lost unchecked, by no fault of the
@@ -198,14 +219,17 @@ impl<E: ExecutionLayer> H2Service<E> {
     fn commit_to_secure(&self) -> Option<(u64, B256)> {
         let floor = self.engine.collected_floor()?;
         let commit = (self.engine.last_committed_qc().view, self.engine.last_committed_qc().block_hash);
-        let pulled = !self.pending_imports.is_empty()
-            || self.catch_up.as_ref().and_then(|pull| pull.sched.as_ref()).is_some_and(|sched| sched.buffered() > 0);
         (commit.0 > floor
             && self.checkpointed == Some(commit)
             && self.imported.contains(&commit.1)
-            && !pulled
+            && !self.blocks_of_a_pull_wait()
             && self.safety_halt.is_none())
         .then_some(commit)
+    }
+
+    fn blocks_of_a_pull_wait(&self) -> bool {
+        !self.pending_imports.is_empty()
+            || self.catch_up.as_ref().and_then(|pull| pull.sched.as_ref()).is_some_and(|sched| sched.buffered() > 0)
     }
 
     /// When [`Self::secure_collected_floor`] is due though nothing arrives. A

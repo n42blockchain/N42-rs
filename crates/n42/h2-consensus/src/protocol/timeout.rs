@@ -1304,15 +1304,22 @@ impl ConsensusEngine {
         // v1.4 V14-1: the TC (or its winning HighQC) is journalled with the
         // view, and the NewView goes out only after that write.
         self.enter_by_tc(&entered_tc)?;
+        // As is the lock, which a commit in the TC may have raised: without it
+        // the view is entered and nothing announced.
+        let mut written = Ok(());
         if let Some(new_view) = new_view.filter(|_| !self.signs_nothing()) {
-            self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::NewView(
-                new_view,
-            )))?;
+            written = self.write_lock();
+            if written.is_ok() {
+                self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::NewView(
+                    new_view,
+                )))?;
+            }
         }
         // Use actual view: advance_to_view may replay buffered messages pushing view further.
         let actual_view = self.round_state.current_view();
         self.emit(EngineOutput::ViewChanged {
             new_view: actual_view,
-        })
+        })?;
+        written
     }
 }

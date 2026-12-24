@@ -2263,15 +2263,13 @@ impl ConsensusEngine {
     pub fn persistable_lock(&self) -> &QuorumCertificate {
         let lock = self.round_state.locked_qc();
         let committed = self.round_state.last_committed_qc();
-        if self.lock_is_durable(lock) || lock.view <= self.durable_lock.view.max(committed.view) {
-            lock
-        } else if committed.view > self.durable_lock.view {
-            // Never below the committed QC: a committed block is final and
-            // every honest node can serve it.
-            committed
-        } else {
-            &self.durable_lock
+        if !self.vote_rules.commit_vote_needs_durable_block() {
+            return lock;
         }
+        // Never below the committed QC, nor a commit learned without its
+        // block: a committed block is final and every honest node can serve it.
+        let kept = if committed.view > self.durable_lock.view { committed } else { &self.durable_lock };
+        if lock.view == kept.view || (lock.view > kept.view && self.lock_is_durable(lock)) { lock } else { kept }
     }
 
     /// The view a block about to be journalled is certified in: the held
@@ -2302,6 +2300,15 @@ impl ConsensusEngine {
             self.durable_lock = lock.clone();
         }
         self.persistable_lock().clone()
+    }
+
+    /// Has the lock on the disk before a signature whose own record does not
+    /// carry it, and at an orderly stop. Costs nothing when the lock there is as
+    /// high already.
+    pub fn write_lock(&mut self) -> ConsensusResult<()> {
+        let lock = self.lock_for_log();
+        // Only a failure counts: a lock that is there already is no write.
+        self.vote_log.record_lock(&lock).or_else(|error| self.note_vote_log(Err(error)))
     }
 
     /// The block this node's next proposal has to extend: the block its

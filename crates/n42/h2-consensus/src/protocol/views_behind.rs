@@ -133,6 +133,13 @@ impl ConsensusEngine {
             .map(|(view, wish)| (wish.sent.as_ref().map(|(_, sent)| *sent), *view))
             .collect();
         next.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        // The lock they name first: nothing counts as sent where that fails.
+        if !next.is_empty()
+            && let Err(error) = self.write_lock()
+        {
+            self.entry.views_behind = wished;
+            return Err(error);
+        }
         // One time for all sent here, so that the highest goes first again.
         let now = Instant::now();
         let mut out = Vec::new();

@@ -383,6 +383,12 @@ impl ConsensusEngine {
         let (cert, v_m) = self.view_report_certificate()?;
         let (wire, changes_hash) = self.report_wire_cert(&cert)?;
         let mut report = ViewReport::unsigned(self.my_index, v_m, &wire, changes_hash).ok()?;
+        // A signature like any other: the lock is on the disk before it.
+        let lock = self.lock_for_log();
+        if let Err(error) = self.vote_log.record_lock(&lock) {
+            tracing::warn!(target: "n42::cl::view_report", %error, "the lock is not on the disk: no view report");
+            return None;
+        }
         report.signature = self.secret_key.sign_h2_v4(&report.signing_message(identity, nonce)).to_bytes();
         self.note_view_reported(cert);
         Some(report.encode())

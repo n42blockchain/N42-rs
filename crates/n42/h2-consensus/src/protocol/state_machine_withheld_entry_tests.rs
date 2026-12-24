@@ -433,6 +433,35 @@ fn a_waiting_wish_is_looked_at_again() {
     assert_eq!(views(&timeouts(&mut r)), vec![(ENTRY, LOCK)]);
 }
 
+/// The lock cannot be written: no Timeout for a view behind goes out and none
+/// counts as sent, so that it does as soon as the write works.
+#[test]
+fn a_view_behind_is_answered_once_the_lock_is_written() {
+    #[derive(Debug)]
+    struct NoLock;
+    impl crate::vote_log::VoteLogWriter for NoLock {
+        fn record_vote(&self, _: u64, _: &QuorumCertificate) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_commit_vote(&self, _: u64, _: &QuorumCertificate) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_lock(&self, _: &QuorumCertificate) -> ConsensusResult<()> {
+            Err(crate::error::ConsensusError::VoteLogFsync("injected".to_owned()))
+        }
+    }
+    let mut r = restarted(0, false);
+    r.e.round_state.record_timeout(NOW);
+    let log = std::mem::replace(&mut r.e.vote_log, std::sync::Arc::new(NoLock));
+    let late = timeout(&r.e, &r.sks, ENTRY, 1, QuorumCertificate::genesis());
+    let _ = r.e.process_event(late);
+    assert!(timeouts(&mut r).is_empty());
+    assert!(r.e.entry.views_behind_sent.is_empty(), "none counts as sent");
+    r.e.vote_log = log;
+    behind(&mut r, ENTRY, 1);
+    assert_eq!(views(&timeouts(&mut r)), vec![(ENTRY, LOCK)]);
+}
+
 /// Twenty wishes at once: the own view's Timeout, then the four highest;
 /// four more with every interval, until each has gone out once.
 #[test]

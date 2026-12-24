@@ -934,6 +934,52 @@ async fn reaches_the_third(kind: H2MessageKind, beside: impl Fn(&Rig) -> Option<
     c.svc.checks.ledger.verdict(&id) == Some(true)
 }
 
+/// A line a - b - c. A message that passes the stateless checks and cannot be
+/// translated (a view-0 QC over another block than genesis) stops at b; what a
+/// sends after it goes through.
+#[tokio::test]
+async fn an_untranslatable_message_is_not_sent_on() {
+    set_profile1(true);
+    let (keys, set) = keys(4);
+    let mut a = node_in(&keys, &set, 0, None).await;
+    let mut b = node_in(&keys, &set, 1, Some(a.addr.clone())).await;
+    let mut c = node_in(&keys, &set, 2, Some(b.addr.clone())).await;
+    set_profile1(false);
+    pump_all(&mut [&mut a, &mut b, &mut c], |rigs| {
+        rigs.iter().all(|rig| rig.svc.transport.mesh_size() > 0) && rigs[1].svc.transport.mesh_size() == 2
+    })
+    .await;
+    let bad = timeout(&a, 3, 3, 1, H2QuorumCertificate { block_hash: BLOCK, ..NO_QC });
+    let real = timeout(&a, 0, 0, 2, genesis_qc());
+    a.svc.transport.publish(&bad).expect("published");
+    a.svc.transport.publish(&real).expect("published");
+    let timeouts = |event: &TransportEvent| {
+        let event = if let TransportEvent::Held { event, .. } = event { event } else { event };
+        let message = match event {
+            TransportEvent::Native { message, .. } => &**message,
+            TransportEvent::Envelope { envelope, .. } => &envelope.message,
+            _ => return None,
+        };
+        if let H2Message::Timeout(m) = message { Some(m.view) } else { None }
+    };
+    let mut seen = [Vec::new(), Vec::new()];
+    let end = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < end {
+        let _ = tokio::time::timeout(Duration::from_millis(2), a.svc.transport.next_event()).await;
+        for (rig, seen) in [&mut b, &mut c].into_iter().zip(&mut seen) {
+            while let Ok(event) = tokio::time::timeout(Duration::from_millis(2), rig.svc.transport.next_event()).await {
+                let event = event.expect("open");
+                seen.extend(timeouts(&event));
+                rig.svc.handle_transport_event(event).expect("handled");
+            }
+            rig.svc.drain_checks();
+            rig.svc.start_checks();
+        }
+    }
+    seen[0].sort_unstable();
+    assert_eq!((&seen[0][..], &seen[1][..]), (&[1, 2][..], &[2][..]));
+}
+
 const WITH_A_TC: [H2MessageKind; 3] = [H2MessageKind::Vote, H2MessageKind::CommitVote, H2MessageKind::Timeout];
 
 #[tokio::test]

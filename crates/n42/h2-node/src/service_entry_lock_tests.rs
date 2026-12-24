@@ -173,7 +173,7 @@ async fn a_start_refused_for_an_unread_halt_file_replays_no_journalled_block() {
             std::fs::create_dir(&path).expect("in its place");
         }
         rig.svc = rig.svc.with_safety_halt_file(path);
-        assert_eq!(rig.svc.check_start().is_err(), refused);
+        assert_eq!(rig.svc.refusal_to_run().is_err(), refused);
         let replayed = within(rig.svc.restore_block_journal()).await;
         let told = rig.el.calls().iter().any(|call| matches!(call,
             ElCall::NewPayload(_) | ElCall::NewPayloadBody(_) | ElCall::ForkchoiceUpdated(_)));

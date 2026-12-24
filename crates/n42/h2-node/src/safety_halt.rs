@@ -405,12 +405,33 @@ pub fn check_writable(path: &Path) -> std::io::Result<()> {
     check_writable_with(path, sync_dir)
 }
 
+/// The look of a start, before it changes anything else in the directory: where
+/// no halt stands at `path` one has to be writable there ([`check_writable`]).
+/// A probe that a stopped start left goes in either case.
+pub fn check_writable_at_start(path: &Path) -> std::io::Result<()> {
+    if !stands(path) {
+        return check_writable(path);
+    }
+    // A halted member starts, and an old probe says nothing.
+    let _ = remove_probe(path);
+    Ok(())
+}
+
+/// Removes the files of a probe for `path`, those that are there.
+fn remove_probe(path: &Path) -> std::io::Result<()> {
+    let removed = ["json.probe.tmp", "json.probe"].map(|extension| match std::fs::remove_file(path.with_extension(extension)) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    });
+    removed.into_iter().collect()
+}
+
 /// [`check_writable`] with the directory sync given.
 pub(crate) fn check_writable_with(path: &Path, sync_dir: impl Fn(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
     let probe = path.with_extension("json.probe");
     let written = write_durably(&probe, &path.with_extension("json.probe.tmp"), b"probe", &sync_dir);
     // The probe goes whether or not the write worked; the first error wins.
-    let removed = std::fs::remove_file(&probe);
+    let removed = remove_probe(path);
     written?;
     removed?;
     sync_dir(parent_dir(path))
@@ -554,6 +575,34 @@ mod tests {
         assert!(check_writable(&evidence_path(&blocker)).is_err(), "a directory that cannot be created refuses");
         std::fs::create_dir_all(path.with_extension("json.probe")).expect("a directory in the way");
         assert!(check_writable(&path).is_err(), "a file that cannot be written refuses");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No probe stays: not behind a write that failed at any step, and not from
+    /// a start that was stopped before it removed its own, also where a halt
+    /// stands.
+    #[test]
+    fn a_probe_never_outlives_the_next_look() {
+        let dir = scratch("probe-left");
+        let path = evidence_path(&dir);
+        let (probe, begun) = (path.with_extension("json.probe"), path.with_extension("json.probe.tmp"));
+        assert!(check_writable_with(&path, |_| Err(std::io::Error::other("injected"))).is_err());
+        assert!(is_missing(&probe) && is_missing(&begun), "a failed sync");
+        std::fs::create_dir_all(&probe).expect("a directory in the way");
+        assert!(check_writable_at_start(&path).is_err());
+        assert!(is_missing(&begun), "a failed rename");
+        std::fs::remove_dir(&probe).expect("removed");
+        for halted in [false, true] {
+            if halted {
+                std::fs::write(&path, b"{}").expect("a halt");
+            }
+            for left in [&probe, &begun] {
+                std::fs::write(left, b"pro").expect("left by a stop");
+                check_writable_at_start(&path).expect("starts");
+                assert!(is_missing(&probe) && is_missing(&begun), "halted: {halted}, {}", left.display());
+            }
+        }
+        assert_eq!(std::fs::read(&path).expect("there"), b"{}", "the halt is not touched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

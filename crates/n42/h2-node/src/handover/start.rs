@@ -178,7 +178,7 @@ impl ConsensusStore {
                  name. Remove the flag",
                 heard.view
             );
-            return Ok(HandoverStartPlan::LeftOut { plan: Box::new(self.check_start(Some(floor), el)?), warning });
+            return Ok(HandoverStartPlan::LeftOut { plan: Box::new(self.check_start_rules(Some(floor), el)?), warning });
         }
         if matches!(decide(&evidence, None, el, true), Ok(FloorStart::Floor(_) | FloorStart::None)) {
             let passed = evidence.passed;
@@ -209,7 +209,7 @@ impl ConsensusStore {
                  file given: {}; of the one this directory was started with: {begun}. Remove the flag",
                 handover.sha256
             );
-            return Ok(HandoverStartPlan::LeftOut { plan: Box::new(self.check_start(Some(floor), el)?), warning });
+            return Ok(HandoverStartPlan::LeftOut { plan: Box::new(self.check_start_rules(Some(floor), el)?), warning });
         }
         // What an earlier start here took. The mark is written on a directory
         // that this very check has let through, before anything else.
@@ -245,7 +245,7 @@ impl ConsensusStore {
             }
             Some(_) => {}
         }
-        let mut plan = self.check_start(Some(floor), el)?;
+        let mut plan = self.check_start_rules(Some(floor), el)?;
         if above {
             // Beside such a message a floor alone does nothing. With the file it
             // is taken as any given one is raised.

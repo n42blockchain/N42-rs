@@ -370,7 +370,7 @@ fn store_restart_with_none(dir: &Path) -> (FloorStart, VoteFloorRecord) {
 /// what the checks decided is written. `Err` is a refusal, before any write.
 fn store_start(dir: &Path, operator: Option<u64>) -> Result<(FloorStart, VoteFloorRecord), StoreError> {
     let store = ConsensusStore::open(dir).expect("reopen the store");
-    let plan = store.check_start(operator, ElHead::GENESIS)?;
+    let plan = store.check_start_rules(operator, ElHead::GENESIS)?;
     let loaded = store.load().expect("load");
     store.begin_start(&plan).expect("begin the start");
     let start = plan.floor;

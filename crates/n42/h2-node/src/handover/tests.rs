@@ -1658,8 +1658,8 @@ fn a_directory_handed_over_is_never_started_again() {
     let head = crate::first_start::FirstStartHead { number: 10, hash: whole.commit.hash };
     let start = crate::first_start::FirstStart { head, floor: Some(600), el_head: (9, B256::ZERO), el, set: &member.validators, profile: member.signing };
     for (what, refused) in [
-        ("plain", store.check_start(None, el).expect_err("refused").to_string()),
-        ("a floor", store.check_start(Some(600), el).expect_err("refused").to_string()),
+        ("plain", store.check_start_rules(None, el).expect_err("refused").to_string()),
+        ("a floor", store.check_start_rules(Some(600), el).expect_err("refused").to_string()),
         ("an observer", store.observer_start().expect_err("refused").to_string()),
         ("a first start", store.check_first_start(&start).expect_err("refused").to_string()),
         ("a handover", store.check_handover_start(&member, &first.path, &sealed.dir, 600, None, el).expect_err("refused").to_string()),

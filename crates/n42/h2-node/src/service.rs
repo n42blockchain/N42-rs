@@ -2893,7 +2893,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// that cannot write it refuses to run -- the first [`Self::step`]
     /// returns [`ServiceError::Fatal`] before anything else
     /// ([`crate::safety_halt::check_writable`]; `h2_validator` checks it
-    /// before it builds the service).
+    /// before it writes anything in the directory).
     #[must_use]
     pub fn with_safety_halt_file(mut self, path: std::path::PathBuf) -> Self {
         use crate::safety_halt::{SafetyHalt, is_missing, load, load_record, record_path};
@@ -2953,7 +2953,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// read or written. A caller ends here, before it reads the block journal or
     /// tells the execution layer anything; [`Self::restore_block_journal`] and
     /// [`Self::step`] return the same fault.
-    pub fn check_start(&self) -> Result<(), ServiceError> {
+    pub fn refusal_to_run(&self) -> Result<(), ServiceError> {
         match &self.fatal {
             Some((reason, detail)) => Err(ServiceError::Fatal { reason, detail: detail.clone() }),
             None => Ok(()),
@@ -10357,10 +10357,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// descend from it. Last, the lock is raised to the journalled entry
     /// certificate's QC when its block proves held here
     /// (`Self::lock_from_held_entry`). A start that is refused
-    /// ([`Self::check_start`]) replays nothing.
+    /// ([`Self::refusal_to_run`]) replays nothing.
     pub async fn restore_block_journal(&mut self) -> Result<usize, ServiceError> {
         self.check_restored_commit();
-        self.check_start()?;
+        self.refusal_to_run()?;
         let Some(journal) = self.block_journal.as_ref() else { return Ok(0) };
         let entries = journal
             .entries()

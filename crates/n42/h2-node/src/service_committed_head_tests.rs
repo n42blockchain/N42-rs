@@ -791,7 +791,7 @@ fn ch_the_record_is_whole_only_when_nothing_says_it_may_be_lost() {
 /// and the committed head is looked for on an empty execution layer.
 async fn started_from(dir: &std::path::Path, operator: Option<u64>, keys: &[BlsSecretKey], set: &ValidatorSet) -> (Rig, crate::FloorStart) {
     let store = crate::ConsensusStore::open(dir).expect("a store");
-    let plan = store.check_start(operator, crate::start_rules::ElHead::GENESIS).expect("not refused");
+    let plan = store.check_start_rules(operator, crate::start_rules::ElHead::GENESIS).expect("not refused");
     let loaded = store.load().expect("readable");
     store.begin_start(&plan).expect("written");
     let mut rig = match &loaded {

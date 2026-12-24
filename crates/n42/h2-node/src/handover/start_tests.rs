@@ -91,7 +91,7 @@ impl Move {
     }
 
     fn plain(&self, floor: Option<u64>) -> StartPlan {
-        self.store().check_start(floor, EL).expect("starts")
+        self.store().check_start_rules(floor, EL).expect("starts")
     }
 
     fn engine(&self) -> ConsensusEngine {
@@ -957,7 +957,7 @@ fn a_sealed_directory_that_is_not_there_or_not_writable_gives_no_start() {
 #[test]
 fn floor_0_is_refused_beside_what_the_start_leaves() {
     let refused = |moved: &Move, what: &str| {
-        let err = moved.store().check_start(Some(0), ElHead::GENESIS).expect_err(what);
+        let err = moved.store().check_start_rules(Some(0), ElHead::GENESIS).expect_err(what);
         assert!(matches!(err, crate::persistence::StoreError::ZeroBesideHandover { .. }), "{what}: {err}");
     };
     // Cut off after the token.

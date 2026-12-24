@@ -183,8 +183,11 @@ the log and report.
 
 At start, with no `safety-halt.json` in the datadir, `h2_validator` probes that
 one could be written there (a file written, synced, renamed, removed, the
-directory synced). If it cannot, the validator logs an `error`, prints
-`FATAL safety halt: ...` and exits with code **5**. A validator with an evidence
+directory synced). This is its first step in the directory, before the network key and
+the start rules. If it cannot, the validator logs an `error`, prints
+`FATAL safety halt: ...` and exits with code **5**, and the directory is as it was, but
+for the process named in `consensus.lock`. A `safety-halt.json.probe` or
+`.probe.tmp` that a kill left there means nothing; the next start removes it. A validator with an evidence
 file already there, or the begun write of one, starts **halted**: it prints `ERROR        :
 <dir> holds the record of a safety halt`, signs nothing, serves its peers and can be asked. No
 vote floor is written, and one in the command does nothing (a warning): remove it. A start

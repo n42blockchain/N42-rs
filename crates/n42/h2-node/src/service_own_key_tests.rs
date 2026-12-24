@@ -43,7 +43,7 @@ fn ended(rig: &Rig) -> bool {
 }
 
 fn start(dir: &std::path::Path, floor: Option<u64>) -> Result<FloorStart, StoreError> {
-    ConsensusStore::open(dir).expect("open").check_start(floor, ElHead::GENESIS).map(|plan| plan.floor)
+    looked_at(dir, |store| store.check_start_rules(floor, ElHead::GENESIS).map(|plan| plan.floor))
 }
 
 fn heard(dir: &std::path::Path) -> Option<(OwnKeyState, u64)> {
@@ -111,7 +111,8 @@ async fn the_wait_goes_on_after_a_restart() {
     hears(&mut rig, message).await;
     drop(rig);
     let store = ConsensusStore::open(dir.path()).expect("open");
-    let plan = store.check_start(None, ElHead::GENESIS).expect("starts");
+    let plan = store.check_start_rules(None, ElHead::GENESIS).expect("starts");
+    drop(store);
     assert!(plan.own_key_warning().expect("a warning").contains("look for a second process or a copied directory"));
     let (mut rig, _) = on_a_store(dir.path()).await;
     plan.watch_own_key(&mut rig.svc.engine);
@@ -213,7 +214,7 @@ async fn a_second_time_halts_the_member() {
     // return halts it.
     drop(rig);
     std::fs::rename(dir.path().join(HALT), dir.path().join("looked-at.json")).expect("moved");
-    let plan = ConsensusStore::open(dir.path()).expect("open").check_start(None, ElHead::GENESIS).expect("starts");
+    let plan = ConsensusStore::open(dir.path()).expect("open").check_start_rules(None, ElHead::GENESIS).expect("starts");
     assert_eq!(plan.floor, FloorStart::AbstainUnder(50));
     let (mut rig, _) = on_a_store(dir.path()).await;
     plan.watch_own_key(&mut rig.svc.engine);
@@ -336,7 +337,7 @@ async fn without_a_floor_old_messages_raise_the_least_one() {
         hears(&mut rig, message).await;
     }
     assert_eq!((heard(dir.path()), rig.svc.engine.vote_floor()), (None, &VoteFloor::Abstaining));
-    let plan = ConsensusStore::open(dir.path()).expect("open").check_start(None, ElHead::GENESIS).expect("starts");
+    let plan = looked_at(dir.path(), |store| store.check_start_rules(None, ElHead::GENESIS).expect("starts"));
     assert_eq!((plan.floor, plan.least_floor()), (FloorStart::Abstain, 44));
     assert_eq!(rig.svc.engine.take_collected_floor(10).expect("a floor"), 44);
 }
@@ -472,7 +473,7 @@ async fn a_barred_wait_still_needs_a_commit_above_the_view() {
     assert!(rig.svc.engine.drop_collected_floor());
     assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Given { floor: 40, barred: true });
     drop(rig);
-    let plan = ConsensusStore::open(dir.path()).expect("open").check_start(Some(60), ElHead::GENESIS).expect("starts");
+    let plan = ConsensusStore::open(dir.path()).expect("open").check_start_rules(Some(60), ElHead::GENESIS).expect("starts");
     assert_eq!(plan.floor, FloorStart::Abstain);
     let (mut rig, _) = on_a_store(dir.path()).await;
     rig.svc.engine.note_disk_view(plan.least_floor());

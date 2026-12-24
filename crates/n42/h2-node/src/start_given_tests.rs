@@ -114,7 +114,7 @@ fn a_given_floor_cut_off_anywhere_leaves_an_abstaining_member() {
                 start(dir.path(), None).expect("abstains");
             }
             let held = store(dir.path());
-            let plan = held.check_start(Some(9), GENESIS).expect("not refused");
+            let plan = held.check_start_rules(Some(9), GENESIS).expect("not refused");
             write_cut::after(Some(cuts));
             let cut = held.begin_start(&plan).is_err();
             write_cut::after(None);
@@ -257,7 +257,7 @@ fn a_moved_record_without_a_signature_abstains() {
     let moved = |dir: &Path| store(dir).vote_log().expect("log").record_view(12).expect("a view");
     let dir = new_dir();
     moved(dir.path());
-    let plan = store(dir.path()).check_start(None, GENESIS).expect("not refused");
+    let plan = store(dir.path()).check_start_rules(None, GENESIS).expect("not refused");
     assert_eq!((plan.floor, plan.evidence.shows_no_signature(true)), (FloorStart::Abstain, true));
     assert!(matches!(refused(dir.path(), 0), StoreError::FloorTooLow { view: 12, .. }));
     assert!(matches!(refused(dir.path(), 12), StoreError::FloorTooLow { view: 12, .. }));
@@ -290,7 +290,7 @@ fn a_barred_floor_is_given_again_and_never_lower() {
     drop(log);
     assert_eq!(store(dir.path()).vote_floor().expect("record"), VoteFloorRecord::Given { floor: 11, barred: true });
     assert_eq!(start(dir.path(), None).expect("abstains"), FloorStart::Abstain);
-    assert_eq!(store(dir.path()).check_start(None, GENESIS).expect("reads").least_floor(), 11, "it bounds the next one");
+    assert_eq!(store(dir.path()).check_start_rules(None, GENESIS).expect("reads").least_floor(), 11, "it bounds the next one");
     assert!(matches!(refused(dir.path(), 10), StoreError::FloorBelowGiven { floor: 10, held: 11, .. }));
     assert_eq!(start(dir.path(), Some(11)).expect("worked out again"), FloorStart::AbstainUnder(11));
     assert_eq!(start(dir.path(), None).expect("kept"), FloorStart::AbstainUnder(11));
@@ -344,7 +344,7 @@ fn a_barred_floor_stays_barred_once_the_key_was_heard_elsewhere() {
     drop(log);
     assert_eq!(store(dir.path()).vote_floor().expect("record"), VoteFloorRecord::Given { floor: 30, barred: true });
     for floor in [None, Some(12), Some(50)] {
-        let plan = store(dir.path()).check_start(floor, GENESIS).expect("starts");
+        let plan = store(dir.path()).check_start_rules(floor, GENESIS).expect("starts");
         assert_eq!((plan.floor, plan.least_floor()), (FloorStart::Abstain, 30), "{floor:?}");
     }
 }
@@ -443,7 +443,7 @@ fn the_first_write_of_a_start_keeps_earlier_builds_out() {
             before(dir.path());
             let there = files(dir.path());
             let held = store(dir.path());
-            let plan = held.check_start(operator, GENESIS).expect("not refused");
+            let plan = held.check_start_rules(operator, GENESIS).expect("not refused");
             assert_eq!(plan.floor, floor, "{what}");
             write_cut::after(Some(writes));
             let done = held.begin_start(&plan);
@@ -488,7 +488,7 @@ fn an_ordinary_record_without_its_log_is_lost() {
             }
             assert_eq!(store(dir.path()).vote_log().is_err(), which == 0, "{which}: no log is made in its place");
             let held = store(dir.path());
-            let plan = held.check_start(None, GENESIS).expect("not refused");
+            let plan = held.check_start_rules(None, GENESIS).expect("not refused");
             assert_eq!(plan.floor, FloorStart::AbstainAfterLoss(0), "{which}");
             write_cut::after(Some(writes));
             let done = held.begin_start(&plan).is_ok();
@@ -513,7 +513,7 @@ fn a_start_begun_in_an_empty_directory_is_no_record() {
         for writes in 1.. {
             let dir = new_dir();
             let held = store(dir.path());
-            let plan = held.check_start(operator, GENESIS).expect("not refused");
+            let plan = held.check_start_rules(operator, GENESIS).expect("not refused");
             write_cut::after(Some(writes));
             let done = held.begin_start(&plan).is_ok();
             write_cut::after(None);
@@ -528,7 +528,7 @@ fn a_start_begun_in_an_empty_directory_is_no_record() {
                     if !log && dir.path().join(LOG).exists() {
                         std::fs::remove_file(dir.path().join(LOG)).expect("gone");
                     }
-                    let plan = |operator| store(dir.path()).check_start(operator, GENESIS).expect("not refused").floor;
+                    let plan = |operator| store(dir.path()).check_start_rules(operator, GENESIS).expect("not refused").floor;
                     assert_eq!(plan(Some(0)), FloorStart::Floor(0), "{operator:?}: cut after {writes}, log {log}");
                     assert_eq!(plan(None), FloorStart::Abstain, "{operator:?}: cut after {writes}, log {log}");
                 }
@@ -551,7 +551,7 @@ fn a_log_with_records_is_never_read_as_an_empty_directory() {
         dir
     };
     let dir = begun(|dir| signed(dir, 100));
-    assert!(matches!(store(dir.path()).check_start(Some(0), GENESIS).expect("left out"), plan if plan.floor == FloorStart::None && plan.left_out == Some(0)));
+    assert!(matches!(store(dir.path()).check_start_rules(Some(0), GENESIS).expect("left out"), plan if plan.floor == FloorStart::None && plan.left_out == Some(0)));
     assert_eq!(start(dir.path(), None).expect("ordinary"), FloorStart::None);
     assert_eq!(state(dir.path()), Some(9));
     std::fs::remove_file(dir.path().join(LOG)).expect("gone");

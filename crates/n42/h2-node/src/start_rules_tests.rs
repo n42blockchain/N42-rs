@@ -294,7 +294,7 @@ fn a_whole_record_starts_as_before() {
 #[track_caller]
 fn left_out(dir: &Path, floor: u64) -> (FloorStart, Option<u64>) {
     let store = ConsensusStore::open(dir).expect("open");
-    let plan = store.check_start(Some(floor), GENESIS).expect("starts");
+    let plan = store.check_start_rules(Some(floor), GENESIS).expect("starts");
     if plan.left_out.is_some() {
         let before = store.vote_floor().expect("record");
         store.begin_start(&plan).expect("written");
@@ -368,7 +368,7 @@ fn an_older_vote_log_put_back_is_a_lost_record() {
         copied.iter().for_each(|write| write(dir.path()));
         let copy = std::fs::read(dir.path().join(LOG)).expect("the copy");
         then.iter().for_each(|write| write(dir.path()));
-        let plan = member_store(dir.path()).check_start(None, GENESIS).expect("a whole record");
+        let plan = member_store(dir.path()).check_start_rules(None, GENESIS).expect("a whole record");
         assert_eq!((plan.floor, plan.evidence.stale), (FloorStart::Floor(0), None), "{what}: nothing was put back yet");
 
         std::fs::write(dir.path().join(LOG), copy).expect("put back");
@@ -440,7 +440,7 @@ fn a_crash_between_two_writes_is_not_a_loss() {
         start(dir.path(), Some(0), GENESIS).expect("a new chain");
         for (at, write) in writes.iter().enumerate() {
             write(dir.path());
-            let plan = member_store(dir.path()).check_start(None, GENESIS).expect("starts");
+            let plan = member_store(dir.path()).check_start_rules(None, GENESIS).expect("starts");
             assert_eq!((plan.floor, plan.evidence.stale), (FloorStart::Floor(0), None), "{road}: crash after write {at}");
         }
     }
@@ -453,7 +453,7 @@ fn a_log_without_a_view_is_not_called_older_by_its_view() {
     let dir = dir();
     vote(dir.path(), 5);
     other_block_10(dir.path());
-    assert_eq!(member_store(dir.path()).check_start(None, GENESIS).expect("starts").floor, FloorStart::None);
+    assert_eq!(member_store(dir.path()).check_start_rules(None, GENESIS).expect("starts").floor, FloorStart::None);
 }
 
 /// S3: the operator's floor is compared with the view that a journalled
@@ -467,9 +467,9 @@ fn a_floor_is_above_the_view_a_journalled_certificate_enters() {
     let tc = TimeoutCertificate { view: 9, aggregate_signature: high_qc.aggregate_signature.clone(), signers: Default::default(), high_qc };
     // The view is written as 10: only the certificate tells of 16.
     member_store(dir.path()).vote_log().expect("log").record_view_entry(10, &EntryCertificate::Tc(tc)).expect("entry");
-    let err = member_store(dir.path()).check_start(Some(16), GENESIS).expect_err("not above 16");
+    let err = member_store(dir.path()).check_start_rules(Some(16), GENESIS).expect_err("not above 16");
     assert!(matches!(err, StoreError::FloorTooLow { view: 16, .. }), "{err}");
-    member_store(dir.path()).check_start(Some(17), GENESIS).expect("above it");
+    member_store(dir.path()).check_start_rules(Some(17), GENESIS).expect("above it");
 }
 
 /// The request of an earlier start does not block the way out after a loss,
@@ -543,7 +543,7 @@ fn an_observer_start_does_not_hide_an_older_vote_log() {
 /// them; whether it was cut off.
 fn cut_off(dir: &Path, operator: Option<u64>, writes: usize) -> bool {
     let store = ConsensusStore::open(dir).expect("open");
-    let plan = store.check_start(operator, GENESIS).expect("not refused");
+    let plan = store.check_start_rules(operator, GENESIS).expect("not refused");
     write_cut::after(Some(writes));
     let done = store.begin_start(&plan);
     write_cut::after(None);
@@ -660,7 +660,7 @@ fn a_floor_given_again_to_an_abstaining_member_is_named() {
     let store = ConsensusStore::open(dir.path()).expect("open").for_member(member);
     store.floor_start(Some(17), GENESIS).expect("given");
     store.vote_log().expect("log").record_view(32).expect("a view");
-    let plan = |floor| store.check_start(floor, GENESIS).expect("starts");
+    let plan = |floor| store.check_start_rules(floor, GENESIS).expect("starts");
     for floor in [17, 9] {
         let again = plan(Some(floor));
         assert_eq!(again.floor, FloorStart::AbstainUnder(17));
@@ -680,7 +680,7 @@ fn a_floor_given_again_to_an_abstaining_member_is_named() {
 #[test]
 fn a_floor_that_binds_beside_a_record_is_named() {
     let named = |dir: &Path, floor| {
-        let plan = ConsensusStore::open(dir).expect("open").check_start(floor, GENESIS).expect("starts");
+        let plan = ConsensusStore::open(dir).expect("open").check_start_rules(floor, GENESIS).expect("starts");
         plan.floor_warning().filter(|warning| warning.contains("binds beside"))
     };
     let dir = dir();

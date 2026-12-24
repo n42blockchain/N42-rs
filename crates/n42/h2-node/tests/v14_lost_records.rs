@@ -269,7 +269,7 @@ impl Fleet {
         profile1: bool,
         wrap: impl FnOnce(FileVoteLog) -> Arc<dyn VoteLogWriter>,
     ) -> Result<Node, StoreError> {
-        let check = |store: &ConsensusStore| store.check_start(operator_floor, ElHead::GENESIS);
+        let check = |store: &ConsensusStore| store.check_start_rules(operator_floor, ElHead::GENESIS);
         self.start_by(dir, member, profile1, check, wrap)
     }
 

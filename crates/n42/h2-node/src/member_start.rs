@@ -512,7 +512,7 @@ mod tests {
         drop(log);
         std::fs::remove_file(dir.path().join("execution-halt.json")).expect("over");
         assert!(plan(dir.path(), None).is_halted());
-        let refused = ConsensusStore::open(dir.path()).expect("open").check_start(None, ElHead::GENESIS);
+        let refused = ConsensusStore::open(dir.path()).expect("open").check_start_rules(None, ElHead::GENESIS);
         assert!(matches!(refused, Err(StoreError::DoubleSigned { .. })));
     }
 

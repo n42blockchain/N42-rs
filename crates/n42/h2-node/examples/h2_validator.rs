@@ -625,6 +625,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Before anything is written in the datadir or a port is taken: one
     // validator to a consensus directory. The store and its vote log hold it.
     let store = datadir.as_ref().map(ConsensusStore::open).transpose().map_err(|err| err.to_string())?;
+    // A halt this node could not persist would be forgotten by a restart: with
+    // no evidence file yet, the datadir must be able to keep one, or the
+    // validator refuses to start. Such a start changes nothing there, so this
+    // comes before the network key, the start rules and all they write.
+    if let Some(dir) = &datadir {
+        let path = n42_h2_node::safety_halt::evidence_path(Path::new(dir));
+        if let Err(err) = n42_h2_node::safety_halt::check_writable_at_start(&path) {
+            tracing::error!(target: "n42.h2.node", path = %path.display(), %err,
+                "a safety halt cannot be persisted in this datadir; refusing to start");
+            eprintln!("FATAL safety halt: cannot persist a safety halt at {} ({err}); refusing to start", path.display());
+            std::process::exit(HALT_UNWRITABLE_EXIT_CODE);
+        }
+    }
 
     // The libp2p identity has to outlive the process. A fleet is wired with
     // static multiaddrs that name a peer id, so a node that draws a fresh key
@@ -1179,21 +1192,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // that halted on a conflicting commit finds it here at start and
             // stays halted; so does one that finds its record beside it.
             let path = n42_h2_node::safety_halt::evidence_path(std::path::Path::new(dir));
-            // A halt this node could not persist would be forgotten by a
-            // restart: with no evidence file yet, the datadir must be able
-            // to keep one, or the validator refuses to start.
-            if !n42_h2_node::safety_halt::stands(&path)
-                && let Err(err) = n42_h2_node::safety_halt::check_writable(&path)
-            {
-                tracing::error!(target: "n42.h2.node", path = %path.display(), %err,
-                    "a safety halt cannot be persisted in this datadir; refusing to start");
-                eprintln!("FATAL safety halt: cannot persist a safety halt at {} ({err}); refusing to start", path.display());
-                std::process::exit(HALT_UNWRITABLE_EXIT_CODE);
-            }
+            // Whether the datadir can keep one was looked at before anything
+            // was written; the service looks once more.
             service = service.with_safety_halt_file(path.clone());
             // A start that is refused ends here: the block journal is not
             // replayed and the execution layer is told nothing.
-            if let Err(n42_h2_node::ServiceError::Fatal { reason, detail }) = service.check_start() {
+            if let Err(n42_h2_node::ServiceError::Fatal { reason, detail }) = service.refusal_to_run() {
                 end_on_fault(reason, &detail);
             }
             // The committed-head marker (Profile 1's committed-head vote

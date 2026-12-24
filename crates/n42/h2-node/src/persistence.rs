@@ -891,7 +891,7 @@ pub(crate) struct HandoverUse {
 }
 
 /// A start that was not refused, before anything is written
-/// ([`ConsensusStore::check_start`]).
+/// ([`ConsensusStore::check_start_rules`]).
 #[derive(Debug, Clone)]
 pub struct StartPlan {
     /// What the engine does about the vote floor.
@@ -1563,14 +1563,14 @@ impl ConsensusStore {
     /// is left out ([`StartPlan::left_out`]): it says nothing the record does not
     /// hold to by itself. A member that halted is not started: its record comes
     /// before every other file here.
-    pub fn check_start(&self, operator: Option<u64>, el: ElHead) -> Result<StartPlan, StoreError> {
+    pub fn check_start_rules(&self, operator: Option<u64>, el: ElHead) -> Result<StartPlan, StoreError> {
         self.check_not_handed_over()?;
         self.check_no_halt()?;
         self.finish_own_key_halt()?;
         self.floor_plan(operator, el)
     }
 
-    /// The decision of [`Self::check_start`], where no halt stands. Reads only.
+    /// The decision of [`Self::check_start_rules`], where no halt stands. Reads only.
     fn floor_plan(&self, operator: Option<u64>, el: ElHead) -> Result<StartPlan, StoreError> {
         let evidence = self.start_evidence()?;
         let (floor, left_out) = match decide(&evidence, operator, el, self.profile1()) {
@@ -1589,7 +1589,7 @@ impl ConsensusStore {
     }
 
     /// The start of a validator without a handover file and without the flag of
-    /// a first start: as [`Self::check_start`], but where the directory shows a
+    /// a first start: as [`Self::check_start_rules`], but where the directory shows a
     /// halt the member runs on halted. It signs nothing, serves its peers, and
     /// takes no floor; one in the command does nothing.
     pub fn check_plain_start(&self, operator: Option<u64>, el: ElHead) -> Result<StartPlan, StoreError> {
@@ -1738,9 +1738,9 @@ impl ConsensusStore {
         Ok(())
     }
 
-    /// [`Self::check_start`] and [`Self::begin_start`] in one.
+    /// [`Self::check_start_rules`] and [`Self::begin_start`] in one.
     pub fn floor_start(&self, operator: Option<u64>, el: ElHead) -> Result<FloorStart, StoreError> {
-        let plan = self.check_start(operator, el)?;
+        let plan = self.check_start_rules(operator, el)?;
         self.begin_start(&plan)?;
         Ok(plan.floor)
     }
@@ -1896,7 +1896,7 @@ impl ConsensusStore {
     /// is written ahead of the checkpoint, so it can legitimately be newer, and
     /// taking the older value would re-open the double-vote window.
     pub fn load(&self) -> Result<Option<ConsensusCheckpoint>, StoreError> {
-        // A lost vote log is the start check's business (`check_start`); the
+        // A lost vote log is the start check's business (`check_start_rules`); the
         // lock and the commit of a checkpoint beside it still count.
         let logged = self.read_log()?;
         // The 20-byte form carried no lock. Timeouts raised its commit number

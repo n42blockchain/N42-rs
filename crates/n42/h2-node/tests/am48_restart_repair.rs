@@ -528,7 +528,7 @@ fn a_view_entered_by_vat_alone_is_made_up_for_once() {
             epoch_length: 0,
             profile1: true,
         });
-        let plan = store.check_start(None, n42_h2_node::start_rules::ElHead::GENESIS).expect("starts");
+        let plan = store.check_start_rules(None, n42_h2_node::start_rules::ElHead::GENESIS).expect("starts");
         assert_eq!((plan.floor, plan.evidence.stale), (n42_h2_node::FloorStart::None, None), "{when}");
     };
     whole("before the first start");

@@ -997,7 +997,7 @@ async fn a_later_round_does_not_end_below_an_earlier_one() {
         if restart {
             drop(rig);
             let store = ConsensusStore::open(dir.path()).expect("open");
-            let plan = store.check_start(None, crate::start_rules::ElHead::GENESIS).expect("starts");
+            let plan = store.check_start_rules(None, crate::start_rules::ElHead::GENESIS).expect("starts");
             let least = plan.least_floor();
             drop(store);
             (rig, _) = super::view_report_tests::on_a_store(dir.path()).await;
@@ -1011,7 +1011,7 @@ async fn a_later_round_does_not_end_below_an_earlier_one() {
 async fn started_again(dir: &std::path::Path, keys: &[BlsSecretKey]) -> (Rig, crate::persistence::StartPlan) {
     use crate::persistence::{checkpoint_from, ConsensusStore};
     let store = ConsensusStore::open(dir).expect("open");
-    let plan = store.check_start(None, crate::start_rules::ElHead::GENESIS).expect("not refused");
+    let plan = store.check_start_rules(None, crate::start_rules::ElHead::GENESIS).expect("not refused");
     let held = store.load().expect("load").expect("the vote log at least");
     store.begin_start(&plan).expect("starts");
     let log = Arc::new(store.vote_log().expect("log"));

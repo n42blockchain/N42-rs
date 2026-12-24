@@ -220,6 +220,48 @@ fn answer(el: TcpListener) {
     });
 }
 
+/// A directory that cannot keep a halt file ends the start with exit code 5
+/// before anything is written: the files stay byte for byte, but for the lock
+/// file's line with its last holder. In a new directory and in one with a floor.
+#[test]
+fn a_start_that_cannot_keep_a_halt_file_changes_nothing() {
+    for used in [false, true] {
+        let work = tempfile::tempdir().expect("a dir");
+        let el = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let dir = work.path().join("consensus");
+        std::fs::create_dir(&dir).expect("a dir");
+        if used {
+            let store = n42_h2_node::ConsensusStore::open(&dir).expect("open");
+            store.floor_start(Some(7), n42_h2_node::start_rules::ElHead::GENESIS).expect("a floor");
+        }
+        // The probe is renamed to this place.
+        let in_the_way = dir.join("safety-halt.json.probe");
+        std::fs::create_dir(&in_the_way).expect("a directory in the way");
+        let all_but_the_lock = || {
+            let mut all = files(&dir);
+            all.remove(&dir.join("consensus.lock"));
+            all
+        };
+        let before = all_but_the_lock();
+        assert_eq!(before.is_empty(), !used);
+        let mut validator = Validator::start(work.path(), "refused", &el);
+        answer(el);
+        let end = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = validator.child.try_wait().expect("a child") {
+                break status;
+            }
+            assert!(Instant::now() < end, "it runs: {}", validator.text());
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let text = validator.text();
+        assert_eq!(status.code(), Some(5), "{text}");
+        assert!(text.contains("FATAL safety halt: cannot persist"), "{text}");
+        assert_eq!(all_but_the_lock(), before, "used: {used}");
+        assert!(in_the_way.is_dir());
+    }
+}
+
 /// A halt file that cannot be read ends the start with exit code 5 before
 /// the loop runs, and neither file is written.
 #[test]

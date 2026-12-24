@@ -153,7 +153,7 @@ fn the_first_start_puts_the_floor_in_force_once() {
     let again = store(dir.path()).check_first_start(&bundle.start(20)).expect("started");
     assert!(again.needs_the_bundle(), "cut off before the anchor was taken");
     let el = ElHead { number: 4, view: Some(4) };
-    assert_eq!(store(dir.path()).check_start(None, el).expect("a plain start").floor, FloorStart::Floor(20));
+    assert_eq!(store(dir.path()).check_start_rules(None, el).expect("a plain start").floor, FloorStart::Floor(20));
 }
 
 /// Without the flag the same floor in the same directory leaves it abstaining,
@@ -185,7 +185,7 @@ fn a_first_start_cut_off_anywhere_counts_at_most_once() {
         let again = store(dir.path()).check_first_start(&bundle.start(20)).expect("the same command");
         assert_eq!(matches!(again, FirstStartPlan::Counts(_)), cuts < 3, "cut after {cuts}");
         assert_eq!(again.plan().floor, FloorStart::Floor(20), "cut after {cuts}");
-        let plain = store(dir.path()).check_start(None, ElHead { number: 4, view: Some(4) }).expect("starts").floor;
+        let plain = store(dir.path()).check_start_rules(None, ElHead { number: 4, view: Some(4) }).expect("starts").floor;
         assert_eq!(plain, if cuts < 3 { FloorStart::Abstain } else { FloorStart::Floor(20) }, "cut after {cuts}");
     }
 }
@@ -452,7 +452,7 @@ fn a_floor_above_the_record_binds_beside_the_ignored_flag() {
         assert_eq!(ignored(dir.path(), &bundle.start(99)), (FloorStart::None, Some(99)), "passed");
         let start = bundle.start(500);
         assert_eq!(ignored(dir.path(), &start), (FloorStart::Floor(500), None));
-        assert_eq!(store(dir.path()).check_start(Some(500), el).expect("starts").floor, FloorStart::Floor(500));
+        assert_eq!(store(dir.path()).check_start_rules(Some(500), el).expect("starts").floor, FloorStart::Floor(500));
         let first = store(dir.path()).check_first_start(&start).expect("started");
         let warning = first.warning(Some(500)).expect("a warning");
         for part in ["signed on this record: 100;", "vote floor given: 500.", "stop this member", "LOST"] {
@@ -463,7 +463,7 @@ fn a_floor_above_the_record_binds_beside_the_ignored_flag() {
         write_cut::after(None);
         assert_eq!(ignored(dir.path(), &start).0, FloorStart::Floor(500), "cut after {cuts}");
         // Without the floor, a start cut off before it was recorded is refused.
-        match store(dir.path()).check_start(None, el) {
+        match store(dir.path()).check_start_rules(None, el) {
             Ok(plan) => assert!(!plan.floor.abstains(), "cut after {cuts}"),
             Err(err) => assert!(matches!(err, StoreError::VoteFloorRequestRefused { requested: 500, .. }), "cut after {cuts}: {err}"),
         }

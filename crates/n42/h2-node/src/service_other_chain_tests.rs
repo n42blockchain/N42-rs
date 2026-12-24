@@ -2638,10 +2638,79 @@ async fn asking(name: &str, delay: Duration) -> Gap {
 #[tokio::test]
 async fn a_late_answer_of_the_layer_lets_the_vote_go() {
     let Gap { mut rig, dir, .. } = asking("late-answer", Duration::from_millis(20)).await;
-    let reads = rig.el.block_reads();
+    let open = |rig: &Rig| rig.svc.layer_asked.as_ref().map(|asked| asked.task.id());
+    let first = open(&rig);
+    // As after a header that came meanwhile.
+    rig.svc.committed_head_held = None;
     within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
-    assert!(rig.svc.engine.last_voted_view() < 10 && rig.el.block_reads() <= reads + 1, "one question at a time");
+    assert!(first.is_some() && open(&rig) == first && rig.svc.engine.last_voted_view() < 10, "one question at a time");
     drained(&mut rig).await;
+    assert_eq!((rig.svc.engine.last_voted_view(), rig.svc.engine.current_view()), (10, 10));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The answer wakes the loop, which waits for nothing else then.
+#[tokio::test]
+async fn the_answer_of_the_layer_wakes_the_loop() {
+    let Gap { mut rig, dir, .. } = asking("answer-wakes", Duration::from_millis(20)).await;
+    let from = std::time::Instant::now();
+    while rig.svc.engine.last_voted_view() < 10 {
+        within(rig.svc.step()).await.expect("a step");
+    }
+    // The next wake but this one is the view timer, a second away.
+    assert!(from.elapsed() < Duration::from_millis(700) && rig.svc.engine.current_view() == 10, "{:?}", from.elapsed());
+    assert_eq!(rig.svc.engine.current_phase(), n42_h2_consensus::Phase::Voting);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Between the block to vote for, on the layer's chain, and a commit there is a
+/// block without a header here, and none of the commit's own: the question
+/// brings that one, and the vote leaves.
+#[tokio::test]
+async fn the_question_brings_the_header_of_the_commit_itself() {
+    let Gap { mut rig, dir, three, between, .. } = gap("commit-header", 3).await;
+    let commit = block_with_qc(7, between[2].0, 8, Vec::new());
+    let top = block_with_qc(8, commit.0, 9, Vec::new());
+    let child = block_with_qc(9, top.0, 10, Vec::new());
+    for block in between.iter().chain([&three, &commit, &top, &child]) {
+        hold(&rig, &block.1);
+    }
+    let qc = commit_qc(&rig, 8, commit.0);
+    rig.svc.accept_message(decide(qc));
+    let entered = tc(&rig, 9, QuorumCertificate::genesis());
+    rig.svc.engine.adopt_embedded_tc(&entered).expect("view 10");
+    propose(&mut rig, top.0, child.0);
+    executed(&mut rig, &child);
+    let link = |rig: &Rig, block: &(B256, Header)| rig.svc.engine.header_link(&block.0);
+    assert!(link(&rig, &top).is_none() && link(&rig, &commit).is_none());
+    assert_eq!(drained_asking(&mut rig).await, 1);
+    assert!(link(&rig, &top).is_none() && link(&rig, &commit) == Some((7, between[2].0)));
+    assert!(rig.svc.engine.header_link(&between[2].0).is_none(), "the layer's chain by number shows the rest");
+    assert_eq!((rig.svc.engine.last_voted_view(), rig.svc.engine.current_view()), (10, 10));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A header the layer had not when it was asked comes: it is asked again in
+/// that step, not only with the next look, and its chain shows the rest.
+#[tokio::test]
+async fn a_header_that_comes_asks_the_layer_again() {
+    let Gap { mut rig, dir, three, between, top, child, .. } = gap("asked-again", 200).await;
+    for block in between[..199].iter().chain([&three]) {
+        hold(&rig, &block.1);
+    }
+    let qc = commit_qc(&rig, 9, top.0);
+    rig.svc.accept_message(decide(qc));
+    executed(&mut rig, &top);
+    propose(&mut rig, top.0, child.0);
+    executed(&mut rig, &child);
+    drained_asking(&mut rig).await;
+    assert!(rig.svc.engine.last_voted_view() < 10);
+    hold(&rig, &between[199].1);
+    // Between two looks.
+    (rig.svc.committed_head_looked, rig.svc.committed_head_link_miss) = (Some(std::time::Instant::now()), None);
+    rig.svc.fill_committed_head_links().await;
+    assert!(rig.svc.engine.last_voted_view() < 10, "the headers alone are not enough yet");
+    drained_asking(&mut rig).await;
     assert_eq!((rig.svc.engine.last_voted_view(), rig.svc.engine.current_view()), (10, 10));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2653,6 +2722,7 @@ async fn a_late_answer_of_the_layer_lets_the_vote_go() {
 async fn a_silent_layer_holds_the_vote_and_nothing_else() {
     let Gap { mut rig, records, dir, top, .. } = asking("silent-layer", Duration::MAX).await;
     let (from, reads) = (std::time::Instant::now(), rig.el.block_reads());
+    let first = rig.svc.layer_asked.as_ref().map(|asked| asked.task.id());
     // The view timer of this member is a second long.
     let timed_out = async {
         while !rig.svc.engine.pacemaker().is_timed_out() {
@@ -2671,6 +2741,7 @@ async fn a_silent_layer_holds_the_vote_and_nothing_else() {
     assert_eq!(rig.svc.engine.current_phase(), n42_h2_consensus::Phase::TimedOut, "the Timeout left");
     let asked = rig.el.block_reads() - reads;
     assert!((1..=6).contains(&asked), "{asked} more reads in {:?}", from.elapsed());
+    assert_ne!(rig.svc.layer_asked.as_ref().map(|asked| asked.task.id()), first, "the first question ended without an answer");
     rig.el.delay_reads(Duration::ZERO);
     within(async {
         while rig.svc.engine.commits_to_join().is_some() {
@@ -2703,11 +2774,15 @@ async fn an_answer_counts_only_for_what_was_asked() {
                 rig.svc.engine.note_verified_commit(unknown.0, qc).expect("noted");
             }
             "a halt" => {
-                for block in [1, 2] {
-                    let qc = commit_qc(&rig, 12, B256::repeat_byte(block));
-                    let _ = rig.svc.engine.note_verified_commit(qc.block_hash, qc);
-                }
-                rig.svc.halt_on_found_conflict();
+                // What holds back the votes stays as it was asked for.
+                let [first, second] = [1, 2].map(|block| crate::sync_safety::Certified {
+                    hash: B256::repeat_byte(block),
+                    number: None,
+                    qc: commit_qc(&rig, 12, B256::repeat_byte(block)),
+                    origin: crate::sync_safety::Origin::Committed,
+                });
+                let halt = crate::sync_safety::SyncHalt { kind: crate::sync_safety::HaltKind::Conflict, first, second };
+                rig.svc.enter_safety_halt(&halt, "a test", None);
                 assert!(rig.svc.safety_halt().is_some());
             }
             _ => {}

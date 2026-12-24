@@ -66,7 +66,7 @@ fn ext(script: Script, raw_endpoint: Option<std::net::SocketAddr>) -> N42EngineE
             }
         }
     });
-    N42EngineExt { payloads: PayloadBuilderHandle::new(tx), raw_endpoint, in_memory_blocks: None, persisted_block: None, committed: None, blocks_by_range: None, import_range: None, includability: None, add_gossiped: None }
+    N42EngineExt { payloads: PayloadBuilderHandle::new(tx), raw_endpoint, in_memory_blocks: None, persisted_block: None, room: None, committed: None, blocks_by_range: None, import_range: None, includability: None, add_gossiped: None }
 }
 
 #[tokio::test]
@@ -119,6 +119,26 @@ async fn the_persisted_block_is_served_when_the_node_reads_it() {
     assert_eq!(ext.persisted_block().await.unwrap(), None, "a node that does not read it says null");
     ext.persisted_block = Some(Arc::new(|| 1234));
     assert_eq!(ext.persisted_block().await.unwrap(), Some(1234));
+}
+
+/// The guard's last look is served, and every poll of a validator counts as a call.
+#[tokio::test]
+async fn the_room_on_the_disk_is_served_when_the_node_looks() {
+    let mut ext = ext(Script::Unknown, None);
+    assert_eq!(ext.disk_room().await.unwrap(), None, "a node without the guard says null");
+    let room = n42_disk_room::Room { place: "/layer".into(), free_bytes: 5 << 30, limit_bytes: 1 << 30 };
+    let shared = Arc::new(crate::room::LayerRoom::seen(room.clone()));
+    ext.room = Some(Arc::clone(&shared));
+    assert_eq!(ext.disk_room().await.unwrap(), Some(room));
+    for poll in 0..3 {
+        shared.forget_calls();
+        match poll {
+            0 => drop(ext.disk_room().await),
+            1 => drop(ext.persisted_block().await),
+            _ => drop(ext.in_memory_blocks().await),
+        }
+        assert!(shared.was_called(), "poll {poll}");
+    }
 }
 
 #[tokio::test]

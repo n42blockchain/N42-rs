@@ -63,6 +63,7 @@ pub mod queue_prune;
 pub mod queue_reorg;
 pub mod recovery_fields;
 pub mod road_runtime;
+pub mod room;
 pub mod rpc_defaults;
 /// The start-up refusal of `--rpc.forwarder` on an N42 HotStuff chain.
 pub mod rpc_forwarder;

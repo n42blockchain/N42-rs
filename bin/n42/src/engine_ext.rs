@@ -84,6 +84,13 @@ pub trait N42EngineApi {
     #[method(name = "persistedBlock")]
     async fn persisted_block(&self) -> RpcResult<Option<u64>>;
 
+    /// The room on the disk of this node that has the least, at its last look,
+    /// and its limit (`--room`, [`crate::room`]); `null` when it doesn't look.
+    /// Asked by the validator every 10 s, which signs nothing more and ends
+    /// before this node does when there is too little.
+    #[method(name = "diskRoom")]
+    async fn disk_room(&self) -> RpcResult<Option<n42_disk_room::Room>>;
+
     /// The validator's committed marker: block `number`/`hash` was committed
     /// by consensus and its forkchoice landed. Kept monotonic (a number at or
     /// below the marker is ignored) and only for a block that is canonical
@@ -210,6 +217,9 @@ pub struct N42EngineExt<T: PayloadTypes> {
     pub in_memory_blocks: Option<InMemoryBlocks>,
     /// The last persisted block number, when the node can read it.
     pub persisted_block: Option<PersistedBlock>,
+    /// The free-space guard, when it is on; the validator's polls keep the
+    /// node up while it waits for them to end.
+    pub room: Option<std::sync::Arc<crate::room::LayerRoom>>,
     /// The committed marker's writer, when the node keeps one.
     pub committed: Option<CommittedAdvance>,
     /// The canonical block reader by range, when the node offers it.
@@ -267,6 +277,10 @@ where
 
     async fn persisted_block(&self) -> RpcResult<Option<u64>> {
         Ok(self.persisted_block.as_ref().map(|number| number()))
+    }
+
+    async fn disk_room(&self) -> RpcResult<Option<n42_disk_room::Room>> {
+        Ok(None)
     }
 
     async fn committed(&self, hash: alloy_primitives::B256, number: u64) -> RpcResult<Option<u64>> {

@@ -188,6 +188,16 @@ fn a_timed_out_view_takes_no_proposal_reservation() {
     assert_eq!(m.e.last_voted_view(), 0);
 }
 
+/// A halt after the reservation: the block of the view is not sealed.
+#[test]
+fn a_halted_leader_has_no_reservation() {
+    let mut m = member(leader());
+    assert!(m.e.reserve_proposal().expect("the record holds") && m.e.proposal_reserved(VIEW));
+    m.e.halt_voting("test");
+    assert!(!m.e.proposal_reserved(VIEW));
+    assert!(!m.e.reserve_proposal().expect("nothing to write"));
+}
+
 /// The timer's next firing records the Timeout and sends it.
 #[test]
 fn the_next_firing_records_and_sends_the_timeout() {

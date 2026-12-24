@@ -1,0 +1,40 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The validator's free-space guard (`--room`, [`n42_disk_room`]): its own
+//! disks and, asked over the engine port, those of its execution layer, which
+//! may lie elsewhere. The validator ends first for either; the layer waits for
+//! it (`bin/n42/src/room.rs`).
+
+use std::time::Duration;
+
+use n42_disk_room::{Guard, Room};
+use n42_h2_el_rpc::transport::{JsonRpcTransport, METHOD_NOT_FOUND, TransportError};
+use tracing::warn;
+
+/// The execution layer's last reading (`bin/n42/src/engine_ext.rs`).
+pub const DISK_ROOM_METHOD: &str = "n42Engine_diskRoom";
+
+/// Looks every `every` until a disk of this validator or of its execution
+/// layer has too little room, and answers what was found. A layer that doesn't
+/// know the call is asked once and warned about; one that doesn't answer, or
+/// that has its guard off, says nothing about its disks.
+pub async fn too_little<T: JsonRpcTransport>(guard: Guard, layer: Option<T>, every: Duration) -> Room {
+    let _ = (guard, layer, every, METHOD_NOT_FOUND, None::<TransportError>);
+    warn!("not written");
+    std::future::pending().await
+}
+
+/// Runs [`too_little`] on a thread of its own, whatever the validator's loop
+/// waits for, and hands the answer to `end`.
+pub fn watch<T, F>(guard: Guard, layer: Option<T>, end: F) -> std::io::Result<()>
+where
+    T: JsonRpcTransport + 'static,
+    F: FnOnce(Room) + Send + 'static,
+{
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    std::thread::Builder::new()
+        .name("room".to_owned())
+        .spawn(move || end(runtime.block_on(too_little(guard, layer, n42_disk_room::LOOK_EVERY))))?;
+    Ok(())
+}

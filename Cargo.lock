@@ -7537,6 +7537,7 @@ dependencies = [
  "libp2p",
  "metrics",
  "metrics-exporter-prometheus",
+ "n42-disk-room",
  "n42-env",
  "n42-h2-consensus",
  "n42-h2-el-rpc",

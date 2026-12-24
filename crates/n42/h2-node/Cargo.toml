@@ -11,6 +11,7 @@ description = "Wires the HotStuff-2 engine to the gov5 gossip transport and an e
 
 [dependencies]
 rand.workspace = true
+n42-disk-room.workspace = true
 n42-env.workspace = true
 n42-tx-types.workspace = true
 n42-h2-consensus.workspace = true

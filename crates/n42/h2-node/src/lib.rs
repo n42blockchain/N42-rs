@@ -34,6 +34,9 @@ pub mod mobile;
 pub mod ops;
 pub mod p1_args;
 pub mod persistence;
+pub mod room;
+#[cfg(test)]
+mod room_tests;
 pub mod safety_halt;
 pub mod secret_file;
 pub mod service;

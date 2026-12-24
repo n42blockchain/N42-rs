@@ -49,7 +49,7 @@
 //! deadline on every iteration. Dropping that arm is what turns a node that
 //! looks connected into one that silently stops voting.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -423,6 +423,11 @@ pub struct H2Service<E> {
     /// When the mark behind what had arrived was set, while the abstention
     /// waits for what is before it.
     floor_mark: Option<std::time::Instant>,
+    /// The commit that this mark lies behind.
+    floor_try: Option<(u64, B256)>,
+    /// The lowest commits above the collected floor that checkpoints of this
+    /// process hold, lowest first.
+    floor_commits: VecDeque<(u64, B256)>,
     /// The builder declined to propose for the current view — the period had
     /// not elapsed — so the next step must not wait for the view to time out
     /// before asking again. See [`PROPOSE_RETRY`].
@@ -2546,6 +2551,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             checkpointed: None,
             floor_tried: None,
             floor_mark: None,
+            floor_try: None,
+            floor_commits: VecDeque::new(),
             proposal_deferred: false,
             inbound_forward: None,
             refused_inbound: None,
@@ -10062,6 +10069,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         write(&self.engine)?;
         let committed = self.engine.last_committed_qc();
         self.checkpointed = Some((committed.view, committed.block_hash));
+        self.note_commit_for_floor();
         Ok(())
     }
 

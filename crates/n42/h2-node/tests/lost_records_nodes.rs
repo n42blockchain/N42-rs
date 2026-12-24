@@ -33,6 +33,8 @@ use sha2::{Digest as _, Sha256};
 const MEMBERS: usize = 4;
 /// The member that loses its record.
 const LOST: usize = 3;
+/// The lines of a vote and of a commit vote, each written before it is sent.
+const VOTES: [&str; 2] = ["sending vote to leader", "commit vote released after durable lock"];
 const JWT: &str = "4242424242424242424242424242424242424242424242424242424242424242";
 
 fn repo() -> PathBuf {
@@ -193,6 +195,38 @@ impl Nodes {
         }
     }
 
+    /// The views that the lines of `label` with `what` in them name.
+    fn views(&self, label: &str, what: &str) -> Vec<u64> {
+        let log = self.log(label).replace('\x1b', "");
+        let view_of = |line: &str| {
+            // Between colour codes, if there are any: `[3mview[0m[2m=[0m7`.
+            let line = line.replace("[3m", "").replace("[2m", "").replace("[0m", "");
+            line.split_whitespace().find_map(|field| field.strip_prefix("view=")?.parse().ok())
+        };
+        log.lines().filter(|line| line.contains(what)).filter_map(view_of).collect()
+    }
+
+    /// [`Self::record`] of the member under test, after a floor of `collected`,
+    /// with the log of its process. In the record a vote and a commit vote of
+    /// one view look like a Timeout, which the floor does not bar: the log
+    /// tells them apart. It is read after the record, and the line of a Timeout
+    /// is written before its record, which a later process finds.
+    fn checked(&self, label: &str, collected: u64) -> Option<Record> {
+        let record = self.record(LOST)?.check(collected);
+        if record.state == 1 {
+            for what in VOTES {
+                let votes = self.views(label, what);
+                assert!(votes.iter().all(|view| *view > record.floor), "{what} at or below the floor: {votes:?}, {record:?}");
+            }
+            let timed_out = |label: &str| self.views(label, "view timed out").contains(&record.signed);
+            assert!(
+                record.signed == 0 || record.signed > record.floor || ["v3-lost", "v3-back"].into_iter().any(timed_out),
+                "signed at or below its floor, and no Timeout: {record:?}"
+            );
+        }
+        Some(record)
+    }
+
     /// What `member`'s disk says, read as a start would, from a copy. The floor
     /// file is copied first: the lock beside it can only be a later one.
     fn record(&self, member: usize) -> Option<Record> {
@@ -258,6 +292,9 @@ fn an_abstention_ends_only_with_its_lock_on_nodes_whose_entry_writes_failed() {
         nodes.start_validator(member, "", Some(0));
     }
     let before = nodes.wait("commits", "v3", 180, |n| n.record(LOST).filter(|r| r.committed >= 4));
+    for what in VOTES {
+        assert!(!nodes.views("v3", what).is_empty(), "no line of `{what}` is read from the log");
+    }
 
     nodes.kill("v3");
     std::fs::remove_dir_all(nodes.consensus(LOST)).expect("the loss");
@@ -266,7 +303,7 @@ fn an_abstention_ends_only_with_its_lock_on_nodes_whose_entry_writes_failed() {
     assert!(collected.floor >= before.view, "{collected:?} after {before:?}");
     let above = nodes.wait("a view above the floor that another leads", "v3-lost", 400, |n| {
         // A view this member leads has no commit: it proposes nothing yet.
-        n.record(LOST).map(|r| r.check(collected.floor)).filter(|r| r.view > r.floor && r.view % MEMBERS as u64 != LOST as u64)
+        n.checked("v3-lost", collected.floor).filter(|r| r.view > r.floor && r.view % MEMBERS as u64 != LOST as u64)
     });
     assert_eq!(above.state, 3, "no commit above the floor yet: {above:?}");
     let switch = nodes.consensus(LOST).join(TEST_REFUSE_ENTRIES);
@@ -276,20 +313,20 @@ fn an_abstention_ends_only_with_its_lock_on_nodes_whose_entry_writes_failed() {
     // the lock is above the floor by the PrepareQC. A third failed write in a
     // row would stop the validator, so not for longer.
     let stuck = nodes.wait("a commit without its entry", "v3-lost", 60, |n| {
-        n.record(LOST).map(|r| r.check(collected.floor)).filter(|r| r.committed > collected.floor)
+        n.checked("v3-lost", collected.floor).filter(|r| r.committed > collected.floor)
     });
     assert!(nodes.log("v3-lost").contains("test switch"), "no entry write was refused");
     assert_eq!((stuck.view, stuck.lock), (above.view, stuck.committed), "{stuck:?}");
     nodes.kill("v3-lost");
     // The end follows the commit within a moment, so either state is found; the
     // floor of an ended one covers the view that the commit enters.
-    let killed = nodes.record(LOST).expect("a record").check(collected.floor);
+    let killed = nodes.checked("v3-lost", collected.floor).expect("a record");
     assert!(killed.state == 3 || killed.floor > killed.committed, "{killed:?}");
     println!("killed {}: {killed:?}", if killed.state == 3 { "while it abstained" } else { "after the abstention had ended" });
     std::fs::remove_file(&switch).expect("the switch");
     nodes.start_validator(LOST, "-back", None);
     let back = nodes.wait("commits again", "v3-back", 400, |n| {
-        n.record(LOST).map(|r| r.check(collected.floor)).filter(|r| r.state == 1 && r.committed > killed.committed + 1)
+        n.checked("v3-back", collected.floor).filter(|r| r.state == 1 && r.committed > killed.committed + 1)
     });
     assert!(back.floor >= killed.floor, "the floor went down: {killed:?}, {back:?}");
     println!("killed at {killed:?}, commits again at {back:?}");

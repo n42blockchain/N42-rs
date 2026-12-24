@@ -301,9 +301,11 @@ With an execution layer that reports no persisted height, "every block before it
 means a block journal down to genesis: a member that came from a snapshot does not
 leave the window there, and each restart opens it again. The checkpoint counts only
 when its directory could be synced: on a file system that cannot sync a directory no
-checkpoint is written, no commit is finalised, and the window does not end. The last
-commit alone is looked at, once its block is imported: a member whose imports always
-end after the next commit stays in the window.
+checkpoint is written, no commit is finalised, and the window does not end. The lowest
+commit above the floor whose block is imported is looked at, and the one after it when
+the first cannot be proven durable: a member whose imports always end after the next
+commit leaves the window too. It keeps the lowest 64 commits above the floor until
+their blocks are imported.
 
 **Known price: more than f members in the window stop the chain, also while
 they run; the way out is an operator's floor.** A member in the window does not vote, signs

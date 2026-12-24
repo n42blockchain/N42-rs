@@ -4,8 +4,9 @@
 //! The end of an abstention under a collected vote floor, for the running
 //! node and on the disk in one (`n42_h2_consensus::protocol::vote_floor`).
 //!
-//! 1. The last commit is above the floor, its block is durable here and proven
-//!    so with every ancestor.
+//! 1. A commit is above the floor, its block is durable here and proven so with
+//!    every ancestor. Later commits, whose blocks may be on their way, change
+//!    nothing about it.
 //! 2. Every message that had arrived by then is handled, wherever it waits:
 //!    in the transport, for its connection's budget or its second, in a check,
 //!    behind a check of the same bytes, or as the certificate in the header of
@@ -35,6 +36,8 @@ const MARK_AT_MOST: Duration = Duration::from_secs(30);
 const TRANSPORT_HOLDS: usize = 16_384;
 /// How many certificates of waiting blocks one try verifies.
 const WAITING_CERTIFICATES: usize = 64;
+/// How many commits above the floor are kept while their blocks are on their way.
+const COMMITS_KEPT: usize = 64;
 
 impl<E: ExecutionLayer> H2Service<E> {
     /// Ends the abstention if it can end now. Only for a commit whose own
@@ -47,13 +50,13 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.floor_mark = None;
             return Ok(false);
         }
-        let Some((view, block)) = self.commit_to_secure() else { return Ok(false) };
+        let Some(lowest) = self.commit_to_secure() else { return Ok(false) };
         let now = Instant::now();
         let marked = match self.floor_mark {
             Some(at) if self.checks.before_mark() > 0 => {
                 if now.saturating_duration_since(at) >= MARK_AT_MOST {
                     self.floor_mark = None;
-                    warn!(target: "n42.h2.node", view, "messages that had arrived are still being checked; this member goes on abstaining");
+                    warn!(target: "n42.h2.node", view = lowest.0, "messages that had arrived are still being checked; this member goes on abstaining");
                 }
                 return Ok(false);
             }
@@ -62,11 +65,22 @@ impl<E: ExecutionLayer> H2Service<E> {
         if !marked && self.floor_tried.is_some_and(|at| now < at + FLOOR_RETRY) {
             return Ok(false);
         }
+        // The mark lies behind the commit that the try began with. Later ones
+        // take nothing from it, so a chain that goes on does not hold it up. A
+        // floor that has risen over that commit needs another, and a new mark.
+        let (mut view, mut block) = self.floor_try.filter(|_| marked).unwrap_or(lowest);
+        let mut marked = marked;
         self.floor_mark = None;
         self.floor_tried = Some(now);
         if !self.is_secured(view, block).await {
-            return Ok(false);
+            // The next one may be proven without it. No mark lies behind that one.
+            let Some(next) = self.commit_to_secure_above(view) else { return Ok(false) };
+            if !self.is_secured(next.0, next.1).await {
+                return Ok(false);
+            }
+            ((view, block), marked) = (next, false);
         }
+        self.floor_try = Some((view, block));
         let mut moved = false;
         if !marked {
             let (all, took) = self.take_what_arrived(events).await?;
@@ -85,52 +99,75 @@ impl<E: ExecutionLayer> H2Service<E> {
                 return Ok(moved);
             }
         }
-        if !self.waiting_blocks_are_covered() {
-            warn!(target: "n42.h2.node", view, "too many certificates of waiting blocks do not verify; this member goes on abstaining");
-            return Ok(moved);
-        }
-        // A chain that goes on commits while messages are taken: the later commit
-        // takes the place of the one before, once it is proven as that
-        // one was. While it is on its way here the mark stays, and what had
-        // arrived is not taken again. No mark stays once the floor is given up.
-        let Some(last) = self.commit_to_secure() else {
-            if self.engine.collected_floor().is_some() {
-                self.floor_mark = Some(Instant::now());
-            }
-            return Ok(moved);
-        };
-        if last != (view, block) && !self.is_secured(last.0, last.1).await {
-            return Ok(moved);
-        }
-        if self.commit_to_secure() != Some(last) || self.engine.collected_floor_secured().is_none() {
-            return Ok(moved);
-        }
-        if let Err(error) = self.write_checkpoint() {
-            warn!(target: "n42.h2.node", %error, view, "could not write the checkpoint that secures the collected vote floor; tried again");
-        } else if let Err(error) = self.engine.settle_collected_floor() {
-            warn!(target: "n42.h2.node", %error, view, "could not end the abstention on the disk; tried again");
-        } else {
-            moved = true;
-        }
-        Ok(moved)
+        Ok(self.end_by(view, block).await || moved)
     }
 
-    /// Whether `block`, the last commit's of `view`, is durable
-    /// here with its ancestors, for the engine and as the journal and the
-    /// execution layer are now. Takes no message.
+    /// Ends the abstention by the commit of `block` in `view`, once all that had
+    /// arrived is handled. Returns whether it ended.
+    pub(super) async fn end_by(&mut self, view: u64, block: B256) -> bool {
+        if !self.waiting_blocks_are_covered() {
+            warn!(target: "n42.h2.node", view, "too many certificates of waiting blocks do not verify; this member goes on abstaining");
+            return false;
+        }
+        // What was taken may have raised the floor over this commit or given it
+        // up, and a commit among it prunes the journal.
+        if !self.is_secured(view, block).await {
+            return false;
+        }
+        // Or it brought a pulled block, a halt, or a commit whose checkpoint did
+        // not go through. That passes, and what had arrived is handled: the mark
+        // stays, so that it is not all taken again.
+        if self.commit_to_secure().is_none() {
+            self.floor_mark = Some(Instant::now());
+            return false;
+        }
+        // The checkpoint names the last commit, whose own went through already.
+        if let Err(error) = self.write_checkpoint() {
+            warn!(target: "n42.h2.node", %error, view, "could not write the checkpoint that secures the collected vote floor; tried again");
+        } else if let Err(error) = self.engine.settle_collected_floor_by(view, &block) {
+            warn!(target: "n42.h2.node", %error, view, "could not end the abstention on the disk; tried again");
+        } else {
+            self.floor_try = None;
+            self.floor_commits.clear();
+            return true;
+        }
+        false
+    }
+
+    /// Whether `block`, committed in `view`, is above the floor and durable here
+    /// with its ancestors, for the engine and as the journal and the execution
+    /// layer are now. A record that the journal lacks is written once more.
+    /// Takes no message.
     async fn is_secured(&mut self, view: u64, block: B256) -> bool {
-        if self.engine.collected_floor_secured().is_none() {
+        if self.engine.collected_floor_secured_by(view, &block).is_none() {
             self.make_durable(block).await;
         }
-        if self.engine.collected_floor_secured().is_none() {
+        if self.engine.collected_floor_secured_by(view, &block).is_none() {
             return false;
         }
         // The engine remembers that the block was durable.
-        if let Err(reason) = self.proven_durable(block).await {
-            debug!(target: "n42.h2.node", view, %block, reason, "the commit above the collected vote floor does not end the abstention yet");
-            return false;
+        let mut proof = self.proven_durable(block).await;
+        if proof.is_err()
+            && let Some(lacking) = self.first_not_journalled(block)
+        {
+            self.make_durable_under(lacking, view).await;
+            proof = self.proven_durable(block).await;
         }
-        true
+        if let Err(reason) = proof {
+            debug!(target: "n42.h2.node", view, %block, reason, "the commit above the collected vote floor does not end the abstention yet");
+        }
+        proof.is_ok()
+    }
+
+    /// `block` or its nearest ancestor without a record in the journal: what is
+    /// asked for by a block that has one ends there and writes nothing below.
+    fn first_not_journalled(&self, block: B256) -> Option<B256> {
+        let journal = self.block_journal.as_ref()?;
+        let mut current = block;
+        while let Some((_, parent)) = journal.get(&current) {
+            current = parent;
+        }
+        (current != self.identity.genesis_hash).then_some(current)
     }
 
     /// A message that had arrived was lost unchecked, by no fault of the
@@ -214,23 +251,51 @@ impl<E: ExecutionLayer> H2Service<E> {
         above.len() <= WAITING_CERTIFICATES
     }
 
-    /// The last commit, when [`Self::secure_collected_floor`] has work with
-    /// it. Not while blocks of a pull wait that nobody has looked at.
-    fn commit_to_secure(&self) -> Option<(u64, B256)> {
-        let floor = self.engine.collected_floor()?;
-        let commit = (self.engine.last_committed_qc().view, self.engine.last_committed_qc().block_hash);
-        (commit.0 > floor
-            && self.checkpointed == Some(commit)
-            && self.imported.contains(&commit.1)
-            && !self.blocks_of_a_pull_wait()
-            && self.safety_halt.is_none())
-        .then_some(commit)
+    /// The lowest commit above the floor whose block is imported, when
+    /// [`Self::secure_collected_floor`] has work with it: a later one stands on
+    /// its block. The last commit counts beside the kept ones, whether it found
+    /// a place or not. Not before the last commit's own checkpoint went through,
+    /// and not while blocks of a pull wait that nobody has looked at.
+    pub(super) fn commit_to_secure(&self) -> Option<(u64, B256)> {
+        self.commit_to_secure_above(0)
+    }
+
+    /// The same among the commits above `view`.
+    fn commit_to_secure_above(&self, view: u64) -> Option<(u64, B256)> {
+        let floor = self.engine.collected_floor()?.max(view);
+        let last = (self.engine.last_committed_qc().view, self.engine.last_committed_qc().block_hash);
+        if self.checkpointed != Some(last) || self.blocks_of_a_pull_wait() || self.safety_halt.is_some() {
+            return None;
+        }
+        // PLACED-CHAIN: each commit noted here is carried out. Where a commit can
+        // be held until its place on the committed chain is known, only one on
+        // that chain may pass this filter.
+        self.floor_commits.iter().copied().chain([last]).find(|(view, block)| *view > floor && self.imported.contains(block))
     }
 
     pub(super) fn blocks_of_a_pull_wait(&self) -> bool {
         !self.pending_imports.is_empty()
             || self.pulled_roots.under_way()
             || self.catch_up.as_ref().and_then(|pull| pull.sched.as_ref()).is_some_and(|sched| sched.buffered() > 0)
+    }
+
+    /// Keeps the commit of the checkpoint just written for
+    /// [`Self::commit_to_secure`]. With every place taken the lowest ones
+    /// stay: their blocks are here first. One that the floor has risen over
+    /// makes room, and without a collected floor none is kept: the next floor
+    /// is above every commit until then.
+    pub(super) fn note_commit_for_floor(&mut self) {
+        let Some(floor) = self.engine.collected_floor() else {
+            self.floor_commits.clear();
+            return;
+        };
+        self.floor_commits.retain(|(view, _)| *view > floor);
+        let above = self.floor_commits.back().map_or(floor, |(view, _)| *view);
+        if let Some(commit) = self.checkpointed.filter(|(view, _)| *view > above)
+            && self.floor_commits.len() < COMMITS_KEPT
+        {
+            self.floor_commits.push_back(commit);
+        }
     }
 
     /// When [`Self::secure_collected_floor`] is due though nothing arrives. A

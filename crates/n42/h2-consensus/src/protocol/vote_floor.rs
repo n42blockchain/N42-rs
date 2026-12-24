@@ -39,6 +39,7 @@
 //! More than f abstaining or stopped nodes neither commit nor collect: the
 //! chain stands still until operators give a floor.
 
+use alloy_primitives::B256;
 use n42_h2_primitives::consensus::{ConsensusMessage, EntryCertificate, QuorumCertificate, TimeoutCertificate, ViewNumber};
 
 use super::state_machine::ConsensusEngine;
@@ -186,9 +187,17 @@ impl ConsensusEngine {
     /// key may have voted in.
     pub fn collected_floor_secured(&self) -> Option<ViewNumber> {
         let committed = self.last_committed_qc();
+        self.collected_floor_secured_by(committed.view, &committed.block_hash)
+    }
+
+    /// The same by the commit of `block` in `view`, one that this node has
+    /// made: the last one or, while the blocks of later ones are on their way
+    /// here, one before it.
+    pub fn collected_floor_secured_by(&self, view: ViewNumber, block: &B256) -> Option<ViewNumber> {
         self.collected_floor().filter(|floor| {
-            committed.view > *floor
-                && self.durable_blocks.contains(&committed.block_hash)
+            view > *floor
+                && view <= self.last_committed_qc().view
+                && self.durable_blocks.contains(block)
                 && self.persistable_lock().view > *floor
         })
     }
@@ -201,9 +210,16 @@ impl ConsensusEngine {
     /// collects anew. On a failed write nothing changes, and the next call
     /// tries again.
     pub fn settle_collected_floor(&mut self) -> crate::ConsensusResult<()> {
-        let Some(floor) = self.collected_floor_secured() else { return Ok(()) };
+        let committed = self.last_committed_qc();
+        let (view, block) = (committed.view, committed.block_hash);
+        self.settle_collected_floor_by(view, &block)
+    }
+
+    /// The same by a commit that [`Self::collected_floor_secured_by`] takes.
+    pub fn settle_collected_floor_by(&mut self, view: ViewNumber, block: &B256) -> crate::ConsensusResult<()> {
+        let Some(floor) = self.collected_floor_secured_by(view, block) else { return Ok(()) };
         let floor = self.end_abstention(floor.max(self.least_vote_floor()))?;
-        tracing::info!(target: "n42::cl::vote_floor", floor, committed = self.last_committed_qc().view,
+        tracing::info!(target: "n42::cl::vote_floor", floor, secured_by = view, committed = self.last_committed_qc().view,
             "a commit above the collected vote floor is durable: the abstention ends");
         Ok(())
     }

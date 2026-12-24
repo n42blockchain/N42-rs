@@ -567,9 +567,9 @@ async fn the_checkpoint_is_on_the_disk_before_the_abstention_ends() {
     }
 }
 
-/// The block before the committed one is in the execution layer's memory only
-/// and has no journalled copy: the abstention stands until the layer has
-/// persisted it.
+/// The block before the committed one is in the execution layer's memory only,
+/// has no journalled copy, and the layer does not hand it out for a new one: the
+/// abstention stands until the layer has persisted it.
 #[tokio::test]
 async fn a_pruned_ancestor_that_is_not_persisted_does_not_end_the_abstention() {
     use crate::persistence::VoteFloorRecord::{NoFloor, Set};
@@ -589,16 +589,19 @@ async fn a_pruned_ancestor_that_is_not_persisted_does_not_end_the_abstention() {
     rig.svc.make_durable(b).await;
     let journalled = |rig: &Rig| [a, b].map(|hash| rig.svc.block_journal().expect("journal").contains(&hash));
     assert_eq!(journalled(&rig), [true, true], "durable with its ancestor");
+    rig.el.miss_block_reads(usize::MAX);
 
     commit_in_33(&mut rig, b);
     within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
     assert_eq!(journalled(&rig), [false, true], "the commit took the ancestor out");
     assert_eq!(on_disk(dir.path()), (NoFloor, Some(33)), "it is in the layer's memory only");
 
+    rig.el.miss_block_reads(0);
     persisted.store(1, std::sync::atomic::Ordering::SeqCst);
     rig.svc.floor_tried = None;
     within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
     assert_eq!(on_disk(dir.path()), (Set(34), Some(33)), "persisted by the layer");
+    assert_eq!(journalled(&rig), [false, true], "without a new copy");
 }
 
 /// Rule 5e (iii) through the road a commit vote takes: the bound of a block

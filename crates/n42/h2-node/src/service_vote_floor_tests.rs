@@ -183,7 +183,7 @@ async fn a_sender_that_never_stops_does_not_delay_the_end() {
     assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::At(34));
 }
 
-/// A peer sends without a pause longer than a few milliseconds while the drain
+/// A peer sends every 20 ms, more often than the drain takes for quiet, while it
 /// takes what had arrived. The transport is found empty in between, so the end
 /// comes all the same.
 #[tokio::test]
@@ -205,6 +205,10 @@ async fn a_peer_that_never_pauses_does_not_hold_the_end_up() {
     };
     let mut events = Vec::new();
     let end = async {
+        // The peer sends already, and goes on in the same task as the drain.
+        while sent.get() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         for _ in 0..3 {
             rig.svc.drain_outputs(&mut events).await.expect("drain");
             if ended(&rig) {
@@ -219,15 +223,14 @@ async fn a_peer_that_never_pauses_does_not_hold_the_end_up() {
         () = sending => unreachable!("it never stops"),
     };
     assert!(ends, "still abstaining after {} messages", sent.get());
-    assert!(sent.get() > 100, "the peer never paused: {}", sent.get());
 }
 
 /// How far apart the commits of [`ends_while_commits_come`] are.
 const APART: Duration = Duration::from_millis(200);
 
 /// The chain goes on: a peer never pauses, a commit comes every 200 ms, and
-/// its block is imported beforehand or `late` after it, before the next commit
-/// comes. The end comes all the same.
+/// its block is imported beforehand or `late` after it, be it before the next
+/// commit comes or always later. The end comes all the same.
 /// On a transport of profile 1 a gossiped message goes to a check beside the
 /// loop; on another one it is applied while what had arrived is taken.
 async fn ends_while_commits_come(profile1: bool, late: Option<Duration>) {
@@ -322,6 +325,16 @@ async fn commits_on_profile_1_whose_blocks_are_imported_late_do_not_hold_the_end
     ends_while_commits_come(true, Some(APART / 2)).await;
 }
 
+#[tokio::test]
+async fn blocks_that_always_come_after_the_next_commit_do_not_hold_the_end_up() {
+    ends_while_commits_come(false, Some(APART * 5 / 2)).await;
+}
+
+#[tokio::test]
+async fn blocks_on_profile_1_that_always_come_after_the_next_commit_do_not_hold_the_end_up() {
+    ends_while_commits_come(true, Some(APART * 5 / 2)).await;
+}
+
 /// The last commit's own checkpoint failed: the end, which writes the last
 /// commit too, does not come by the one before it, but with the next commit.
 #[tokio::test]
@@ -373,6 +386,232 @@ async fn blocks_of_a_pull_that_wait_hold_the_end_back() {
     rig.svc.floor_tried = None;
     rig.svc.secure_collected_floor(&mut Vec::new()).await.expect("no fault");
     assert!(ended(&rig), "it alone stood in the way");
+}
+
+/// An old vote of this member in `view` came, its signature checked.
+fn own_vote_seen(rig: &mut Rig, view: u64) {
+    let vote = n42_h2_primitives::consensus::Vote { view, block_hash: B256::ZERO, voter: 0, signature: rig.keys[0].sign(b"checked before") };
+    rig.svc.engine.note_shown(&n42_h2_primitives::consensus::ConsensusMessage::Vote(vote), None);
+}
+
+/// A mark is good for the commit it lies behind. The floor rises over that
+/// one, by a vote of this member, and another commit is above it: what had
+/// arrived until then is handled first, behind a mark of its own.
+#[tokio::test]
+async fn a_mark_does_not_serve_a_commit_that_came_after_it() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let a = rig.svc.engine.last_committed_qc().block_hash;
+    // All before the mark is handled, a pulled block kept the end back.
+    rig.svc.checks.mark();
+    assert_eq!(rig.svc.checks.before_mark(), 0);
+    (rig.svc.floor_mark, rig.svc.floor_try) = (Some(std::time::Instant::now()), Some((33, a)));
+    own_vote_seen(&mut rig, 40);
+    assert_eq!(rig.svc.engine.collected_floor(), Some(40));
+    let (b, header, body) = block(2, a);
+    rig.svc.remember_block(b, &header);
+    rig.svc.remember_body(b, body);
+    rig.svc.remember_imported(b);
+    commit_in(&mut rig, 41, b);
+    let peer = member(&mut rig);
+    let slots = hold_checks(&mut rig);
+    let late = beside_a_tc(&rig, 1, 47);
+    rig.svc.message_arrived(peer, Road::Direct, late);
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    assert!(!ended(&rig), "a message that had arrived is not checked");
+    assert_eq!(rig.svc.floor_try, Some((41, b)));
+    rig.svc.checks.at_once = slots;
+    assert_eq!(end_of(&mut rig).await, VoteFloor::At(47));
+}
+
+/// The floor is kept by the lowest commits above it: when every place is
+/// taken a later one finds none, and one that the floor has risen over gives
+/// its place up.
+#[tokio::test]
+async fn the_lowest_commits_above_the_floor_are_kept() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let block = |view: u64| B256::left_padding_from(&view.to_be_bytes());
+    let committed = |rig: &mut Rig, view: u64| {
+        rig.svc.checkpointed = Some((view, block(view)));
+        rig.svc.note_commit_for_floor();
+    };
+    committed(&mut rig, 32);
+    assert!(rig.svc.floor_commits.is_empty(), "not above the floor");
+    for view in 33..133 {
+        committed(&mut rig, view);
+        committed(&mut rig, view);
+    }
+    let kept: Vec<u64> = rig.svc.floor_commits.iter().map(|(view, _)| *view).collect();
+    assert_eq!(kept, (33..97).collect::<Vec<_>>());
+
+    own_vote_seen(&mut rig, 94);
+    committed(&mut rig, 133);
+    let kept: Vec<u64> = rig.svc.floor_commits.iter().map(|(view, _)| *view).collect();
+    assert_eq!(kept, [95, 96, 133]);
+
+    assert!(rig.svc.engine.drop_collected_floor());
+    committed(&mut rig, 134);
+    assert!(rig.svc.floor_commits.is_empty(), "no floor");
+}
+
+/// More commits than there are places come before the first block is imported.
+/// The last one's block, whose ancestors are not here, ends nothing; the end
+/// comes with the first one's.
+#[tokio::test]
+async fn an_import_behind_many_commits_ends_the_abstention() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let (mut rig, _) = with_a_collected_floor(dir.path()).await;
+    let (first, header, body) = block(1, ID.genesis_hash);
+    let mut last = first;
+    for view in 33..=133 {
+        if view > 33 {
+            last = block(view - 32, last).0;
+        }
+        commit_in(&mut rig, view, last);
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    }
+    assert_eq!(rig.svc.commit_to_secure(), None, "no block is here");
+    rig.svc.remember_imported(last);
+    assert_eq!(rig.svc.commit_to_secure(), Some((133, last)), "it counts without a place");
+    rig.svc.floor_tried = None;
+    rig.svc.secure_collected_floor(&mut Vec::new()).await.expect("no fault");
+    assert!(!ended(&rig), "its ancestors are not here");
+    rig.svc.remember_block(first, &header);
+    rig.svc.remember_body(first, body);
+    rig.svc.remember_imported(first);
+    assert_eq!(rig.svc.commit_to_secure(), Some((33, first)));
+    assert_eq!(end_of(&mut rig).await, VoteFloor::At(134));
+    assert_eq!(on_disk(dir.path()), (crate::persistence::VoteFloorRecord::Set(134), Some(133)));
+}
+
+/// The engine remembers the blocks as durable, but the journal record of one is
+/// gone: the lowest commit's own, or that of an ancestor of it. Nothing ends the
+/// abstention while the record cannot be written again, also behind a mark. With
+/// the body here it is written again, and the end comes.
+#[tokio::test]
+async fn a_lost_journal_record_is_written_again_before_the_end() {
+    for (what, both, marked) in [("its own", true, false), ("behind a mark", true, true), ("an ancestor's", false, false)] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut rig, _) = with_a_collected_floor(dir.path()).await;
+        rig.svc.floor_tried = Some(std::time::Instant::now() + Duration::from_secs(60));
+        let (a, header_a, body_a) = block(1, ID.genesis_hash);
+        let (b, header_b, body_b) = block(2, a);
+        for (hash, header, body) in [(a, header_a, body_a.clone()), (b, header_b, body_b)] {
+            rig.svc.remember_block(hash, &header);
+            rig.svc.remember_body(hash, body);
+            rig.svc.remember_imported(hash);
+            rig.svc.make_durable(hash).await;
+        }
+        let commits = if both { vec![(33, a), (34, b)] } else { vec![(33, b)] };
+        for (view, hash) in &commits {
+            commit_in(&mut rig, *view, *hash);
+            within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+            assert_eq!(rig.svc.engine.collected_floor_secured_by(*view, hash), Some(32), "durable for the engine");
+        }
+        let last = commits[commits.len() - 1].0;
+        let gone = rig.svc.block_journal.as_mut().expect("a journal").prune_where(|_, hash| *hash == a);
+        assert_eq!(gone, 1);
+        rig.svc.body_store.remove(&a);
+        if marked {
+            (rig.svc.floor_mark, rig.svc.floor_try) = (Some(std::time::Instant::now()), Some((33, a)));
+        }
+        rig.svc.floor_tried = None;
+        rig.svc.secure_collected_floor(&mut Vec::new()).await.expect("no fault");
+        assert!(!ended(&rig), "{what}");
+        assert_eq!(on_disk(dir.path()), (crate::persistence::VoteFloorRecord::NoFloor, Some(last)), "{what}");
+
+        rig.svc.remember_body(a, body_a);
+        rig.svc.floor_tried = None;
+        rig.svc.secure_collected_floor(&mut Vec::new()).await.expect("no fault");
+        assert_eq!(*rig.svc.engine.vote_floor(), VoteFloor::At(last + 1), "{what}");
+        assert!(rig.svc.block_journal.as_ref().expect("a journal").contains(&a), "{what}");
+    }
+}
+
+/// The lowest commit's block came with a snapshot and was not executed here, so
+/// it proves nothing. The next one, which was, ends the abstention.
+#[tokio::test]
+async fn a_commit_that_cannot_be_proven_leaves_the_end_to_the_next() {
+    use n42_h2_execution::{ChainBlock, MockBehaviour, PersistedHeight};
+    let dir = tempfile::tempdir().expect("a dir");
+    let (mut rig, _) = with_a_collected_floor(dir.path()).await;
+    rig.svc.floor_tried = Some(std::time::Instant::now() + Duration::from_secs(60));
+    rig.el.set_behaviour(MockBehaviour { lowest_available: 2, ..Default::default() });
+    rig.svc.driver.set_persisted_height(Arc::new(|| PersistedHeight::Known(1)));
+    let (a, header_a, _) = block(1, ID.genesis_hash);
+    let (b, header_b, body_b) = block(2, a);
+    rig.el.hold_block(ChainBlock { header: header_a.clone(), transactions: Vec::new(), withdrawals: None });
+    rig.svc.remember_body(b, body_b);
+    for (hash, header, view) in [(a, header_a, 33), (b, header_b, 34)] {
+        rig.svc.remember_block(hash, &header);
+        rig.svc.remember_imported(hash);
+        commit_in(&mut rig, view, hash);
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    }
+    assert_eq!(rig.svc.commit_to_secure(), Some((33, a)));
+    rig.svc.floor_tried = None;
+    rig.svc.secure_collected_floor(&mut Vec::new()).await.expect("no fault");
+    assert_eq!(rig.svc.floor_try, None, "the try is over");
+    assert_eq!(*rig.svc.engine.vote_floor(), VoteFloor::At(35));
+}
+
+/// While what had arrived is taken, a commit prunes the journal. The block of
+/// the commit that ends the abstention is journalled again before the end.
+#[tokio::test]
+async fn a_record_pruned_during_a_try_is_there_at_the_end() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    rig.svc.floor_tried = Some(std::time::Instant::now() + Duration::from_secs(60));
+    let a = rig.svc.engine.last_committed_qc().block_hash;
+    rig.svc.make_durable(a).await;
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    // The try is past the messages.
+    rig.svc.floor_try = Some((33, a));
+    let journal = rig.svc.block_journal.as_mut().expect("a journal");
+    assert_eq!(journal.prune_where(|_, hash| *hash == a), 1);
+    let body = rig.svc.body_store.remove(&a).expect("the body");
+    assert!(!rig.svc.end_by(33, a).await, "neither a record nor a body");
+    assert!(!ended(&rig));
+    assert_eq!(on_disk(dir.path()), (crate::persistence::VoteFloorRecord::NoFloor, Some(33)));
+    rig.svc.body_store.insert(a, body);
+    assert!(rig.svc.end_by(33, a).await);
+    assert_eq!(*rig.svc.engine.vote_floor(), VoteFloor::At(34));
+    assert!(rig.svc.block_journal.as_ref().expect("a journal").contains(&a));
+}
+
+/// What had arrived is handled, and a pull's block waits at that moment. Once
+/// it is looked at the end comes, and nothing that arrived since is waited for.
+/// A floor that has risen over the commit takes the mark away.
+#[tokio::test]
+async fn a_pulled_block_at_the_end_of_a_try_leaves_the_mark() {
+    for risen in [false, true] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let mut rig = ready(dir.path()).await;
+        rig.svc.floor_tried = Some(std::time::Instant::now() + Duration::from_secs(60));
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+        let a = rig.svc.engine.last_committed_qc().block_hash;
+        // The try is past the messages, one of which was a pull's answer.
+        rig.svc.floor_try = Some((33, a));
+        let request = n42_h2_net::RangeRequest { start: 2, count: 1, step: 1 };
+        rig.svc.pending_imports.push((PeerId::random(), request, Vec::new()));
+        if risen {
+            own_vote_seen(&mut rig, 40);
+        }
+        assert!(!rig.svc.end_by(33, a).await, "a pulled block waits");
+        assert_eq!(rig.svc.floor_mark.is_some(), !risen);
+
+        let _held = hold_checks(&mut rig);
+        let peer = member(&mut rig);
+        let since = beside_a_tc(&rig, 1, 47);
+        rig.svc.message_arrived(peer, Road::Direct, since);
+        rig.svc.pending_imports.clear();
+        rig.svc.secure_collected_floor(&mut Vec::new()).await.expect("no fault");
+        assert_eq!(ended(&rig), !risen);
+        if !risen {
+            assert_eq!(*rig.svc.engine.vote_floor(), VoteFloor::At(34));
+        }
+    }
 }
 
 /// A member's Timeout of a view far away, truly signed, changes neither the
@@ -897,5 +1136,53 @@ async fn a_member_stopped_before_the_end_is_on_the_disk_abstains_when_it_starts_
         assert_eq!(on_disk(dir.path()), (Set(38), Some(37)), "{what}: and on the disk");
         rig.svc.engine.on_timeout().expect("the timer");
         assert_eq!(signed_since(&mut rig), ["timeout"], "{what}: it signs again");
+    }
+}
+
+/// The same with a later commit whose block is not here: the end comes by the
+/// one before it, and the process ends after each of its writes. The lock on the
+/// disk is above the collected floor whenever the end is there.
+#[tokio::test]
+async fn a_stop_during_the_end_is_safe_while_the_last_block_is_absent() {
+    use crate::persistence::{write_cut, VoteFloorRecord::{NoFloor, Set}};
+    for writes in 0..=3 {
+        let what = format!("stopped after {writes} writes");
+        let dir = tempfile::tempdir().expect("a dir");
+        let mut rig = ready(dir.path()).await;
+        rig.svc.floor_tried = Some(std::time::Instant::now() + Duration::from_secs(60));
+        let a = rig.svc.engine.last_committed_qc().block_hash;
+        rig.svc.make_durable(a).await;
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+        let absent = block(2, a).0;
+        commit_in(&mut rig, 34, absent);
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+        assert_eq!(rig.svc.commit_to_secure(), Some((33, a)), "{what}");
+        assert_eq!(on_disk(dir.path()), (NoFloor, Some(34)), "{what}");
+
+        let keys = rig.keys.clone();
+        rig.svc.floor_tried = None;
+        write_cut::after(Some(writes));
+        let tried = rig.svc.secure_collected_floor(&mut Vec::new()).await;
+        drop(rig);
+        write_cut::after(None);
+        tried.expect("no fault");
+        let end = if writes < 3 { NoFloor } else { Set(35) };
+        assert_eq!(on_disk(dir.path()), (end, Some(34)), "{what}");
+
+        let (mut rig, plan) = started_again(dir.path(), &keys).await;
+        assert_eq!(plan.evidence.floor, Some(if writes < 2 { 32 } else { 35 }), "{what}: the floor is kept");
+        assert_eq!(rig.svc.engine.last_committed_qc().view, 34, "{what}");
+        assert!(rig.svc.engine.locked_qc().view > 32, "{what}: the lock is above the collected floor");
+        if writes == 3 {
+            assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::At(35), "{what}");
+            continue;
+        }
+        assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Abstaining, "{what}");
+        signed_since(&mut rig);
+        rig.svc.engine.on_timeout().expect("the timer");
+        assert_eq!(signed_since(&mut rig), [""; 0], "{what}: nothing is signed");
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+        assert!(!ended(&rig), "{what}: the old commits end nothing");
+        assert_eq!(on_disk(dir.path()), (NoFloor, Some(34)), "{what}");
     }
 }

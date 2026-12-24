@@ -7,7 +7,7 @@
 //! killed there, just before the abstention ends or just after, and started
 //! again. Then it commits with the others.
 //!
-//! The rule: `vote-floor.bin` names an ended abstention (state 1) only beside a
+//! The rule: `vote-floor.bin` names an ended abstention (state 8) only beside a
 //! lock above the collected floor, and until then the member records no vote. The engine tests of it are in `v14_lost_records.rs`.
 //!
 //! Entries fail while `n42_h2_node::persistence::TEST_REFUSE_ENTRIES` exists in
@@ -213,7 +213,7 @@ impl Nodes {
     /// is written before its record, which a later process finds.
     fn checked(&self, label: &str, collected: u64) -> Option<Record> {
         let record = self.record(LOST)?.check(collected);
-        if record.state == 1 {
+        if record.state == 8 {
             for what in VOTES {
                 let votes = self.views(label, what);
                 assert!(votes.iter().all(|view| *view > record.floor), "{what} at or below the floor: {votes:?}, {record:?}");
@@ -252,7 +252,7 @@ impl Nodes {
     }
 }
 
-/// `vote-floor.bin` (1: ended, 3: collected and not ended) and the rest of it.
+/// `vote-floor.bin` (8: ended, 3: collected and not ended) and the rest of it.
 #[derive(Debug, Clone, Copy)]
 struct Record {
     state: u8,
@@ -271,9 +271,9 @@ impl Record {
     /// After a floor of `collected`: an ended abstention has its lock and votes
     /// above its floor alone, and nothing is signed before the end.
     fn check(self, collected: u64) -> Self {
-        assert!(self.state != 1 || self.lock > collected, "the abstention ended without a lock above {collected}: {self:?}");
-        assert!(self.state == 1 || self.signed == 0, "signed while it abstains: {self:?}");
-        assert!(self.state != 1 || self.voted == 0 || self.voted > self.floor, "voted at or below its floor: {self:?}");
+        assert!(self.state != 8 || self.lock > collected, "the abstention ended without a lock above {collected}: {self:?}");
+        assert!(self.state == 8 || self.signed == 0, "signed while it abstains: {self:?}");
+        assert!(self.state != 8 || self.voted == 0 || self.voted > self.floor, "voted at or below its floor: {self:?}");
         self
     }
 }
@@ -326,7 +326,7 @@ fn an_abstention_ends_only_with_its_lock_on_nodes_whose_entry_writes_failed() {
     std::fs::remove_file(&switch).expect("the switch");
     nodes.start_validator(LOST, "-back", None);
     let back = nodes.wait("commits again", "v3-back", 400, |n| {
-        n.checked("v3-back", collected.floor).filter(|r| r.state == 1 && r.committed > killed.committed + 1)
+        n.checked("v3-back", collected.floor).filter(|r| r.state == 8 && r.committed > killed.committed + 1)
     });
     assert!(back.floor >= killed.floor, "the floor went down: {killed:?}, {back:?}");
     println!("killed at {killed:?}, commits again at {back:?}");

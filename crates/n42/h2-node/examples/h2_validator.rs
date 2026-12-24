@@ -80,6 +80,7 @@ use alloy_rpc_types_engine::{JwtSecret, PayloadAttributes};
 use n42_h2_consensus::{ConsensusEngine, EngineOutput, ValidatorInfo, ValidatorSet};
 use n42_h2_el_rpc::{EngineApiClient, HttpTransport};
 use n42_h2_net::{H2V4Transport, TransportConfig};
+use n42_h2_node::member_start::{EngineParts, MemberStart, MemberStartError, StartAs};
 use n42_h2_node::{ConsensusStore, H2Service, ServiceEvent};
 use n42_h2_primitives::bls::BlsSecretKey;
 use n42_h2_primitives::consensus::H2V4ChainIdentity;
@@ -263,6 +264,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut mobile_cert_blocks: usize = 512;
     let mut datadir: Option<String> = None;
     let mut operator_vote_floor: Option<u64> = None;
+    let mut first_start_head: Option<n42_h2_node::first_start::FirstStartHead> = None;
+    let mut handover_file: Option<std::path::PathBuf> = None;
+    let mut handover_sealed: Option<std::path::PathBuf> = None;
+    let mut handover_qc: Option<Vec<u8>> = None;
     let mut node_key: Option<String> = None;
     let mut worker_threads: Option<usize> = None;
     let mut block_interval_ms: Option<u64> = None;
@@ -309,6 +314,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--datadir" => datadir = Some(args.next().ok_or("--datadir needs a path")?),
             "--consensus.vote-floor" => {
                 operator_vote_floor = Some(args.next().ok_or("--consensus.vote-floor needs a view")?.parse()?)
+            }
+            "--consensus.handover" => {
+                handover_file = Some(args.next().ok_or("--consensus.handover needs the path of a handover.json")?.into());
+            }
+            "--consensus.handover-sealed" => {
+                handover_sealed = Some(args.next().ok_or("--consensus.handover-sealed needs the path of the old directory")?.into());
+            }
+            "--consensus.handover-qc" => {
+                let qc = args.next().ok_or("--consensus.handover-qc needs a certificate in hex")?;
+                handover_qc = Some(alloy_primitives::hex::decode(&qc).map_err(|err| format!("--consensus.handover-qc: {err}"))?);
+            }
+            "--consensus.first-start-head" => {
+                let head = args.next().ok_or("--consensus.first-start-head needs <number>:<hash>")?;
+                first_start_head = Some(head.parse().map_err(|err| format!("--consensus.first-start-head {head}: {err}"))?);
             }
             "--node-key" => node_key = Some(args.next().ok_or("--node-key needs a hex secret")?),
             "--direct-block-push" => direct_push = true,
@@ -389,6 +408,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // set are withdrawn.
         reconcile_profile(false);
     }
+    let mut frame_blocks = false;
     let (identity, validators): (H2V4ChainIdentity, Vec<ValidatorInfo>) = match &chain_path {
         Some(path) => {
             use reth_cli::chainspec::ChainSpecParser as _;
@@ -397,14 +417,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // lacks (`frameBlocks`) are withdrawn before any is read.
             // `reth_chainspec::qmdb::FRAME_BLOCKS_KEY`, read as
             // `frame_blocks_enabled` reads it: anything but `true` is off.
-            reconcile_profile(
-                spec.genesis
-                    .config
-                    .extra_fields
-                    .get_deserialized::<bool>("frameBlocks")
-                    .and_then(Result::ok)
-                    .unwrap_or(false),
-            );
+            frame_blocks =
+                spec.genesis.config.extra_fields.get_deserialized::<bool>("frameBlocks").and_then(Result::ok).unwrap_or(false);
+            reconcile_profile(frame_blocks);
             // Profile 1 of the mixed production standard: the genesis is
             // the only source of consensus-visible values; a variable or
             // flag that could change one refuses the start, and the block
@@ -621,6 +636,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // reads either.
     let keypair = load_or_create_identity(node_key.as_deref(), datadir.as_deref())?;
 
+    if first_start_head.is_some() && (observer || datadir.is_none()) {
+        return Err("--consensus.first-start-head is for a validator with --datadir".into());
+    }
+    if handover_file.is_some() && (observer || datadir.is_none() || operator_vote_floor.is_none() || first_start_head.is_some()) {
+        return Err("--consensus.handover is for a validator with --datadir and --consensus.vote-floor, and not beside --consensus.first-start-head".into());
+    }
+    if handover_file.is_some() != handover_sealed.is_some() {
+        return Err("--consensus.handover needs --consensus.handover-sealed, the old directory that the file was written from, and the other way round".into());
+    }
+    if handover_qc.is_some() && handover_file.is_none() {
+        return Err("--consensus.handover-qc takes the place of the lock in the file of --consensus.handover, which is not given".into());
+    }
     // A consensus node is latency-bound, not throughput-bound: it signs, gossips
     // and waits. tokio's default is one worker per core, which on a many-core
     // host means hundreds of threads per validator and, in a fleet of seven,
@@ -675,13 +702,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let (output_tx, output_rx) = tokio::sync::mpsc::channel::<EngineOutput>(256);
+        let member_key = secret_key.public_key();
         let store = store.map(|store| {
             store.for_member(n42_h2_node::persistence::StoreMember {
                 key: secret_key.public_key(),
                 tenure: leader_tenure,
                 rotate_from: rotate_on_timeout_view,
                 epoch_length: hotstuff_config.as_ref().map_or(0, |config| config.epoch_length),
-                profile1: false,
+                profile1: hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some()),
             })
         });
         // The execution layer's head has to be recovered alongside the view. A
@@ -692,14 +720,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // head when the checkpoint was written.
         let mut recovered_head = None;
         // AM43: decided (and the floor, or its absence, persisted) before the
-        // engine exists, so before it can sign anything.
-        let mut floor_start = n42_h2_node::FloorStart::None;
+        // engine exists, so before it can sign anything. None without a store.
+        let mut member_start = None;
         // CP1: whether a consensus journal decides this start (then the
         // snapshot anchor is not read).
         let mut journal_present = false;
+        // The locks on the disk before this start wrote any.
         let mut recorded_locks = Vec::new();
-        // The highest view the disk names, for a floor that is collected.
-        let mut disk_view = 0;
+        // What a handover file is checked for, and its blocks on every start
+        // that waits for the lock's.
+        let handover_member = n42_h2_node::handover::Member {
+            identity,
+            signing: if hotstuff_config.as_ref().is_some_and(|config| !config.interop_v4) {
+                n42_h2_consensus::protocol::quorum::ConsensusSigningProfile::Gov5Legacy
+            } else {
+                n42_h2_consensus::protocol::quorum::ConsensusSigningProfile::H2V4(identity)
+            },
+            validators: validator_set.clone(),
+            index,
+            tenure: leader_tenure,
+            rotate_from: rotate_on_timeout_view,
+            epoch_length: hotstuff_config.as_ref().map_or(0, |config| config.epoch_length),
+            profile1: hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some()),
+            frame_blocks,
+        };
         let el = EngineApiClient::new(HttpTransport::new(el_url.clone(), jwt, Duration::from_secs(8))?);
         let mut engine = match &store {
             None => {
@@ -714,74 +758,86 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
             }
             Some(store) => {
-                // Everything is read before anything is written: a start that
-                // is refused leaves the directory as it was. The
+                // The steps and their order: n42_h2_node::member_start. The
                 // execution layer's head counts, so it has to answer first.
-                let plan = if observer {
-                    store.observer_start()?
+                let el_head;
+                let (how, head) = if observer {
+                    (StartAs::Observer, n42_h2_node::start_rules::ElHead::GENESIS)
                 } else {
                     let head = n42_h2_node::settlement_start::read_start_head(
                         &el,
                         n42_h2_node::settlement_start::StartRetry::default(),
                     )
                     .await?;
-                    store.check_start(operator_vote_floor, head).inspect_err(|err| {
-                        tracing::error!(target: "n42.h2.node", %err, "vote floor: refusing to start; nothing was written");
-                        eprintln!("FATAL vote floor: {err}");
-                    })?
+                    let how = match (&handover_file, &handover_sealed, operator_vote_floor, first_start_head) {
+                        (Some(file), Some(sealed), Some(floor), _) => {
+                            StartAs::Handover { member: &handover_member, file, sealed, floor, replacement: handover_qc.as_deref() }
+                        }
+                        (_, _, floor, Some(first)) => {
+                            el_head = n42_h2_node::settlement_start::read_el_head(&el).await?;
+                            StartAs::AllNew(n42_h2_node::first_start::FirstStart {
+                                head: first,
+                                floor,
+                                el_head,
+                                el: head,
+                                set: &validator_set,
+                                profile: n42_h2_consensus::protocol::quorum::ConsensusSigningProfile::H2V4(identity),
+                            })
+                        }
+                        (_, _, floor, None) => StartAs::Plain(floor),
+                    };
+                    (how, head)
                 };
+                let start = MemberStart::check(store, how, head).inspect_err(|err| {
+                    tracing::error!(target: "n42.h2.node", %err, "refusing to start; nothing was signed");
+                    eprintln!("FATAL {err}");
+                })?;
+                if start.counts_as_first()
+                    && let Some(first) = first_start_head
+                {
+                    println!("first start  : all members start new from block {first}; remove --consensus.first-start-head and --consensus.vote-floor after this start");
+                }
+                for warning in start.warnings() {
+                    tracing::warn!(target: "n42.h2.node", "{warning}");
+                    eprintln!("WARNING      : {warning}");
+                }
+                let plan = start.plan();
+                if let Some(halt) = plan.halt_warning() {
+                    tracing::error!(target: "n42.h2.node", "{halt}");
+                    eprintln!("ERROR        : {halt}");
+                }
+                if let Some(warning) = plan.own_key_warning() {
+                    tracing::error!(target: "n42.h2.node", "{warning}");
+                    eprintln!("ERROR        : {warning}");
+                }
                 if let Some(why) = &plan.evidence.stale {
                     tracing::error!(target: "n42.h2.node", why, "the vote log is an older one; it counts as lost");
                     eprintln!("vote record  : the vote log is an older one: {why}");
                 }
-                if let Some(warning) = plan.evidence.behind(plan.el) {
-                    tracing::warn!(target: "n42.h2.node", "{warning}");
-                    eprintln!("WARNING      : {warning}");
-                }
-                let epochs = n42_h2_consensus::EpochManager::new(validator_set.clone());
-                let loaded = store.load()?;
-                // Before the start writes any.
-                recorded_locks = store.recorded_locks()?;
                 // The checkpoint's last committed QC is checked before anything
                 // is written (the vote floor, the journal, the checkpoint): one
                 // that does not verify is corrupt local consensus state, and
                 // the validator refuses to start.
-                if let Some(recovered) = &loaded {
-                    let profile = if hotstuff_config.as_ref().is_some_and(|config| !config.interop_v4) {
-                        n42_h2_consensus::protocol::quorum::ConsensusSigningProfile::Gov5Legacy
-                    } else {
-                        n42_h2_consensus::protocol::quorum::ConsensusSigningProfile::H2V4(identity)
-                    };
-                    if let Err(err) = n42_h2_node::persistence::check_restored_commit(recovered, &validator_set, profile) {
+                let begun = match start.begin(store, &validator_set, handover_member.signing, &handover_member) {
+                    Err(MemberStartError::CorruptCommit { view, reason }) => {
                         let file = store.checkpoint_path();
-                        let qc = &recovered.last_committed_qc;
-                        tracing::error!(target: "n42.h2.node", file = %file.display(), view = qc.view, block = %qc.block_hash, %err,
+                        tracing::error!(target: "n42.h2.node", file = %file.display(), view, %reason,
                             "the checkpoint's last committed QC does not verify: corrupt local consensus state; refusing to start, nothing written. Operator: rebuild this member's consensus state under R5");
-                        eprintln!("FATAL checkpoint: last committed QC in {} does not verify ({err}); refusing to start; rebuild under R5", file.display());
+                        eprintln!("FATAL checkpoint: last committed QC in {} does not verify ({reason}); refusing to start; rebuild under R5", file.display());
                         std::process::exit(CORRUPT_STATE_EXIT_CODE);
                     }
+                    begun => begun.inspect_err(|err| {
+                        tracing::error!(target: "n42.h2.node", %err, "refusing to start; nothing was signed");
+                        eprintln!("FATAL {err}");
+                    })?,
+                };
+                journal_present = begun.loaded.is_some();
+                recorded_locks = begun.recorded_locks;
+                if let Some((_, handed)) = start.handed() {
+                    println!("handover     : signed up to view {}, lock of view {} (block {}), {} block(s)", handed.verified.signed_up_to, handed.lock.view, handed.lock.block_hash, begun.handed_blocks);
                 }
-                journal_present = loaded.is_some();
-                store.begin_start(&plan)?;
-                floor_start = plan.floor;
-                disk_view = plan.least_floor();
-                // The vote log goes in whether or not there is anything to
-                // recover: it has to be durable before the first signature, not
-                // after the first restart.
-                let vote_log: Arc<dyn n42_h2_consensus::VoteLogWriter> = Arc::new(store.vote_log()?);
-                match loaded {
-                    None => {
-                        println!("state        : {}, fresh", datadir.as_deref().unwrap_or("."));
-                        ConsensusEngine::with_epoch_manager_and_vote_log(
-                            index,
-                            secret_key,
-                            epochs,
-                            base_timeout_ms,
-                            max_timeout_ms,
-                            output_tx,
-                            vote_log,
-                        )
-                    }
+                match &begun.loaded {
+                    None => println!("state        : {}, fresh", datadir.as_deref().unwrap_or(".")),
                     Some(recovered) => {
                         println!(
                             "state        : resuming at view {} (last voted {})",
@@ -794,54 +850,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 recovered.last_committed_qc.block_hash,
                             );
                         }
-                        ConsensusEngine::with_recovered_state_and_vote_log(
-                            index,
-                            secret_key,
-                            epochs,
-                            base_timeout_ms,
-                            max_timeout_ms,
-                            output_tx,
-                            recovered.view,
-                            recovered.locked_qc,
-                            recovered.last_committed_qc,
-                            recovered.consecutive_timeouts,
-                            recovered.last_voted_view,
-                            recovered.last_commit_voted_view,
-                            vote_log,
-                        )
                     }
                 }
+                let parts = EngineParts {
+                    index,
+                    key: secret_key,
+                    set: validator_set.clone(),
+                    base_timeout_ms,
+                    max_timeout_ms,
+                    output: output_tx,
+                };
+                member_start = Some(start);
+                n42_h2_node::member_start::engine(parts, begun.loaded, Arc::new(begun.vote_log))
             }
         };
-        engine.note_disk_view(disk_view);
-        if let n42_h2_node::FloorStart::AbstainAfterLoss(_) = floor_start
-            && !observer
-        {
-            if hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some()) {
-                println!("vote record  : LOST: abstaining, nothing is signed until 2f+1 other members' reports give a floor and a commit above it is durable here; no --consensus.vote-floor is accepted here");
-            } else {
+        let floor_start = member_start.as_ref().map_or(n42_h2_node::FloorStart::None, |start| start.plan().floor);
+        // It signs nothing and asks for no vote floor.
+        let halted = member_start.as_ref().is_some_and(|start| start.plan().is_halted());
+        let profile1 = hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some());
+        if let Some(start) = &member_start {
+            start.set_floor(&mut engine)?;
+        } else if let Some(floor) = operator_vote_floor.filter(|_| !observer) {
+            // Nothing was checked: the operator's floor is all there is. Without
+            // a datadir an observer still signs nothing.
+            engine.set_vote_floor(floor)?;
+            println!("vote floor   : {floor} (no vote at or below it; kept in memory only)");
+        }
+        match floor_start {
+            _ if halted => println!("vote floor   : none; this member is halted and signs nothing"),
+            n42_h2_node::FloorStart::None => {}
+            n42_h2_node::FloorStart::Floor(floor) => println!("vote floor   : {floor} (no vote at or below it)"),
+            _ if observer => println!("vote floor   : none; an observer signs nothing"),
+            n42_h2_node::FloorStart::AbstainAfterLoss(_) if profile1 => {
+                println!("vote record  : LOST: abstaining, nothing is signed until 2f+1 other members' reports give a floor and a commit above it is durable here; no --consensus.vote-floor is accepted here. The old process has to be stopped for good and no copy of it may run: this start cannot see one");
+            }
+            n42_h2_node::FloorStart::AbstainAfterLoss(_) => {
                 println!("vote record  : LOST: abstaining for good, nothing is signed: this chain collects no view reports and no --consensus.vote-floor is accepted here. The way out: docs/OPERATOR_FAULTS.md, section 10");
             }
-        }
-        match (floor_start, floor_start.floor_in_force(operator_vote_floor, store.is_some())) {
-            // Without a datadir an observer still signs nothing.
-            (_, Some(floor)) if !(observer && store.is_none()) => {
-                engine.set_vote_floor(floor)?;
-                println!("vote floor   : {floor} (no vote at or below it{})", if store.is_none() { "; kept in memory only" } else { "" });
+            n42_h2_node::FloorStart::Abstain if profile1 => {
+                println!("vote floor   : journal missing, no floor source, abstaining, nothing is signed until 2f+1 signed view reports give N0 and a commit above the floor is durable here (V14-1)");
             }
-            (floor, _) if observer && floor.abstains() => {
-                engine.abstain_without_floor();
-                println!("vote floor   : none; an observer signs nothing");
+            n42_h2_node::FloorStart::Abstain => {
+                println!("vote floor   : journal missing, no floor source, abstaining, nothing is signed (pass --consensus.vote-floor; how to work it out: --help, and docs/OPERATOR_FAULTS.md, section 10)");
             }
-            (floor, _) if floor.abstains() => {
-                engine.abstain_without_floor();
-                if hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some()) {
-                    println!("vote floor   : journal missing, no floor source, abstaining, nothing is signed until 2f+1 signed view reports give N0 and a commit above the floor is durable here (V14-1; or pass --consensus.vote-floor)");
-                } else {
-                    println!("vote floor   : journal missing, no floor source, abstaining, nothing is signed (pass --consensus.vote-floor)");
-                }
+            n42_h2_node::FloorStart::AbstainUnder(floor) => {
+                println!("vote floor   : {floor} given, abstaining, nothing is signed until a commit above it is durable here with its blocks; later starts need no --consensus.vote-floor");
             }
-            _ => {}
+            n42_h2_node::FloorStart::AbstainForLock(floor) => {
+                println!("vote floor   : {floor} beside a handed lock, abstaining, nothing is signed until the block of the lock is durable here with its ancestors");
+            }
         }
         // Without this the node signs under the native profile and every fleet
         // member rejects its votes.
@@ -960,6 +1017,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(refusal) = report.refusal {
             return Err(refusal.into());
         }
+        // After the bundle's anchor, whose certificate may be the higher one.
+        if let Some(member_start) = &member_start {
+            member_start.take_lock(&mut engine, start.anchor_commit.is_some())?;
+            if member_start.handed().is_some() && !engine.waits_for_handed_lock() {
+                println!("lock         : view {} (block {}), written; this key was heard signing elsewhere since, so nothing is signed until a commit above the vote floor is durable here", engine.locked_qc().view, engine.locked_qc().block_hash);
+            } else if member_start.handed().is_some() {
+                println!("lock         : view {} (block {}), written; nothing is signed until that block is durable here with its ancestors. Later starts need neither --consensus.handover nor --consensus.vote-floor", engine.locked_qc().view, engine.locked_qc().block_hash);
+            }
+        }
+        let start_anchor_block = start.anchor_commit.as_ref().map(|(qc, _)| qc.block_hash);
         let mut driver = n42_h2_node::settlement_start::start_driver(el, start.start);
         // The execution layer's persistence readings, polled beside the loop
         // on a connection of their own: the unpersisted-block count for the
@@ -1049,6 +1116,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some((qc, headers)) = start.anchor_commit.clone() {
             service = service.with_start_anchor(qc, headers);
         }
+        if let Some(dir) = &datadir
+            && service.engine().waits_for_handed_lock()
+        {
+            let blocks = n42_h2_node::handover::start::HandedBlocks::load(Path::new(dir), &handover_member);
+            println!("handover     : {} block(s) held for the lock's", blocks.len());
+            service = service.with_handed_blocks(blocks);
+        }
         // The chain's vote rules (profile 1: `VoteRules::PROFILE1`, from the
         // genesis's `n42Profile`; today's otherwise).
         let vote_rules = hotstuff_config
@@ -1061,7 +1135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // no collection.
         let profile1 = hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some());
         // An observer takes no part in either.
-        let abstaining = floor_start.abstains();
+        let abstaining = floor_start.abstains() && !halted;
         let reports = n42_h2_node::p1_args::view_report_role(profile1, observer, abstaining);
         service = service.with_view_reports(reports.serve, reports.collect);
         if reports.serve {
@@ -1310,7 +1384,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match &datadir {
                 Some(dir) => {
                     let path = std::path::Path::new(dir).join(n42_h2_node::block_journal::JOURNAL_DIR);
-                    let journal = n42_h2_node::block_journal::BlockJournal::open(&path)?;
+                    let mut journal = n42_h2_node::block_journal::BlockJournal::open(&path)?;
+                    if let Some(anchor) = start_anchor_block {
+                        let floor = service.engine().vote_floor().floor().unwrap_or(0);
+                        match n42_h2_node::first_start::journal_next_block(std::path::Path::new(dir), anchor, floor, &member_key, &mut journal) {
+                            Ok(Some((number, hash))) => println!("bundle       : block {number} ({hash:#x}) came with it"),
+                            Ok(None) => {}
+                            Err(err) if member_start.as_ref().is_some_and(MemberStart::needs_the_bundle) => return Err(format!("first start: {err}").into()),
+                            Err(err) => {
+                                tracing::warn!(target: "n42.h2.node", %err, "the bundle's block after its pivot is not used; it is asked of the peers");
+                            }
+                        }
+                    }
                     println!(
                         "block journal: {} ({} block(s) held); a commit vote waits for its block's synced copy (AM35)",
                         path.display(),
@@ -1634,7 +1719,56 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             nothing). Refused when the disk or the execution layer's
                             head names a view from <view> on, and always when the
                             vote record of <datadir> is lost. Never lowers a floor
-                            the journal already holds
+                            the journal already holds; one that the record has passed is
+                            left out with a warning. On profile 1 a floor above 0
+                            is where signing may begin, not when: the validator goes
+                            on abstaining, also over a restart, until a commit above
+                            it is durable in <datadir> with its blocks.
+                            For a key whose record is lost: stop the old process for good,
+                            see that no copy of it runs, and only then read the numbers.
+                            Read at least 2f+1 OTHER members (n = 7: five); of each the higher
+                            one of its present view and the view its highest certificate
+                            enters. N = the HIGHEST SINGLE value among ALL that were read
+                            (never the view that five have reached). Not the committed view.
+                            <view> is at or above all of: the
+                            view after a timeout of N; N + 8; one above every view found for
+                            this key in any record, log or message; every floor ever given to
+                            it; a view that it entered without a certificate. With fewer than
+                            2f+1 others: no floor, wait or ask. Higher is always safe
+  --consensus.handover <path>
+                            profile 1: the handover.json that h2_handover wrote from the
+                            validator's old directory, for the first start of a new one.
+                            With --consensus.vote-floor, which is not below the view after
+                            a timeout of the highest view signed in and of the lock's. The
+                            validator takes the lock and signs nothing until the lock's
+                            block is durable in <datadir> with its ancestors. <datadir> is
+                            a new, empty one, or what a bundle import left there unused.
+                            Keep the file outside <datadir>; remove the flags after this start. Later it is
+                            taken again only while the start it began has not ended,
+                            ignored with a warning if the record of <datadir> has passed
+                            the floor and holds a lock not below the file's, and refused
+                            beside any other record that votes
+  --consensus.handover-sealed <path>
+                            the old directory itself, with --consensus.handover. No process
+                            may use it, it has to be as the export left it, and writable: the
+                            start notes there which directory took the file, before it takes
+                            anything over. One directory takes it, no second one, and none
+                            that was made anew at the same path
+  --consensus.handover-qc <hex>
+                            a certificate of the lock's view or a later one to take in
+                            place of the file's lock
+  --consensus.first-start-head <number>:<hash>
+                            profile 1, every member of the chain starting new from one
+                            snapshot bundle: the block after the bundle's pivot, the
+                            same for all. With --consensus.vote-floor the validator then
+                            signs above that floor from this start on, without waiting
+                            for a commit. Refused unless <datadir> is as the bundle's
+                            import left it, with the block's body. It counts once for
+                            each directory, not for each key: never put a copy of the
+                            unused replay output back for a key that has started.
+                            Ignored with a warning when this member has started or
+                            signed here before or abstains, refused beside a record that
+                            is lost or shows no signature. Remove it after the first start
   --node-key <0x…|path>     libp2p secp256k1 identity; without it, <datadir>/network-key; on profile 1
                             only the path of a file of mode 0600 owned by the validator's user
   --direct-block-push       hand each block body straight to every member as

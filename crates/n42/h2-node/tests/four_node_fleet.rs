@@ -171,6 +171,18 @@ impl n42_h2_consensus::VoteLogWriter for TapLog {
         self.inner.record_collected_floor(floor)
     }
 
+    fn record_given_floor(&self, floor: u64) -> n42_h2_consensus::ConsensusResult<()> {
+        self.inner.record_given_floor(floor)
+    }
+
+    fn record_own_key(&self, record: &n42_h2_consensus::OwnKeyRecord) -> n42_h2_consensus::ConsensusResult<()> {
+        self.inner.record_own_key(record)
+    }
+
+    fn record_floor_barred(&self) -> n42_h2_consensus::ConsensusResult<()> {
+        self.inner.record_floor_barred()
+    }
+
     // The entry certificate a view is entered by (V14-1): without these the
     // file never holds one and the member stays under the E < S silence.
     fn record_view_entry(&self, view: u64, entry: &n42_h2_primitives::consensus::EntryCertificate) -> n42_h2_consensus::ConsensusResult<()> {

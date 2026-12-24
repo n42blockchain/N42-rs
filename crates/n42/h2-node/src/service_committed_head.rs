@@ -758,7 +758,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         error!(target: "n42.h2.node", waited_s = waited.as_secs(), ?head, ?pending, layer, lock_apart, ?passed, missing = ?self.engine.committed_head_missing_links().0,
             placed = ?self.engine.placed_commit().map(|(hash, height, qc)| (hash, height, qc.view)),
             write_blocked = self.engine.committed_head_write_blocked(),
-            "votes and proposals wait on the committed head: none known that agrees with the lock, a verified commit whose header never arrived (only a block not shown to extend it waits), an execution layer above the head whose chain could not be judged, a lock whose block is not shown to stand on it, or a failed marker write; one header or certificate that comes ends it. With no commit placed here and none coming: install again from a snapshot that carries a certificate for its block");
+            "votes and proposals wait on the committed head: none known that agrees with the lock, a verified commit not shown on the last placed one because headers are missing (a block waits until it is shown to extend both), an execution layer above the head whose chain could not be judged, a lock whose block is not shown to stand on it, or a failed marker write; one header or certificate that comes ends it. With no commit placed here and none coming: install again from a snapshot that carries a certificate for its block");
         true
     }
 

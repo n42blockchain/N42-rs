@@ -97,7 +97,7 @@ pub use protocol::state_machine::{
     SyncQcJob, SyncQcVerdict, VOTERS_SEEN_WINDOW,
 };
 pub use protocol::adoption::{QcAdoption, QcCarrier};
-pub use protocol::committed_head::{ChConflict, ChVerdict, CommittedHead, ComparedCommit};
+pub use protocol::committed_head::{ChConflict, ChVerdict, CommittedHead, ComparedCommit, HeldBack};
 pub use protocol::RestartRepair;
 pub use protocol::own_key::{BarredFloor, HandedRange, OwnKeyRecord, OwnKeyState, OwnKind, OwnMessage, LINE_OWN_KEY_HALT};
 pub use protocol::equivocation::{EquivocationEvidence, EquivocationKind, SignedValue};

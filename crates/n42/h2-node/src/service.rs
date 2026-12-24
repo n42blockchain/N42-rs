@@ -866,6 +866,9 @@ pub struct H2Service<E> {
     /// not join, and when the peers were last asked for their highest commit
     /// (a member that started without one).
     committed_head_looked: Option<std::time::Instant>,
+    /// The block to sign for and the commits that held it back when the
+    /// execution layer was last asked ([`Self::look_below_held`]).
+    committed_head_held: Option<n42_h2_consensus::HeldBack>,
     committed_head_asked: Option<std::time::Instant>,
     /// The walk from the lock's block down that the start still owes.
     committed_head_lock: Option<committed_head::HeadWalk>,
@@ -2707,6 +2710,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             committed_head_aside_next: false,
             judged_commit: None,
             committed_head_looked: None,
+            committed_head_held: None,
             committed_head_asked: None,
             committed_head_lock: None,
             committed_head_withheld: None,
@@ -5762,6 +5766,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             moved = true;
             self.handle_output(output, events).await?;
         }
+        moved |= Box::pin(self.look_below_held()).await;
         moved |= Box::pin(self.return_head_to_placed(events)).await;
         // A commit whose headers have come since.
         if let Some(commit_qc) = self.placed_held_commit() {
@@ -10539,6 +10544,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     fn remember_imported(&mut self, block_hash: B256) {
+        self.committed_head_held = None;
         self.end_redrive_pause(block_hash);
         self.note_own_valid(block_hash);
         if self.imported.insert(block_hash) {

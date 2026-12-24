@@ -101,6 +101,10 @@ pub enum CommittedHead {
     },
 }
 
+/// A block and the commits that hold its vote back, each with its height when
+/// known.
+pub type HeldBack = (B256, Vec<(B256, Option<u64>)>);
+
 /// The rule's answer for one block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChVerdict {
@@ -632,7 +636,30 @@ impl CommittedHeadRule {
     /// chain below one of them ([`Self::rows`]) meet. A commit is met by its
     /// hash: its own header, and what is below it, may be missing.
     fn not_met(&self, block: B256, view: ViewNumber, imported_parents: Option<&HashMap<B256, B256>>) -> Vec<(B256, ViewNumber)> {
-        let mut owed = self.passed(view);
+        self.not_shown(self.passed(view), block, imported_parents)
+    }
+
+    /// What a signature for `block` waits for: [`Self::not_met`] of any view,
+    /// and while a verified commit is not placed the last placed one too. A
+    /// block that stands on such a commit is signed for once it is shown on
+    /// the placed one, also where that commit's own header is missing.
+    fn holding(&self, block: B256, imported_parents: &HashMap<B256, B256>) -> Vec<(B256, ViewNumber)> {
+        let mut owed = self.passed(ViewNumber::MAX);
+        let placed = self.placed.as_ref().map(|(hash, ..)| (*hash, self.placed_view()));
+        if let Some(placed) = placed.filter(|(hash, _)| !owed.is_empty() && owed.iter().all(|(commit, _)| commit != hash)) {
+            owed.push(placed);
+        }
+        self.not_shown(owed, block, Some(imported_parents))
+    }
+
+    /// Those of `owed` that neither the links from `block` down nor
+    /// [`Self::rows`] meet.
+    fn not_shown(
+        &self,
+        mut owed: Vec<(B256, ViewNumber)>,
+        block: B256,
+        imported_parents: Option<&HashMap<B256, B256>>,
+    ) -> Vec<(B256, ViewNumber)> {
         // The last commit placed with its own certificate, genesis before it.
         let base = self.certified.map_or(self.genesis, |(hash, _)| hash);
         let mut cursor = block;
@@ -649,7 +676,8 @@ impl CommittedHeadRule {
             cursor = parent;
         }
         // A lock joined to the placed commit shows that one.
-        owed.retain(|(hash, _)| *hash != base || !self.above_joined_lock(block, base));
+        let placed = self.placed.as_ref().map(|(hash, ..)| *hash);
+        owed.retain(|(hash, _)| (*hash != base && Some(*hash) != placed) || !self.above_joined_lock(block, *hash));
         owed
     }
 
@@ -664,16 +692,16 @@ impl CommittedHeadRule {
         self.passed_over(hash, self.head_view(), Some(imported_parents))
     }
 
-    /// The commits that hold the votes for `block` and whose height is known.
-    pub(super) fn held_by(&self, block: B256, imported_parents: &HashMap<B256, B256>) -> Vec<(B256, u64)> {
-        let known = |(hash, _)| self.links.get(&hash).map(|(height, _)| (hash, *height));
-        self.not_met(block, ViewNumber::MAX, Some(imported_parents)).into_iter().filter_map(known).collect()
+    /// The commits that hold the votes for `block`, with their heights where
+    /// known.
+    pub(super) fn held_by(&self, block: B256, imported_parents: &HashMap<B256, B256>) -> Vec<(B256, Option<u64>)> {
+        self.holding(block, imported_parents).into_iter().map(|(hash, _)| (hash, self.height_of(&hash))).collect()
     }
 
     /// The execution layer's chain holds the commit `low` below `top`.
     pub(super) fn join_rows(&mut self, top: B256, low: B256) {
         let waits: HashSet<B256> =
-            self.pending.iter().chain(&self.aside).map(|(hash, _)| *hash).chain(self.unplaced_head().map(|(hash, _)| hash)).chain(self.certified.map(|(hash, _)| hash)).collect();
+            self.pending.iter().chain(&self.aside).map(|(hash, _)| *hash).chain(self.unplaced_head().map(|(hash, _)| hash)).chain(self.certified.map(|(hash, _)| hash)).chain(self.placed.as_ref().map(|(hash, ..)| *hash)).collect();
         self.rows.retain(|(_, commit)| waits.contains(commit));
         if waits.contains(&low) && !self.rows.contains(&(top, low)) {
             self.rows.push((top, low));
@@ -687,9 +715,9 @@ impl CommittedHeadRule {
     }
 
     /// The commit that holds a signature for `block`, or for a child of it,
-    /// while the headers do not show it on that chain ([`Self::passed_over`]).
+    /// while the headers do not show it on that chain ([`Self::holding`]).
     pub(super) fn holds_votes(&self, block: B256, imported_parents: &HashMap<B256, B256>) -> Option<(B256, ViewNumber)> {
-        self.passed_over(block, ViewNumber::MAX, Some(imported_parents))
+        self.holding(block, imported_parents).into_iter().max_by_key(|(_, view)| *view)
     }
 
     /// Places the commits passed over whose headers are here by now: each
@@ -2966,8 +2994,8 @@ mod tests {
     }
 
     /// A verified commit whose header is not
-    /// here is fetched and holds only votes not shown to extend it or the
-    /// lock's block; it counts once its height is known, joined or not.
+    /// here is fetched and holds every vote that is not shown to extend it and
+    /// the last placed commit; it counts once its height is known, joined or not.
     #[test]
     fn a_commit_without_its_header_holds_other_branches_and_counts_once_it_comes() {
         let none = HashMap::new();
@@ -2988,9 +3016,11 @@ mod tests {
             assert_eq!(rule.child_verdict(h(0x11), h(0x01), &none, B256::ZERO), ChVerdict::Wait(UNMET_COMMIT));
             assert_eq!(rule.verdict(h(0x24), h(0x01), &none, h(0x13)), ChVerdict::Wait(MISSING_COMMIT));
             assert_eq!(rule.verdict(h(0x24), h(0x01), &none, h(0x23)), ChVerdict::Wait(PASSED_OVER), "the lock's block is not shown on it");
-            assert_eq!(rule.verdict(h(0x14), h(0x01), &none, B256::ZERO), ChVerdict::Allow);
-            assert_eq!(rule.child_verdict(h(0x14), h(0x01), &none, B256::ZERO), ChVerdict::Allow);
-            assert_eq!(rule.child_verdict(h(0x13), h(0x01), &none, B256::ZERO), ChVerdict::Allow, "its own child");
+            // Its own way down to the placed commit is not shown yet.
+            let on_it = if before { ChVerdict::Wait(PASSED_OVER) } else { ChVerdict::Allow };
+            assert_eq!(rule.verdict(h(0x14), h(0x01), &none, B256::ZERO), on_it);
+            assert_eq!(rule.child_verdict(h(0x14), h(0x01), &none, B256::ZERO), on_it);
+            assert_eq!(rule.child_verdict(h(0x13), h(0x01), &none, B256::ZERO), on_it, "its own child");
             assert_eq!(rule.missing_link(None, &none), Some(h(0x13)), "it is fetched");
             rule.note_link(h(0x13), 3, h(0x12));
             assert_eq!(rule.head(), CommittedHead::Known { hash: h(0x13), height: 3 }, "the higher counts");
@@ -3169,10 +3199,10 @@ mod tests {
     }
 
     /// The highest verified commit is C. A lower one it cannot be joined to
-    /// leaves nothing pending. It holds the votes on C where it waited for its
-    /// header first, and none once it or C is placed.
+    /// leaves nothing pending. It holds the votes on C where it came first,
+    /// waiting for its header or placed, and none where C was placed first.
     #[test]
-    fn a_lower_commit_holds_the_votes_only_while_it_waits() {
+    fn a_lower_commit_holds_the_votes_until_the_higher_one_is_shown_on_it() {
         let none = HashMap::new();
         let (low, high) = (far(1), far(5_000));
         for high_first in [true, false] {
@@ -3193,8 +3223,7 @@ mod tests {
                 assert_eq!(rule.head(), CommittedHead::Known { hash: high, height: 5_000 });
                 assert_eq!(rule.head_qc().map(|qc| qc.view), Some(5_100));
                 assert_eq!((rule.pending_len(), rule.aside.len()), (0, 1));
-                let held = !high_first && !low_link;
-                let expected = if held { ChVerdict::Wait(PASSED_OVER) } else { ChVerdict::Allow };
+                let expected = if !high_first { ChVerdict::Wait(PASSED_OVER) } else { ChVerdict::Allow };
                 assert_eq!(rule.verdict(far(5_001), h(0x01), &none, B256::ZERO), expected);
                 assert_eq!(rule.child_verdict(far(5_001), h(0x01), &none, B256::ZERO), expected);
                 assert!(rule.conflict().is_none());
@@ -3219,7 +3248,7 @@ mod tests {
             rule.note_link(h(0x14), 4, h(0x13));
             assert_eq!(rule.head(), CommittedHead::Known { hash: h(0x14), height: 4 });
             assert_eq!((rule.pending_len(), rule.aside.len()), (0, 1));
-            assert_eq!(rule.verdict(h(0x14), h(0x01), &none, B256::ZERO), ChVerdict::Allow);
+            assert_eq!(rule.verdict(h(0x14), h(0x01), &none, B256::ZERO), ChVerdict::Wait(PASSED_OVER));
             rule.note_link(h(0x13), 3, h(0x12));
             assert_eq!(rule.conflict().is_some(), conflicts, "{low:#x}");
             assert_eq!(rule.aside.len(), 0);

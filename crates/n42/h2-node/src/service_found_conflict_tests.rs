@@ -772,11 +772,11 @@ async fn a_commit_named_by_a_header_is_looked_for_and_decides() {
     }
 }
 
-/// A running member, a later commit above a gap: votes on it go on, and the
-/// headers of the gap are asked for all the same, again when nobody served
-/// them. They show another chain below it: the halt.
+/// A running member, a later commit above a gap: votes on it wait, and the
+/// headers of the gap are asked for, again when nobody served them. They show
+/// it on the last placed one, and the votes go; or another chain: the halt.
 #[tokio::test]
-async fn the_headers_below_a_later_commit_are_asked_for_though_no_vote_waits() {
+async fn votes_on_a_later_commit_wait_for_the_headers_below_it() {
     for beside in [false, true] {
         let mut m = member(&format!("gap-{beside}"), 0).await;
         let first = if beside { m.theirs.0 } else { m.ours.0 };
@@ -789,7 +789,6 @@ async fn the_headers_below_a_later_commit_are_asked_for_though_no_vote_waits() {
         }
         let qc = commit_qc(&m.rig, 4, four);
         m.rig.svc.engine.note_verified_commit(four, qc).expect("commit");
-        assert_eq!(m.rig.svc.engine.committed_head_verdict(five), n42_h2_consensus::ChVerdict::Allow, "{beside}");
         for (hash, header) in [(three, &three_header), (two, &two_header)] {
             assert_eq!(m.rig.svc.next_missing_link(), Some((hash, false)), "{beside}");
             m.rig.svc.committed_head_link_miss = None;
@@ -797,10 +796,12 @@ async fn the_headers_below_a_later_commit_are_asked_for_though_no_vote_waits() {
             m.rig.svc.committed_head_link_miss = None;
             assert_eq!(m.rig.svc.next_missing_link(), Some((hash, true)), "{beside}: again");
             assert!(m.rig.svc.safety_halt().is_none(), "{beside}");
+            assert!(matches!(m.rig.svc.engine.committed_head_verdict(five), n42_h2_consensus::ChVerdict::Wait(_)), "{beside}");
             m.rig.svc.remember_block(hash, header);
             m.rig.svc.check_committed_head_conflict();
         }
         assert_eq!(m.rig.svc.safety_halt().is_some(), beside);
+        assert_eq!(m.rig.svc.engine.committed_head_verdict(five) == n42_h2_consensus::ChVerdict::Allow, !beside);
         let _ = std::fs::remove_dir_all(&m.dir);
     }
 }

@@ -535,6 +535,12 @@ against it. The line names what it waits on. It asks its peers and its execution
 by itself, and any commit that agrees with its lock ends the wait. Operator: keep the
 directory as it is; report it when the line stays while other members commit.
 
+It is also logged while a later commit is here and the blocks between it and the last one
+this member placed are not (`passed` and `missing` name them). The execution layer is
+asked first, in the same step, so a member whose layer executed those blocks does not wait.
+The wait has no time limit when the layer does not answer or lacks them: look at the
+execution layer first (is it up, has it reached the other members' height?).
+
 The genesis block is a member's committed head only when its vote record was never lost:
 at a first start with `--consensus.vote-floor 0`, or at a restart with its own whole
 record. A member that lost the record, abstained, or has a floor above 0, and whose files

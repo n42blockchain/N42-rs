@@ -282,8 +282,11 @@ fn a_row_of_the_execution_layer_only_ends_a_wait() {
         let qc = m.commit(4, four);
         m.e.note_verified_commit(four, qc).expect("commit");
         assert_eq!(m.e.committed_head_aside(), vec![(C, Some(1))], "{what}");
-        assert_eq!(m.e.committed_head_verdict(five), ChVerdict::Allow, "{what}");
+        assert!(matches!(m.e.committed_head_verdict(five), ChVerdict::Wait(_)), "{what}: not shown on C");
         m.e.settle_committed_head_aside(C, rows).expect("settled");
+        if rows {
+            m.e.join_passed_commit(four, C).expect("the rows");
+        }
         assert!(m.e.committed_head_conflict().is_none(), "{what}: a row is no proof");
         assert_eq!(m.e.committed_head_verdict(five) == ChVerdict::Allow, rows, "{what}");
         assert_eq!(m.e.committed_head_apart(), !rows, "{what}");
@@ -360,15 +363,17 @@ fn signs(view: u64, block: B256, links: &[(B256, u64, B256)]) -> [usize; 4] {
 
 /// A commit without its header, later than the committed head and earlier
 /// than the lock: on the lock's chain a member signs where that chain meets
-/// the commit, and nothing while a link is missing on the way down or once the
-/// chain leads down to the committed head without it.
+/// the commit and the committed head below it, and nothing while a link is
+/// missing on the way down or once the chain leads down without the commit.
 #[test]
 fn the_locks_chain_has_to_meet_a_commit_whose_header_is_missing() {
     let whole = [(A4, 4, A3), (A3, 3, A2), (A2, 2, C)];
     assert_eq!(signs(3, X, &whole), [0; 4], "the chain leads down to C without it");
-    assert_eq!(signs(3, A2, &whole[..2]), [1; 4], "it is on the chain");
+    assert_eq!(signs(3, A2, &whole), [1; 4], "it is on the chain");
+    assert_eq!(signs(3, A2, &whole[..2]), [0; 4], "and nothing shows it on C");
     assert_eq!(signs(3, X, &whole[..2]), [0; 4], "a link is missing");
-    assert_eq!(signs(4, A3, &whole[..1]), [1; 4], "the block that carries its certificate");
+    assert_eq!(signs(4, A3, &whole), [1; 4], "the block that carries its certificate");
+    assert_eq!(signs(4, A3, &whole[..1]), [0; 4], "nothing shows that one on C");
     assert_eq!(signs(1, X, &whole), [0; 4], "certified before the committed head, which stands on genesis without it");
 }
 
@@ -396,8 +401,8 @@ fn the_first_way_down_that_is_whole_decides_on_an_unmet_commit() {
 }
 
 /// A member that is only behind: a proposal above a commit whose header it
-/// lacks waits, and the header that joins the two lets the held vote go in
-/// the same call.
+/// lacks waits, and the header that joins the two to the committed head lets
+/// the held vote go in the same call.
 #[test]
 fn a_late_header_lets_the_held_vote_go() {
     let mut m = member(follower_of(&[5]));
@@ -407,8 +412,9 @@ fn a_late_header_lets_the_held_vote_go() {
     let justify = prepare_qc(&m.e, &m.sks, &m.vs, 3, A3);
     assert_eq!(round1(&mut m, justify), 0, "A3 is not known to stand on the commit");
     m.e.note_header_link(A3, 3, A2).expect("link");
-    assert_eq!(votes_for(&outputs(&mut m.rx), A4), 1, "its header is still missing");
+    assert_eq!(votes_for(&outputs(&mut m.rx), A4), 0, "its header is still missing");
     m.e.note_header_link(A2, 2, C).expect("link");
+    assert_eq!(votes_for(&outputs(&mut m.rx), A4), 1);
     assert_eq!(m.e.committed_head(), crate::CommittedHead::Known { hash: A2, height: 2 });
     assert_eq!(round2(&mut m), 1);
     assert!(m.e.committed_head_conflict().is_none());
@@ -1075,18 +1081,24 @@ fn a_commit_the_later_one_does_not_show_yet_holds_the_votes_until_the_headers_de
     }
 }
 
-/// What holds no vote: one the links meet before they are whole, and a lock
-/// that is no commit.
+/// What holds no vote once the links are whole: a commit they meet, and a lock
+/// that is no commit. Before that the later commit is not shown on the last
+/// placed one.
 #[test]
-fn a_commit_met_by_the_links_or_a_lock_holds_nothing() {
+fn a_commit_met_by_whole_links_or_a_lock_holds_nothing() {
+    let below = [(A3, 3, A2), (A2, 2, C)];
     let mut m = member(1);
     learn(&mut m, &[(FIVE, 5, A4), (A4, 4, A3)], &[(3, A3), (4, A4)]);
-    assert_eq!(m.e.committed_head_verdict(FIVE), ChVerdict::Allow);
+    assert!(matches!(m.e.committed_head_verdict(FIVE), ChVerdict::Wait(_)), "met by its hash alone");
     assert_eq!(m.e.commit_passed_over(), None);
+    learn(&mut m, &below, &[]);
+    assert_eq!(m.e.committed_head_verdict(FIVE), ChVerdict::Allow);
     let mut m = member(1);
     let prepared = prepare_qc(&m.e, &m.sks, &m.vs, 3, X);
     m.e.round_state.update_locked_qc(&prepared);
     learn(&mut m, &[(FIVE, 5, A4), (A4, 4, A3)], &[(4, A4)]);
+    assert!(matches!(m.e.committed_head_verdict(FIVE), ChVerdict::Wait(_)), "the gap below the commit");
+    learn(&mut m, &below, &[]);
     assert_eq!(m.e.committed_head_verdict(FIVE), ChVerdict::Allow, "a PrepareQC is no commit");
 }
 
@@ -1204,7 +1216,7 @@ fn a_prepared_lock_above_a_commit_without_its_header_waits_like_a_commit() {
         assert!(matches!(m.e.committed_head_verdict(FIVE), ChVerdict::Wait(_)), "{known}");
         assert!(matches!(m.e.committed_head_child_verdict(A4), ChVerdict::Wait(_)), "{known}");
         m.e.note_header_link(A3, 3, A2).expect("link");
-        assert_eq!(m.e.committed_head_child_verdict(A4) == ChVerdict::Allow, known == A2, "met by its hash");
+        assert!(matches!(m.e.committed_head_child_verdict(A4), ChVerdict::Wait(_)), "{known}: met by its hash or not");
         m.e.note_header_link(A2, 2, C).expect("link");
         assert_eq!(m.e.committed_head_verdict(FIVE) == ChVerdict::Allow, known == A2);
         assert_eq!(m.e.committed_head_conflict().map(|found| (found.head.0, found.other.0)), (known == X).then_some((A4, X)));
@@ -1309,8 +1321,8 @@ fn a_waiting_commit_is_placed_when_the_last_header_below_it_comes() {
 }
 
 /// The leader of the view learns the commit of its parent's parent by a
-/// message, before or after the header between them is here: it proposes in
-/// that view, on a parent known by the import alone too.
+/// message, before or after the headers between them are here: it proposes in
+/// that view as soon as they are, on a parent known by the import alone too.
 #[test]
 fn a_leader_that_learns_a_commit_by_message_proposes_in_the_same_view() {
     for (by_import, late) in [(false, false), (true, false), (false, true)] {
@@ -1326,9 +1338,9 @@ fn a_leader_that_learns_a_commit_by_message_proposes_in_the_same_view() {
         assert!(m.e.adopt_qc(&lock));
         let commit = m.commit(3, A3);
         m.give(decide(commit));
-        if late {
-            assert!(!m.e.reserve_proposal().expect("no error"), "its parent is not here");
-            learn(&mut m, &[(A4, 4, A3)], &[]);
+        if !by_import {
+            assert!(!m.e.reserve_proposal().expect("no error"), "late {late}: the way down is not here");
+            learn(&mut m, &[(A4, 4, A3), (A3, 3, A2)], &[]);
         }
         assert!(m.e.reserve_proposal().expect("a reservation"), "by the import {by_import}, late {late}");
         let own = b(0x5b);
@@ -1361,8 +1373,10 @@ fn rows_that_hold_a_waiting_commit_let_the_votes_go_and_the_headers_decide() {
                 learn(&mut m, &[], &[(4, A4)]);
             }
             assert!(matches!(m.e.committed_head_verdict(FIVE), ChVerdict::Wait(_)), "{what}");
-            assert_eq!(m.e.commits_to_join(), Some((A4, vec![(known, 3)])), "{what}");
+            assert_eq!(m.e.commits_to_join(), Some((A4, vec![(known, Some(3)), (C, Some(1))])), "{what}");
             m.e.join_passed_commit(A4, known).expect("the rows");
+            assert!(matches!(m.e.committed_head_verdict(FIVE), ChVerdict::Wait(_)), "{what}: C is not shown");
+            m.e.join_passed_commit(A4, C).expect("the rows");
             assert_eq!(m.e.commits_to_join(), None, "{what}");
             assert_eq!(m.e.commit_not_on_the_locks_chain(), None, "{what}");
             assert!(m.e.committed_head_conflict().is_none(), "{what}: no proof");
@@ -1489,7 +1503,7 @@ fn a_placed_commit_holds_the_votes_until_the_later_one_is_shown_on_it() {
 /// not say how its commit was placed. In both the missing headers are asked for
 /// and decide: another chain below the later commit is the conflict.
 #[test]
-fn a_later_commit_above_a_gap_holds_the_votes_only_after_a_start() {
+fn a_later_commit_above_a_gap_holds_the_votes_until_it_is_shown() {
     for (start, below) in [(false, C), (false, b(0x02)), (true, C), (true, b(0x02))] {
         let what = format!("after a start {start}, below it {below}");
         let gap = [(FIVE, 5, A4), (A4, 4, A3)];
@@ -1503,9 +1517,8 @@ fn a_later_commit_above_a_gap_holds_the_votes_only_after_a_start() {
         learn(&mut m, &gap, &[(4, A4)]);
         assert_eq!(m.e.committed_head(), crate::CommittedHead::Known { hash: A4, height: 4 }, "{what}");
         assert_eq!(placed(&m), Some(C), "{what}");
-        assert_eq!(matches!(m.e.committed_head_verdict(FIVE), ChVerdict::Wait(_)), start, "{what}: a vote");
-        assert_eq!(m.e.committed_head_verdict(FIVE) == ChVerdict::Allow, !start, "{what}: a vote");
-        assert_eq!(m.e.committed_head_child_verdict(A4) == ChVerdict::Allow, !start, "{what}: a proposal");
+        assert!(matches!(m.e.committed_head_verdict(FIVE), ChVerdict::Wait(_)), "{what}: a vote");
+        assert!(matches!(m.e.committed_head_child_verdict(A4), ChVerdict::Wait(_)), "{what}: a proposal");
         for (hash, height, parent) in [(A3, 3, A2), (A2, 2, below)] {
             assert_eq!(m.e.committed_head_missing_link(), Some(hash), "{what}: asked for");
             assert!(m.e.committed_head_conflict().is_none(), "{what}");

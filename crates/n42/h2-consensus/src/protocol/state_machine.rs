@@ -1661,9 +1661,9 @@ impl ConsensusEngine {
     }
 
     /// The block this member would sign for next (as in
-    /// [`Self::commit_not_on_the_locks_chain`]) and the commits of known height
-    /// that hold it back.
-    pub fn commits_to_join(&self) -> Option<(B256, Vec<(B256, u64)>)> {
+    /// [`Self::commit_not_on_the_locks_chain`]) and the commits that hold it
+    /// back, each with its height when known.
+    pub fn commits_to_join(&self) -> Option<super::committed_head::HeldBack> {
         let block = self.committed_head_wanted_block()?;
         let commits = self.committed_head.held_by(block, &self.imported_parents);
         (self.committed_head.active && !commits.is_empty()).then_some((block, commits))

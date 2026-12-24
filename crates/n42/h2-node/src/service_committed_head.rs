@@ -1124,7 +1124,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         };
         let el = self.driver.execution_layer_arc();
-        for (commit, height) in commits {
+        for (commit, height) in commits.into_iter().filter_map(|(commit, height)| Some((commit, height?))) {
             if let Some(top) = self.row_above(&el, block, (commit, height)).await
                 && let Err(err) = self.engine.join_passed_commit(top, commit)
             {
@@ -1132,6 +1132,38 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
         }
         self.check_committed_head_conflict();
+    }
+
+    /// Asks the execution layer about what holds back the votes in the step in
+    /// which it begins to, and again when that changes; the looks once a second
+    /// ([`Self::fill_committed_head_links`]) go on beside it. First its chain, a
+    /// few requests however far the last placed commit is below; then the own
+    /// headers of the commits that hold, and the chain once more. `true` when
+    /// nothing is held back any more.
+    pub(super) async fn look_below_held(&mut self) -> bool {
+        // A pull brings the headers itself, and nothing is voted for then.
+        if !self.engine.committed_head_rule_active() || self.safety_halt.is_some() || self.catch_up.is_some() {
+            return false;
+        }
+        let held = self.engine.commits_to_join();
+        if held == self.committed_head_held {
+            return false;
+        }
+        self.committed_head_held.clone_from(&held);
+        let Some((_, commits)) = held else {
+            return false;
+        };
+        self.join_passed_commits().await;
+        if self.engine.commits_to_join().is_some() {
+            for (commit, _) in commits.into_iter().filter(|(_, height)| height.is_none()) {
+                if let Some(header) = Self::el_header(self.driver.execution_layer_arc(), commit).await {
+                    self.note_wanted_header(commit, &header);
+                }
+            }
+            self.join_passed_commits().await;
+        }
+        self.committed_head_held = self.engine.commits_to_join();
+        self.committed_head_held.is_none()
     }
 
     /// The commit a start without a marker measures the others from: the

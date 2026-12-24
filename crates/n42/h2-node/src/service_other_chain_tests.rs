@@ -212,8 +212,8 @@ async fn a_commit_whose_headers_join_it_later_is_carried_out() {
         if top_first {
             assert_eq!(m.rig.svc.committed_head(), CommittedHead::Known { hash: six.0, height: 6 });
             assert_eq!(moved(&m.rig, &m.dir), Moved { lock: (six.0, 9), last_commit: (six.0, 9), ..before.clone() });
-            // The header still missing is looked for.
-            assert!(m.rig.svc.engine.committed_head_missing_links().1.contains(&four.0));
+            // The header still missing is looked for, and votes wait for it.
+            assert!(m.rig.svc.engine.committed_head_missing_links().0.contains(&four.0));
         } else {
             assert_eq!(committed_events(&first), vec![8]);
         }
@@ -1877,6 +1877,7 @@ async fn votes_after(rig: &mut Rig, comes: &[Comes<'_>], block: B256) -> Vec<u64
                 }
                 within(rig.svc.handle_output(out, &mut Vec::new())).await.expect("handled");
             }
+            rig.svc.look_below_held().await;
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
@@ -1937,12 +1938,15 @@ async fn a_healthy_member_votes_in_the_same_view_whatever_comes_first() {
             "two commits without headers" => {
                 vec![Decide(8, &five), Decide(9, &six), Proposal(&seven, 9), Body(&seven), Body(&six), Body(&five)]
             }
-            // The commit of the parent's parent, whose block never comes.
+            // The commit of the parent's parent, whose block only the layer has.
             "a prepared lock" => vec![Passed(9), Proposal(&on_five, 8), Decide(7, &four), Body(&on_five)],
             _ => vec![Proposal(&seven, 9), Body(&seven)],
         };
         let voted = if road == "a prepared lock" { on_five.0 } else { seven.0 };
         if road == "a prepared lock" {
+            for header in [&ours, &two.1, &three.1, &four.1, &five.1] {
+                hold(&rig, header);
+            }
             rig.svc.remember_imported(five.0);
         }
         let votes = votes_after(&mut rig, &comes, voted).await;
@@ -2459,4 +2463,143 @@ async fn a_start_without_the_last_block_serves_no_other_block_in_its_place() {
     let (rig, _, dir) = again(m, &[&ours.1, &two.1]).await;
     assert_eq!(rig.svc.held_below_placed, Some((ours.0, 1)));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A member on block 3 and, `gap` blocks above it, a block committed in view 9
+/// with its child: what only the execution layer has executed in between.
+struct Gap {
+    rig: Rig,
+    dir: std::path::PathBuf,
+    three: (B256, Header),
+    between: Vec<(B256, Header)>,
+    top: (B256, Header),
+    child: (B256, Header),
+}
+
+async fn gap(name: &str, gap: u64) -> Gap {
+    let Chain { m, three, .. } = chain(name).await;
+    let mut between = Vec::new();
+    let mut parent = three.0;
+    for number in 4..4 + gap {
+        between.push(block_with_qc(number, parent, 7, Vec::new()));
+        parent = between.last().expect("one").0;
+    }
+    let top = block_with_qc(4 + gap, parent, 9, Vec::new());
+    let child = block_with_qc(5 + gap, top.0, 10, Vec::new());
+    Gap { rig: m.rig, dir: m.dir, three, between, top, child }
+}
+
+/// The body of `block` is here, and the layer has executed it.
+fn executed(rig: &mut Rig, block: &(B256, Header)) {
+    rig.svc.remember_block(block.0, &block.1);
+    let extra = n42_h2_consensus::HeaderExtra::decode(&block.1.extra_data).expect("an extra");
+    rig.svc.engine.remember_header_view(block.0, extra.view);
+    rig.svc.engine.remember_parent(block.0, block.1.parent_hash);
+    rig.svc.remember_imported(block.0);
+    for event in [ConsensusEvent::BlockImported(block.0), ConsensusEvent::BlockDurable(block.0)] {
+        rig.svc.tell_engine(event).expect("the import");
+    }
+}
+
+/// The proposal of view 10 for the child, on the certificate of the block below
+/// it.
+fn propose(rig: &mut Rig, top: B256, child: B256) {
+    let qc = engine_qc(&prepare_qc(&rig.svc, &rig.keys, &[0, 1, 2], 9, top));
+    let message = proposal(rig, 10, child, qc);
+    rig.svc.accept_message(message);
+}
+
+/// A later commit above blocks whose headers are not here, and a layer that has
+/// executed them: the vote for its child leaves in the step in which that is
+/// executed, in the view of the proposal, whether the commit was known before
+/// its block came, before that was executed or after. The layer's chain answers,
+/// however long the gap is, not the headers one by one.
+#[tokio::test]
+async fn a_vote_above_a_gap_the_layer_has_executed_leaves_in_the_same_step() {
+    for between in [1, 64, 5_000] {
+        for order in ["before its body", "before its execution", "after it"] {
+            let what = format!("{between} blocks between, the commit comes {order}");
+            let Gap { mut rig, dir, three, between, top, child } = gap("gap-same-step", between).await;
+            for (_, header) in std::iter::once(&three).chain(&between) {
+                hold(&rig, header);
+            }
+            let executed = |rig: &mut Rig, block: &(B256, Header)| {
+                hold(rig, &block.1);
+                executed(rig, block);
+            };
+            let qc = commit_qc(&rig, 9, top.0);
+            if order == "before its execution" {
+                rig.svc.remember_block(top.0, &top.1);
+            }
+            if order == "after it" {
+                executed(&mut rig, &top);
+                drained(&mut rig).await;
+            }
+            rig.svc.accept_message(decide(qc));
+            drained(&mut rig).await;
+            if order != "after it" {
+                executed(&mut rig, &top);
+                drained(&mut rig).await;
+            }
+            assert_eq!(rig.svc.engine.current_view(), 10, "{what}");
+            assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(three.0), "{what}");
+            // A leader builds on it in this view.
+            assert_eq!(rig.svc.engine.committed_head_child_verdict(top.0), n42_h2_consensus::ChVerdict::Allow, "{what}");
+            propose(&mut rig, top.0, child.0);
+            drained(&mut rig).await;
+            assert!(rig.svc.engine.last_voted_view() < 10, "{what}: not executed yet");
+            executed(&mut rig, &child);
+            drained(&mut rig).await;
+            assert_eq!((rig.svc.engine.last_voted_view(), rig.svc.engine.current_view()), (10, 10), "{what}");
+            assert!(rig.svc.engine.header_link(&between[0].0).is_none(), "{what}: not by the headers");
+            assert!(rig.svc.safety_halt().is_none(), "{what}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// While the layer does not show the way down, because it does not answer for
+/// the block or has another one than the last placed there, nothing is signed
+/// above the gap. The wait is reported at a bounded rate, and the headers end
+/// it: with the vote, or with the halt where they show another chain.
+#[tokio::test]
+async fn a_vote_above_a_gap_the_layer_does_not_show_waits_for_the_headers() {
+    for (layer, beside) in [("does not answer", false), ("has another", false), ("has another", true)] {
+        let what = format!("the layer {layer}, the headers beside {beside}");
+        let Gap { mut rig, dir, three, mut between, mut top, mut child } = gap("gap-waits", 1).await;
+        let other = block_with_qc(3, three.1.parent_hash, 8, Vec::new());
+        if beside {
+            between = vec![block_with_qc(4, other.0, 7, Vec::new())];
+            top = block_with_qc(5, between[0].0, 9, Vec::new());
+            child = block_with_qc(6, top.0, 10, Vec::new());
+        }
+        if layer == "has another" {
+            for header in [&other.1, &top.1, &child.1] {
+                hold(&rig, header);
+            }
+        }
+        let qc = commit_qc(&rig, 9, top.0);
+        rig.svc.accept_message(decide(qc));
+        executed(&mut rig, &top);
+        propose(&mut rig, top.0, child.0);
+        executed(&mut rig, &child);
+        let now = std::time::Instant::now();
+        for _ in 0..3 {
+            look(&mut rig).await;
+            assert!(rig.svc.engine.last_voted_view() < 10, "{what}");
+            assert!(matches!(rig.svc.engine.committed_head_child_verdict(top.0), n42_h2_consensus::ChVerdict::Wait(_)), "{what}");
+        }
+        assert!(!rig.svc.report_committed_head_wait(now), "{what}: too early");
+        let later = |seconds| now + Duration::from_secs(seconds);
+        assert_eq!([61, 62, 122].map(|at| rig.svc.report_committed_head_wait(later(at))), [true, false, true], "{what}");
+        assert!(rig.svc.engine.committed_head_missing_links().0.contains(&between[0].0), "{what}: asked for");
+        rig.svc.remember_block(between[0].0, &between[0].1);
+        if beside {
+            rig.svc.remember_block(other.0, &other.1);
+        }
+        drained(&mut rig).await;
+        assert_eq!(rig.svc.safety_halt().is_some(), beside, "{what}");
+        assert_eq!(rig.svc.engine.last_voted_view() == 10, !beside, "{what}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

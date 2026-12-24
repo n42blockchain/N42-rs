@@ -556,6 +556,32 @@ pub fn decode_bound_block_body(
     Ok(body)
 }
 
+/// Checks a snapshot bundle's `next-block.rlp` against the header after the
+/// snapshot (`header_hash`): canonical block RLP of exactly that header, the
+/// transactions and the rewards those of its roots, no ommers, and on profile 1
+/// a zero ommers hash, no verifiers and no fifth item. What executing the block
+/// gives is for the block after it to say.
+pub fn check_next_block(encoded: &[u8], header_hash: B256, profile1: bool) -> Result<RawBlockBody, String> {
+    let body = decode_raw_block_body_with(encoded, None, N42HeaderProfile::Gov5H2, profile1).map_err(|err| err.to_string())?;
+    if body.block_hash != header_hash {
+        return Err(format!("it holds block {} {}, not the block {header_hash} of the next header", body.header.number, body.block_hash));
+    }
+    // The block has no place for ommers; its header says there are none.
+    if profile1 && body.header.ommers_hash != B256::ZERO {
+        return Err(format!("its ommers hash is {}, not zero", body.header.ommers_hash));
+    }
+    if alloy_consensus::proofs::ordered_trie_root_encoded(&body.transactions) != body.header.transactions_root {
+        return Err("its transactions do not hash to the header's transactions root".to_owned());
+    }
+    if body.header.withdrawals_root.is_none() && !body.rewards.is_empty() {
+        return Err("it has rewards and its header has no root for them".to_owned());
+    }
+    if profile1 && encode_block_rlp_raw(&body.header, &body.transactions, &body.rewards, None) != encoded {
+        return Err("it is not in canonical RLP".to_owned());
+    }
+    Ok(body)
+}
+
 /// A slice of `whole` for `part`, which must lie inside it.
 pub fn shared_slice(whole: &Bytes, part: &[u8]) -> Bytes {
     let start = part.as_ptr() as usize - whole.as_ptr() as usize;

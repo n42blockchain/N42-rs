@@ -919,6 +919,24 @@ pub fn encode_block_reply(reply: &BlockReply) -> Result<Vec<u8>, crate::status::
     }
 }
 
+/// The inverse of [`encode_block_reply`] for a successful reply held as a
+/// whole (a file): the block, or why the bytes are not one. A reply decodes to
+/// at most `max_decoded` bytes, and nothing may follow it.
+pub fn decode_block_reply(bytes: &[u8], max_decoded: u64) -> Result<BlockChunk, String> {
+    let (code, rest) = bytes.split_first().ok_or("empty")?;
+    if *code != RESPONSE_CODE_SUCCESS {
+        return Err(format!("reply code {code}, not a block"));
+    }
+    let (digest, framed) = rest.split_first_chunk::<4>().ok_or("no fork digest")?;
+    match crate::status::framed_len_limit(framed, max_decoded).map_err(|err| err.to_string())? {
+        Some(len) if len == framed.len() => {}
+        Some(len) => return Err(format!("{} bytes after the block", framed.len().saturating_sub(len))),
+        None => return Err("cut off".to_owned()),
+    }
+    let rlp = crate::status::unframe_payload_limit(framed, max_decoded).map_err(|err| err.to_string())?;
+    Ok(BlockChunk { fork_digest: *digest, rlp: rlp.into() })
+}
+
 /// The request-response behaviour for the protocol.
 pub type BlockByHashBehaviour = PerPeer<BlockByHashCodec>;
 
@@ -1340,6 +1358,22 @@ mod block_by_hash_tests {
         let proto = block_by_hash_protocol();
         let reply = block_on(codec.read_response(&proto, &mut futures::io::Cursor::new(bytes))).unwrap();
         assert_eq!(reply.message, Ok(chunk));
+    }
+
+    /// The reply as a whole in a file: the same block, and nothing cut off,
+    /// added, oversized or refused passes for one.
+    #[test]
+    fn a_whole_reply_decodes_strictly() {
+        let chunk = BlockChunk { fork_digest: [1, 2, 3, 4], rlp: alloy_primitives::Bytes::from(vec![7u8; 100_000]) };
+        let bytes = encode_block_reply(&Ok(chunk.clone())).unwrap();
+        assert_eq!(decode_block_reply(&bytes, 100_000), Ok(chunk));
+        assert!(decode_block_reply(&bytes, 99_999).is_err(), "over the bound");
+        assert_eq!(decode_block_reply(&[&bytes[..], b"x"].concat(), 100_000), Err("1 bytes after the block".to_owned()));
+        for cut in [0, 1, 4, 5, 6, bytes.len() / 2, bytes.len() - 1] {
+            assert!(decode_block_reply(&bytes[..cut], 100_000).is_err(), "cut at {cut}");
+        }
+        let miss = encode_block_by_hash_reply(&Err("block not found".into())).unwrap();
+        assert!(decode_block_reply(&miss, 100_000).is_err());
     }
 
     #[test]

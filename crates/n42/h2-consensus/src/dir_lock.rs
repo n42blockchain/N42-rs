@@ -9,7 +9,9 @@
 //! that ends. The directory's own lock stands also when the file is deleted or
 //! another one is put in its place. The file is no part of the journal: it
 //! holds only the process id of its last holder, for the message of a refused
-//! start, and that process may have ended long ago.
+//! start, and that process may have ended long ago. A reader of the directory
+//! takes both locks as well and leaves the file as it is
+//! ([`DirLock::take_as_it_is`]).
 //!
 //! Not covered:
 //! - a network file system or a shared folder: its locks may hold on one host
@@ -23,6 +25,7 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
+use std::os::fd::{AsRawFd as _, RawFd};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
@@ -33,7 +36,8 @@ pub const LOCK_FILE: &str = "consensus.lock";
 #[derive(Debug)]
 pub struct DirLock {
     dir: File,
-    file: File,
+    /// `None` for a reader of a directory that has no lock file.
+    file: Option<File>,
 }
 
 impl DirLock {
@@ -47,10 +51,30 @@ impl DirLock {
         try_lock(&dir, &path)?;
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&path)?;
         try_lock(&file, &path)?;
-        let mut held = Self { dir, file };
-        held.file.set_len(0)?;
-        writeln!(held.file, "{}", std::process::id())?;
-        Ok(held)
+        file.set_len(0)?;
+        writeln!(&file, "{}", std::process::id())?;
+        Ok(Self { dir, file: Some(file) })
+    }
+
+    /// Takes the locks of `dir` as [`Self::take`] does, and makes and changes no
+    /// file in it: without a lock file there the directory's own lock is the
+    /// whole hold, which every holder needs.
+    pub fn take_as_it_is(dir: &Path) -> io::Result<Self> {
+        let path = dir.join(LOCK_FILE);
+        let dir = File::open(dir)?;
+        try_lock(&dir, &path)?;
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self { dir, file: None }),
+            Err(error) => return Err(error),
+        };
+        try_lock(&file, &path)?;
+        Ok(Self { dir, file: Some(file) })
+    }
+
+    /// The descriptors of the hold, for a look at who has the directory open.
+    pub fn descriptors(&self) -> impl Iterator<Item = RawFd> + '_ {
+        std::iter::once(&self.dir).chain(&self.file).map(|file| file.as_raw_fd())
     }
 }
 
@@ -70,7 +94,9 @@ impl Drop for DirLock {
     /// Closing the files is not enough while a child that was just forked
     /// still has a copy of them.
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        if let Some(file) = &self.file {
+            let _ = file.unlock();
+        }
         let _ = self.dir.unlock();
     }
 }
@@ -110,6 +136,36 @@ mod tests {
         DirLock::take(dir.path()).expect("free again");
     }
 
+    /// A reader holds the directory as a member does, whether the lock file is
+    /// there or not, and leaves it as it was.
+    #[test]
+    fn a_reader_takes_both_locks_and_writes_nothing() {
+        for with_file in [false, true] {
+            let dir = tempfile::tempdir().expect("a dir");
+            let path = dir.path().join(LOCK_FILE);
+            if with_file {
+                std::fs::write(&path, "7\n").expect("written");
+            }
+            let held = DirLock::take_as_it_is(dir.path()).expect("free");
+            assert_eq!(held.descriptors().count(), 1 + usize::from(with_file));
+            refused(dir.path());
+            let again = DirLock::take_as_it_is(dir.path()).expect_err("taken");
+            assert_eq!(again.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(std::fs::read(&path).ok(), with_file.then(|| b"7\n".to_vec()), "as it was");
+            drop(held);
+
+            let member = DirLock::take(dir.path()).expect("free again");
+            let error = DirLock::take_as_it_is(dir.path()).expect_err("a member has it");
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            drop(member);
+        }
+        // The file's lock alone refuses a reader, too.
+        let dir = tempfile::tempdir().expect("a dir");
+        let file = File::create(dir.path().join(LOCK_FILE)).expect("made");
+        file.try_lock().expect("free");
+        DirLock::take_as_it_is(dir.path()).expect_err("taken");
+    }
+
     /// The file's own lock counts too: a holder of it alone is a holder.
     #[test]
     fn a_lock_on_the_file_alone_refuses_too() {
@@ -127,7 +183,7 @@ mod tests {
     fn a_dropped_hold_is_free_while_its_descriptors_have_copies() {
         let dir = tempfile::tempdir().expect("a dir");
         let held = DirLock::take(dir.path()).expect("free");
-        let copies = [held.dir.try_clone().expect("a copy"), held.file.try_clone().expect("a copy")];
+        let copies = [&held.dir, held.file.as_ref().expect("made")].map(|file| file.try_clone().expect("a copy"));
         drop(held);
         DirLock::take(dir.path()).expect("free again");
         drop(copies);

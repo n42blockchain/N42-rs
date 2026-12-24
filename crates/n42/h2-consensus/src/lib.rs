@@ -41,7 +41,7 @@ pub mod deferred_depth;
 pub mod committee_pool;
 pub mod compact_body;
 pub use block_body::{
-    body_fits_header, check_profile1_body_shape, decode_bound_block_body, gov5_wire_len, decode_raw_block_body_ref_with, decode_raw_block_body_ref_within,
+    body_fits_header, check_next_block, check_profile1_body_shape, decode_bound_block_body, gov5_wire_len, decode_raw_block_body_ref_with, decode_raw_block_body_ref_within,
     decode_raw_block_body_with, decode_raw_block_body_within, BodyLimits, MAX_BODY_REWARDS, profile1_body_rules, set_profile1_body_rules,
     decode_block_body_header, decode_raw_block_body, decode_raw_block_body_ref,
     encode_block_rlp_raw, validate_body_header, BlockBodyError, RawBlockBody, RawBlockBodyRef,

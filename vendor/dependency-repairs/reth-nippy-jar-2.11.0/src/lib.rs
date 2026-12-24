@@ -1350,6 +1350,54 @@ mod tests {
         assert_eq!(jar.rows, rows.len() - 3 + more.len());
     }
 
+    /// `delete` removes the data file first: an end right after it leaves the `.off` and the
+    /// `.conf`, and nothing of them may be taken over by a new jar of the same name.
+    #[test]
+    fn a_new_jar_takes_nothing_over_from_an_interrupted_delete() {
+        let old: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i; 1 + i as usize]).collect();
+        let new: Vec<Vec<u8>> = (0..12u8).map(|i| vec![0xa0 + i; 20 - i as usize]).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jar");
+        let write = |rows: &[Vec<u8>]| {
+            let mut writer = NippyJarWriter::new(NippyJar::new_without_header(1, &path)).unwrap();
+            for row in rows {
+                writer.append_column(Some(Ok(row))).unwrap();
+            }
+            writer.commit().unwrap();
+        };
+        write(&old);
+        std::fs::remove_file(&path).unwrap();
+        write(&new);
+
+        // As written, and after the check that every later start makes.
+        for _ in 0..2 {
+            let jar = NippyJar::load_without_header(&path).unwrap();
+            assert_eq!(jar.rows, new.len());
+            let mut cursor = NippyJarCursor::new(&jar).unwrap();
+            for row in &new {
+                assert_eq!(cursor.next_row().unwrap().unwrap()[..], [&row[..]]);
+            }
+            drop(cursor);
+            assert_eq!(NippyJarWriter::new(jar).unwrap().rows(), new.len());
+        }
+    }
+
+    /// The `.off` is fresh before the data file appears, so an end between the two leaves no
+    /// data file beside old offsets.
+    #[test]
+    #[cfg(unix)]
+    fn old_offsets_are_gone_before_the_data_file_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jar");
+        let jar = NippyJar::new_without_header(1, &path);
+        std::fs::write(jar.offsets_path(), [8; 89]).unwrap();
+        // The data file cannot be made.
+        std::os::unix::fs::symlink(dir.path().join("none/jar"), &path).unwrap();
+        let offsets = jar.offsets_path();
+        assert!(NippyJarWriter::new(jar).is_err());
+        assert_eq!(std::fs::read(offsets).unwrap(), [8, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
     #[test]
     fn append_encoded_rows_rejects_other_shapes() {
         let dir = tempfile::tempdir().unwrap();

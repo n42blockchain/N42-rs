@@ -335,7 +335,7 @@ async fn a_bulk_range_read_serves_what_the_block_by_block_read_does() {
         let mut replies = Vec::new();
         for flags in [0, 1] {
             let (reply, _) =
-                within(serve_range_v2_metered(&el, v2(start, count, flags), &budget, ServeCeiling::Height(ceiling), None)).await;
+                within(serve_range_v2_metered(&el, v2(start, count, flags), &budget, ServeCeiling::Height(ceiling), super::range_room::Allowance::default())).await;
             replies.push(v2_bytes(&reply));
         }
         by_block.push((served.rlps.clone(), replies));
@@ -346,7 +346,7 @@ async fn a_bulk_range_read_serves_what_the_block_by_block_read_does() {
         assert_eq!(served.rlps, want, "start {start} count {count} ceiling {ceiling}");
         for (flags, want) in [0, 1].into_iter().zip(want_v2) {
             let (reply, _) =
-                within(serve_range_v2_metered(&el, v2(start, count, flags), &budget, ServeCeiling::Height(ceiling), None)).await;
+                within(serve_range_v2_metered(&el, v2(start, count, flags), &budget, ServeCeiling::Height(ceiling), super::range_room::Allowance::default())).await;
             assert_eq!(v2_bytes(&reply), want, "/2 start {start} count {count} ceiling {ceiling} flags {flags}");
         }
     }
@@ -385,9 +385,9 @@ async fn nothing_below_the_snapshot_is_served_to_peers() {
         assert!(range(1, 10).await.rlps.is_empty(), "bulk {bulk}: a range starting below H+1 is unknown");
         assert!(range(3, 10).await.rlps.is_empty(), "bulk {bulk}");
         assert_eq!(numbers(&range(4, 10).await.rlps), vec![4, 5, 6], "bulk {bulk}");
-        let (reply, _) = within(serve_range_v2_metered(&el, v2(2, 10), &budget, ceiling, None)).await;
+        let (reply, _) = within(serve_range_v2_metered(&el, v2(2, 10), &budget, ceiling, super::range_room::Allowance::default())).await;
         assert_eq!(v2_items(&reply), 0, "bulk {bulk}: /2 below H+1");
-        let (reply, _) = within(serve_range_v2_metered(&el, v2(4, 10), &budget, ceiling, None)).await;
+        let (reply, _) = within(serve_range_v2_metered(&el, v2(4, 10), &budget, ceiling, super::range_room::Allowance::default())).await;
         assert_eq!(v2_items(&reply), 3, "bulk {bulk}: /2 from H+1");
     }
     // By hash: a block below H+1 is not here; one above is.
@@ -1295,6 +1295,9 @@ async fn a_rejected_body_is_forgotten_so_the_next_copy_is_taken() {
 
 #[path = "service_checks_tests.rs"]
 mod checks_tests;
+
+#[path = "service_range_room_tests.rs"]
+mod range_room_tests;
 
 #[path = "service_unwoken_tests.rs"]
 mod unwoken_tests;

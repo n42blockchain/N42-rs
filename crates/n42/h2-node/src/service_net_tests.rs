@@ -2834,7 +2834,7 @@ async fn a_skipped_pulled_block_is_served_only_from_the_layers_chain() {
         pull_from_third(&mut b, 4, &blocks[..4]).await;
         let budget = Arc::new(tokio::sync::Semaphore::new(1 << 20));
         let request = RangeRequest { start: 3, count: 1, step: 1 };
-        let range = serve_range_metered(&b.el, request, &budget, b.svc.serve_ceiling(), None).await;
+        let range = serve_range_metered(&b.el, request, &budget, b.svc.serve_ceiling(), super::range_room::Allowance::default()).await;
         let served = range.rlps.first().map(|rlp| {
             n42_h2_net::decode_block_rlp_raw(rlp, HeaderProfile::Ethereum).expect("a body").header.hash_slow()
         });

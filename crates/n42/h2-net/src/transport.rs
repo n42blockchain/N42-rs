@@ -237,11 +237,16 @@ impl TransportConfig {
         }
     }
 
-    /// The bounds bodies are read within.
-    fn body_reads(&self) -> crate::rpc::ReadBounds {
+    /// The chain's block gas limit, where it is known.
+    fn known_gas_limit(&self) -> Option<u64> {
         let rules = self.profile1.as_ref().and_then(|profile1| profile1.header_rules.as_ref());
         let constant = rules.filter(|rules| rules.is_profile1()).map(|rules| rules.gas_limit);
-        let gas_limit = constant.or(self.block_gas_limit).unwrap_or(0);
+        constant.or(self.block_gas_limit)
+    }
+
+    /// The bounds bodies are read within.
+    fn body_reads(&self) -> crate::rpc::ReadBounds {
+        let gas_limit = self.known_gas_limit().unwrap_or(0);
         let max = crate::config::max_block_chunk();
         let largest = crate::config::largest_body(gas_limit, max);
         if largest as u64 == max {
@@ -250,6 +255,12 @@ impl TransportConfig {
         let reads = crate::rpc::ReadBounds::bodies(largest);
         tracing::info!(target: "n42.h2.net", gas_limit, largest, ?reads, "room for block bodies");
         reads
+    }
+
+    /// The bytes of the largest block body the chain can have; the message
+    /// bound where its gas limit is not known.
+    fn largest_block(&self) -> usize {
+        crate::config::largest_body(self.known_gas_limit().unwrap_or(u64::MAX), crate::config::max_block_chunk())
     }
 
     /// Holds connections only with the fleet's peer ids plus `allowlist.extra`
@@ -2769,6 +2780,8 @@ pub struct H2V4Transport {
     bodies: crate::body_check::UnderWay,
     /// The configured fleet members' peer ids (static).
     fleet_peers: Vec<PeerId>,
+    /// The bytes of the chain's largest block body.
+    largest_block: usize,
     /// The connection allowlist's counters, when it is configured.
     allowlist_stats: Option<std::sync::Arc<crate::allowlist::AllowlistStats>>,
 }
@@ -2799,6 +2812,7 @@ impl H2V4Transport {
     /// validator's fleet generally does.
     pub fn with_keypair(config: TransportConfig, keypair: Keypair) -> Result<Self, TransportError> {
         let views = config.profile1.as_ref().map(|p| p.views.clone());
+        let largest_block = config.largest_block();
         let core = TransportCore::with_keypair(config, keypair)?;
         Ok(Self {
             identity: core.identity(),
@@ -2806,6 +2820,7 @@ impl H2V4Transport {
             commit_qc_peers: core.v11.commit_qc_peers(),
             views,
             fleet_peers: core.fleet_peer_ids(),
+            largest_block,
             allowlist_stats: core.allowlist_stats(),
             bodies: core.bodies.as_ref().map(BodyChecks::under_way).unwrap_or_default(),
             order: Default::default(),
@@ -2823,6 +2838,7 @@ impl H2V4Transport {
     /// kind keep the order the swarm produced them in.
     pub fn with_keypair_off_loop(config: TransportConfig, keypair: Keypair) -> Result<Self, TransportError> {
         let views = config.profile1.as_ref().map(|p| p.views.clone());
+        let largest_block = config.largest_block();
         let core = TransportCore::with_keypair(config, keypair)?;
         Ok(Self {
             identity: core.identity(),
@@ -2830,6 +2846,7 @@ impl H2V4Transport {
             commit_qc_peers: core.v11.commit_qc_peers(),
             views,
             fleet_peers: core.fleet_peer_ids(),
+            largest_block,
             allowlist_stats: core.allowlist_stats(),
             bodies: core.bodies.as_ref().map(BodyChecks::under_way).unwrap_or_default(),
             order: Default::default(),
@@ -2983,6 +3000,12 @@ impl H2V4Transport {
     /// `/p2p/` part): the peers a validator answers view reports for.
     pub fn fleet_peer_ids(&self) -> &[PeerId] {
         &self.fleet_peers
+    }
+
+    /// The bytes of the largest block body the chain can have, by its gas
+    /// limit; the message bound where that is not known.
+    pub const fn largest_block(&self) -> usize {
+        self.largest_block
     }
 
     /// Peers this node can hold connections to at once: the inbound cap

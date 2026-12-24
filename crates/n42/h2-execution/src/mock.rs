@@ -124,6 +124,8 @@ pub struct MockBehaviour {
     /// Whether this execution layer reads a range in one call
     /// (`blocks_by_range`); `false` answers `None`, as a stock one does.
     pub bulk_ranges: bool,
+    /// The bytes after which that read ends, when fewer than asked for.
+    pub bulk_range_bytes: Option<usize>,
     /// Whether this execution layer imports a committed run in one call
     /// (`import_range`, each block as `new_payload` would take it); `false`
     /// answers `None`, as a stock one does.
@@ -159,6 +161,7 @@ impl Default for MockBehaviour {
             forkchoice_delay: None,
             check_refused: false,
             bulk_ranges: false,
+            bulk_range_bytes: None,
             range_imports: false,
             lowest_available: 0,
         }
@@ -724,9 +727,11 @@ impl ExecutionLayer for MockExecutionLayer {
     }
 
     async fn blocks_by_range(&self, start: u64, count: u64, max_bytes: usize) -> Result<Option<Vec<ChainBlock>>, ElError> {
-        if !self.behaviour.lock().expect("mock behaviour lock").bulk_ranges {
+        let behaviour = self.behaviour.lock().expect("mock behaviour lock").clone();
+        if !behaviour.bulk_ranges {
             return Ok(None);
         }
+        let max_bytes = behaviour.bulk_range_bytes.map_or(max_bytes, |most| most.min(max_bytes));
         let state = self.state.lock().expect("mock state lock");
         let mut out = Vec::new();
         let mut bytes = 0usize;

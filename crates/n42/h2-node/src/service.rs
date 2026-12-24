@@ -728,6 +728,8 @@ pub struct H2Service<E> {
     /// The bytes range replies may hold at once, in KiB, for every peer
     /// together ([`MAX_SERVE_BYTES`]).
     serve_bytes: Arc<tokio::sync::Semaphore>,
+    /// The places kept for listed members, and who waits for one.
+    range_room: range_room::RangeRoom,
     /// Fills and block-by-hash requests being served off the loop: their
     /// own share, so range pulls never refuse a vote-path fill.
     fill_slots: SharedServeSlots,
@@ -1183,6 +1185,13 @@ impl ByteBucket {
         let secs = now.saturating_duration_since(self.at).as_secs_f64();
         self.tokens = rate.mul_add(secs, self.tokens).min(burst);
         self.at = now;
+    }
+
+    /// Whether `bucket` holds anything (refilled first).
+    fn allows(bucket: &SharedBucket, rate: (f64, f64)) -> bool {
+        let mut bucket = bucket.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        bucket.refill(rate, std::time::Instant::now());
+        bucket.tokens > 0.0
     }
 
     /// Takes `bytes` from `bucket`: whether it still holds anything.
@@ -1903,6 +1912,8 @@ enum Served {
         restored: Option<(B256, u64)>,
         slot: ServeSlot,
     },
+    /// A request about ranges that waited for a place and got none.
+    Refused { peer: PeerId, to: Unserved, rated: bool },
     /// A range this node asked for, with the bodies whose transactions root was
     /// computed.
     Pulled {
@@ -2561,6 +2572,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 .map_err(|err| err.to_string())
         }));
         let max_connected_peers = transport.max_connected_peers();
+        let largest_block = transport.largest_block();
         let consensus_msg_on = transport.speaks_consensus_msg();
         let mut checks = checks::Checks::new();
         checks.queue.configure(transport.fleet_peer_ids().iter().copied());
@@ -2707,6 +2719,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             pending_block_requests: Vec::new(),
             serve_slots: ServeSlots::shared(MAX_SERVES_PER_PEER, MAX_SERVES_IN_FLIGHT),
             serve_bytes: Arc::new(tokio::sync::Semaphore::new(MAX_SERVE_BYTES >> 10)),
+            range_room: range_room::RangeRoom::new(largest_block),
             fill_slots: ServeSlots::shared(MAX_FILL_SERVES_PER_PEER, MAX_FILL_SERVES_IN_FLIGHT),
             fill_bytes: FillBudget::new(MAX_FILL_SERVE_BYTES >> 10),
             verified_header_qcs: std::cell::RefCell::default(),
@@ -5291,72 +5304,79 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // Committed blocks only (sync standard Q-S5, B4): the
                 // execution layer's canonical chain also holds the head
                 // consensus has not committed and blocks pulled unproven.
-                if !self.range_bucket_allows(peer) {
-                    // Over its byte rate (sync standard §6.3): refused before
-                    // the first block, which a client backs off from.
-                    self.range_rate_limited += 1;
-                    debug!(target: "n42.h2.node", %peer, ?request, "peer over its range byte rate; range refused");
-                    self.transport.respond_range_error(channel, "server busy: rate limited".to_owned());
-                } else if let Some(slot) = ServeSlot::take(&self.serve_slots, peer) {
-                    let el = self.driver.execution_layer_arc();
-                    let back = self.served_txns.0.clone();
-                    let budget = self.serve_bytes.clone();
-                    let ceiling = self.serve_ceiling();
-                    let meter = self.range_buckets.get(&peer).map(|bucket| (Arc::clone(bucket), self.range_rate));
-                    tokio::spawn(async move {
-                        let range = serve_range_metered(&*el, request, &budget, ceiling, meter).await;
-                        let _ = back.send(Served::Range { peer, request, channel, range, slot }).await;
-                    });
-                } else {
-                    debug!(target: "n42.h2.node", %peer, ?request, "too many requests in flight; range refused");
-                    self.transport.respond_range_error(channel, "server busy".to_owned());
+                //
+                // Over its byte rate (sync standard §6.3) or without a place
+                // it is refused before the first block, which a client backs
+                // off from; a listed member's waits for both a while.
+                match self.admit_range(peer, true) {
+                    Err(rated) => self.refuse_range(peer, Unserved::V1(channel), rated),
+                    Ok(admitted) => {
+                        let el = self.driver.execution_layer_arc();
+                        let back = self.served_txns.0.clone();
+                        let budget = self.serve_bytes.clone();
+                        let ceiling = self.serve_ceiling();
+                        tokio::spawn(async move {
+                            let served = match admitted.place().await {
+                                Err(rated) => Served::Refused { peer, to: Unserved::V1(channel), rated },
+                                Ok((slot, allowance)) => {
+                                    let range = serve_range_metered(&*el, request, &budget, ceiling, allowance).await;
+                                    Served::Range { peer, request, channel, range, slot }
+                                }
+                            };
+                            let _ = back.send(served).await;
+                        });
+                    }
                 }
             }
             TransportEvent::RangeV2Request { peer, request, channel } => {
                 // Sync v1.1 §5.1, under the same rate, slots, byte budget
                 // and committed ceiling as `/1`.
-                use n42_h2_net::sync_v11::{bodies::RangeV2Reply, frame};
-                if !self.range_bucket_allows(peer) {
-                    self.range_rate_limited += 1;
-                    debug!(target: "n42.h2.node", %peer, ?request, "peer over its range byte rate; bodies_by_range/2 refused");
-                    self.transport.respond_range_v2(channel, RangeV2Reply::Refused(sync_v11_rate_limited()), None);
-                } else if let Some(slot) = ServeSlot::take(&self.serve_slots, peer) {
-                    let el = self.driver.execution_layer_arc();
-                    let back = self.served_txns.0.clone();
-                    let budget = self.serve_bytes.clone();
-                    let ceiling = self.serve_ceiling();
-                    let meter = self.range_buckets.get(&peer).map(|bucket| (Arc::clone(bucket), self.range_rate));
-                    tokio::spawn(async move {
-                        let (reply, range) = serve_range_v2_metered(&*el, request, &budget, ceiling, meter).await;
-                        let _ = back.send(Served::RangeV2 { peer, channel, reply, range, slot }).await;
-                    });
-                } else {
-                    debug!(target: "n42.h2.node", %peer, ?request, "too many requests in flight; bodies_by_range/2 refused");
-                    // Spec §6.3: over quota is RATE_LIMITED with a decimal
-                    // retry_after_ms (gov5 sends "1000"), not SERVER_ERROR.
-                    let busy = frame::CodeError { code: frame::CODE_RATE_LIMITED, message: "1000".to_owned() };
-                    self.transport.respond_range_v2(channel, RangeV2Reply::Refused(busy), None);
+                match self.admit_range(peer, true) {
+                    Err(rated) => self.refuse_range(peer, Unserved::V2(channel), rated),
+                    Ok(admitted) => {
+                        let el = self.driver.execution_layer_arc();
+                        let back = self.served_txns.0.clone();
+                        let budget = self.serve_bytes.clone();
+                        let ceiling = self.serve_ceiling();
+                        tokio::spawn(async move {
+                            let served = match admitted.place().await {
+                                Err(rated) => Served::Refused { peer, to: Unserved::V2(channel), rated },
+                                Ok((slot, allowance)) => {
+                                    let (reply, range) =
+                                        serve_range_v2_metered(&*el, request, &budget, ceiling, allowance).await;
+                                    Served::RangeV2 { peer, channel, reply, range, slot }
+                                }
+                            };
+                            let _ = back.send(served).await;
+                        });
+                    }
                 }
             }
             TransportEvent::CommitQcRequest { peer, request, channel } => {
                 // Sync v1.1 §5.2: a commit QC reaching a committed block,
                 // from the execution layer's canonical headers and the
                 // engine's persisted commit QC. Shares the range slots.
-                if let Some(slot) = ServeSlot::take(&self.serve_slots, peer) {
-                    let el = self.driver.execution_layer_arc();
-                    let back = self.served_txns.0.clone();
-                    let ceiling = self.serve_ceiling();
-                    // A restored QC that failed its check is never served.
-                    let last = self.carried_commit().and_then(|last| wire_bridge::qc_to_wire(&last).ok());
-                    tokio::spawn(async move {
-                        let (head, restored) = resolve_serve_ceiling(&*el, ceiling).await;
-                        let source = ElCommitQcSource { el: &*el, head, last };
-                        let reply = n42_h2_net::sync_v11::commit_qc::serve_commit_qc(&source, request).await;
-                        let _ = back.send(Served::CommitQc { peer, channel, reply, restored, slot }).await;
-                    });
-                } else {
-                    debug!(target: "n42.h2.node", %peer, ?request, "too many requests in flight; commit_qc/1 refused");
-                    self.transport.respond_commit_qc(channel, Err(sync_v11_rate_limited()));
+                match self.admit_range(peer, false) {
+                    Err(rated) => self.refuse_range(peer, Unserved::CommitQc(channel), rated),
+                    Ok(admitted) => {
+                        let el = self.driver.execution_layer_arc();
+                        let back = self.served_txns.0.clone();
+                        let ceiling = self.serve_ceiling();
+                        // A restored QC that failed its check is never served.
+                        let last = self.carried_commit().and_then(|last| wire_bridge::qc_to_wire(&last).ok());
+                        tokio::spawn(async move {
+                            let served = match admitted.place().await {
+                                Err(rated) => Served::Refused { peer, to: Unserved::CommitQc(channel), rated },
+                                Ok((slot, _)) => {
+                                    let (head, restored) = resolve_serve_ceiling(&*el, ceiling).await;
+                                    let source = ElCommitQcSource { el: &*el, head, last };
+                                    let reply = n42_h2_net::sync_v11::commit_qc::serve_commit_qc(&source, request).await;
+                                    Served::CommitQc { peer, channel, reply, restored, slot }
+                                }
+                            };
+                            let _ = back.send(served).await;
+                        });
+                    }
                 }
             }
             TransportEvent::CommitQcFetched { peer, request, reply } => self.commit_qc_fetched(peer, request, reply),
@@ -11163,6 +11183,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
                 self.transport.respond_range_v2(channel, reply, Some(n42_h2_net::ServeGuard::new((range, slot))));
             }
+            Served::Refused { peer, to, rated } => self.refuse_range(peer, to, rated),
             Served::Pulled { peer, request, chunks, judged } => self.range_judged(peer, request, chunks, judged),
             Served::CommitQc { peer, channel, reply, restored, slot } => {
                 debug!(target: "n42.h2.node", %peer, answered = reply.is_ok(), "peer asked for a commit QC");
@@ -12101,7 +12122,7 @@ async fn serve_range<E: ExecutionLayer>(
     budget: &Arc<tokio::sync::Semaphore>,
     ceiling: ServeCeiling,
 ) -> ServedRange {
-    serve_range_metered(el, request, budget, ceiling, None).await
+    serve_range_metered(el, request, budget, ceiling, range_room::Allowance::default()).await
 }
 
 /// Sync v1.1's `RATE_LIMITED` answer, retry after gov5's default.
@@ -12137,7 +12158,7 @@ async fn serve_range_v2_metered<E: ExecutionLayer>(
     request: n42_h2_net::sync_v11::bodies::RangeV2Request,
     budget: &Arc<tokio::sync::Semaphore>,
     ceiling: ServeCeiling,
-    meter: Option<(SharedBucket, (f64, f64))>,
+    allowance: range_room::Allowance,
 ) -> (n42_h2_net::sync_v11::bodies::RangeV2Reply, ServedRange) {
     use n42_h2_net::sync_v11::{bodies::RangeItem, bodies::RangeV2Builder, frame::EndReason};
     let (ceiling, restored) = resolve_serve_ceiling(el, ceiling).await;
@@ -12146,6 +12167,7 @@ async fn serve_range_v2_metered<E: ExecutionLayer>(
     let mut held: Option<tokio::sync::OwnedSemaphorePermit> = None;
     let mut short_of_budget = false;
     let mut served = 0u64;
+    let mut bytes = 0usize;
     // The range in one read when the execution layer offers it, as the /1
     // path does; a block the read did not carry is read on its own.
     let count = request.count.min(MAX_SERVED_RANGE_BLOCKS).min(ceiling.saturating_add(1).saturating_sub(request.start));
@@ -12192,25 +12214,26 @@ async fn serve_range_v2_metered<E: ExecutionLayer>(
                 None,
             )
         };
-        let kib = u32::try_from(payload.len().div_ceil(1024).max(1)).unwrap_or(u32::MAX);
-        match budget.clone().try_acquire_many_owned(kib) {
-            Ok(permit) => match held.as_mut() {
+        let len = payload.len();
+        match allowance.room(budget, served as usize, bytes, len).await {
+            Ok(None) => {}
+            Ok(Some(permit)) => match held.as_mut() {
                 Some(held) => held.merge(permit),
                 None => held = Some(permit),
             },
-            Err(_) => {
+            Err(()) => {
                 short_of_budget = true;
                 builder.stop(EndReason::RateLimited);
                 break;
             }
         }
-        let len = payload.len();
         let item = RangeItem { payload: payload.into(), hash: block.header.hash_slow(), parent: block.header.parent_hash };
         if !builder.offer(Some(item)) {
             break;
         }
         served += 1;
-        if meter.as_ref().is_some_and(|(bucket, rate)| !ByteBucket::spend(bucket, *rate, len)) {
+        bytes += len;
+        if allowance.spent(served as usize, len) {
             builder.stop(EndReason::RateLimited);
             break;
         }
@@ -12252,7 +12275,7 @@ async fn serve_range_metered<E: ExecutionLayer>(
     request: n42_h2_net::RangeRequest,
     budget: &Arc<tokio::sync::Semaphore>,
     ceiling: ServeCeiling,
-    meter: Option<(SharedBucket, (f64, f64))>,
+    allowance: range_room::Allowance,
 ) -> ServedRange {
     let (ceiling, restored) = resolve_serve_ceiling(el, ceiling).await;
     let count = request
@@ -12284,7 +12307,12 @@ async fn serve_range_metered<E: ExecutionLayer>(
             break;
         }
         let read = match bulk.as_mut() {
-            Some(blocks) => Ok(blocks.next().filter(|block| block.header.number == number)),
+            Some(blocks) => match blocks.next().filter(|block| block.header.number == number) {
+                // The read ended after its first block, for its bytes: the
+                // second is read on its own.
+                None if rlps.len() == 1 => el.block_by_number(number).await,
+                block => Ok(block),
+            },
             None => el.block_by_number(number).await,
         };
         match read {
@@ -12300,19 +12328,19 @@ async fn serve_range_metered<E: ExecutionLayer>(
                 }
                 // The shared byte budget, in KiB: a reply it cannot cover in
                 // full is cut short, which the asker reads as a short window.
-                let kib = u32::try_from(rlp.len().div_ceil(1024).max(1)).unwrap_or(u32::MAX);
-                match budget.clone().try_acquire_many_owned(kib) {
-                    Ok(permit) => match held.as_mut() {
+                match allowance.room(budget, rlps.len(), bytes, rlp.len()).await {
+                    Ok(None) => {}
+                    Ok(Some(permit)) => match held.as_mut() {
                         Some(held) => held.merge(permit),
                         None => held = Some(permit),
                     },
-                    Err(_) => {
+                    Err(()) => {
                         short_of_budget = true;
                         break;
                     }
                 }
                 bytes = bytes.saturating_add(rlp.len());
-                let spent = meter.as_ref().is_some_and(|(bucket, rate)| !ByteBucket::spend(bucket, *rate, rlp.len()));
+                let spent = allowance.spent(rlps.len() + 1, rlp.len());
                 rlps.push(rlp);
                 if spent {
                     break;
@@ -12845,6 +12873,10 @@ mod unnamed;
 
 #[path = "service_bodies.rs"]
 mod bodies;
+
+#[path = "service_range_room.rs"]
+mod range_room;
+use range_room::Unserved;
 
 #[path = "service_vote_floor.rs"]
 mod vote_floor;

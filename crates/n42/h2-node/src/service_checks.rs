@@ -536,7 +536,7 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// A configured fleet member, a member the set names a peer for, or one
     /// that proved its key on this connection.
-    fn is_member_peer(&self, peer: &PeerId) -> bool {
+    pub(super) fn is_member_peer(&self, peer: &PeerId) -> bool {
         self.transport.fleet_peer_ids().contains(peer)
             || self.view_certs.is_member(peer)
             || self.engine.epoch_manager().current_validator_set().names_peer(&peer.to_string())

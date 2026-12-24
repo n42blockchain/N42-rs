@@ -5316,7 +5316,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                         let budget = self.serve_bytes.clone();
                         let ceiling = self.serve_ceiling();
                         tokio::spawn(async move {
-                            let served = match admitted.place().await {
+                            let served = match admitted.place(|| channel.is_open()).await {
                                 Err(rated) => Served::Refused { peer, to: Unserved::V1(channel), rated },
                                 Ok((slot, allowance)) => {
                                     let range = serve_range_metered(&*el, request, &budget, ceiling, allowance).await;
@@ -5339,7 +5339,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                         let budget = self.serve_bytes.clone();
                         let ceiling = self.serve_ceiling();
                         tokio::spawn(async move {
-                            let served = match admitted.place().await {
+                            let served = match admitted.place(|| channel.is_open()).await {
                                 Err(rated) => Served::Refused { peer, to: Unserved::V2(channel), rated },
                                 Ok((slot, allowance)) => {
                                     let (reply, range) =
@@ -5365,7 +5365,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                         // A restored QC that failed its check is never served.
                         let last = self.carried_commit().and_then(|last| wire_bridge::qc_to_wire(&last).ok());
                         tokio::spawn(async move {
-                            let served = match admitted.place().await {
+                            let served = match admitted.place(|| channel.is_open()).await {
                                 Err(rated) => Served::Refused { peer, to: Unserved::CommitQc(channel), rated },
                                 Ok((slot, _)) => {
                                     let (head, restored) = resolve_serve_ceiling(&*el, ceiling).await;

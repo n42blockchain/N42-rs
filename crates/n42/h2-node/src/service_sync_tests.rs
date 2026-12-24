@@ -722,3 +722,45 @@ async fn the_default_pull_survives_a_peer_switch_without_blame() {
     assert!(!a.el.range_imports().is_empty(), "the pull went in runs");
     assert!(a.svc.sync_faults.is_empty(), "a stalled peer is not a forger: {:?}", a.svc.sync_faults);
 }
+
+/// A listed member's pull from a server without a free place waits there and
+/// goes through when places come free: never refused, no deadline missed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_pull_waits_at_a_full_server_and_goes_through() {
+    let (keys, set) = keys(1);
+    let builder = node_in(&keys, &set, 0, None).await;
+    let count = 200;
+    let blocks = anchored_chain(&builder, count);
+    drop(builder);
+    let mut servers = vec![server_with(&keys, &set, &blocks).await];
+    let mut a = node_in(&keys, &set, 0, Some(servers[0].addr.clone())).await;
+    a.svc.sync_pipeline = true;
+    assert!(servers[0].svc.view_certs.add_member(peer_of(&a)));
+    let slots = [servers[0].svc.range_room.kept.clone(), servers[0].svc.serve_slots.clone()];
+    let places: Vec<_> = slots
+        .iter()
+        .flat_map(|slots| std::iter::from_fn(move || ServeSlot::take(slots, PeerId::random())).take(100))
+        .collect();
+    let waiting = servers[0].svc.range_room.waiting.clone();
+    // Free again 400 ms after the first request began to wait.
+    let freed = tokio::spawn(async move {
+        while slots_taken(&waiting) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        drop(places);
+    });
+    let server = peer_of(&servers[0]);
+    let (mut events, mut refused) = (Vec::new(), false);
+    pump_many(&mut a, &mut servers, &mut events, 60, |_, _| false, |a, events| {
+        let pull = a.svc.catch_up.as_ref().and_then(|pull| pull.sched.as_ref());
+        refused |= pull.is_some_and(|pull| pull.timeouts(&server) > 0);
+        synced(events).is_some()
+    })
+    .await;
+    assert!(freed.is_finished(), "it waited first");
+    assert!(!refused, "never refused");
+    assert_eq!(synced(&events), Some((count - 1, true)), "one pull, complete: {events:?}");
+    let hashes: Vec<B256> = blocks[..count as usize - 1].iter().map(|b| b.0).collect();
+    assert_eq!(executed(&a), hashes, "each block once, in order");
+}

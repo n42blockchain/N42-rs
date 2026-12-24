@@ -5,11 +5,14 @@
 //! while the shared room is taken, and that a reply never ends after one block
 //! for a bound of this node's own.
 
+use super::checks_tests::{arrives, genesis_qc, p1_node, timeout, vote};
 use super::range_room::{Allowance, RangeRoom, RANGE_WAIT};
 use super::*;
 use n42_h2_execution::{ExecutionLayer, MockBehaviour};
 use n42_h2_net::sync_v11::bodies::{RangeV2Reply, RangeV2Request};
-use n42_h2_net::sync_v11::frame::EndReason;
+use n42_h2_net::sync_v11::frame::{framed, EndReason};
+use futures::StreamExt;
+use libp2p::request_response;
 use std::time::Instant;
 
 /// The largest block at a gas limit of 30M, in bytes.
@@ -65,7 +68,7 @@ struct Reply {
 /// Blocks 1..=4 asked for by `peer`, as the event's handler serves them;
 /// `Err`: refused, with whether for the byte rate.
 async fn ask(rig: &mut Rig, peer: PeerId, wire: Wire, ceiling: ServeCeiling) -> Result<Reply, bool> {
-    let (slot, allowance) = rig.svc.admit_range(peer, true)?.place().await?;
+    let (slot, allowance) = rig.svc.admit_range(peer, true)?.place(|| true).await?;
     let budget = rig.svc.serve_bytes.clone();
     Ok(match wire {
         Wire::V1 => {
@@ -238,7 +241,7 @@ async fn a_listed_members_request_waits_for_a_place() {
 
     // None comes free.
     let asked = Instant::now();
-    let refused = within(rig.svc.admit_range(members[0], true).expect("waits").place()).await;
+    let refused = within(rig.svc.admit_range(members[0], true).expect("waits").place(|| true)).await;
     assert_eq!(refused.err(), Some(false));
     assert!(asked.elapsed() >= RANGE_WAIT && slots_taken(&rig.svc.range_room.waiting) == 0);
 
@@ -248,7 +251,7 @@ async fn a_listed_members_request_waits_for_a_place() {
         let admitted = rig.svc.admit_range(members[0], true).expect("waits");
         assert_eq!(slots_taken(&rig.svc.range_room.waiting), 1);
         drop(slots.pop());
-        let (slot, allowance) = within(admitted.place()).await.expect("a place");
+        let (slot, allowance) = within(admitted.place(|| true)).await.expect("a place");
         assert_eq!(allowance.kept, bytes);
         assert_eq!(slots_taken(&rig.svc.range_room.waiting), 0, "waits no more");
         served.push(slot);
@@ -283,4 +286,258 @@ async fn a_reply_without_an_allowance_waits_for_nothing() {
     assert!(first.is_some());
     assert!(none.room(&budget, 1, 4_096, 1).await.is_err());
     assert!(!none.spent(5, usize::MAX));
+}
+
+/// Every place of either kind, taken.
+fn all_places(rig: &Rig) -> Vec<ServeSlot> {
+    [&rig.svc.range_room.kept, &rig.svc.serve_slots]
+        .into_iter()
+        .flat_map(|slots| std::iter::from_fn(move || ServeSlot::take(slots, PeerId::random())).take(100))
+        .collect()
+}
+
+/// Reads and writes a stream's bytes as they are: a range request out, the
+/// other side's status request in.
+#[derive(Debug, Clone, Default)]
+struct Bytes;
+
+impl request_response::Codec for Bytes {
+    type Protocol = libp2p::StreamProtocol;
+    type Request = Vec<u8>;
+    type Response = Vec<u8>;
+
+    async fn read_request<T>(&mut self, _: &Self::Protocol, io: &mut T) -> std::io::Result<Vec<u8>>
+    where
+        T: futures::AsyncRead + Unpin + Send,
+    {
+        let mut read = Vec::new();
+        futures::AsyncReadExt::read_to_end(io, &mut read).await?;
+        Ok(read)
+    }
+
+    async fn read_response<T>(&mut self, _: &Self::Protocol, io: &mut T) -> std::io::Result<Vec<u8>>
+    where
+        T: futures::AsyncRead + Unpin + Send,
+    {
+        let mut read = Vec::new();
+        futures::AsyncReadExt::read_to_end(io, &mut read).await?;
+        Ok(read)
+    }
+
+    async fn write_request<T>(&mut self, _: &Self::Protocol, io: &mut T, request: Vec<u8>) -> std::io::Result<()>
+    where
+        T: futures::AsyncWrite + Unpin + Send,
+    {
+        futures::AsyncWriteExt::write_all(io, &request).await?;
+        futures::AsyncWriteExt::close(io).await
+    }
+
+    async fn write_response<T>(&mut self, _: &Self::Protocol, io: &mut T, reply: Vec<u8>) -> std::io::Result<()>
+    where
+        T: futures::AsyncWrite + Unpin + Send,
+    {
+        futures::AsyncWriteExt::write_all(io, &reply).await?;
+        futures::AsyncWriteExt::close(io).await
+    }
+}
+
+type Asker = libp2p::Swarm<request_response::Behaviour<Bytes>>;
+
+/// A peer that speaks one range protocol, byte by byte, and answers the
+/// status it is asked for.
+fn asker(protocol: &'static str) -> Asker {
+    let protocols = [
+        (libp2p::StreamProtocol::new(protocol), request_response::ProtocolSupport::Outbound),
+        (n42_h2_net::rpc::status_protocol(), request_response::ProtocolSupport::Inbound),
+    ];
+    libp2p::SwarmBuilder::with_existing_identity(libp2p::identity::Keypair::generate_secp256k1())
+        .with_tokio()
+        .with_tcp(Default::default(), libp2p::noise::Config::new, libp2p::yamux::Config::default)
+        .expect("tcp")
+        .with_behaviour(|_| request_response::Behaviour::with_codec(Bytes, protocols, Default::default()))
+        .expect("behaviour")
+        .with_swarm_config(|config| config.with_idle_connection_timeout(Duration::from_secs(60)))
+        .build()
+}
+
+/// Blocks 1 and 2 asked for over `/1`, as they go on the wire.
+fn v1_request() -> Vec<u8> {
+    n42_h2_net::status::frame_payload(&RangeRequest { start: 1, count: 2, step: 1 }.to_ssz()).expect("frames")
+}
+
+/// [`v1_request`] over `/2`.
+fn v2_request() -> Vec<u8> {
+    framed(&RangeV2Request { start: 1, count: 2, max_bytes: 0, flags: 0 }.encode())
+}
+
+/// Runs `rig` and `asker` until `done`; the reply's bytes, if one came.
+async fn run(rig: &mut Rig, asker: &mut Asker, mut done: impl FnMut(&Rig, Option<&Vec<u8>>) -> bool) -> Option<Vec<u8>> {
+    let mut reply = None;
+    let mut events = Vec::new();
+    let ends = async {
+        while !done(rig, reply.as_ref()) {
+            tokio::select! {
+                event = asker.select_next_some() => match event {
+                    libp2p::swarm::SwarmEvent::Behaviour(request_response::Event::Message {
+                        message: request_response::Message::Response { response, .. }, ..
+                    }) => reply = Some(response),
+                    libp2p::swarm::SwarmEvent::Behaviour(request_response::Event::Message {
+                        message: request_response::Message::Request { channel, .. }, ..
+                    }) => {
+                        let status = n42_h2_net::status::Status::new(ID.genesis_hash, 0).to_ssz();
+                        let framed = n42_h2_net::status::frame_payload(&status).expect("frames");
+                        let _ = asker.behaviour_mut().send_response(channel, [&[0][..], &framed].concat());
+                    }
+                    libp2p::swarm::SwarmEvent::Behaviour(request_response::Event::OutboundFailure { error, .. }) => {
+                        panic!("no reply: {error}")
+                    }
+                    _ => {}
+                },
+                event = rig.svc.transport.next_event() => {
+                    rig.svc.handle_transport_event(event.expect("open")).expect("handled");
+                }
+                () = tokio::time::sleep(Duration::from_millis(5)) => {}
+            }
+            rig.svc.drain_outputs(&mut events).await.expect("drained");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), ends).await.expect("in time");
+    reply
+}
+
+/// `asker` connected to `rig`, with the status exchanged.
+async fn connect(rig: &mut Rig, asker: &mut Asker) {
+    asker.dial(rig.addr.clone()).expect("dials");
+    let peer = *asker.local_peer_id();
+    run(rig, asker, |rig, _| rig.svc.peer_heights.contains_key(&peer)).await;
+}
+
+/// A refusal after the wait has the bytes of one at once, over both protocols
+/// and for either reason.
+#[tokio::test]
+async fn a_late_refusal_has_the_bytes_of_one_at_once() {
+    let (mut rig, _) = server(4_096, LARGEST, 1 << 20).await;
+    let target = *rig.svc.transport.local_peer_id();
+    let v1 = |message: &str| n42_h2_net::rpc::encode_block_reply(&Err(message.to_owned())).expect("encodes");
+    let v2 = [&[0x04][..], &framed(b"1000")].concat();
+    for rated in [false, true] {
+        let places = if rated { Vec::new() } else { all_places(&rig) };
+        // With an empty burst the rate never lets anybody in.
+        rig.svc.range_rate = if rated { (0.0, 0.0) } else { (RANGE_RATE_BYTES, RANGE_BURST_BYTES) };
+        let over_v1 = v1(if rated { "server busy: rate limited" } else { "server busy" });
+        for (protocol, request, bytes) in [
+            (n42_h2_net::BODIES_BY_RANGE_PROTOCOL, v1_request(), &over_v1),
+            (n42_h2_net::sync_v11::bodies::BODIES_BY_RANGE_V2_PROTOCOL, v2_request(), &v2),
+        ] {
+            for listed in [false, true] {
+                let what = format!("{protocol}, rated {rated}, listed {listed}");
+                let mut asker = asker(protocol);
+                if listed {
+                    assert!(rig.svc.view_certs.add_member(*asker.local_peer_id()));
+                }
+                let limited = rig.svc.range_rate_limited;
+                connect(&mut rig, &mut asker).await;
+                asker.behaviour_mut().send_request(&target, request.clone());
+                let asked = Instant::now();
+                let reply = run(&mut rig, &mut asker, |_, reply| reply.is_some()).await;
+                assert_eq!(reply.as_ref(), Some(bytes), "{what}");
+                assert_eq!(asked.elapsed() >= RANGE_WAIT, listed, "{what}: {:?}", asked.elapsed());
+                assert_eq!(rig.svc.range_rate_limited - limited, u64::from(rated), "{what}: counted once");
+            }
+        }
+        drop(places);
+    }
+}
+
+/// An asker whose connection ends while its request waits gives its share of
+/// the waiting back at once, and takes no place.
+#[tokio::test]
+async fn an_asker_that_leaves_gives_its_place_back() {
+    let (mut rig, _) = server(4_096, LARGEST, 1 << 20).await;
+    let target = *rig.svc.transport.local_peer_id();
+    let mut places = all_places(&rig);
+    for (protocol, request) in [
+        (n42_h2_net::BODIES_BY_RANGE_PROTOCOL, v1_request()),
+        (n42_h2_net::sync_v11::bodies::BODIES_BY_RANGE_V2_PROTOCOL, v2_request()),
+    ] {
+        let mut leaver = asker(protocol);
+        assert!(rig.svc.view_certs.add_member(*leaver.local_peer_id()));
+        connect(&mut rig, &mut leaver).await;
+        leaver.behaviour_mut().send_request(&target, request);
+        run(&mut rig, &mut leaver, |rig, _| slots_taken(&rig.svc.range_room.waiting) == 1).await;
+        let waits = Instant::now();
+        drop(leaver);
+        let mut nobody = asker(protocol);
+        run(&mut rig, &mut nobody, |rig, _| slots_taken(&rig.svc.range_room.waiting) == 0).await;
+        assert!(waits.elapsed() < RANGE_WAIT / 2, "{protocol}: {:?}", waits.elapsed());
+        // The place that comes free now is nobody's.
+        let taken = slots_taken(&rig.svc.serve_slots);
+        drop(places.pop());
+        tokio::time::sleep(LOOK_TWICE).await;
+        assert_eq!(slots_taken(&rig.svc.serve_slots), taken - 1, "{protocol}");
+        places.extend(ServeSlot::take(&rig.svc.serve_slots, PeerId::random()));
+    }
+}
+
+/// Longer than a waiting request takes to look again, twice.
+const LOOK_TWICE: Duration = Duration::from_millis(60);
+
+/// Votes and timeouts are taken while sixteen requests wait: a vote counts, and
+/// a quorum of timeouts moves the view, long before the first is refused.
+#[tokio::test]
+async fn votes_go_on_while_sixteen_requests_wait() {
+    let mut rig = p1_node(0).await;
+    let _places = all_places(&rig);
+    let mut waiting = Vec::new();
+    for _ in 0..8 {
+        let member = PeerId::random();
+        assert!(rig.svc.view_certs.add_member(member));
+        for _ in 0..2 {
+            waiting.push(tokio::spawn(rig.svc.admit_range(member, true).expect("waits").place(|| true)));
+        }
+    }
+    tokio::task::yield_now().await;
+    let asked = Instant::now();
+    let block = B256::repeat_byte(0x51);
+    let sent = vote(&rig, 1, 1, 1, block, None);
+    arrives(&mut rig, PeerId::random(), sent).await;
+    let subject = crate::message_ledger::Subject { kind: n42_h2_wire::h2_wire::H2MessageKind::Vote, view: 1, sender: 1 };
+    assert!(rig.svc.checks.ledger.holds_block(&subject, &block), "the vote counts");
+    for sender in 1..=3u32 {
+        let sent = timeout(&rig, sender, sender as usize, 1, genesis_qc());
+        arrives(&mut rig, PeerId::random(), sent).await;
+    }
+    let mut events = Vec::new();
+    within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
+    assert_eq!(rig.svc.engine.current_view(), 2, "the timeouts count");
+    assert!(asked.elapsed() < RANGE_WAIT / 2, "{:?}", asked.elapsed());
+    assert_eq!(slots_taken(&rig.svc.range_room.waiting), 16, "all still wait");
+    for request in waiting {
+        assert_eq!(within(request).await.expect("ends").err(), Some(false));
+    }
+    assert_eq!(slots_taken(&rig.svc.range_room.waiting), 0);
+}
+
+/// A pull whose server refuses every range after the whole wait misses no
+/// deadline, not even the shortest a range gets, and half a second is left for
+/// the way.
+#[test]
+fn a_refusal_after_the_wait_misses_no_deadline_of_a_pull() {
+    let peer = PeerId::random();
+    let mut pull = crate::sync_pipeline::RangeScheduler::with_shape(1, 10, 1);
+    let mut now = Instant::now();
+    // A fast peer: its next range has the shortest deadline.
+    let (_, first) = pull.assign(1, &[(peer, 1_000)], now)[0];
+    let chunks = vec![BlockChunk { fork_digest: [0; 4], rlp: vec![0u8; 100].into() }; 10];
+    now += Duration::from_millis(1);
+    pull.on_reply(peer, &first, chunks, now);
+    for round in 0..3 {
+        let asked = pull.assign(1, &[(peer, 1_000)], now);
+        assert_eq!(asked.len(), 1, "round {round}");
+        assert_eq!(asked[0].1.start, 11, "round {round}: the same range again");
+        now += RANGE_WAIT + Duration::from_millis(500);
+        assert!(pull.on_deadlines(now).is_empty(), "round {round}");
+        pull.on_busy(peer, &asked[0].1, now);
+        now += Duration::from_secs(64);
+    }
 }

@@ -343,6 +343,14 @@ pub struct RangeRequestChannel(
     request_response::InboundRequestId,
 );
 
+impl RangeRequestChannel {
+    /// Whether an answer can still reach the peer: `false` once its
+    /// connection is gone.
+    pub fn is_open(&self) -> bool {
+        self.0.is_open()
+    }
+}
+
 /// Whatever a server holds for a reply (a serve slot, a byte budget),
 /// kept by the transport until libp2p has sent the reply or given up on
 /// it, then dropped. See [`H2V4Transport::respond_range_holding`].

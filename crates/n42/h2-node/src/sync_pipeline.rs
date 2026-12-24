@@ -767,6 +767,12 @@ impl RangeScheduler {
         self.add_gap(slot.start, slot.count);
     }
 
+    /// How often `peer` missed a deadline or was busy since it last served.
+    #[cfg(test)]
+    pub(crate) fn timeouts(&self, peer: &PeerId) -> u32 {
+        self.peers.get(peer).map_or(0, |stat| stat.timeouts)
+    }
+
     /// `peer`'s answer to `request` was dropped for want of room here: the
     /// range is asked for again after [`NO_ROOM_PAUSE`], of whichever peer is
     /// free. Nothing is noted of `peer`.

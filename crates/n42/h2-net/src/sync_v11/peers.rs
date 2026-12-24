@@ -42,9 +42,25 @@ pub const V1_ONLY_FOR: Duration = Duration::from_secs(3600);
 #[derive(Debug)]
 pub struct RangeV2Channel(pub(crate) ResponseChannel<RangeV2Reply>, pub(crate) InboundRequestId);
 
+impl RangeV2Channel {
+    /// Whether an answer can still reach the peer: `false` once its
+    /// connection is gone.
+    pub fn is_open(&self) -> bool {
+        self.0.is_open()
+    }
+}
+
 /// Where the answer to a [`crate::TransportEvent::CommitQcRequest`] goes.
 #[derive(Debug)]
 pub struct CommitQcChannel(pub(crate) ResponseChannel<CommitQcReply>);
+
+impl CommitQcChannel {
+    /// Whether an answer can still reach the peer: `false` once its
+    /// connection is gone.
+    pub fn is_open(&self) -> bool {
+        self.0.is_open()
+    }
+}
 
 /// A v1.1 command from the loop to the swarm (inline or off the loop).
 #[derive(Debug)]

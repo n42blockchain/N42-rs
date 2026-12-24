@@ -146,12 +146,16 @@ impl Admitted {
         kept.or_else(|| ServeSlot::take(&self.shared, self.peer).map(|slot| Place { slot, kept: 0 }))
     }
 
-    /// The place, waited for if need be, and what the reply may use. `Err`
-    /// when the time is over, with whether the byte rate was the reason.
-    pub(super) async fn place(mut self) -> Result<(ServeSlot, Allowance), bool> {
+    /// The place, waited for if need be while `asked` says that the peer is
+    /// still there, and what the reply may use. `Err` when the time is over,
+    /// with whether the byte rate was the reason.
+    pub(super) async fn place(mut self, asked: impl Fn() -> bool + Send) -> Result<(ServeSlot, Allowance), bool> {
         let place = loop {
             if let Some(place) = self.place.take() {
                 break place;
+            }
+            if !asked() {
+                return Err(false);
             }
             let rated = !self.within_rate();
             if !rated && let Some(place) = self.free_place() {

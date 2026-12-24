@@ -487,8 +487,17 @@ fn write_consensus_file(name: &str, bytes: &[u8], consensus: &std::path::Path) -
     }
     fs::rename(&tmp, &path).wrap_err_with(|| path.display().to_string())?;
     fs::File::open(consensus).and_then(|dir| dir.sync_all()).wrap_err("consensus datadir fsync")?;
-    println!("consensus datadir: {} ({} bytes)", path.display(), bytes.len());
+    for line in written_lines(name, &path, bytes.len()) {
+        println!("{line}");
+    }
     Ok(())
+}
+
+/// What is printed of a file written there. The anchor has a line of its own, which
+/// scripts search for.
+fn written_lines(name: &str, path: &std::path::Path, len: usize) -> Vec<String> {
+    let anchor = (name == CONSENSUS_ANCHOR_FILE).then(|| format!("consensus anchor: {} ({len} bytes)", path.display()));
+    anchor.into_iter().chain([format!("consensus datadir: {} ({len} bytes)", path.display())]).collect()
 }
 
 /// Removes `name` from the consensus datadir, durably; nothing when it is not

@@ -1930,3 +1930,15 @@ fn an_exported_snapshot_must_have_the_root_in_the_next_header() {
     let err = check_exported_root(&verified, &next(B256::repeat_byte(0x7e))).expect_err("another root");
     assert!(err.to_string().contains("next header"), "{err}");
 }
+
+/// The anchor's line is searched for by its fixed text; the other files have none.
+#[test]
+fn the_import_names_the_anchor_in_a_line_of_its_own() {
+    let path = std::path::Path::new("/d/consensus/cp1-anchor-qc.bin");
+    assert_eq!(
+        written_lines(CONSENSUS_ANCHOR_FILE, path, 321),
+        ["consensus anchor: /d/consensus/cp1-anchor-qc.bin (321 bytes)", "consensus datadir: /d/consensus/cp1-anchor-qc.bin (321 bytes)"]
+    );
+    let next = std::path::Path::new("/d/consensus/cp1-next-block.rlp");
+    assert_eq!(written_lines(CONSENSUS_NEXT_BLOCK_FILE, next, 7), ["consensus datadir: /d/consensus/cp1-next-block.rlp (7 bytes)"]);
+}

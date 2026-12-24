@@ -2135,3 +2135,74 @@ fn the_state_tables_hold_the_dumps_rows_and_no_other() {
     let err = write_state_v2(&factory, 1, twice.into_iter(), |_, _| Ok(())).unwrap_err().to_string();
     assert!(err.contains("the state tables hold 1 accounts and 0 storage rows, the state dump 2 accounts and 0 slots"), "{err}");
 }
+
+/// Block P+1 of gov5's vector v3, executed on the imported state and applied
+/// to the imported tree, comes to the root gov5 executed. Its QMDB
+/// operations are 12, three of them leaves written again with the value they
+/// had: those take a slot too, so leaving them out gives another position
+/// and another root.
+#[test]
+fn the_block_after_the_pivot_writes_its_leaves_even_unchanged() {
+    use n42_h2_consensus::{block_body::decode_raw_block_body_with, N42HeaderProfile};
+    use reth_evm::{execute::Executor as _, ConfigureEvm as _};
+    let v3: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../../crates/n42/h2-net/tests/testdata/cp1_next_block_vector_v3.json")).unwrap();
+    let scratch = Scratch::new();
+    let genesis = scratch.path("genesis.json");
+    fs::write(&genesis, serde_json::to_vec(&v3["genesis"]).unwrap()).unwrap();
+    let dir = scratch.path("bundle");
+    fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in v3["bundle_files_hex"].as_object().unwrap() {
+        fs::write(dir.join(name), vector_bytes(bytes)).unwrap();
+    }
+    init_bundle(&genesis, &scratch.path("datadir"), &dir).expect("the bundle imports");
+
+    let args = ExportArgs::parse_from([
+        "export".to_owned(),
+        "--chain".to_owned(),
+        genesis.display().to_string(),
+        "--datadir".to_owned(),
+        scratch.path("datadir").display().to_string(),
+        "--db.max-size".to_owned(),
+        TEST_DB_MAX_SIZE.to_owned(),
+        "--bundle".to_owned(),
+        dir.display().to_string(),
+    ]);
+    let chain = args.env.chain.clone();
+    let Environment { provider_factory, .. } =
+        args.env.init::<N42Node>(AccessRights::RO, reth_tasks::Runtime::test()).unwrap();
+
+    let file = vector_bytes(&v3["next_block_file_hex"]);
+    let body = decode_raw_block_body_with(&file, None, N42HeaderProfile::Gov5H2, true).expect("P+1");
+    let transactions = body
+        .transactions
+        .iter()
+        .map(|raw| <n42_tx_types::N42TxEnvelope as alloy_eips::Decodable2718>::decode_2718_exact(raw).expect("tx"))
+        .collect();
+    let timestamp = body.header.timestamp;
+    let block = n42_tx_types::Block {
+        header: body.header,
+        body: alloy_consensus::BlockBody { transactions, ommers: Vec::new(), withdrawals: Some(body.withdrawals.into()) },
+    };
+    let block = reth_primitives_traits::RecoveredBlock::try_recover(block).expect("senders");
+    let state = provider_factory.latest().unwrap();
+    let db = reth_evm::database::StateProviderDatabase::new(reth_provider::StateProvider::into_evm_state_provider(&state));
+    let output = n42_engine_types::n42_evm::N42EvmConfig::new(chain.clone()).executor(db).execute(&block).expect("P+1 executes");
+    let caller_leaf = n42_qmdb_reth::changes::system_caller_leaf_at(&*chain, timestamp);
+    let ops = n42_qmdb_reth::sorted_operations_from_execution(&output.state, caller_leaf);
+
+    let snapshot = vector_bytes(&v3["bundle_files_hex"][bundle::QMDB]);
+    let tree = || {
+        import_portable_stream(snapshot.as_slice(), chain.chain().id(), &chain.genesis_hash().0, None, |_, _| {}).expect("tree").tree
+    };
+    let again: Vec<_> = ops.iter().filter(|(key, value)| value.is_some() && tree().get(key) == *value).map(|(key, _)| *key).collect();
+    assert_eq!((ops.iter().count(), again.len()), (12, 3), "operations, and leaves written again");
+    let expected: B256 = serde_json::from_value(v3["expected_p1_execution"]["state_root"].clone()).unwrap();
+    let mut whole = tree();
+    let root = whole.apply_sorted_ops(ops.to_operations()).expect("applies");
+    assert_eq!(B256::from(root), expected, "gov5's root after P+1");
+    let mut changed_only = tree();
+    let changed = ops.to_operations().into_iter().filter(|op| !again.contains(&op.key)).collect::<Vec<_>>();
+    assert_ne!(B256::from(changed_only.apply_sorted_ops(changed).expect("applies")), expected);
+    assert_eq!(whole.next_slot(), changed_only.next_slot() + 3);
+}

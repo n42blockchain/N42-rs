@@ -66,10 +66,7 @@ fn test_blockchain_tests_berlin() {
     eprintln!("Berlin path: {:?}", berlin_path);
     eprintln!("Path exists: {}", berlin_path.exists());
 
-    if !fixtures_available() {
-        eprintln!("Skipping test: EF test fixtures not found at {:?}", fixtures_path());
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found at {:?}", fixtures_path());
 
     let suite = BlockchainTestSuite::new(berlin_path)
         .with_name("Berlin Blockchain Tests")
@@ -87,10 +84,7 @@ fn test_blockchain_tests_berlin() {
 #[test]
 #[ignore = "Requires EF test fixtures to be downloaded"]
 fn test_blockchain_tests_london() {
-    if !fixtures_available() {
-        eprintln!("Skipping test: EF test fixtures not found at {:?}", fixtures_path());
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found at {:?}", fixtures_path());
 
     let suite = BlockchainTestSuite::new(fixtures_path().join("london"))
         .with_name("London Blockchain Tests")
@@ -104,10 +98,7 @@ fn test_blockchain_tests_london() {
 #[test]
 #[ignore = "Requires EF test fixtures to be downloaded"]
 fn test_blockchain_tests_shanghai() {
-    if !fixtures_available() {
-        eprintln!("Skipping test: EF test fixtures not found at {:?}", fixtures_path());
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found at {:?}", fixtures_path());
 
     let suite = BlockchainTestSuite::new(fixtures_path().join("shanghai"))
         .with_name("Shanghai Blockchain Tests")
@@ -121,10 +112,7 @@ fn test_blockchain_tests_shanghai() {
 #[test]
 #[ignore = "Requires EF test fixtures to be downloaded"]
 fn test_blockchain_tests_cancun() {
-    if !fixtures_available() {
-        eprintln!("Skipping test: EF test fixtures not found at {:?}", fixtures_path());
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found at {:?}", fixtures_path());
 
     let suite = BlockchainTestSuite::new(fixtures_path().join("cancun"))
         .with_name("Cancun Blockchain Tests")
@@ -140,10 +128,7 @@ fn test_blockchain_tests_cancun() {
 fn test_blockchain_tests_engine() {
     let base_path = base_fixtures_path().join("blockchain_tests_engine");
 
-    if !base_path.exists() {
-        eprintln!("Skipping test: blockchain_tests_engine not found at {:?}", base_path);
-        return;
-    }
+    assert!(base_path.exists(), "blockchain_tests_engine not found at {:?}", base_path);
 
     eprintln!("Running tests from: {:?}", base_path);
 
@@ -163,10 +148,7 @@ fn test_blockchain_tests_engine() {
 fn test_blockchain_tests_engine_x() {
     let base_path = base_fixtures_path().join("blockchain_tests_engine_x");
 
-    if !base_path.exists() {
-        eprintln!("Skipping test: blockchain_tests_engine_x not found at {:?}", base_path);
-        return;
-    }
+    assert!(base_path.exists(), "blockchain_tests_engine_x not found at {:?}", base_path);
 
     eprintln!("Running tests from: {:?}", base_path);
 
@@ -224,10 +206,7 @@ fn test_blockchain_test_deserialization() {
 #[test]
 #[ignore = "Requires EF test fixtures to be downloaded"]
 fn test_blockchain_sanity_check() {
-    if !fixtures_available() {
-        eprintln!("Skipping test: EF test fixtures not found");
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found");
 
     let filter = TestFilter::new()
         .fork("Berlin");
@@ -248,14 +227,9 @@ fn test_blockchain_sanity_check() {
 #[ignore]
 fn test_blockchain_tests_engine_berlin() {
     use n42_ef_tests::suite::{BlockchainTestSuite, Suite};
-    use std::path::PathBuf;
-    
-    let base_path = PathBuf::from("/Users/jieliu/Documents/n42/N42-rs/ethereum-tests/fixtures/blockchain_tests_engine/berlin");
 
-    if !base_path.exists() {
-        eprintln!("Path not found: {:?}", base_path);
-        return;
-    }
+    let base_path = base_fixtures_path().join("blockchain_tests_engine").join("berlin");
+    assert!(base_path.exists(), "Berlin engine tests not found at {:?}", base_path);
 
     eprintln!("Running tests from: {:?}", base_path);
 

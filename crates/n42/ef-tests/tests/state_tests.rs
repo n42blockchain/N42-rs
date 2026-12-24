@@ -63,10 +63,7 @@ fn save_report(report: &mut TestReport, filename: &str) -> std::io::Result<()> {
 #[test]
 #[ignore = "Requires EF test fixtures to be downloaded"]
 fn test_state_tests_berlin() {
-    if !fixtures_available() {
-        eprintln!("Skipping test: EF test fixtures not found at {:?}", fixtures_path());
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found at {:?}", fixtures_path());
 
     let suite = StateTestSuite::new(fixtures_path().join("berlin"))
         .with_name("Berlin State Tests")
@@ -93,10 +90,7 @@ fn test_state_tests_berlin() {
 #[test]
 #[ignore = "Requires EF test fixtures to be downloaded"]
 fn test_state_tests_london() {
-    if !fixtures_available() {
-        eprintln!("Skipping test: EF test fixtures not found at {:?}", fixtures_path());
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found at {:?}", fixtures_path());
 
     let suite = StateTestSuite::new(fixtures_path().join("london"))
         .with_name("London State Tests")
@@ -116,10 +110,7 @@ fn test_state_tests_london() {
 #[test]
 #[ignore = "Requires EF test fixtures to be downloaded"]
 fn test_state_tests_shanghai() {
-    if !fixtures_available() {
-        eprintln!("Skipping test: EF test fixtures not found at {:?}", fixtures_path());
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found at {:?}", fixtures_path());
 
     let suite = StateTestSuite::new(fixtures_path().join("shanghai"))
         .with_name("Shanghai State Tests")
@@ -139,10 +130,7 @@ fn test_state_tests_shanghai() {
 #[test]
 #[ignore = "Requires EF test fixtures to be downloaded"]
 fn test_state_tests_cancun() {
-    if !fixtures_available() {
-        eprintln!("Skipping test: EF test fixtures not found at {:?}", fixtures_path());
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found at {:?}", fixtures_path());
 
     let suite = StateTestSuite::new(fixtures_path().join("cancun"))
         .with_name("Cancun State Tests")
@@ -162,10 +150,7 @@ fn test_state_tests_cancun() {
 #[test]
 #[ignore = "Requires EF test fixtures to be downloaded"]
 fn test_state_tests_filtered() {
-    if !fixtures_available() {
-        eprintln!("Skipping test: EF test fixtures not found at {:?}", fixtures_path());
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found at {:?}", fixtures_path());
 
     let filter = TestFilter::new()
         .include("test_")
@@ -290,10 +275,7 @@ fn test_state_test_deserialization() {
 #[test]
 #[ignore = "Requires EF test fixtures to be downloaded"]
 fn test_sanity_check() {
-    if !fixtures_available() {
-        eprintln!("Skipping test: EF test fixtures not found");
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found");
 
     // Just run a few tests to verify the infrastructure works
     let filter = TestFilter::new()
@@ -322,10 +304,7 @@ fn test_sanity_check() {
 #[test]
 #[ignore = "Requires EF test fixtures to be downloaded"]
 fn test_generate_sample_report() {
-    if !fixtures_available() {
-        eprintln!("Skipping test: EF test fixtures not found at {:?}", fixtures_path());
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found at {:?}", fixtures_path());
 
     // Run frontier tests - these are the simplest and fastest
     let frontier_path = fixtures_path().join("frontier");
@@ -333,10 +312,7 @@ fn test_generate_sample_report() {
         eprintln!("Frontier tests not found at {:?}", frontier_path);
         // Try berlin instead
         let berlin_path = fixtures_path().join("berlin");
-        if !berlin_path.exists() {
-            eprintln!("Berlin tests not found either, skipping");
-            return;
-        }
+        assert!(berlin_path.exists(), "Berlin tests not found either");
 
         let suite = StateTestSuite::new(berlin_path)
             .with_name("Sample State Tests (Berlin)")

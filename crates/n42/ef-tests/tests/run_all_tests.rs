@@ -296,7 +296,8 @@ fn run_all_ef_tests() {
     println!("  Duration:     {:?}", elapsed);
     println!();
 
-    // Assert all tests pass
+    // Assert all tests pass, and that there were any
+    assert!(total.total() > 0, "no EF test ran; are the fixtures at {:?}?", fixtures_base_path());
     if total.failed > 0 {
         panic!(
             "Test suite failed! {} out of {} tests failed.",
@@ -310,10 +311,7 @@ fn run_all_ef_tests() {
 #[test]
 #[ignore = "Quick CI test"]
 fn run_quick_ci_tests() {
-    if !fixtures_available() {
-        println!("Skipping: EF test fixtures not found");
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found");
 
     let start = Instant::now();
     let mut total = TestSummary::default();
@@ -345,10 +343,7 @@ fn run_quick_ci_tests() {
 #[test]
 #[ignore = "Requires EF test fixtures"]
 fn run_berlin_all_types() {
-    if !fixtures_available() {
-        println!("Skipping: EF test fixtures not found");
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found");
 
     println!("\n=== Berlin Fork - All Test Types ===\n");
     let mut total = TestSummary::default();
@@ -371,10 +366,7 @@ fn run_berlin_all_types() {
 #[test]
 #[ignore = "Requires EF test fixtures"]
 fn run_cancun_all_types() {
-    if !fixtures_available() {
-        println!("Skipping: EF test fixtures not found");
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found");
 
     println!("\n=== Cancun Fork - All Test Types ===\n");
     let mut total = TestSummary::default();

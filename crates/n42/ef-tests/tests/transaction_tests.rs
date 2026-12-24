@@ -24,16 +24,10 @@ fn fixtures_available() -> bool {
 #[test]
 #[ignore = "Requires EF test fixtures"]
 fn run_transaction_tests_prague() {
-    if !fixtures_available() {
-        eprintln!("Skipping: EF test fixtures not found at {:?}", fixtures_path());
-        return;
-    }
+    assert!(fixtures_available(), "EF test fixtures not found at {:?}", fixtures_path());
 
     let path = fixtures_path().join("prague");
-    if !path.exists() {
-        eprintln!("Prague transaction tests not found at {:?}", path);
-        return;
-    }
+    assert!(path.exists(), "Prague transaction tests not found at {:?}", path);
 
     let suite = TransactionTestSuite::new(path)
         .with_name("Prague Transaction Tests")

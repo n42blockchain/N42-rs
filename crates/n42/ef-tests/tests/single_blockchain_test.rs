@@ -32,10 +32,7 @@ fn run_single_blockchain_test() {
     let path = test_file_path();
     eprintln!("Running test from: {:?}", path);
 
-    if !path.exists() {
-        eprintln!("Test file not found: {:?}", path);
-        return;
-    }
+    assert!(path.exists(), "Test file not found: {:?}", path);
 
     // Read and parse the file
     let content = std::fs::read_to_string(&path).expect("Failed to read file");

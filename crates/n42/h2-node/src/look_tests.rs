@@ -232,6 +232,7 @@ const STATES: [State; 23] = [
     ("7", |dir| {
         store(dir).vote_log().expect("log").record_vote(30, &qc(30, false)).expect("a lock");
         write_floor_state(&dir.join(FLOOR), 7, 33).expect("written");
+        write_handover_mark(dir, handed_over(HandoverStep::Noted, 33, 31)).expect("written");
     }, "waits reason=lock", "33 floor=33 given=33 needs=0"),
     ("8, a new key", |dir| begun(dir, Some(0)), "yes reason=ok", "0 floor=0 given=0 needs=0"),
     ("8", |dir| {
@@ -260,16 +261,23 @@ const STATES: [State; 23] = [
     }, "no reason=floor-unfinished", "unknown floor=0 given=5000 needs=0"),
 ];
 
+/// The mark of a start with a handover file that has come as far as `step`.
+fn handed_over(step: HandoverStep, floor: u64, signed_up_to: u64) -> HandoverMark {
+    let ended_under = (step == HandoverStep::Finished).then_some(floor);
+    HandoverMark { file: B256::repeat_byte(1), token: B256::repeat_byte(2), floor, signed_up_to, step, ended_under }
+}
+
 #[test]
 fn each_state_of_the_floor_file_has_its_lines() {
     for (state, write, restart, numbers) in STATES {
         let dir = new_dir();
         write(dir.path());
         let looked = seen(dir.path());
+        let handover = if state == "7" { "noted" } else { "none" };
         let head = format!("look=1 client=rs chain=1143 key={}", &alloy_primitives::hex::encode(key(1).public_key().to_bytes())[..8]);
         assert_eq!(
             looked.lines(),
-            [head, format!("restart={restart}"), format!("signed={numbers}"), "halt=none handover=none".to_owned()],
+            [head, format!("restart={restart}"), format!("signed={numbers}"), format!("halt=none handover={handover}")],
             "{state}: {:?}",
             looked.notes
         );
@@ -393,8 +401,7 @@ fn the_steps_of_a_handover_are_told() {
     for (step, handover, reason) in steps {
         let dir = new_dir();
         store(dir.path()).floor_start(Some(70), GENESIS).expect("given");
-        let mark = HandoverMark { file: B256::repeat_byte(1), token: B256::repeat_byte(2), floor: 80, signed_up_to: 70, step };
-        write_handover_mark(dir.path(), mark).expect("written");
+        write_handover_mark(dir.path(), handed_over(step, 80, 70)).expect("written");
         let looked = seen(dir.path());
         assert_eq!((looked.handover, looked.restart, looked.reason), (handover, Restart::Waits, reason), "{step:?}");
         // The floor of the command is there before the floor file has it.

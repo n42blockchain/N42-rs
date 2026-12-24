@@ -223,9 +223,6 @@ impl ConsensusStore {
             Some(mark) if mark.step.is_finished() && !matches!(evidence.record, VoteFloorRecord::Given { .. } | VoteFloorRecord::Handed(_)) => {
                 return refuse("the start with this file was finished here, and the vote record of the member since then is not there")
             }
-            None if matches!(evidence.record, VoteFloorRecord::Handed(_)) => {
-                return refuse("this member waits for the block of a handed lock, and nothing here names the file it came from. Start it without the file")
-            }
             _ => {}
         }
         let finished = mark.is_some_and(|mark| mark.step.is_finished());
@@ -253,7 +250,7 @@ impl ConsensusStore {
             // is taken as any given one is raised.
             plan.floor = by_the_record(&plan.evidence, Some(floor), el, true)?;
         }
-        plan.evidence.handed = Some(HandedRange { signed_up_to: verified.signed_up_to, floor });
+        plan.evidence.handed = plan.evidence.handed.or(Some(HandedRange { signed_up_to: verified.signed_up_to, up_to: None }));
         plan.handover = Some(HandoverUse {
             sealed,
             file: handover.sha256,

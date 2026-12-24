@@ -216,8 +216,8 @@ pub(crate) const HANDED_OVER_FILE: &str = "handed-over";
 /// Names the handover file that a start in this directory took, from before
 /// anything of it is taken over.
 pub(crate) const HANDOVER_START_FILE: &str = "handover-start.bin";
-const HANDOVER_START_MAGIC: &[u8; 8] = b"N42HSTR3";
-const HANDOVER_START_LEN: usize = 8 + 1 + 32 + 32 + 8 + 8 + 4;
+const HANDOVER_START_MAGIC: &[u8; 8] = b"N42HSTR4";
+const HANDOVER_START_LEN: usize = 8 + 1 + 32 + 32 + 8 + 8 + 8 + 4;
 
 /// What the member does about messages of its key that its record did not hold
 /// ([`OwnKeyRecord`] as JSON).
@@ -343,12 +343,19 @@ pub(crate) struct HandoverMark {
     pub(crate) signed_up_to: u64,
     /// How far the start has come.
     pub(crate) step: HandoverStep,
+    /// The vote floor in force when the block of the handed lock ended the wait.
+    /// There with [`HandoverStep::Finished`] and with no other step.
+    pub(crate) ended_under: Option<u64>,
 }
 
 impl HandoverMark {
-    /// The views that the start leaves without a signature.
-    pub(crate) const fn range(&self) -> HandedRange {
-        HandedRange { signed_up_to: self.signed_up_to, floor: self.floor }
+    /// The views that the start leaves without a signature, beside `record`. A
+    /// record that still waits for the lock has not ended yet, whatever the step
+    /// says: the end writes the mark first. After an end by a commit there are none.
+    fn range(&self, record: VoteFloorRecord) -> Option<HandedRange> {
+        let up_to = self.ended_under.filter(|_| !matches!(record, VoteFloorRecord::Handed(_)));
+        let waits = matches!(record, VoteFloorRecord::Handed(_) | VoteFloorRecord::Given { .. });
+        (waits || self.step != HandoverStep::FinishedByCommit).then_some(HandedRange { signed_up_to: self.signed_up_to, up_to })
     }
 }
 
@@ -361,14 +368,16 @@ fn read_handover_mark(dir: &Path) -> Result<Option<HandoverMark>, StoreError> {
     };
     let whole = raw.len() == HANDOVER_START_LEN
         && raw[..8] == *HANDOVER_START_MAGIC
-        && raw[89..] == crc32(&raw[..89]).to_le_bytes();
+        && raw[97..] == crc32(&raw[..97]).to_le_bytes();
     let step = whole.then(|| HandoverStep::from_byte(raw[8])).flatten();
-    let Some(step) = step else {
+    let view = |at: usize| u64::from_le_bytes(std::array::from_fn(|byte| raw[at + byte]));
+    // A floor is above the views of the file, so never 0.
+    let ended_under = whole.then(|| Some(view(89)).filter(|floor| *floor > 0)).flatten();
+    let Some(step) = step.filter(|step| (*step == HandoverStep::Finished) == ended_under.is_some()) else {
         return Err(io(&path)(std::io::Error::other("it does not name the handover file that this directory was started with")));
     };
-    let view = |at: usize| u64::from_le_bytes(std::array::from_fn(|byte| raw[at + byte]));
     let (file, token) = (B256::from_slice(&raw[9..41]), B256::from_slice(&raw[41..73]));
-    Ok(Some(HandoverMark { file, token, floor: view(73), signed_up_to: view(81), step }))
+    Ok(Some(HandoverMark { file, token, floor: view(73), signed_up_to: view(81), step, ended_under }))
 }
 
 pub(crate) fn write_handover_mark(dir: &Path, mark: HandoverMark) -> Result<(), StoreError> {
@@ -378,6 +387,7 @@ pub(crate) fn write_handover_mark(dir: &Path, mark: HandoverMark) -> Result<(), 
     buf.extend_from_slice(mark.token.as_slice());
     buf.extend_from_slice(&mark.floor.to_le_bytes());
     buf.extend_from_slice(&mark.signed_up_to.to_le_bytes());
+    buf.extend_from_slice(&mark.ended_under.unwrap_or(0).to_le_bytes());
     let crc = crc32(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
     replace_durably(&dir.join(HANDOVER_START_FILE), &buf)
@@ -1322,7 +1332,7 @@ impl ConsensusStore {
     fn begin_handover(&self, take: &HandoverUse) -> Result<(), StoreError> {
         let HandoverUse { file, token, floor, signed_up_to, .. } = *take;
         let here = self.handover_mark()?;
-        let begun = here.unwrap_or(HandoverMark { file, token, floor, signed_up_to, step: HandoverStep::Begun });
+        let begun = here.unwrap_or(HandoverMark { file, token, floor, signed_up_to, step: HandoverStep::Begun, ended_under: None });
         if (begun.file, begun.token, begun.signed_up_to) != (file, token, signed_up_to) || floor < begun.floor {
             return Err(io(&self.dir)(std::io::Error::other("this directory took another handover file, or this one with a higher floor")));
         }
@@ -1468,6 +1478,13 @@ impl ConsensusStore {
         let taken = [HANDOVER_START_FILE, crate::handover::start::HANDED_DIR]
             .into_iter()
             .find(|name| std::fs::symlink_metadata(self.dir.join(name)).is_ok());
+        let mark = self.handover_mark()?;
+        if mark.is_none() && (matches!(record, VoteFloorRecord::Handed(_)) || taken.is_some()) {
+            return Err(io(&self.dir.join(HANDOVER_START_FILE))(std::io::Error::other(
+                "it is not there, and this directory was started with a handover file: which views the member left without a signature is \
+                 not known. Keep the directory as it is and report it (docs/OPERATOR_FAULTS.md, section 10)",
+            )));
+        }
         let mut traces = Vec::new();
         let checkpoint = self.read_checkpoint()?;
         if let Some(held) = &checkpoint {
@@ -1543,7 +1560,7 @@ impl ConsensusStore {
             unreadable,
             stale,
             taken,
-            handed: self.handover_mark()?.map(|mark| mark.range()),
+            handed: mark.and_then(|mark| mark.range(record)),
             own_key,
             own_halt,
             signed: vote.max(commit),
@@ -2822,18 +2839,30 @@ fn create_vote_log(path: &Path) -> Result<(), StoreError> {
 fn settle_vote_floor(dir: &Path, floor: u64) -> Result<(), StoreError> {
     let path = dir.join(VOTE_FLOOR_FILE);
     let held = read_vote_floor(&path)?;
+    let floor = held.floor().map_or(floor, |held| held.max(floor));
     match read_handover_mark(dir)? {
         Some(HandoverMark { step: HandoverStep::Begun, .. }) => {
             return Err(io(dir)(std::io::Error::other("a start with a handover file has only begun here: no vote floor is in force")));
         }
+        // The wait has not ended before both files below are written: an end that
+        // was cut off is made again, with the floor of now.
+        Some(mark)
+            if matches!(held, VoteFloorRecord::Handed(_))
+                || (mark.step == HandoverStep::Finished
+                    && matches!(held, VoteFloorRecord::Set(_))
+                    && read_vote_floor(&dir.join(VOTE_ABSTAIN_FILE))? == VoteFloorRecord::NoFloor) =>
+        {
+            let ended = HandoverMark { step: HandoverStep::Finished, ended_under: Some(floor), ..mark };
+            if mark != ended {
+                write_handover_mark(dir, ended)?;
+            }
+        }
         Some(mark) if mark.step == HandoverStep::Noted => {
-            let by_lock = matches!(held, VoteFloorRecord::Handed(_));
-            let step = if by_lock { HandoverStep::Finished } else { HandoverStep::FinishedByCommit };
-            write_handover_mark(dir, HandoverMark { step, ..mark })?;
+            write_handover_mark(dir, HandoverMark { step: HandoverStep::FinishedByCommit, ..mark })?;
         }
         _ => {}
     }
-    let settled = VoteFloorRecord::Set(held.floor().map_or(floor, |held| held.max(floor)));
+    let settled = VoteFloorRecord::Set(floor);
     if held != settled {
         write_vote_floor(&path, settled)?;
     }

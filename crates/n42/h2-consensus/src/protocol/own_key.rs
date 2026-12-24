@@ -36,8 +36,11 @@
 //! floor, on the disk too, and is not counted.
 //!
 //! A handover file names how far the key had signed when its member left the old
-//! directory ([`HandedRange`]). Its floor is higher, and in the views between the
-//! two this directory casts no vote and seals no block. So for a member that was
+//! directory ([`HandedRange`]). The floor in force when the handed lock's block ends
+//! the wait is higher, and in the views between the two this directory casts no vote
+//! and seals no block. That floor stays the upper end, whatever a later one is; until
+//! then there is none, and a wait that a commit ends leaves no such views, since the
+//! lock is above the floor then. So for a member that was
 //! started with one a message counts from above the named view on, not from above
 //! the floor. While it waits, that message turns the wait for the handed lock's
 //! block into one for a commit above the floor and the message. After the return a
@@ -169,13 +172,14 @@ pub struct BarredFloor {
 pub struct HandedRange {
     /// The highest view that the old directory names, one only entered included.
     pub signed_up_to: ViewNumber,
-    /// The vote floor of the start.
-    pub floor: ViewNumber,
+    /// The floor in force when the block of the handed lock ended the wait, `None`
+    /// before that.
+    pub up_to: Option<ViewNumber>,
 }
 
 impl HandedRange {
-    const fn holds(&self, view: ViewNumber) -> bool {
-        self.signed_up_to < view && view <= self.floor
+    fn holds(&self, view: ViewNumber) -> bool {
+        self.signed_up_to < view && self.up_to.is_none_or(|up_to| view <= up_to)
     }
 }
 
@@ -337,6 +341,18 @@ impl ConsensusEngine {
 
     pub(super) const fn note_barred_floor(&mut self, barred: BarredFloor) {
         self.entry.own_key.barred_floor = Some(barred);
+    }
+
+    /// An abstention ended with `floor`: that is the upper end of the views of a
+    /// handover file where its lock ended the wait, `by_lock`. A commit that ends
+    /// the first one leaves no such views.
+    pub(super) fn note_end_of_the_wait(&mut self, floor: ViewNumber, by_lock: bool) {
+        let own = &mut self.entry.own_key;
+        own.handed = own.handed.and_then(|handed| match handed.up_to {
+            _ if by_lock => Some(HandedRange { up_to: Some(floor), ..handed }),
+            Some(_) => Some(handed),
+            None => None,
+        });
     }
 
     /// Keeps the block of a signature given here, to compare with what comes

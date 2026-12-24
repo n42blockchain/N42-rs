@@ -13,10 +13,11 @@
   "member_index": 2
  },
  "rules": [
-  "A member starts in a new directory with a handover file and a floor above signed_up_to, the highest view that the file names. The new directory keeps signed_up_to with its first write, also after the wait has ended. A start in a directory that names the file without it is refused.",
+  "A member starts in a new directory with a handover file and a floor above signed_up_to, the highest view that the file names. The new directory keeps signed_up_to with its first write, also after the wait has ended. A start in a directory that names the file without it is refused, and so is one in a directory that shows a start with a handover file and has no record of it.",
   "While the member waits, a verified message of its own key above signed_up_to is counted, and only a commit above the floor and above the message ends the wait. The block of the handed lock ends nothing then.",
   "Between the first write and the note in the old directory nothing ends the wait. A message is on record all the same.",
-  "After the return a verified proposal, vote or commit vote of its own key above signed_up_to and not above the floor makes the member wait again for a commit above its base. A Timeout does so only above the highest view that the new directory has signed in, and a NewView only above the view that it has entered: no floor bars these two.",
+  "After the return a verified proposal, vote or commit vote of its own key above signed_up_to and not above the floor of the return makes the member wait again for a commit above its base. A Timeout does so only above the highest view that the new directory has signed in, and a NewView only above the view that it has entered: no floor bars these two.",
+  "The floor of the return is the one in force when the lock's block ended the wait for the first time. It can be higher than the floor of the first command. It is on disk in the same write as that end, and no later floor changes it: a floor raised after the return is compared like any other. A start in a directory that has returned and names no such floor is refused.",
   "signed_up_to counts until the first counted message, which is on disk in the same write as that it was counted. From then on the floor and the base decide alone: a message not above the base is nothing, and one above it halts the member after its return."
  ],
  "reading": {
@@ -32,17 +33,21 @@
    "enters_and_signs_a_timeout_in": "the member enters this view by a certificate and signs its Timeout there",
    "enters_by_a_tc_and_signs_a_new_view_in": "the member enters this view by a TC of the view before it, as its leader, and signs its NewView",
    "a_start_beside_a_record_without_signed_up_to": "the member is stopped, its record names the handover file and no readable signed_up_to, and it is started again, with the file or without",
+   "starts_again_without_the_file_and_with_the_floor": "the member is stopped and started again without the handover file and with this higher floor of the operator",
+   "a_start_without_the_record_of_the_file": "the member is stopped, the record that names its handover file is missing, all else is there, and it is started again, with the file or without",
+   "a_start_beside_a_record_without_the_floor_of_the_return": "the member is stopped, its record says that the wait has ended and names no readable floor of the return, and it is started again, with the file or without",
    "the_same_start_again": "the same command, to its end: a commit that is durable already may end the wait"
   },
   "then": {
    "by_the_lock": "the lock's block ends the wait",
+   "state": "for a refused start nothing else is said",
    "commit_above": "the commit that ends the wait is above this view; the_same_start_again has to come before it where the start is begun",
    "counted": "a message of the key is counted"
   },
   "leaders": "The member of index view mod members leads a view. Every proposal and new_view here is of a view that the member leads.",
   "base_after_a_commit": "A commit lets the member enter the next view. Whether that view is in the base is left to the client (n42-v14-own-messages-2), so no case has a message in it.",
   "timeouts": "A Timeout is measured against the views signed in by a Timeout, a vote or a NewView. One of a view in which the member signed only its NewView counts for nothing.",
-  "restarts": "Each case holds as it stands and with a restart after every event."
+  "restarts": "Each case holds as it stands and with a restart after every event, without the file or with the same file and the highest floor given so far."
  },
  "cases": [
   {
@@ -1221,6 +1226,463 @@
      "then": {
       "state": "signs",
       "counted": false
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_vote_up_to_a_higher_floor_in_the_wait",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "starts_again_without_the_file_and_with_the_floor": 590
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": true,
+      "commit_above": null,
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 586
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 590,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "lock_block_durable": true
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 590,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 590
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 590,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 591
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_vote_one_above_the_first_floor_after_the_return_under_a_higher_one",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "starts_again_without_the_file_and_with_the_floor": 590
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": true,
+      "commit_above": null,
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "lock_block_durable": true
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 581
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 590,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 590
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 590,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 591
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_vote_at_the_higher_floor_after_the_return",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "starts_again_without_the_file_and_with_the_floor": 590
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": true,
+      "commit_above": null,
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "lock_block_durable": true
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 590
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 590,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 591
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_vote_above_the_higher_floor_after_the_return",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "starts_again_without_the_file_and_with_the_floor": 590
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": true,
+      "commit_above": null,
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "lock_block_durable": true
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 591
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 591,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 592
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "own_signatures_above_the_higher_floor_before_the_vote",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "starts_again_without_the_file_and_with_the_floor": 590
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": true,
+      "commit_above": null,
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "lock_block_durable": true
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "enters_and_signs_a_timeout_in": 593
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 590
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 593,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 593
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 593,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 594
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_floor_raised_after_the_return",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "starts_again_without_the_file_and_with_the_floor": 590
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 590
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 581
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 580
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 590,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 591
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_floor_raised_in_the_wait_and_after_the_return",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "starts_again_without_the_file_and_with_the_floor": 590
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": true,
+      "commit_above": null,
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "lock_block_durable": true
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "starts_again_without_the_file_and_with_the_floor": 600
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 591
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 590
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 600,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 601
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_start_without_the_record_of_the_file_in_the_wait",
+   "start": "waits",
+   "steps": [
+    {
+     "event": "a_start_without_the_record_of_the_file",
+     "then": {
+      "state": "refused"
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_start_without_the_record_of_the_file_after_the_return",
+   "start": "signs",
+   "steps": [
+    {
+     "event": "a_start_without_the_record_of_the_file",
+     "then": {
+      "state": "refused"
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_start_without_the_floor_of_the_return",
+   "start": "signs",
+   "steps": [
+    {
+     "event": "a_start_beside_a_record_without_the_floor_of_the_return",
+     "then": {
+      "state": "refused"
      }
     }
    ]

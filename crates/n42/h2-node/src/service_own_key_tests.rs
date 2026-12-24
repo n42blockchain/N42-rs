@@ -9,7 +9,7 @@ use super::checks_tests::{arrives, genesis_qc, member, proposal, qc, timeout, vo
 use super::view_report_tests::{commit_in, on_a_store, on_disk};
 use super::vote_floor_tests::steps_for;
 use super::*;
-use crate::persistence::{looked_at, write_cut, ConsensusStore, FloorStart, StoreError, VoteFloorRecord};
+use crate::persistence::{looked_at, write_cut, write_handover_mark, ConsensusStore, FloorStart, HandoverMark, HandoverStep, StoreError, VoteFloorRecord};
 use crate::start_rules::ElHead;
 use n42_h2_consensus::{OwnKeyRecord, OwnKeyState, OwnKind, OwnMessage, VoteFloor, VoteLogWriter as _};
 use n42_h2_primitives::consensus::QcDomain;
@@ -354,6 +354,9 @@ async fn a_message_above_a_given_or_handed_floor_counts() {
         let (a, header, body) = block(1, ID.genesis_hash);
         if handed {
             let lock = wire_bridge::qc_to_engine(&qc(&rig, 20, a), 4, "a lock").expect("a certificate");
+            let (file, token) = (B256::repeat_byte(1), B256::repeat_byte(2));
+            let mark = HandoverMark { file, token, floor: 32, signed_up_to: 31, step: HandoverStep::Noted, ended_under: None };
+            write_handover_mark(dir.path(), mark).expect("written");
             rig.svc.engine.take_handed_lock(&lock, QcDomain::Vote).expect("taken");
         }
         for old in [vote(&rig, 0, 0, 32, BLOCK, None), timeout(&rig, 0, 0, 30, genesis_qc())] {

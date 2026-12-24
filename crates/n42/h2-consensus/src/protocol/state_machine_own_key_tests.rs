@@ -423,7 +423,7 @@ fn a_waiting_member_says_it_once_a_minute() {
 }
 
 /// S and F of the handover file in the tests below.
-const HANDED: HandedRange = HandedRange { signed_up_to: 20, floor: 32 };
+const HANDED: HandedRange = HandedRange { signed_up_to: 20, up_to: Some(32) };
 
 fn counted(log: &OwnLog) -> Option<bool> {
     log.kept.lock().expect("kept").as_ref().map(|record| record.counted)
@@ -563,6 +563,26 @@ fn a_vote_between_the_file_and_its_floor_counts_after_the_return() {
             let halted = (Some((OwnKeyState::SecondSigner, on_record + 1)), &VoteFloor::Abstaining);
             assert_eq!((log.state(), e.vote_floor()), halted, "{kind:?} {view}");
         }
+    }
+}
+
+/// The floor that the handed lock's block ends the wait under is the upper end, and
+/// a later end does not change it. A commit that ends the first wait leaves no such
+/// views.
+#[test]
+fn the_end_by_the_lock_names_the_upper_end() {
+    let me = follower_of(&[1]);
+    for (floor, up_to) in [(VoteFloor::Handed(40), Some(40)), (VoteFloor::Given(40), None)] {
+        let (mut e, sks, _rx, log) = watching(me);
+        e.note_handed_range(HandedRange { signed_up_to: 20, up_to: None });
+        *e.round_state.vote_floor_mut() = floor;
+        e.note_end_of_the_wait(40, matches!(floor, VoteFloor::Handed(_)));
+        e.note_end_of_the_wait(50, false);
+        *e.round_state.vote_floor_mut() = VoteFloor::At(50);
+        e.note_shown(&vote_of(&e, &sks, me, 41, B256::repeat_byte(0xB0)), None);
+        assert_eq!(log.state(), None, "{up_to:?}");
+        e.note_shown(&vote_of(&e, &sks, me, 40, B256::repeat_byte(0xB0)), None);
+        assert_eq!(log.state(), up_to.map(|_| (OwnKeyState::Waits, 50)), "{up_to:?}");
     }
 }
 

@@ -559,17 +559,21 @@ fn a_finished_start_is_not_made_again_beside_a_lost_record() {
     assert!(moved.plain(None).floor.abstains());
 }
 
-/// A mark that cannot be read, or a waiting member without one, takes no file.
+/// A waiting member whose mark cannot be read, or is gone, is not started, with the
+/// file or without it.
 #[test]
-fn a_waiting_member_without_its_mark_takes_no_file() {
+fn a_waiting_member_without_its_mark_is_not_started() {
     let moved = Move::new();
     drop(moved.start(F));
     let mark = moved.new.join("handover-start.bin");
-    std::fs::write(&mark, b"N42HSTR3").expect("cut");
+    std::fs::write(&mark, b"N42HSTR4").expect("cut");
     assert!(moved.refused(F).contains("does not name the handover file"));
     std::fs::remove_file(&mark).expect("gone");
-    assert!(moved.refused(F).contains("nothing here names the file"));
-    assert_eq!(moved.plain(None).floor, FloorStart::AbstainForLock(F));
+    assert!(moved.refused(F).contains("was started with a handover file"));
+    for floor in [None, Some(0), Some(F), Some(F + 9)] {
+        let err = moved.store().check_start_rules(floor, EL).expect_err("no mark");
+        assert!(err.to_string().contains("was started with a handover file"), "{floor:?}: {err}");
+    }
 }
 
 /// The mark goes onto no record that the file was refused beside.
@@ -630,6 +634,7 @@ fn a_file_is_taken_by_one_directory() {
         floor: F,
         signed_up_to: 565,
         step: HandoverStep::Begun,
+        ended_under: None,
     };
     crate::persistence::write_handover_mark(&moved.new, mark).expect("written");
     assert!(moved.refused(F).contains(DEAD));
@@ -762,11 +767,15 @@ fn the_file_goes_into_an_empty_directory_only() {
         }
     });
     refused("a request", &|moved| std::fs::write(moved.new.join("vote-floor-request"), format!("N42-VOTE-FLOOR-REQUEST {F}\n")).expect("written"));
-    refused("blocks of a file", &|moved| std::fs::create_dir(moved.new.join(HANDED_DIR)).expect("made"));
     refused("a message of the key", &|moved| {
         let record = OwnKeyRecord { state: OwnKeyState::CameBack, view: 3, counted: false, messages: Vec::new() };
         std::fs::write(moved.new.join("own-key.json"), serde_json::to_vec(&record).expect("json")).expect("written");
     });
+
+    // Blocks of a file and no mark: no start at all.
+    let moved = Move::new();
+    std::fs::create_dir(moved.new.join(HANDED_DIR)).expect("made");
+    assert!(moved.refused(F).contains("was started with a handover file"));
 
     // The bundle's own files, unused.
     let moved = Move::new();
@@ -975,7 +984,8 @@ fn floor_0_is_refused_beside_what_the_start_leaves() {
     }
     refused(&moved, "the token and the blocks");
     std::fs::remove_file(moved.new.join("handover-start.bin")).expect("gone");
-    refused(&moved, "the blocks");
+    let err = moved.store().check_start_rules(Some(0), ElHead::GENESIS).expect_err("the blocks alone");
+    assert!(err.to_string().contains("was started with a handover file"), "{err}");
 }
 
 /// The file's commit is kept with its blocks, also where it has none, and one

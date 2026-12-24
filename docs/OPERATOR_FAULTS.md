@@ -679,7 +679,7 @@ the block.
 what a bundle import left and nobody has started. Any other one is refused with nothing
 written. The start writes, each step durable before the next: a random token, the file's
 SHA-256, its `signed_up_to` and F into the new directory (`handover-start.bin`, which stays
-there for good; a start beside one that cannot be read is refused), and that the member waits
+there for good; a start beside one that cannot be read, or where it is missing, is refused), and that the member waits
 under F; a note with the token into the old one (`handover-used`); into the new one that the note
 is there; and only then blocks and lock. From the note on there is no further export, and no
 other directory takes the file; neither does one made anew at the same path.

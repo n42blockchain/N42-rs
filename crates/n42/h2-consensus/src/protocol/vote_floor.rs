@@ -416,6 +416,7 @@ impl ConsensusEngine {
         let floor = self.round_state.vote_floor().floor().map_or(floor, |held| held.max(floor));
         self.vote_log.record_vote_floor(floor)?;
         self.own_key_came_back()?;
+        self.note_end_of_the_wait(floor, matches!(self.vote_floor(), VoteFloor::Handed(_)));
         *self.round_state.vote_floor_mut() = VoteFloor::At(floor);
         tracing::info!(target: "n42::cl::vote_floor", floor, "vote floor set: no vote or proposal at or below it");
         Ok(floor)

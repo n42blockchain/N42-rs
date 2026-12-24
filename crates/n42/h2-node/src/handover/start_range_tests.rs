@@ -25,6 +25,8 @@ struct Run {
     sent: Option<tokio::sync::mpsc::Receiver<EngineOutput>>,
     store: Option<ConsensusStore>,
     durable: Vec<B256>,
+    /// The highest floor of a command so far.
+    floor: u64,
 }
 
 /// How a member is started.
@@ -32,11 +34,12 @@ struct Run {
 enum With {
     File,
     Nothing,
+    Floor,
 }
 
 impl Run {
     fn new(moved: Move) -> Self {
-        Self { moved, engine: None, sent: None, store: None, durable: Vec::new() }
+        Self { moved, engine: None, sent: None, store: None, durable: Vec::new(), floor: TOP }
     }
 
     /// Stops the member, if it runs: it leaves its directory.
@@ -48,8 +51,13 @@ impl Run {
     fn start(&mut self, with: With) {
         self.stop();
         let (member, store) = (profile1(), self.moved.store());
-        let handover = StartAs::Handover { member: &member, file: &self.moved.file, sealed: &self.moved.sealed, floor: TOP, replacement: None };
-        let how = if with == With::File { handover } else { StartAs::Plain(None) };
+        let floor = self.floor;
+        let handover = StartAs::Handover { member: &member, file: &self.moved.file, sealed: &self.moved.sealed, floor, replacement: None };
+        let how = match with {
+            With::File => handover,
+            With::Nothing => StartAs::Plain(None),
+            With::Floor => StartAs::Plain(Some(floor)),
+        };
         let start = MemberStart::check(&store, how, EL).expect("not refused");
         let begun = start.begin(&store, &member.validators, member.signing, &member).expect("written");
         let (output, sent) = tokio::sync::mpsc::channel(256);
@@ -211,7 +219,7 @@ fn the_shared_vectors_hold() {
     assert_eq!(inputs["lock_view"].as_u64(), Some(whole.lock.view));
     assert_eq!((inputs["members"].as_u64(), inputs["member_index"].as_u64()), (Some(4), Some(u64::from(ME))));
     let cases = vectors["cases"].as_array().expect("cases");
-    assert!(cases.len() >= 33, "{} cases", cases.len());
+    assert!(cases.len() >= 43, "{} cases", cases.len());
     for case in cases {
         for restart in [None, Some(With::Nothing), Some(With::File)] {
             // The same command goes on with a start that has only begun: an event of its own.
@@ -232,10 +240,17 @@ fn the_shared_vectors_hold() {
                 } else if event.get("lock_block_durable").is_some() {
                     let lock = run.moved.whole.lock.block_hash;
                     run.is_durable(lock);
-                } else if event == "a_start_beside_a_record_without_signed_up_to" {
-                    assert_eq!(step["then"], json!({"state": "refused"}));
+                } else if let Some(floor) = event["starts_again_without_the_file_and_with_the_floor"].as_u64() {
+                    run.floor = floor;
+                    run.start(With::Floor);
+                } else if step["then"] == json!({"state": "refused"}) {
                     run.stop();
-                    refuses_without_the_view(&run.moved);
+                    match event.as_str().expect("a start") {
+                        "a_start_beside_a_record_without_signed_up_to" => refuses_without_the_view(&run.moved),
+                        "a_start_without_the_record_of_the_file" => refuses_without_the_mark(&run.moved),
+                        "a_start_beside_a_record_without_the_floor_of_the_return" => refuses_without_the_end(&run.moved),
+                        event => panic!("the event {event}"),
+                    }
                     break;
                 } else {
                     assert_eq!(event, "the_same_start_again");
@@ -310,7 +325,7 @@ fn the_views_of_the_file_are_there_from_the_first_write_on() {
     run.stop();
     assert_eq!((mark(&run.moved).signed_up_to, mark(&run.moved).step), (S, HandoverStep::Finished));
     let handed = run.moved.plain(None).evidence.handed.expect("the views");
-    assert_eq!((handed.signed_up_to, handed.floor), (S, TOP));
+    assert_eq!((handed.signed_up_to, handed.up_to), (S, Some(TOP)));
 
     let other = HandoverMark { signed_up_to: S - 1, ..mark(&moved) };
     write_handover_mark(&moved.new, other).expect("written");
@@ -328,19 +343,164 @@ fn refuses_without_the_view(moved: &Move) {
     let path = moved.new.join("handover-start.bin");
     let whole = std::fs::read(&path).expect("a mark");
     // The same without the view, with a sum that is right.
-    let mut without = whole[..81].to_vec();
+    let mut without = whole[..whole.len() - 12].to_vec();
     without.extend_from_slice(&sum_of(&without));
     let mut earlier = without.clone();
-    earlier[7] = b'2';
-    let sum = sum_of(&earlier[..81]);
-    earlier[81..].copy_from_slice(&sum);
+    let at = earlier.len() - 4;
+    earlier[7] = b'3';
+    let sum = sum_of(&earlier[..at]);
+    earlier[at..].copy_from_slice(&sum);
     for bytes in [without, earlier, whole[..whole.len() - 1].to_vec(), Vec::new()] {
         std::fs::write(&path, &bytes).expect("write");
-        assert!(moved.store().check_start_rules(None, EL).is_err(), "{} bytes", bytes.len());
-        assert!(moved.store().check_start_rules(Some(TOP + 9), EL).is_err(), "{} bytes", bytes.len());
-        moved.refused(TOP);
+        not_started(moved);
     }
     std::fs::write(&path, &whole).expect("write");
+}
+
+/// No start of the directory as it is, with the file or without it.
+fn not_started(moved: &Move) {
+    for floor in [None, Some(TOP + 9)] {
+        assert!(moved.store().check_start_rules(floor, EL).is_err(), "{floor:?}");
+    }
+    moved.refused(TOP);
+}
+
+/// No start where the mark of the file is gone: not while the floor file or the
+/// file's blocks show that there was one.
+fn refuses_without_the_mark(moved: &Move) {
+    let (path, aside) = (moved.new.join("handover-start.bin"), moved.new.join("aside"));
+    std::fs::rename(&path, &aside).expect("aside");
+    not_started(moved);
+    let (blocks, kept) = (moved.new.join(HANDED_DIR), moved.new.join("kept"));
+    std::fs::rename(&blocks, &kept).expect("aside");
+    if matches!(moved.record(), VoteFloorRecord::Handed(_)) {
+        not_started(moved);
+    }
+    std::fs::rename(&kept, &blocks).expect("back");
+    std::fs::rename(&aside, &path).expect("back");
+}
+
+/// No start beside a mark that says the wait has ended and not under which floor,
+/// or the other way round.
+fn refuses_without_the_end(moved: &Move) {
+    let mark = moved.store().handover_mark().expect("read").expect("a mark");
+    assert_eq!(mark.step, HandoverStep::Finished);
+    for (step, ended_under) in [(HandoverStep::Finished, None), (HandoverStep::Noted, Some(TOP)), (HandoverStep::FinishedByCommit, Some(TOP))] {
+        write_handover_mark(&moved.new, HandoverMark { step, ended_under, ..mark }).expect("written");
+        not_started(moved);
+    }
+    write_handover_mark(&moved.new, mark).expect("written");
+}
+
+/// The floor that the wait for the lock ended under, on the disk.
+fn ended_under(run: &Run) -> Option<u64> {
+    let store = run.store.as_ref().expect("it runs");
+    store.handover_mark().expect("read").expect("a mark").ended_under
+}
+
+/// The views that others have shown raise the floor that the wait ends under, and
+/// that floor is the upper end: with the end on the disk, and as it is after a
+/// higher floor and after a second wait.
+#[test]
+fn the_floor_of_the_first_end_is_kept() {
+    let mut run = member_that("waits");
+    assert_eq!(ended_under(&run), None);
+    run.engine().note_shown_view(TOP + 5);
+    let lock = run.moved.whole.lock.block_hash;
+    run.is_durable(lock);
+    assert_eq!((run.engine().vote_floor().clone(), ended_under(&run)), (VoteFloor::At(TOP + 5), Some(TOP + 5)));
+    run.floor = TOP + 9;
+    run.start(With::Floor);
+    assert_eq!((run.engine().vote_floor().clone(), ended_under(&run)), (VoteFloor::At(TOP + 9), Some(TOP + 5)));
+    run.hears("vote", TOP + 6);
+    assert_eq!(run.is(), json!({"state": "signs", "counted": false}));
+    run.hears("vote", TOP + 5);
+    assert_eq!(run.is(), json!({"state": "waits", "by_the_lock": false, "commit_above": TOP + 9, "counted": true}));
+    run.commit(TOP + 10);
+    run.start(With::Nothing);
+    assert_eq!((run.is(), ended_under(&run)), (json!({"state": "signs", "counted": true}), Some(TOP + 5)));
+}
+
+/// Wherever the end by the lock is cut off, the next one is made with the floor of
+/// then, and what is on the disk is the floor that the member signs above.
+#[test]
+fn an_end_that_was_cut_off_is_made_again_with_the_floor_of_then() {
+    for again in [None, Some(With::Nothing), Some(With::File)] {
+        let mut cut = 0;
+        for writes in 0.. {
+            let mut run = member_that("waits");
+            let lock = run.moved.whole.lock.block_hash;
+            run.engine().process_event(ConsensusEvent::BlockDurable(lock)).expect("noted");
+            write_cut::after(Some(writes));
+            let ended = run.engine().settle_collected_floor();
+            write_cut::after(None);
+            if ended.is_ok() {
+                break;
+            }
+            cut += 1;
+            assert_eq!(run.engine().vote_floor(), &VoteFloor::Handed(TOP), "{writes}");
+            if let Some(again) = again {
+                // Both floor files are not there yet: the member waits or collects.
+                run.stop();
+                if again == With::File && run.moved.record() == VoteFloorRecord::NoFloor {
+                    assert!(run.moved.refused(TOP).contains("was finished here"), "{writes}");
+                    continue;
+                }
+                run.start(again);
+                if !run.engine().waits_for_handed_lock() {
+                    assert!(run.engine().vote_floor().is_abstaining(), "{again:?}: {writes}");
+                    continue;
+                }
+            }
+            run.engine().note_shown_view(TOP + 5);
+            run.is_durable(lock);
+            assert_eq!((run.engine().vote_floor().clone(), ended_under(&run)), (VoteFloor::At(TOP + 5), Some(TOP + 5)), "{again:?}: {writes}");
+            run.hears("vote", TOP + 5);
+            assert_eq!(run.engine().own_key_record().map(|heard| heard.view), Some(TOP + 5), "{again:?}: {writes}");
+        }
+        assert!(cut >= 3, "{cut} writes");
+    }
+}
+
+/// A start that was stopped before it took the lock, ended by a commit: its lock is
+/// above the floor, and no message from below that is a new one.
+#[test]
+fn an_end_by_a_commit_leaves_no_such_views() {
+    let moved = Move::new();
+    let (_, start) = moved.check(TOP).expect("starts");
+    moved.store().begin_start(&start.plan).expect("written");
+    let mut run = Run::new(moved);
+    run.start(With::Nothing);
+    assert_eq!(run.is(), json!({"state": "waits", "by_the_lock": false, "commit_above": TOP, "counted": false}));
+    run.commit(TOP + 1);
+    for _ in 0..2 {
+        run.hears("vote", TOP);
+        assert_eq!((run.is(), ended_under(&run)), (json!({"state": "signs", "counted": false}), None));
+        run.start(With::Nothing);
+    }
+}
+
+/// A start that is made again after a stop at any write of the first one is refused
+/// for no mark, and neither is one under a floor that an operator gave alone.
+#[test]
+fn no_stop_of_a_start_leaves_a_directory_without_its_mark() {
+    for writes in 0..40 {
+        let moved = Move::new();
+        let (_, start) = moved.check(TOP).expect("starts");
+        write_cut::after(Some(writes));
+        let begun = moved.store().begin_start(&start.plan);
+        write_cut::after(None);
+        moved.plain(None);
+        moved.check(TOP).expect("the same start");
+        if begun.is_ok() {
+            break;
+        }
+        assert!(writes < 39);
+    }
+    let moved = Move::new();
+    let given = moved.plain(Some(TOP));
+    moved.store().begin_start(&given).expect("written");
+    assert_eq!(moved.plain(None).floor, FloorStart::AbstainUnder(TOP));
 }
 
 /// A directory that names its handover file without those views is not started,
@@ -393,6 +553,7 @@ fn a_second_handover_names_no_lower_view() {
         floor: 562,
         signed_up_to: 555,
         step: HandoverStep::Noted,
+        ended_under: None,
     };
     write_handover_mark(&whole.sealed.dir, mark).expect("written");
     whole.sealed.store().vote_log().expect("log").record_vote_floor(562).expect("in force");

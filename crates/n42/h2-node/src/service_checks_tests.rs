@@ -659,6 +659,9 @@ async fn a_configured_member_in_debt_is_heard_at_once() {
     let a_id = *a.svc.transport.local_peer_id();
     assert!(b.svc.transport.fleet_peer_ids().contains(&a_id), "configured by its address");
     pump_all(&mut [&mut a, &mut b], |rigs| rigs.iter().all(|rig| rig.svc.transport.mesh_size() > 0)).await;
+    // A slow refill: the debt does not hang on how fast this machine checks.
+    b.svc.checks = Checks::with_limits(Limits { member: Rate { burst: 64.0, per_sec: 1.0 }, ..Default::default() });
+    b.svc.checks.queue.configure([a_id]);
     for n in 0..100 {
         let forged = timeout(&a, 1 + n % 3, 0, 1 + u64::from(n / 3), genesis_qc());
         arrives(&mut b, a_id, forged).await;

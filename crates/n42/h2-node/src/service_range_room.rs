@@ -10,8 +10,13 @@
 //! [`RANGE_WAIT`] before it is refused; any other peer's is refused at once.
 //!
 //! This node's own bounds never end a reply after one block while it holds the
-//! next: a second block that finds no room is waited for within the same time.
+//! next: a second block that finds no room is waited for within the same time,
+//! and a member's first block too, when its place is one of everybody's. While
+//! a block waits, nothing else that was read for the reply is kept.
 //! The asker's `max_bytes` is its own bound and is kept as it is.
+//!
+//! These bounds are for replies. What one read of the execution layer returns,
+//! at most [`BULK_RANGE_READ_BYTES`] a request, is not counted in them.
 
 use super::*;
 use std::time::Instant;
@@ -28,7 +33,7 @@ const KEPT_PER_PEER: usize = 2;
 const MAX_KEPT_BYTES: usize = 512 << 20;
 
 /// How long a request waits here, for its place, its byte rate and the room of
-/// its second block together. A pull gives a range at least 2 s
+/// its first two blocks together. A pull gives a range at least 2 s
 /// (`sync_pipeline`), of which this leaves half for reading and sending.
 pub(super) const RANGE_WAIT: Duration = Duration::from_secs(1);
 
@@ -71,25 +76,31 @@ impl RangeRoom {
 pub(super) struct Allowance {
     /// The asking peer's byte bucket.
     pub(super) meter: Option<Meter>,
-    /// The bytes of the kept place it is served in, for its first two blocks.
+    /// The bytes of the kept place it is served in.
     pub(super) kept: usize,
     /// Until when its second block may wait for room. `None`: not at all.
     pub(super) until: Option<Instant>,
+    /// Whether its first block may wait as the second does.
+    pub(super) first_waits: bool,
 }
 
 impl Allowance {
     /// Room for block number `blocks` (from 0) of `len` bytes, after `bytes`:
     /// the kept place's, or a share of `budget`. `Err` when there is none.
-    pub(super) async fn room(
+    /// `ahead` is what was read beyond this block: let go before a wait, and
+    /// read again after it.
+    pub(super) async fn room<T>(
         &self,
         budget: &Arc<tokio::sync::Semaphore>,
         blocks: usize,
         bytes: usize,
         len: usize,
+        ahead: &mut Option<T>,
     ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ()> {
-        if blocks < 2 && bytes.saturating_add(len) <= self.kept {
+        if bytes.saturating_add(len) <= self.kept {
             return Ok(None);
         }
+        let waits = blocks == 1 || (blocks == 0 && self.first_waits);
         let kib = u32::try_from(len.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
         loop {
             // Never queued in the semaphore: a queued request would take what
@@ -97,9 +108,10 @@ impl Allowance {
             if let Ok(permit) = Arc::clone(budget).try_acquire_many_owned(kib) {
                 return Ok(Some(permit));
             }
-            if blocks != 1 || self.until.is_none_or(|until| Instant::now() >= until) {
+            if !waits || self.until.is_none_or(|until| Instant::now() >= until) {
                 return Err(());
             }
+            *ahead = None;
             tokio::time::sleep(LOOK_AGAIN).await;
         }
     }
@@ -167,7 +179,8 @@ impl Admitted {
             tokio::time::sleep(LOOK_AGAIN).await;
         };
         drop(self.waiting.take());
-        Ok((place.slot, Allowance { meter: self.meter, kept: place.kept, until: Some(self.until) }))
+        let first_waits = self.kept.is_some();
+        Ok((place.slot, Allowance { meter: self.meter, kept: place.kept, until: Some(self.until), first_waits }))
     }
 }
 

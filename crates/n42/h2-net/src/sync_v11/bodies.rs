@@ -299,21 +299,33 @@ impl RangeV2Builder {
             self.stop(EndReason::NotAvailable);
             return false;
         };
-        let first = self.end.next == self.request.start;
-        if !first && item.parent != self.prev {
-            // A canonical hole.
-            self.stop(EndReason::NotAvailable);
-            return false;
-        }
         let len = item.payload.len() as u64;
-        if !first && self.end.served_bytes.saturating_add(len) > self.budget {
-            self.stop(EndReason::ByteBudget);
+        if !self.takes(item.parent, len) {
             return false;
         }
         self.end.served_bytes += len;
         self.end.next += 1;
         self.prev = item.hash;
         self.payloads.push(item.payload);
+        true
+    }
+
+    /// Whether the reply takes a next item on `parent` of `len` bytes: the
+    /// first always, a later one on the last while the asker's `max_bytes`
+    /// has room. `false` decides the reply.
+    pub fn takes(&mut self, parent: B256, len: u64) -> bool {
+        if self.end.next == self.request.start {
+            return true;
+        }
+        if parent != self.prev {
+            // A canonical hole.
+            self.stop(EndReason::NotAvailable);
+            return false;
+        }
+        if self.end.served_bytes.saturating_add(len) > self.budget {
+            self.stop(EndReason::ByteBudget);
+            return false;
+        }
         true
     }
 

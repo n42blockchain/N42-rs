@@ -12215,7 +12215,13 @@ async fn serve_range_v2_metered<E: ExecutionLayer>(
             )
         };
         let len = payload.len();
-        match allowance.room(budget, served as usize, bytes, len).await {
+        let (hash, parent) = (block.header.hash_slow(), block.header.parent_hash);
+        drop(block);
+        // The asker's bound first: a block over it needs no room.
+        if !builder.takes(parent, len as u64) {
+            break;
+        }
+        match allowance.room(budget, served as usize, bytes, len, &mut bulk).await {
             Ok(None) => {}
             Ok(Some(permit)) => match held.as_mut() {
                 Some(held) => held.merge(permit),
@@ -12227,8 +12233,7 @@ async fn serve_range_v2_metered<E: ExecutionLayer>(
                 break;
             }
         }
-        let item = RangeItem { payload: payload.into(), hash: block.header.hash_slow(), parent: block.header.parent_hash };
-        if !builder.offer(Some(item)) {
+        if !builder.offer(Some(RangeItem { payload: payload.into(), hash, parent })) {
             break;
         }
         served += 1;
@@ -12323,12 +12328,13 @@ async fn serve_range_metered<E: ExecutionLayer>(
                     &withdrawals_to_rewards(block.withdrawals.as_deref().unwrap_or(&[])),
                     None,
                 );
+                drop(block);
                 if !range_reply_takes(rlps.len(), bytes, rlp.len()) {
                     break;
                 }
                 // The shared byte budget, in KiB: a reply it cannot cover in
                 // full is cut short, which the asker reads as a short window.
-                match allowance.room(budget, rlps.len(), bytes, rlp.len()).await {
+                match allowance.room(budget, rlps.len(), bytes, rlp.len(), &mut bulk).await {
                     Ok(None) => {}
                     Ok(Some(permit)) => match held.as_mut() {
                         Some(held) => held.merge(permit),

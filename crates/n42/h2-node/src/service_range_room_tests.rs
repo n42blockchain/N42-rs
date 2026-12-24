@@ -296,10 +296,133 @@ async fn a_listed_member_waits_for_its_byte_rate() {
 async fn a_reply_without_an_allowance_waits_for_nothing() {
     let budget = Arc::new(tokio::sync::Semaphore::new(4));
     let none = Allowance::default();
-    let first = none.room(&budget, 0, 0, 4_096).await.expect("room");
+    let first = none.room(&budget, 0, 0, 4_096, &mut None::<()>).await.expect("room");
     assert!(first.is_some());
-    assert!(none.room(&budget, 1, 4_096, 1).await.is_err());
+    assert!(none.room(&budget, 1, 4_096, 1, &mut None::<()>).await.is_err());
     assert!(!none.spent(5, usize::MAX));
+}
+
+/// All the shared bytes, taken.
+fn all_bytes(rig: &Rig) -> tokio::sync::OwnedSemaphorePermit {
+    let free = u32::try_from(rig.svc.serve_bytes.available_permits()).expect("fits");
+    Arc::clone(&rig.svc.serve_bytes).try_acquire_many_owned(free).expect("free")
+}
+
+/// A kept place serves as many blocks as its bytes hold, not two.
+#[tokio::test]
+async fn a_kept_place_serves_small_blocks_up_to_its_bytes() {
+    let len = 10_000;
+    for bulk in [false, true] {
+        for wire in [Wire::V1, Wire::V2(0)] {
+            // `largest`, and the blocks that two of it have room for.
+            for (largest, blocks) in [(LARGEST, 4), (15_000, 3), (len, 2)] {
+                let what = format!("bulk {bulk}, {wire:?}, largest {largest}");
+                let (mut rig, _) = server(len, largest, 1 << 20).await;
+                rig.el.set_behaviour(MockBehaviour { bulk_ranges: bulk, ..Default::default() });
+                let _taken = all_bytes(&rig);
+                let member = PeerId::random();
+                assert!(rig.svc.view_certs.add_member(member));
+                let reply = within(ask(&mut rig, member, wire, ServeCeiling::Height(4))).await.expect("served");
+                assert_eq!(reply.blocks, blocks, "{what}");
+            }
+        }
+    }
+}
+
+/// What was read beyond a block is let go before the block waits, and kept
+/// when it needs not wait.
+#[tokio::test]
+async fn nothing_read_ahead_is_kept_while_a_block_waits() {
+    let budget = Arc::new(tokio::sync::Semaphore::new(4));
+    let until = Some(Instant::now() + RANGE_WAIT);
+    let allowance = Allowance { until, first_waits: true, ..Default::default() };
+    for blocks in [0, 1] {
+        let rest = Arc::new(());
+        let mut ahead = Some(Arc::clone(&rest));
+        let taken = allowance.room(&budget, blocks, 0, 4_096, &mut ahead).await.expect("room");
+        assert_eq!((ahead.is_some(), Arc::strong_count(&rest)), (true, 2), "block {blocks}: at once");
+        let mut waits = Box::pin(allowance.room(&budget, blocks, 0, 4_096, &mut ahead));
+        assert!(tokio::time::timeout(LOOK_TWICE, &mut waits).await.is_err(), "block {blocks}: waits");
+        assert_eq!(Arc::strong_count(&rest), 1, "block {blocks}: let go");
+        drop(taken);
+        assert!(within(waits).await.is_ok(), "block {blocks}");
+    }
+    // Neither has a third block, which does not wait, anything let go.
+    let _taken = Arc::clone(&budget).try_acquire_many_owned(4).expect("free");
+    let mut ahead = Some(());
+    assert!(allowance.room(&budget, 2, 8_192, 4_096, &mut ahead).await.is_err());
+    assert!(ahead.is_some());
+}
+
+/// After the wait the reply goes on with the blocks it had let go.
+#[tokio::test]
+async fn a_reply_goes_on_after_the_wait() {
+    let len = 4_096;
+    for wire in [Wire::V1, Wire::V2(0)] {
+        let (mut rig, _) = server(len, LARGEST, 4 * len).await;
+        rig.el.set_behaviour(MockBehaviour { bulk_ranges: true, ..Default::default() });
+        let taken = rig.svc.serve_bytes.clone().try_acquire_many_owned(12).expect("free");
+        let free = tokio::spawn(async move {
+            tokio::time::sleep(RANGE_WAIT / 5).await;
+            drop(taken);
+        });
+        let reply = within(ask(&mut rig, PeerId::random(), wire, ServeCeiling::Height(4))).await.expect("served");
+        assert_eq!(reply.blocks, 4, "{wire:?}");
+        free.await.expect("ends");
+    }
+}
+
+/// With the largest block of a gas limit of 480M there are five kept places.
+/// Three members hold them; a fourth is served in a shared one, and its first
+/// block waits for room as a second does. An unlisted peer's does not wait.
+#[tokio::test]
+async fn a_members_first_block_waits_for_room_when_the_kept_places_are_taken() {
+    for wire in [Wire::V1, Wire::V2(0)] {
+        let (mut rig, _) = server(4_096, 48_131_072, 1 << 20).await;
+        let members: Vec<PeerId> = (0..4).map(|_| PeerId::random()).collect();
+        members.iter().for_each(|member| assert!(rig.svc.view_certs.add_member(*member)));
+        let mut held = Vec::new();
+        for (member, places) in [(0, 2), (1, 2), (2, 1)] {
+            for _ in 0..places {
+                held.push(rig.svc.admit_range(members[member], true).expect("in").place(|| true).await.expect("a place"));
+            }
+        }
+        assert!(held.iter().all(|(_, allowance)| allowance.kept == 2 * 48_131_072), "{wire:?}");
+        assert_eq!(slots_taken(&rig.svc.range_room.kept), 5, "{wire:?}");
+        let taken = all_bytes(&rig);
+
+        let asked = Instant::now();
+        let reply = within(ask(&mut rig, PeerId::random(), wire, ServeCeiling::Height(4))).await.expect("let in");
+        assert_eq!(reply.blocks, 0, "{wire:?}: an unlisted peer's");
+        assert!(asked.elapsed() < RANGE_WAIT / 2, "{wire:?}: {:?}", asked.elapsed());
+
+        let asked = Instant::now();
+        let reply = within(ask(&mut rig, members[3], wire, ServeCeiling::Height(4))).await.expect("let in");
+        assert_eq!(reply.blocks, 0, "{wire:?}: no room in time");
+        assert!(asked.elapsed() >= RANGE_WAIT, "{wire:?}: waited for");
+        drop(reply);
+
+        let free = tokio::spawn(async move {
+            tokio::time::sleep(RANGE_WAIT / 5).await;
+            drop(taken);
+        });
+        let reply = within(ask(&mut rig, members[3], wire, ServeCeiling::Height(4))).await.expect("let in");
+        assert_eq!(reply.blocks, 4, "{wire:?}");
+        free.await.expect("ends");
+    }
+}
+
+/// A second block over the asker's `max_bytes` ends the reply for that bound
+/// at once, whether there is room for it or not.
+#[tokio::test]
+async fn the_askers_bound_is_looked_at_before_the_room() {
+    let len = 4_096;
+    let (mut rig, _) = server(len, LARGEST, len).await;
+    let asked = Instant::now();
+    let ceiling = ServeCeiling::Height(4);
+    let reply = within(ask(&mut rig, PeerId::random(), Wire::V2(len as u64 + 1), ceiling)).await.expect("served");
+    assert_eq!((reply.blocks, reply.end), (1, Some(EndReason::ByteBudget)));
+    assert!(asked.elapsed() < RANGE_WAIT / 2, "{:?}", asked.elapsed());
 }
 
 /// Every place of either kind, taken.

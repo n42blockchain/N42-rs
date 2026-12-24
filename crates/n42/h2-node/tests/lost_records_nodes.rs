@@ -213,6 +213,7 @@ impl Nodes {
             committed: loaded.as_ref().map_or(0, |c| c.last_committed_qc.view),
             view: loaded.as_ref().map_or(0, |c| c.view),
             signed: loaded.as_ref().map_or(0, |c| c.last_voted_view.max(c.last_commit_voted_view)),
+            voted: loaded.as_ref().filter(|c| c.last_voted_view > c.last_commit_voted_view).map_or(0, |c| c.last_voted_view),
         })
     }
 }
@@ -227,14 +228,18 @@ struct Record {
     view: u64,
     /// The highest view with a vote, a commit vote or a Timeout.
     signed: u64,
+    /// The highest view with a vote, when nothing else was signed there: a
+    /// Timeout, which the floor does not bar, counts as both votes.
+    voted: u64,
 }
 
 impl Record {
-    /// After a floor of `collected`: an ended abstention has its lock, and
-    /// nothing is signed before the end.
+    /// After a floor of `collected`: an ended abstention has its lock and votes
+    /// above its floor alone, and nothing is signed before the end.
     fn check(self, collected: u64) -> Self {
         assert!(self.state != 1 || self.lock > collected, "the abstention ended without a lock above {collected}: {self:?}");
         assert!(self.state == 1 || self.signed == 0, "signed while it abstains: {self:?}");
+        assert!(self.state != 1 || self.voted == 0 || self.voted > self.floor, "voted at or below its floor: {self:?}");
         self
     }
 }
@@ -286,5 +291,6 @@ fn an_abstention_ends_only_with_its_lock_on_nodes_whose_entry_writes_failed() {
     let back = nodes.wait("commits again", "v3-back", 400, |n| {
         n.record(LOST).map(|r| r.check(collected.floor)).filter(|r| r.state == 1 && r.committed > killed.committed + 1)
     });
+    assert!(back.floor >= killed.floor, "the floor went down: {killed:?}, {back:?}");
     println!("killed at {killed:?}, commits again at {back:?}");
 }

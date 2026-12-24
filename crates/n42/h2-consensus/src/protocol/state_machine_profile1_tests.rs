@@ -249,6 +249,27 @@ fn profile1_emits_no_progress_vote() {
     }
 }
 
+/// An abstaining member signs no progress vote for a block it imports late.
+#[test]
+fn an_abstaining_member_sends_no_progress_vote() {
+    let block = B256::repeat_byte(0xA4);
+    let me = follower_of(&[1]);
+    for abstains in [false, true] {
+        let (mut e, sks, _, mut rx) = engine(me, true, VoteRules::TODAY);
+        e.set_progress_votes(true);
+        propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
+        e.advance_to_view(2).expect("the view passes unvoted");
+        if abstains {
+            e.abstain_without_floor();
+        }
+        let _ = outputs(&mut rx);
+        e.remember_test_block(block, B256::repeat_byte(0x01), 1);
+        e.process_event(ConsensusEvent::BlockImported(block)).expect("the late import");
+        let sent = outputs(&mut rx).iter().any(|o| matches!(o, EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_))));
+        assert_eq!(sent, !abstains, "abstains: {abstains}");
+    }
+}
+
 /// E9: a leader under profile 1 does not read a progress vote into its
 /// voters ledger; a late real vote still counts.
 #[test]

@@ -322,6 +322,59 @@ async fn commits_on_profile_1_whose_blocks_are_imported_late_do_not_hold_the_end
     ends_while_commits_come(true, Some(APART / 2)).await;
 }
 
+/// The last commit's own checkpoint failed: the end, which writes the last
+/// commit too, does not come by the one before it, but with the next commit.
+#[tokio::test]
+async fn a_commit_that_was_held_back_is_not_written_by_the_end() {
+    use crate::persistence::{write_cut, VoteFloorRecord::{NoFloor, Set}};
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let mut parent = rig.svc.engine.last_committed_qc().block_hash;
+    let mut next = |rig: &mut Rig, number| {
+        let (hash, header, body) = block(number, parent);
+        rig.svc.remember_block(hash, &header);
+        rig.svc.remember_body(hash, body);
+        rig.svc.remember_imported(hash);
+        commit_in(rig, 32 + number, hash);
+        parent = hash;
+    };
+    let not_yet = Some(std::time::Instant::now() + Duration::from_secs(60));
+    rig.svc.floor_tried = not_yet;
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    next(&mut rig, 2);
+    write_cut::after(Some(0));
+    let drained = within(rig.svc.drain_outputs(&mut Vec::new())).await;
+    write_cut::after(None);
+    drained.expect("drain");
+    rig.svc.floor_tried = None;
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    assert!(!ended(&rig));
+    assert_eq!(on_disk(dir.path()), (NoFloor, Some(33)), "view 34 is held back");
+    next(&mut rig, 3);
+    assert_eq!(end_of(&mut rig).await, VoteFloor::At(36));
+    assert_eq!(on_disk(dir.path()), (Set(36), Some(35)));
+}
+
+/// Blocks of a pull that nobody has looked at may carry a certificate: the end
+/// waits for them.
+#[tokio::test]
+async fn blocks_of_a_pull_that_wait_hold_the_end_back() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let not_yet = std::time::Instant::now() + Duration::from_secs(60);
+    rig.svc.floor_tried = Some(not_yet);
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    let request = n42_h2_net::RangeRequest { start: 2, count: 1, step: 1 };
+    rig.svc.pending_imports.push((PeerId::random(), request, Vec::new()));
+    rig.svc.floor_tried = None;
+    rig.svc.secure_collected_floor(&mut Vec::new()).await.expect("no fault");
+    assert!(!ended(&rig), "a pulled block waits");
+    rig.svc.pending_imports.clear();
+    rig.svc.floor_tried = None;
+    rig.svc.secure_collected_floor(&mut Vec::new()).await.expect("no fault");
+    assert!(ended(&rig), "it alone stood in the way");
+}
+
 /// A member's Timeout of a view far away, truly signed, changes neither the
 /// floor nor the end.
 #[tokio::test]

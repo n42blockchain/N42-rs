@@ -2711,6 +2711,38 @@ async fn the_headers_of_a_slow_layer_do_not_hold_the_loop() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The view ends while the question is open, and the next leader builds beside
+/// the block it was asked for: what the layer said of the commit below both
+/// counts for the new one, without another question.
+#[tokio::test]
+async fn an_answer_about_the_commit_counts_for_the_next_block_on_it() {
+    let Gap { mut rig, dir, three, between, top, child, .. } = gap("next-block", 3).await;
+    for block in between.iter().chain([&three, &top]) {
+        hold(&rig, &block.1);
+    }
+    rig.el.delay_reads(Duration::from_millis(10));
+    let qc = commit_qc(&rig, 9, top.0);
+    executed(&mut rig, &top);
+    propose(&mut rig, top.0, child.0);
+    executed(&mut rig, &child);
+    rig.svc.accept_message(decide(qc));
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+    let first = rig.svc.layer_asked.as_ref().map(|asked| asked.task.id()).expect("asked");
+    let entered = tc(&rig, 10, QuorumCertificate::genesis());
+    rig.svc.engine.adopt_embedded_tc(&entered).expect("view 11");
+    let next = block_with_qc(child.1.number, top.0, 11, Vec::new());
+    let qc = engine_qc(&prepare_qc(&rig.svc, &rig.keys, &[0, 1, 2], 9, top.0));
+    let message = proposal(&rig, 11, next.0, qc);
+    rig.svc.accept_message(message);
+    executed(&mut rig, &next);
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+    assert_eq!(rig.svc.layer_asked.as_ref().map(|asked| asked.task.id()), Some(first));
+    assert!(rig.svc.engine.last_voted_view() < 11);
+    assert_eq!(drained_asking(&mut rig).await, 1);
+    assert_eq!((rig.svc.engine.last_voted_view(), rig.svc.engine.current_view()), (11, 11));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The answer wakes the loop, which waits for nothing else then.
 #[tokio::test]
 async fn the_answer_of_the_layer_wakes_the_loop() {

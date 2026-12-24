@@ -212,6 +212,9 @@ pub(super) struct LayerAnswer {
 pub(super) struct LayerAsked {
     block: B256,
     commits: Vec<B256>,
+    /// The lowest block of the question's links; the headers of the answer are
+    /// those below it.
+    low: B256,
     pub(super) task: tokio::task::JoinHandle<Option<LayerAnswer>>,
 }
 
@@ -1368,6 +1371,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         };
         let (block, commits) = (question.block, question.commits.iter().map(|(hash, _)| *hash).collect());
+        let low = question.links.last().map_or(block, |(hash, _)| *hash);
         let el = self.driver.execution_layer_arc();
         let first = (self.engine.pacemaker().timeout_duration(0) / 4).min(LAYER_ANSWER_LIMIT);
         let cuts = self.layer_cut.map_or(0, |(cuts, _)| cuts);
@@ -1377,7 +1381,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             let _ = tokio::time::timeout(limit, question.ask(el, &mut answer)).await;
             Some(answer)
         });
-        self.layer_asked = Some(LayerAsked { block, commits, task });
+        self.layer_asked = Some(LayerAsked { block, commits, low, task });
     }
 
     /// When the layer may be asked again after a question without an answer.
@@ -1396,8 +1400,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     /// Settles the question that is open. Its answer counts only while the
-    /// same commits hold back the same block, or one on top of it; else, and
-    /// where none came, everything stays held and the layer is asked anew.
+    /// same commits hold back the votes, and each part of it only where the
+    /// block they are held back for now stands on the block that part is about.
+    /// Else, and where none came, everything stays held and the layer is asked
+    /// anew.
     pub(super) fn settle_layer_answer(&mut self, answer: Option<LayerAnswer>) -> bool {
         let Some(asked) = self.layer_asked.take() else {
             return false;
@@ -1405,28 +1411,37 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.safety_halt.is_some() || self.fatal.is_some() {
             return false;
         }
-        if answer.as_ref().is_some_and(|answer| answer.whole) {
-            self.layer_cut = None;
-        } else {
+        if !answer.as_ref().is_some_and(|answer| answer.whole) {
             let (cuts, before) = self.layer_cut.unwrap_or_default();
             self.layer_cut = Some((cuts.saturating_add(1), answer.as_ref().and_then(|answer| answer.found).or(before)));
         }
         // Of one cut off what came counts, and the next goes on from there.
-        let Some(answer) = answer.filter(|answer| answer.whole || !answer.headers.is_empty() || !answer.rows.is_empty()) else {
+        let Some(mut answer) = answer.filter(|answer| answer.whole || !answer.headers.is_empty() || !answer.rows.is_empty()) else {
             self.layer_unanswered = Some(std::time::Instant::now());
             self.committed_head_held = None;
             debug!(target: "n42.h2.node", block = %asked.block, commits = ?asked.commits, "the execution layer did not answer about its chain in time; votes stay held, asked again");
             return false;
         };
         self.layer_unanswered = None;
-        let same = self.engine.commits_to_join().is_some_and(|(block, commits)| {
-            commits.iter().map(|(hash, _)| hash).eq(&asked.commits) && self.stands_on(block, asked.block)
-        });
-        if !same {
+        let now = self.engine.commits_to_join().filter(|(_, commits)| commits.iter().map(|(hash, _)| hash).eq(&asked.commits));
+        let Some((block, _)) = now else {
+            self.committed_head_held = None;
+            return false;
+        };
+        if !self.stands_on(block, asked.low) {
+            answer.headers.clear();
+        }
+        // The headers of this answer may lead to the row's block.
+        let own: Vec<_> = answer.headers.iter().map(|(hash, _)| *hash).collect();
+        answer.rows.retain(|(top, _)| own.contains(top) || self.stands_on(block, *top));
+        let brought = !answer.rows.is_empty() || !answer.headers.is_empty();
+        if !brought && block != asked.block {
             self.committed_head_held = None;
             return false;
         }
-        let brought = !answer.rows.is_empty() || !answer.headers.is_empty();
+        if answer.whole {
+            self.layer_cut = None;
+        }
         let more = !answer.whole || (!answer.headers.is_empty() && answer.rows.is_empty());
         self.take_layer_answer(&answer);
         self.committed_head_held = if more { None } else { self.engine.commits_to_join() };
@@ -1449,11 +1464,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.check_committed_head_conflict();
     }
 
-    /// Whether the links lead from `block` down to `below`, a few blocks at
-    /// most.
+    /// Whether the links lead from `block` down to `below`.
     fn stands_on(&self, block: B256, below: B256) -> bool {
         let mut cursor = block;
-        for _ in 0..64 {
+        for _ in 0..=LAYER_LINKS {
             if cursor == below {
                 return true;
             }

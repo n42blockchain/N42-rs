@@ -238,6 +238,15 @@ pub struct N42EngineExt<T: PayloadTypes> {
 pub type IncludabilityOnDemand =
     std::sync::Arc<dyn Fn(alloy_primitives::B256) -> Option<Result<(), n42_engine_types::p1_includability::Refusal>> + Send + Sync>;
 
+impl<T: PayloadTypes> N42EngineExt<T> {
+    /// A validator called: the free-space guard waits for it.
+    fn called(&self) {
+        if let Some(room) = &self.room {
+            room.called();
+        }
+    }
+}
+
 impl<T: PayloadTypes> std::fmt::Debug for N42EngineExt<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("N42EngineExt")
@@ -272,15 +281,18 @@ where
     }
 
     async fn in_memory_blocks(&self) -> RpcResult<Option<u64>> {
+        self.called();
         Ok(self.in_memory_blocks.as_ref().map(|count| count()))
     }
 
     async fn persisted_block(&self) -> RpcResult<Option<u64>> {
+        self.called();
         Ok(self.persisted_block.as_ref().map(|number| number()))
     }
 
     async fn disk_room(&self) -> RpcResult<Option<n42_disk_room::Room>> {
-        Ok(None)
+        self.called();
+        Ok(self.room.as_ref().and_then(|room| room.last()))
     }
 
     async fn committed(&self, hash: alloy_primitives::B256, number: u64) -> RpcResult<Option<u64>> {

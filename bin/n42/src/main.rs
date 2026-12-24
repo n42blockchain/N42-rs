@@ -29,8 +29,13 @@ use tracing::{debug, error, info, warn};
 const DEFAULT_BLOCK_TIME_SECS: u64 = 8;
 
 /// N42's own `node` flags, beside reth's.
-#[derive(Debug, Clone, Copy, Default, clap::Args)]
+#[derive(Debug, Clone, Copy, clap::Args)]
 struct N42Args {
+    /// End in good order, with exit code 6, once a disk this node writes to
+    /// has less than this many MiB free; its validator ends before it. 0
+    /// turns it off.
+    #[arg(long = "room", value_name = "MIB", default_value_t = n42_disk_room::DEFAULT_ROOM_MIB)]
+    room: u64,
     /// Keep QMDB state history so `n42_getProof` proves past blocks: a
     /// block count (`N`, the last N persisted blocks), `all`, or `off`.
     /// Overrides `N42_QMDB_HISTORY`; an invalid value refuses to start.
@@ -306,6 +311,19 @@ fn main() {
     }
     reth_cli_util::sigsegv_handler::install();
 
+    // Too little room on a disk refuses the start before a database is opened.
+    let log_dir = (cli.logs.log_file_max_files != Some(0)).then(|| cli.logs.log_file_directory.as_ref().to_path_buf());
+    let mut room_guard = cli.as_node_command_mut().and_then(|node| {
+        let datadir = node.datadir.clone().resolve_datadir(node.chain.chain());
+        n42_disk_room::Guard::new(node.ext.room, n42::room::places(&datadir, log_dir))
+    });
+    if let Some(Err(line)) = room_guard.as_ref().map(|guard| guard.check_start("n42")) {
+        n42_disk_room::say_last(&line);
+        std::process::exit(n42_disk_room::NO_ROOM_EXIT_CODE);
+    }
+    let layer_room = Arc::new(n42::room::LayerRoom::default());
+    let node_room = Arc::clone(&layer_room);
+
     let (verification_tx, verification_rx) = mpsc::channel(100);
     let (broadcast_tx, _broadcast_rx) = broadcast::channel::<(UnverifiedBlock, Arc<Vec<BLSPubkey>>)>(100);
     let broadcast_tx_clone_for_miner = broadcast_tx.clone();
@@ -333,6 +351,11 @@ fn main() {
     if let Err(err) =
         cli.run(async move |builder, n42_args: N42Args| {
             info!(target: "reth::cli", "Launching node");
+            let looks = room_guard.is_some();
+            if let Some(guard) = room_guard.take() {
+                n42::room::spawn(guard, &node_room)?;
+            }
+            let port_room = looks.then(|| Arc::clone(&node_room));
             for knob in &trusting_knobs {
                 warn!(target: "reth::cli", knob = *knob, "trusting ingest mode accepted: this node admits transactions on a frame's word (benchmark only)");
             }
@@ -979,6 +1002,7 @@ fn main() {
                         raw_endpoint,
                         in_memory_blocks: Some(in_memory_blocks),
                         persisted_block: Some(persisted_block),
+                        room: port_room,
                         committed: Some(committed),
                         blocks_by_range: Some(blocks_by_range),
                         import_range,
@@ -1890,11 +1914,20 @@ fn main() {
             //     )?;
             // }
 
-            node_exit_future.await
+            tokio::select! {
+                ended = node_exit_future => ended,
+                () = node_room.ends() => Ok(()),
+            }
         })
     {
         error!(target: "reth::cli", "Error: {err:?}");
-        std::process::exit(1);
+        if layer_room.ended().is_none() {
+            std::process::exit(1);
+        }
+    }
+    if let Some(room) = layer_room.ended() {
+        n42_disk_room::say_last(&room.last_line("n42"));
+        std::process::exit(n42_disk_room::NO_ROOM_EXIT_CODE);
     }
 }
 
@@ -1922,6 +1955,14 @@ mod tests {
     #[test]
     fn a_test_hooks_build_knows_the_injector_flag() {
         assert!(Line::try_parse_from(["n42", "--test-qmdb-mislabel"]).expect("parses").n42.test_qmdb_mislabel);
+    }
+
+    #[test]
+    fn the_room_flag_is_on_by_default_and_zero_turns_it_off() {
+        let parse = |args: &[&str]| Line::try_parse_from(std::iter::once("n42").chain(args.iter().copied())).map(|l| l.n42.room);
+        assert_eq!(parse(&[]).unwrap(), 1024);
+        assert_eq!(parse(&["--room", "0"]).unwrap(), 0);
+        assert!(parse(&["--room", "1GiB"]).is_err());
     }
 
     #[test]

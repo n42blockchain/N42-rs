@@ -46,7 +46,7 @@ impl LayerRoom {
 
     /// Notes a call of a validator.
     pub fn called(&self) {
-        let _ = &self.state().called;
+        self.state().called = Some(Instant::now());
     }
 
     /// The last look, for the validator.
@@ -65,8 +65,23 @@ impl LayerRoom {
     }
 
     /// Looks until there is too little room and the validators are gone.
-    fn run(&self, guard: Guard, every: Duration, quiet: Duration, limit: Duration) {
-        let _ = (guard, every, quiet, limit);
+    fn run(&self, mut guard: Guard, every: Duration, quiet: Duration, limit: Duration) {
+        let little = loop {
+            let room = guard.look();
+            self.state().last.clone_from(&room);
+            match room {
+                Some(room) if room.is_too_little() => break room,
+                _ => std::thread::sleep(every),
+            }
+        };
+        error!(target: "n42.room", place = %little.place, free_mib = little.free_bytes >> 20, limit_mib = little.limit_bytes >> 20,
+            "too little room on the disk: this node ends once its validator has");
+        let since = Instant::now();
+        while since.elapsed() < limit && self.state().called.unwrap_or(since).max(since).elapsed() < quiet {
+            std::thread::sleep(every.min(Duration::from_secs(1)));
+        }
+        self.state().ended = Some(little);
+        self.end.notify_one();
     }
 }
 
@@ -84,13 +99,12 @@ impl LayerRoom {
 }
 
 /// Starts looking, on a thread of its own.
-pub fn spawn(guard: Guard) -> std::io::Result<Arc<LayerRoom>> {
-    let shared = Arc::new(LayerRoom::default());
-    let room = Arc::clone(&shared);
+pub fn spawn(guard: Guard, shared: &Arc<LayerRoom>) -> std::io::Result<()> {
+    let room = Arc::clone(shared);
     std::thread::Builder::new()
         .name("room".to_owned())
         .spawn(move || room.run(guard, LOOK_EVERY, QUIET, WAIT_LIMIT))?;
-    Ok(shared)
+    Ok(())
 }
 
 /// The directories an `n42 node` writes to; the log directory only if there

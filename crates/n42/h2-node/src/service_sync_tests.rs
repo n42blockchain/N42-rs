@@ -224,8 +224,16 @@ async fn a_peer_that_stalls_mid_pull_has_its_range_reassigned_and_order_holds() 
     let mut a = puller(&keys, &set, &mut servers, 0, 0, true).await;
     let mut events = Vec::new();
     // Server 1 is frozen once its second range request has arrived: it
-    // answered one and never answers the next.
-    let frozen = |i: usize, s: &Rig| i == 1 && s.seen.iter().filter(|k| **k == "range_request").count() >= 2;
+    // answered one and never answers the next. Until then server 0 stops at
+    // its own second, or a fast one could take every range that is left.
+    let stalled = std::cell::Cell::new(false);
+    let frozen = |i: usize, s: &Rig| {
+        let twice = s.seen.iter().filter(|k| **k == "range_request").count() >= 2;
+        if i == 1 {
+            stalled.set(twice);
+        }
+        twice && (i == 1 || !stalled.get())
+    };
     pump_many(&mut a, &mut servers, &mut events, 60, frozen, |_, events| synced(events).is_some()).await;
     assert_eq!(synced(&events), Some((count - 1, true)), "{events:?}");
     let hashes: Vec<B256> = blocks[..count as usize - 1].iter().map(|b| b.0).collect();

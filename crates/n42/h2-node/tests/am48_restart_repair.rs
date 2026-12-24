@@ -275,14 +275,19 @@ fn the_save_guard_refuses_a_lock_above_the_view() {
     // A committed QC above the view is written, without a refusal.
     store.save(&checkpoint(5, fake(4), fake(8), 2, (5, 5))).expect("C above V is written");
     assert_eq!(n42_h2_node::persistence::checkpoint_lock_above_view_refusals(), before);
+    drop(store);
     let written = reload(&dir.0);
+    let store = ConsensusStore::open(&dir.0).expect("open");
     let lock = qc(&keys, &set, 8, false, true);
     let err = store.save(&checkpoint(5, lock.clone(), fake(4), 2, (5, 5))).expect_err("refused");
     assert!(matches!(err, StoreError::LockAboveView { view: 5, lock_view: 8 }), "{err}");
     assert_eq!(n42_h2_node::persistence::checkpoint_lock_above_view_refusals(), before + 1, "counted");
+    drop(store);
     assert_eq!(reload(&dir.0), written, "the refused save changed nothing on disk");
+    let store = ConsensusStore::open(&dir.0).expect("open");
     // The next save with the lock at or below its view writes.
     store.save(&checkpoint(9, lock, fake(4), 0, (8, 8))).expect("the next save writes");
+    drop(store);
     let after = reload(&dir.0);
     assert_eq!((after.view, after.locked_qc.view), (9, 8));
     assert_eq!(n42_h2_node::persistence::checkpoint_lock_above_view_refusals(), before + 1);

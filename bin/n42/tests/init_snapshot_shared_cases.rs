@@ -170,10 +170,16 @@ const APPEND_POSITION: [(&str, bool); 11] = [
 ];
 
 /// The manifest-field and storage-row cases, and whether each is imported.
-const IMPORT_FIELDS: [(&str, bool); 12] = [
+const IMPORT_FIELDS: [(&str, bool); 18] = [
     ("good", true),
     ("slot-missing-other-twice-short", false),
     ("slot-missing-other-twice-full", false),
+    ("slot-twice-other-value-right-first-full", false),
+    ("slot-twice-other-value-right-first-short", false),
+    ("slot-twice-other-value-right-last-full", false),
+    ("slot-twice-other-value-right-last-short", false),
+    ("slot-twice-same-value-full", false),
+    ("slot-twice-same-value-short", false),
     ("accounts-one-too-high", false),
     ("storage-slots-one-too-high", false),
     ("qmdb-live-leaves-one-too-high", false),

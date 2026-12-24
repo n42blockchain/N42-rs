@@ -108,6 +108,22 @@ pub fn max_block_chunk() -> u64 {
     block_bytes_or(MAX_BLOCK_BYTES.get().copied(), || crate::rpc::MAX_BLOCK_CHUNK as usize) as u64
 }
 
+/// What a byte of a block's transactions costs at the least: a zero byte of
+/// calldata since EIP-7623. Before it one cost 4; at the gas limits of the
+/// chains that ran that way such a block is shorter than the least figure that
+/// is derived from [`largest_body`].
+const GAS_PER_BYTE: u64 = 10;
+/// What a body has beside its transactions, at the most: the header, 1,024
+/// rewards of 56 bytes, the lists' own headers.
+const BESIDE_TRANSACTIONS: u64 = 128 << 10;
+
+/// The longest body a block of `gas_limit` can have, or `max_bytes`, past which
+/// none is read.
+pub(crate) const fn largest_body(gas_limit: u64, max_bytes: u64) -> usize {
+    let paid = (gas_limit / GAS_PER_BYTE).saturating_add(BESIDE_TRANSACTIONS);
+    (if paid < max_bytes { paid } else { max_bytes }) as usize
+}
+
 /// `chain` when the chain sets a bound, the carrier's `default` otherwise.
 fn block_bytes_or(chain: Option<usize>, default: impl FnOnce() -> usize) -> usize {
     chain.unwrap_or_else(default)

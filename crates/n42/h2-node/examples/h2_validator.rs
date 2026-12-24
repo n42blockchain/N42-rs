@@ -382,6 +382,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The chain's header validity rules (standard section 2): profile 1's on
     // a profile-1 genesis, the default (nothing more) on every other.
     let mut header_rules = n42_h2_consensus::HeaderRules::default();
+    // The gas limit of the genesis header, for the room block bodies get.
+    let mut genesis_gas_limit: Option<u64> = None;
     if chain_path.is_none() {
         // No genesis to read a feature from: the chain-gated knobs a profile
         // set are withdrawn.
@@ -428,6 +430,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 block_interval_ms = n42_qmdb_reth::HotStuffGenesisConfig::from_genesis(&spec.genesis)?.block_interval_ms;
             }
             header_rules = n42_qmdb_reth::profile1::header_rules(&spec.genesis);
+            genesis_gas_limit = Some(spec.genesis.gas_limit);
             deferred_execution_time = n42_qmdb_reth::deferred_execution_time(&spec.genesis);
             // `deferredExecutionDepth` (docs/DEFERRED_DEPTH_2_DESIGN.md):
             // refused when malformed or not run by this build, never read as 1.
@@ -542,6 +545,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let validator_count = validators.len();
 
     let mut config = TransportConfig::new(identity).with_mobileverify(mobile_http.is_some());
+    config.block_gas_limit = genesis_gas_limit;
     // Profile 1 (AM36): every gossip message is validated before it is
     // forwarded; the mobile packet check is installed once the surface runs.
     let mobile_packet_gate = n42_h2_net::MobilePacketGate::new();

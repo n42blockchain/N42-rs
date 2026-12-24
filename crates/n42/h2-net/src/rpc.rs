@@ -11,11 +11,19 @@
 //! never learns the peer's head, and `maintainPeerStatuses` on the gov5 side
 //! re-requests periodically.
 
+use std::collections::HashMap;
 use std::io;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::task::{Context, Poll};
 
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use libp2p::core::transport::PortUse;
+use libp2p::core::Endpoint;
 use libp2p::request_response;
-use libp2p::StreamProtocol;
+use libp2p::swarm::{
+    ConnectionDenied, ConnectionId, FromSwarm, NetworkBehaviour, THandler, THandlerInEvent, THandlerOutEvent, ToSwarm,
+};
+use libp2p::{Multiaddr, PeerId, StreamProtocol};
 
 use crate::status::{
     decode_h256, encode_h256, frame_payload, unframe_payload_limit, Status,
@@ -58,7 +66,95 @@ where
     T: AsyncRead + Unpin + Send,
 {
     let mut buf = Vec::with_capacity(128);
-    // The length varint, a byte at a time.
+    read_frames(io, &mut buf, max_wire, max_decoded).await?;
+    unframe_payload_limit(&buf, max_decoded).map_err(to_io)
+}
+
+/// [`read_framed_limit`] for a payload that is counted: the length it
+/// announces is taken from `reads` before any of it is read, and held until the
+/// guard is dropped. Each snappy chunk is decoded as it comes, so the payload
+/// is here once, and its buffer grows with what has arrived.
+async fn read_counted<T>(io: &mut T, max_wire: usize, max_decoded: u64, reads: &ReadBudget) -> io::Result<(Vec<u8>, OpenRead)>
+where
+    T: AsyncRead + Unpin + Send,
+{
+    use std::io::Read as _;
+    let mut open = reads.open()?;
+    let mut chunk = Vec::new();
+    let declared = read_declared(io, &mut chunk, max_decoded).await? as usize;
+    open.take(declared)?;
+    let mut wire = chunk.len();
+    let mut out: Vec<u8> = Vec::new();
+    // Its reader is given one chunk at a time.
+    let mut decoder = snap::read::FrameDecoder::new(io::Cursor::new(Vec::new()));
+    let mut skippable = 0usize;
+    while out.len() < declared {
+        let mut header = [0u8; 4];
+        io.read_exact(&mut header).await?;
+        let body_len = u32::from_le_bytes([header[1], header[2], header[3], 0]) as usize;
+        wire += 4 + body_len;
+        if wire > max_wire || body_len > MAX_FRAME_CHUNK {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("snappy chunk of {body_len} bytes")));
+        }
+        if header[0] >= 0x80 {
+            skippable += 1;
+            if skippable > MAX_SKIPPABLE_CHUNKS {
+                let reason = format!("more than {MAX_SKIPPABLE_CHUNKS} skippable snappy chunks");
+                return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+            }
+        }
+        chunk.clear();
+        chunk.extend_from_slice(&header);
+        chunk.resize(4 + body_len, 0);
+        io.read_exact(&mut chunk[4..]).await?;
+        let source = decoder.get_mut();
+        std::mem::swap(source.get_mut(), &mut chunk);
+        source.set_position(0);
+        // Doubles, but not past the length announced.
+        if out.capacity() - out.len() < SNAPPY_CHUNK_DECODED {
+            let room = (2 * out.capacity()).max(SNAPPY_CHUNK_DECODED).min(declared);
+            out.reserve_exact(room.saturating_sub(out.len()));
+        }
+        let left = (declared - out.len()) as u64;
+        (&mut decoder).take(left + 1).read_to_end(&mut out)?;
+        if out.len() > declared {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "data exceeds declared length"));
+        }
+    }
+    Ok((out, open))
+}
+
+/// The most one snappy chunk expands to.
+const SNAPPY_CHUNK_DECODED: usize = 64 << 10;
+
+/// Longer than any snappy chunk the decoder takes.
+const MAX_FRAME_CHUNK: usize = 80 << 10;
+
+/// A chunk's buffer grows by at most this much ahead of the data.
+const READ_STEP: usize = 64 << 10;
+
+/// Appends `len` bytes to `buf` as they come, whatever length was announced.
+async fn read_body<T>(io: &mut T, buf: &mut Vec<u8>, len: usize) -> io::Result<()>
+where
+    T: AsyncRead + Unpin + Send,
+{
+    let mut left = len;
+    while left > 0 {
+        let step = left.min(READ_STEP);
+        let start = buf.len();
+        buf.resize(start + step, 0);
+        io.read_exact(&mut buf[start..]).await?;
+        left -= step;
+    }
+    Ok(())
+}
+
+/// Reads the length varint into the empty `buf`, a byte at a time: the decoded
+/// length, at most `max_decoded`.
+async fn read_declared<T>(io: &mut T, buf: &mut Vec<u8>, max_decoded: u64) -> io::Result<u64>
+where
+    T: AsyncRead + Unpin + Send,
+{
     loop {
         let mut byte = [0u8; 1];
         io.read_exact(&mut byte).await?;
@@ -70,10 +166,19 @@ where
             return Err(io::Error::new(io::ErrorKind::InvalidData, "length varint too long"));
         }
     }
-    let (declared, _) = crate::status::decode_varint(&buf).map_err(to_io)?;
+    let (declared, _) = crate::status::decode_varint(buf).map_err(to_io)?;
     if declared > max_decoded {
         return Err(to_io(crate::status::StatusError::TooLong { got: declared }));
     }
+    Ok(declared)
+}
+
+/// Reads the varint and the snappy frames after it into `buf`.
+async fn read_frames<T>(io: &mut T, buf: &mut Vec<u8>, max_wire: usize, max_decoded: u64) -> io::Result<()>
+where
+    T: AsyncRead + Unpin + Send,
+{
+    let declared = read_declared(io, buf, max_decoded).await?;
     // Then whole snappy frames — a 4-byte header naming the body length —
     // until the declared length is accounted for. Each chunk is counted once
     // as it arrives; the frame used to be walked from its start after every
@@ -93,8 +198,7 @@ where
         }
         buf.extend_from_slice(&header);
         let start = buf.len();
-        buf.resize(start + body_len, 0);
-        io.read_exact(&mut buf[start..]).await?;
+        read_body(io, buf, body_len).await?;
         let body = &buf[start..];
         match header[0] {
             0x00 | 0x01 if body_len < 4 => {
@@ -126,7 +230,294 @@ where
             return Err(io::Error::new(io::ErrorKind::InvalidData, "data exceeds declared length"));
         }
     }
-    unframe_payload_limit(&buf, max_decoded).map_err(to_io)
+    Ok(())
+}
+
+/// Payloads of one protocol being read at the same time, all peers together.
+/// A peer's first one does not count among them.
+const MAX_OPEN_READS: usize = 256;
+/// Of those, one peer's, over all its connections.
+const MAX_PEER_READS: usize = 64;
+/// Streams of one protocol on one connection, both directions together.
+const MAX_STREAMS: usize = 32;
+
+/// How many decoded bytes the payloads of one protocol may announce, from the
+/// first byte read until they are taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadBounds {
+    /// Of all peers.
+    all: usize,
+    /// Of one peer, over all its connections; its first payload is taken
+    /// whatever its length.
+    peer: usize,
+    /// A peer's first payload up to this length does not count in `all`.
+    first: usize,
+}
+
+/// Bodies, pushed or by hash, while the largest is no longer than `first`: up
+/// to a gas limit of 82M.
+const BODY_READS: ReadBounds = ReadBounds { all: 128 << 20, peer: 64 << 20, first: 8 << 20 };
+
+impl ReadBounds {
+    /// Bodies on a chain whose largest one has `largest` bytes. A peer may have
+    /// four of them here, and two peers with all they may have leave room for
+    /// one more.
+    pub(crate) const fn bodies(largest: usize) -> Self {
+        if largest <= BODY_READS.first {
+            return BODY_READS;
+        }
+        let peer = if 4 * largest > BODY_READS.peer { 4 * largest } else { BODY_READS.peer };
+        Self { all: 2 * peer + largest, peer, first: largest }
+    }
+}
+
+/// Lists of transactions asked for; one is at most 4 MiB.
+const INDEX_READS: ReadBounds = ReadBounds { all: 32 << 20, peer: 8 << 20, first: MAX_INDEX_LIST_BYTES as usize };
+
+/// The payloads of one protocol that are here. libp2p clones the behaviour's
+/// codec once a connection, and that clone once a stream: a clone of the first
+/// has the share of the connection's peer ([`PerPeer`]), and its own clones
+/// have the same. A payload past a bound is not read: its block still comes by
+/// another road.
+#[derive(Debug)]
+struct ReadBudget {
+    bounds: ReadBounds,
+    all: Arc<OpenReads>,
+    peers: PeerShares,
+    /// `None` in the behaviour's own codec, which reads nothing.
+    share: Option<Arc<OpenReads>>,
+}
+
+#[derive(Debug, Default)]
+struct OpenReads {
+    count: std::sync::atomic::AtomicUsize,
+    bytes: std::sync::atomic::AtomicUsize,
+}
+
+/// What each peer has open, kept while one of its connections or payloads is
+/// here.
+#[derive(Debug, Clone, Default)]
+struct PeerShares(Arc<Mutex<Shares>>);
+
+#[derive(Debug, Default)]
+struct Shares {
+    /// Whose connection the behaviour's codec is being cloned for.
+    connecting: Option<PeerId>,
+    known: HashMap<PeerId, Weak<OpenReads>>,
+}
+
+impl PeerShares {
+    fn lock(&self) -> MutexGuard<'_, Shares> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `connect`, in which a codec cloned from the behaviour's gets
+    /// `peer`'s share.
+    fn connecting<R>(&self, peer: PeerId, connect: impl FnOnce() -> R) -> R {
+        self.lock().connecting = Some(peer);
+        let connected = connect();
+        self.lock().connecting = None;
+        connected
+    }
+
+    fn share(&self) -> Arc<OpenReads> {
+        let mut shares = self.lock();
+        let Some(peer) = shares.connecting else { return Arc::default() };
+        if let Some(share) = shares.known.get(&peer).and_then(Weak::upgrade) {
+            return share;
+        }
+        shares.known.retain(|_, share| share.strong_count() > 0);
+        let share = Arc::default();
+        shares.known.insert(peer, Arc::downgrade(&share));
+        share
+    }
+}
+
+impl Clone for ReadBudget {
+    fn clone(&self) -> Self {
+        Self {
+            bounds: self.bounds,
+            all: self.all.clone(),
+            peers: self.peers.clone(),
+            share: Some(self.share.clone().unwrap_or_else(|| self.peers.share())),
+        }
+    }
+}
+
+impl ReadBudget {
+    fn new(bounds: ReadBounds) -> Self {
+        Self { bounds, all: Default::default(), peers: Default::default(), share: None }
+    }
+
+    fn open(&self) -> io::Result<OpenRead> {
+        let share = self.share.clone().unwrap_or_else(|| self.peers.share());
+        let before = take(&share.count, 1, MAX_PEER_READS)?;
+        let mut open =
+            OpenRead { bounds: self.bounds, all: self.all.clone(), share, bytes: 0, of_all: 0, counted: false };
+        if before > 0 {
+            take(&open.all.count, 1, MAX_OPEN_READS)?;
+            open.counted = true;
+        }
+        Ok(open)
+    }
+}
+
+/// One payload that is being read or waits to be taken; gives back what it
+/// took when it is dropped.
+#[derive(Debug)]
+pub(crate) struct OpenRead {
+    bounds: ReadBounds,
+    all: Arc<OpenReads>,
+    share: Arc<OpenReads>,
+    /// Taken of the peer's share.
+    bytes: usize,
+    /// Taken of what all share.
+    of_all: usize,
+    /// Whether it counts among all peers' [`MAX_OPEN_READS`].
+    counted: bool,
+}
+
+impl OpenRead {
+    /// Takes room for `len` decoded bytes, once.
+    fn take(&mut self, len: usize) -> io::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let bounds = self.bounds;
+        let before = self
+            .share
+            .bytes
+            .fetch_update(Relaxed, Relaxed, |held| {
+                held.checked_add(len).filter(|sum| held == 0 || *sum <= bounds.peer)
+            })
+            .map_err(|_| no_room())?;
+        self.bytes = len;
+        if before > 0 || len > bounds.first {
+            take(&self.all.bytes, len, bounds.all)?;
+            self.of_all = len;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OpenRead {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.share.bytes.fetch_sub(self.bytes, Relaxed);
+        self.share.count.fetch_sub(1, Relaxed);
+        self.all.bytes.fetch_sub(self.of_all, Relaxed);
+        self.all.count.fetch_sub(usize::from(self.counted), Relaxed);
+    }
+}
+
+/// Takes `by` of `max`; what was taken before.
+fn take(from: &std::sync::atomic::AtomicUsize, by: usize, max: usize) -> io::Result<usize> {
+    use std::sync::atomic::Ordering::Relaxed;
+    from.fetch_update(Relaxed, Relaxed, |held| held.checked_add(by).filter(|held| *held <= max))
+        .map_err(|_| no_room())
+}
+
+fn no_room() -> io::Error {
+    io::Error::other("no room for another payload")
+}
+
+/// A message and the room it takes here, held until it is taken apart.
+#[derive(Debug)]
+pub struct Counted<T> {
+    /// The message.
+    pub message: T,
+    pub(crate) room: Option<OpenRead>,
+}
+
+impl<T> From<T> for Counted<T> {
+    fn from(message: T) -> Self {
+        Self { message, room: None }
+    }
+}
+
+/// A request-response behaviour whose codec counts what it reads by peer: the
+/// connections of one peer have one share.
+#[allow(missing_debug_implementations)]
+pub struct PerPeer<C: request_response::Codec + Clone + Send + 'static> {
+    inner: request_response::Behaviour<C>,
+    peers: PeerShares,
+    #[cfg(test)]
+    pub(crate) bounds: ReadBounds,
+}
+
+impl<C: request_response::Codec + Clone + Send + 'static> std::ops::Deref for PerPeer<C> {
+    type Target = request_response::Behaviour<C>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl<C: request_response::Codec + Clone + Send + 'static> std::ops::DerefMut for PerPeer<C> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+impl<C: request_response::Codec + Clone + Send + 'static> NetworkBehaviour for PerPeer<C> {
+    type ConnectionHandler = <request_response::Behaviour<C> as NetworkBehaviour>::ConnectionHandler;
+    type ToSwarm = <request_response::Behaviour<C> as NetworkBehaviour>::ToSwarm;
+
+    fn handle_pending_inbound_connection(
+        &mut self,
+        id: ConnectionId,
+        local: &Multiaddr,
+        remote: &Multiaddr,
+    ) -> Result<(), ConnectionDenied> {
+        self.inner.handle_pending_inbound_connection(id, local, remote)
+    }
+
+    fn handle_established_inbound_connection(
+        &mut self,
+        id: ConnectionId,
+        peer: PeerId,
+        local: &Multiaddr,
+        remote: &Multiaddr,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        let Self { inner, peers, .. } = self;
+        peers.connecting(peer, || inner.handle_established_inbound_connection(id, peer, local, remote))
+    }
+
+    fn handle_pending_outbound_connection(
+        &mut self,
+        id: ConnectionId,
+        peer: Option<PeerId>,
+        addresses: &[Multiaddr],
+        role: Endpoint,
+    ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
+        self.inner.handle_pending_outbound_connection(id, peer, addresses, role)
+    }
+
+    fn handle_established_outbound_connection(
+        &mut self,
+        id: ConnectionId,
+        peer: PeerId,
+        address: &Multiaddr,
+        role: Endpoint,
+        port_use: PortUse,
+    ) -> Result<THandler<Self>, ConnectionDenied> {
+        let Self { inner, peers, .. } = self;
+        peers.connecting(peer, || inner.handle_established_outbound_connection(id, peer, address, role, port_use))
+    }
+
+    fn on_swarm_event(&mut self, event: FromSwarm<'_>) {
+        self.inner.on_swarm_event(event);
+    }
+
+    fn on_connection_handler_event(&mut self, peer: PeerId, id: ConnectionId, event: THandlerOutEvent<Self>) {
+        self.inner.on_connection_handler_event(peer, id, event);
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
+        self.inner.poll(cx)
+    }
+}
+
+fn few_streams() -> request_response::Config {
+    request_response::Config::default().with_max_concurrent_streams(MAX_STREAMS)
 }
 
 /// Stream identifiers and padding a frame may carry: gov5's writer sends one
@@ -423,13 +814,21 @@ pub struct BlockChunk {
 pub type BlockReply = Result<BlockChunk, String>;
 
 /// The codec.
-#[derive(Debug, Clone, Default)]
-pub struct BlockByHashCodec;
+#[derive(Debug, Clone)]
+pub struct BlockByHashCodec {
+    reads: ReadBudget,
+}
+
+impl Default for BlockByHashCodec {
+    fn default() -> Self {
+        Self { reads: ReadBudget::new(BODY_READS) }
+    }
+}
 
 impl request_response::Codec for BlockByHashCodec {
     type Protocol = StreamProtocol;
     type Request = B256;
-    type Response = BlockReply;
+    type Response = Counted<BlockReply>;
 
     async fn read_request<T>(&mut self, _: &Self::Protocol, io: &mut T) -> io::Result<Self::Request>
     where
@@ -448,16 +847,14 @@ impl request_response::Codec for BlockByHashCodec {
         io.read_exact(&mut code).await?;
         if code[0] != RESPONSE_CODE_SUCCESS {
             let message = read_framed(io).await.unwrap_or_default();
-            return Ok(Err(format!(
-                "code {}: {}",
-                code[0],
-                String::from_utf8_lossy(&message)
-            )));
+            let reason = format!("code {}: {}", code[0], String::from_utf8_lossy(&message));
+            return Ok(Counted { message: Err(reason), room: None });
         }
         let mut fork_digest = [0u8; 4];
         io.read_exact(&mut fork_digest).await?;
-        let rlp = read_framed_limit(io, block_wire_bytes(crate::config::max_block_chunk()), crate::config::max_block_chunk()).await?;
-        Ok(Ok(BlockChunk { fork_digest, rlp: rlp.into() }))
+        let max = crate::config::max_block_chunk();
+        let (rlp, room) = read_counted(io, block_wire_bytes(max), max, &self.reads).await?;
+        Ok(Counted { message: Ok(BlockChunk { fork_digest, rlp: rlp.into() }), room: Some(room) })
     }
 
     async fn write_request<T>(
@@ -482,7 +879,7 @@ impl request_response::Codec for BlockByHashCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
-        let out = encode_block_by_hash_reply(&reply).map_err(to_io)?;
+        let out = encode_block_by_hash_reply(&reply.message).map_err(to_io)?;
         io.write_all(&out).await?;
         io.close().await
     }
@@ -523,7 +920,7 @@ pub fn encode_block_reply(reply: &BlockReply) -> Result<Vec<u8>, crate::status::
 }
 
 /// The request-response behaviour for the protocol.
-pub type BlockByHashBehaviour = request_response::Behaviour<BlockByHashCodec>;
+pub type BlockByHashBehaviour = PerPeer<BlockByHashCodec>;
 
 /// Asking a peer for named transactions of a block, BIP-152's `getblocktxn`.
 ///
@@ -566,9 +963,20 @@ pub const MAX_BLOCK_TXNS_BYTES: u64 = 32 << 20;
 /// node allocate without bound.
 pub const MAX_BLOCK_TXNS_INDICES: usize = n42_h2_consensus::compact_body::MAX_COMPACT_TXS;
 
+/// The longest index list: a count and that many positions.
+const MAX_INDEX_LIST_BYTES: u64 = 4 + 4 * MAX_BLOCK_TXNS_INDICES as u64;
+
 /// The codec for [`BLOCK_TXNS_PROTOCOL`].
-#[derive(Debug, Clone, Default)]
-pub struct BlockTxnsCodec;
+#[derive(Debug, Clone)]
+pub struct BlockTxnsCodec {
+    reads: ReadBudget,
+}
+
+impl Default for BlockTxnsCodec {
+    fn default() -> Self {
+        Self { reads: ReadBudget::new(INDEX_READS) }
+    }
+}
 
 /// The indices as they travel: a count and that many little-endian `u32`.
 fn encode_indices(indices: &[u32]) -> Vec<u8> {
@@ -628,7 +1036,7 @@ fn decode_txns(bytes: &[u8]) -> io::Result<Vec<alloy_primitives::Bytes>> {
 
 impl request_response::Codec for BlockTxnsCodec {
     type Protocol = StreamProtocol;
-    type Request = BlockTxnsRequest;
+    type Request = Counted<BlockTxnsRequest>;
     type Response = BlockTxnsReply;
 
     async fn read_request<T>(&mut self, _: &Self::Protocol, io: &mut T) -> io::Result<Self::Request>
@@ -637,8 +1045,10 @@ impl request_response::Codec for BlockTxnsCodec {
     {
         let mut hash = [0u8; 32];
         io.read_exact(&mut hash).await?;
-        let payload = read_framed_limit(io, MAX_BLOCK_TXNS_BYTES as usize, MAX_BLOCK_TXNS_BYTES).await?;
-        Ok(BlockTxnsRequest { hash: B256::from(hash), indices: decode_indices(&payload)? })
+        let (payload, room) =
+            read_counted(io, block_wire_bytes(MAX_INDEX_LIST_BYTES), MAX_INDEX_LIST_BYTES, &self.reads).await?;
+        let message = BlockTxnsRequest { hash: B256::from(hash), indices: decode_indices(&payload)? };
+        Ok(Counted { message, room: Some(room) })
     }
 
     async fn read_response<T>(&mut self, _: &Self::Protocol, io: &mut T) -> io::Result<Self::Response>
@@ -664,6 +1074,7 @@ impl request_response::Codec for BlockTxnsCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
+        let request = request.message;
         io.write_all(request.hash.as_slice()).await?;
         io.write_all(&frame_payload(&encode_indices(&request.indices)).map_err(to_io)?).await?;
         io.close().await
@@ -689,15 +1100,16 @@ impl request_response::Codec for BlockTxnsCodec {
 }
 
 /// The behaviour for [`BLOCK_TXNS_PROTOCOL`].
-pub type BlockTxnsBehaviour = request_response::Behaviour<BlockTxnsCodec>;
+pub type BlockTxnsBehaviour = PerPeer<BlockTxnsCodec>;
 
 /// Serving and requesting named transactions.
 pub fn block_txns_behaviour() -> BlockTxnsBehaviour {
-    request_response::Behaviour::with_codec(
-        BlockTxnsCodec,
-        [(block_txns_protocol(), request_response::ProtocolSupport::Full)],
-        request_response::Config::default(),
-    )
+    let codec = BlockTxnsCodec::default();
+    let peers = codec.reads.peers.clone();
+    #[cfg(test)]
+    let bounds = codec.reads.bounds;
+    let protocols = [(block_txns_protocol(), request_response::ProtocolSupport::Full)];
+    PerPeer { inner: request_response::Behaviour::with_codec(codec, protocols, few_streams()), peers, #[cfg(test)] bounds }
 }
 
 #[cfg(test)]
@@ -721,21 +1133,21 @@ mod block_txns_tests {
             indices: vec![0, 7, 162_999],
         };
         let mut wire = Vec::new();
-        block_on(BlockTxnsCodec.write_request(&block_txns_protocol(), &mut wire, request.clone()))
+        block_on(BlockTxnsCodec::default().write_request(&block_txns_protocol(), &mut wire, request.clone().into()))
             .expect("write");
-        let back = block_on(BlockTxnsCodec.read_request(&block_txns_protocol(), &mut wire.as_slice()))
+        let back = block_on(BlockTxnsCodec::default().read_request(&block_txns_protocol(), &mut wire.as_slice()))
             .expect("read");
-        assert_eq!(back, request);
+        assert_eq!(back.message, request);
     }
 
     #[test]
     fn an_answer_round_trips_in_both_shapes() {
         for reply in [Ok(txns()), Ok(Vec::new()), Err("no such block".to_owned())] {
             let mut wire = Vec::new();
-            block_on(BlockTxnsCodec.write_response(&block_txns_protocol(), &mut wire, reply.clone()))
+            block_on(BlockTxnsCodec::default().write_response(&block_txns_protocol(), &mut wire, reply.clone()))
                 .expect("write");
             let back =
-                block_on(BlockTxnsCodec.read_response(&block_txns_protocol(), &mut wire.as_slice()))
+                block_on(BlockTxnsCodec::default().read_response(&block_txns_protocol(), &mut wire.as_slice()))
                     .expect("read");
             match (back, reply) {
                 (Ok(got), Ok(want)) => assert_eq!(got, want),
@@ -783,12 +1195,20 @@ pub fn block_push_protocol() -> StreamProtocol {
 }
 
 /// Codec for [`BLOCK_PUSH_PROTOCOL`]: a chunk out, a response code back.
-#[derive(Debug, Clone, Default)]
-pub struct BlockPushCodec;
+#[derive(Debug, Clone)]
+pub struct BlockPushCodec {
+    reads: ReadBudget,
+}
+
+impl Default for BlockPushCodec {
+    fn default() -> Self {
+        Self { reads: ReadBudget::new(BODY_READS) }
+    }
+}
 
 impl request_response::Codec for BlockPushCodec {
     type Protocol = StreamProtocol;
-    type Request = BlockChunk;
+    type Request = Counted<BlockChunk>;
     type Response = u8;
 
     async fn read_request<T>(&mut self, _: &Self::Protocol, io: &mut T) -> io::Result<Self::Request>
@@ -797,8 +1217,9 @@ impl request_response::Codec for BlockPushCodec {
     {
         let mut fork_digest = [0u8; 4];
         io.read_exact(&mut fork_digest).await?;
-        let rlp = read_framed_limit(io, block_wire_bytes(crate::config::max_block_chunk()), crate::config::max_block_chunk()).await?;
-        Ok(BlockChunk { fork_digest, rlp: rlp.into() })
+        let max = crate::config::max_block_chunk();
+        let (rlp, room) = read_counted(io, block_wire_bytes(max), max, &self.reads).await?;
+        Ok(Counted { message: BlockChunk { fork_digest, rlp: rlp.into() }, room: Some(room) })
     }
 
     async fn read_response<T>(&mut self, _: &Self::Protocol, io: &mut T) -> io::Result<Self::Response>
@@ -819,6 +1240,7 @@ impl request_response::Codec for BlockPushCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
+        let chunk = chunk.message;
         io.write_all(&chunk.fork_digest).await?;
         io.write_all(&frame_payload(&chunk.rlp).map_err(to_io)?).await?;
         io.close().await
@@ -839,15 +1261,16 @@ impl request_response::Codec for BlockPushCodec {
 }
 
 /// The behaviour for [`BLOCK_PUSH_PROTOCOL`].
-pub type BlockPushBehaviour = request_response::Behaviour<BlockPushCodec>;
+pub type BlockPushBehaviour = PerPeer<BlockPushCodec>;
 
-/// Pushing and accepting.
-pub fn block_push_behaviour() -> BlockPushBehaviour {
-    request_response::Behaviour::with_codec(
-        BlockPushCodec,
-        [(block_push_protocol(), request_response::ProtocolSupport::Full)],
-        request_response::Config::default(),
-    )
+/// Pushing and accepting, the bodies read within `bounds`.
+pub(crate) fn block_push_behaviour(bounds: ReadBounds) -> BlockPushBehaviour {
+    let codec = BlockPushCodec { reads: ReadBudget::new(bounds) };
+    let peers = codec.reads.peers.clone();
+    #[cfg(test)]
+    let bounds = codec.reads.bounds;
+    let protocols = [(block_push_protocol(), request_response::ProtocolSupport::Full)];
+    PerPeer { inner: request_response::Behaviour::with_codec(codec, protocols, few_streams()), peers, #[cfg(test)] bounds }
 }
 
 #[cfg(test)]
@@ -865,32 +1288,33 @@ mod block_push_tests {
             rlp: alloy_primitives::Bytes::from_static(&[0xc4, 0xc0, 0xc0, 0xc0, 0xc0]),
         };
         let mut wire = Vec::new();
-        block_on(BlockPushCodec.write_request(&block_push_protocol(), &mut wire, chunk.clone()))
+        block_on(BlockPushCodec::default().write_request(&block_push_protocol(), &mut wire, chunk.clone().into()))
             .expect("write");
-        let back = block_on(BlockPushCodec.read_request(&block_push_protocol(), &mut wire.as_slice()))
+        let back = block_on(BlockPushCodec::default().read_request(&block_push_protocol(), &mut wire.as_slice()))
             .expect("read");
-        assert_eq!(back.fork_digest, chunk.fork_digest);
-        assert_eq!(back.rlp, chunk.rlp);
+        assert_eq!(back.message, chunk);
     }
 
     #[test]
     fn an_acknowledgement_round_trips() {
         let mut wire = Vec::new();
-        block_on(BlockPushCodec.write_response(&block_push_protocol(), &mut wire, RESPONSE_CODE_SUCCESS))
+        block_on(BlockPushCodec::default().write_response(&block_push_protocol(), &mut wire, RESPONSE_CODE_SUCCESS))
             .expect("write");
-        let code = block_on(BlockPushCodec.read_response(&block_push_protocol(), &mut wire.as_slice()))
+        let code = block_on(BlockPushCodec::default().read_response(&block_push_protocol(), &mut wire.as_slice()))
             .expect("read");
         assert_eq!(code, RESPONSE_CODE_SUCCESS);
     }
 }
 
-/// Serving and requesting.
-pub fn block_by_hash_behaviour() -> BlockByHashBehaviour {
-    request_response::Behaviour::with_codec(
-        BlockByHashCodec,
-        [(block_by_hash_protocol(), request_response::ProtocolSupport::Full)],
-        request_response::Config::default(),
-    )
+/// Serving and requesting, the bodies read within `bounds`.
+pub(crate) fn block_by_hash_behaviour(bounds: ReadBounds) -> BlockByHashBehaviour {
+    let codec = BlockByHashCodec { reads: ReadBudget::new(bounds) };
+    let peers = codec.reads.peers.clone();
+    #[cfg(test)]
+    let bounds = codec.reads.bounds;
+    let protocols = [(block_by_hash_protocol(), request_response::ProtocolSupport::Full)];
+    let inner = request_response::Behaviour::with_codec(codec, protocols, request_response::Config::default());
+    PerPeer { inner, peers, #[cfg(test)] bounds }
 }
 
 #[cfg(test)]
@@ -912,10 +1336,10 @@ mod block_by_hash_tests {
         assert_eq!(unframe_payload(&bytes[5..]).unwrap(), chunk.rlp);
 
         // And it reads back through the codec, as the Go requester reads it.
-        let mut codec = BlockByHashCodec;
+        let mut codec = BlockByHashCodec::default();
         let proto = block_by_hash_protocol();
         let reply = block_on(codec.read_response(&proto, &mut futures::io::Cursor::new(bytes))).unwrap();
-        assert_eq!(reply, Ok(chunk));
+        assert_eq!(reply.message, Ok(chunk));
     }
 
     #[test]
@@ -924,19 +1348,19 @@ mod block_by_hash_tests {
         assert_eq!(bytes[0], 0x03, "the standard's by-hash miss code");
         assert_eq!(bytes[0], RESPONSE_CODE_RESOURCE_UNAVAILABLE);
         assert_eq!(unframe_payload(&bytes[1..]).unwrap(), b"block not found");
-        let mut codec = BlockByHashCodec;
+        let mut codec = BlockByHashCodec::default();
         let proto = block_by_hash_protocol();
         let reply = block_on(codec.read_response(&proto, &mut futures::io::Cursor::new(bytes))).unwrap();
-        assert_eq!(reply, Err("code 3: block not found".into()));
+        assert_eq!(reply.message, Err("code 3: block not found".into()));
         // What the server writes for a miss is the same bytes.
         let mut wire = Vec::new();
-        block_on(codec.write_response(&proto, &mut wire, Err("block not found".into()))).unwrap();
+        block_on(codec.write_response(&proto, &mut wire, Counted { message: Err("block not found".into()), room: None })).unwrap();
         assert_eq!(wire[0], RESPONSE_CODE_RESOURCE_UNAVAILABLE);
     }
 
     #[test]
     fn the_request_is_the_bare_hash() {
-        let mut codec = BlockByHashCodec;
+        let mut codec = BlockByHashCodec::default();
         let proto = block_by_hash_protocol();
         let hash = B256::repeat_byte(0xAB);
         let mut wire = Vec::new();
@@ -1590,5 +2014,284 @@ mod vote_protocol_tests {
         assert!(a.starts_with(b"n42/vote-hello/1"));
         assert_ne!(a, b);
         assert_ne!(a, c);
+    }
+}
+
+#[cfg(test)]
+mod read_bound_tests {
+    use super::*;
+    use futures::executor::block_on;
+    use libp2p::request_response::Codec as _;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    /// Gives `data` in pieces of `piece` bytes, each after a wait.
+    struct Slow {
+        data: Vec<u8>,
+        at: usize,
+        piece: usize,
+        waited: bool,
+    }
+
+    impl AsyncRead for Slow {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+            self.waited = !self.waited;
+            if self.waited {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let n = self.piece.min(buf.len()).min(self.data.len() - self.at);
+            buf[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+            self.at += n;
+            Poll::Ready(Ok(n))
+        }
+    }
+
+    /// Bytes snappy does not shorten.
+    fn noise(len: usize) -> alloy_primitives::Bytes {
+        let mut state = 1u32;
+        let next = |_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        (0..len).map(next).collect::<Vec<u8>>().into()
+    }
+
+    fn held(from: &std::sync::atomic::AtomicUsize) -> usize {
+        from.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A chunk header that announces 16 MB and no byte of it: the buffer holds
+    /// one step.
+    #[test]
+    fn an_announced_length_makes_no_room() {
+        let mut wire = Vec::new();
+        let mut declared = 32u64 << 20;
+        while declared >= 0x80 {
+            wire.push(declared as u8 | 0x80);
+            declared >>= 7;
+        }
+        wire.push(declared as u8);
+        wire.extend_from_slice(&[0x01, 0xff, 0xff, 0xff]);
+        let mut buf = Vec::new();
+        block_on(read_frames(&mut wire.as_slice(), &mut buf, 64 << 20, 64 << 20)).expect_err("ends");
+        assert!(buf.capacity() <= 2 * READ_STEP, "{}", buf.capacity());
+    }
+
+    /// The decoded length counts from the first byte on, however short the
+    /// compressed form is, and until the payload is taken.
+    #[test]
+    fn a_payload_counts_with_its_decoded_length_until_it_is_taken() {
+        const LEN: usize = 20 << 20;
+        let chunk = BlockChunk { fork_digest: [0; 4], rlp: vec![0u8; LEN].into() };
+        let mut wire = Vec::new();
+        block_on(BlockPushCodec::default().write_request(&block_push_protocol(), &mut wire, chunk.into())).expect("write");
+        assert!(wire.len() < LEN / 10);
+        let codec = BlockPushCodec::default();
+        let read = |codec: &BlockPushCodec| {
+            block_on(codec.clone().read_request(&block_push_protocol(), &mut wire.as_slice()))
+        };
+        // One peer: its streams share what it may hold.
+        let one = codec.clone();
+        let mut waiting: Vec<_> = (0..3).map(|_| read(&one).expect("within the share")).collect();
+        assert!(read(&one).is_err(), "past the peer's share");
+        assert_eq!(waiting[0].message.rlp.len(), LEN);
+        // Others have theirs until all of it is taken.
+        let others: Vec<_> = (0..3).map(|_| read(&codec.clone()).expect("within")).collect();
+        assert_eq!(held(&codec.reads.all.bytes), 6 * LEN);
+        assert!(read(&codec.clone()).is_err(), "past what all share");
+        waiting.pop();
+        read(&codec.clone()).expect("the room came back");
+        drop((waiting, others));
+        assert_eq!((held(&codec.reads.all.count), held(&codec.reads.all.bytes)), (0, 0));
+    }
+
+    /// With all of it taken, a peer's first block of an honest size is still
+    /// read; its second is not.
+    #[test]
+    fn a_peers_first_block_is_read_whatever_others_hold() {
+        let codec = BlockPushCodec::default();
+        let full: Vec<_> = (0..2)
+            .map(|_| {
+                let mut open = codec.clone().reads.open().expect("within");
+                open.take(BODY_READS.peer).expect("within");
+                open
+            })
+            .collect();
+        let leader = codec.clone();
+        let mut wire = Vec::new();
+        let chunk = BlockChunk { fork_digest: [0; 4], rlp: noise(BODY_READS.first) };
+        block_on(BlockPushCodec::default().write_request(&block_push_protocol(), &mut wire, chunk.into())).expect("write");
+        let read = || block_on(leader.clone().read_request(&block_push_protocol(), &mut wire.as_slice()));
+        let first = read().expect("the first");
+        assert!(read().is_err());
+        drop(first);
+        read().expect("the first again");
+        drop(full);
+        assert_eq!(held(&codec.reads.all.bytes), 0);
+    }
+
+    /// At 30M gas the bounds are the least there are, and so they are at every
+    /// limit whose largest body is no longer than a first one.
+    #[test]
+    fn the_read_bounds_at_30m_gas_are_the_least() {
+        let bounds = |gas| ReadBounds::bodies(crate::config::largest_body(gas, MAX_BLOCK_CHUNK));
+        let least = ReadBounds { all: 128 << 20, peer: 64 << 20, first: 8 << 20 };
+        for gas in [0, 4_700_000, 30_000_000, 60_000_000, 82_000_000] {
+            assert_eq!(bounds(gas), least, "{gas}");
+        }
+        for gas in [83_000_000, 150_000_000, 480_000_000, 1_000_000_000] {
+            let ReadBounds { all, peer, first } = bounds(gas);
+            assert!(first > least.first && peer >= least.peer.max(4 * first) && all > 2 * peer, "{gas}");
+        }
+    }
+
+    /// At 480M gas the largest body there can be (47,933,690 bytes were
+    /// measured, of zero calldata) is no longer than a first one, and at any
+    /// limit none is longer than what is read at all.
+    #[test]
+    fn the_largest_body_covers_a_full_block() {
+        assert_eq!(crate::config::largest_body(30_000_000, MAX_BLOCK_CHUNK), 3_131_072);
+        let largest = crate::config::largest_body(480_000_000, MAX_BLOCK_CHUNK);
+        assert_eq!(largest, 48_131_072);
+        assert!(47_933_690 <= largest);
+        assert_eq!(crate::config::largest_body(3_400_000_000, MAX_BLOCK_CHUNK), MAX_BLOCK_CHUNK as usize);
+        assert_eq!(crate::config::largest_body(u64::MAX, 1 << 20), 1 << 20);
+    }
+
+    /// At 480M gas a first body of L is read whatever others hold, and four of
+    /// 26 MB of one peer.
+    #[test]
+    fn a_first_body_of_a_480m_chain_is_read_whatever_others_hold() {
+        let bounds = ReadBounds::bodies(crate::config::largest_body(480_000_000, MAX_BLOCK_CHUNK));
+        let codec = BlockPushCodec { reads: ReadBudget::new(bounds) };
+        let take = |codec: &BlockPushCodec, len: usize| {
+            let mut open = codec.reads.open()?;
+            open.take(len).map(|()| open)
+        };
+        let mut held_by_two = Vec::new();
+        for _ in 0..2 {
+            let peer = connection(&codec, PeerId::random());
+            while let Ok(open) = take(&peer, MAX_BLOCK_CHUNK as usize) {
+                held_by_two.push(open);
+            }
+            while let Ok(open) = take(&peer, 1 << 20) {
+                held_by_two.push(open);
+            }
+        }
+        let (leader, other) = (connection(&codec, PeerId::random()), connection(&codec, PeerId::random()));
+        let blocks = [take(&leader, bounds.first).expect("the first"), take(&leader, bounds.first).expect("the second")];
+        take(&other, bounds.first).expect("another peer's");
+        drop(blocks);
+        drop(held_by_two);
+        let untaken: Vec<_> = (0..4).map(|n| take(&leader, 26_000_000).unwrap_or_else(|_| panic!("push {n}"))).collect();
+        drop(untaken);
+        assert_eq!((held(&codec.reads.all.count), held(&codec.reads.all.bytes)), (0, 0));
+    }
+
+    /// What is not snappy, has another checksum or another length is refused,
+    /// and gives its room back.
+    #[test]
+    fn a_damaged_payload_is_refused_and_holds_nothing() {
+        let codec = BlockPushCodec::default();
+        let mut wire = Vec::new();
+        let chunk = BlockChunk { fork_digest: [0; 4], rlp: noise(200_000) };
+        block_on(BlockPushCodec::default().write_request(&block_push_protocol(), &mut wire, chunk.into())).expect("write");
+        // The fork digest, a varint of three bytes, the identifier's ten, a
+        // chunk's header of four: the checksum after them.
+        for at in [4 + 3, 4 + 3 + 10 + 4, wire.len() - 1] {
+            let mut damaged = wire.clone();
+            damaged[at] ^= 1;
+            assert!(block_on(codec.clone().read_request(&block_push_protocol(), &mut damaged.as_slice())).is_err(), "{at}");
+        }
+        assert!(block_on(codec.clone().read_request(&block_push_protocol(), &mut &wire[..wire.len() - 1])).is_err());
+        let mut longer = wire.clone();
+        longer[4] -= 1;
+        assert!(block_on(codec.clone().read_request(&block_push_protocol(), &mut longer.as_slice())).is_err());
+        assert_eq!((held(&codec.reads.all.count), held(&codec.reads.all.bytes)), (0, 0));
+    }
+
+    /// A sender whose bytes trickle in is read to the end.
+    #[test]
+    fn a_slow_sender_is_read_to_the_end() {
+        let chunk = BlockChunk { fork_digest: [1, 2, 3, 4], rlp: noise(300_000) };
+        let mut wire = Vec::new();
+        block_on(BlockPushCodec::default().write_request(&block_push_protocol(), &mut wire, chunk.clone().into())).expect("write");
+        let mut slow = Slow { data: wire, at: 0, piece: 1_000, waited: false };
+        let back = block_on(BlockPushCodec::default().read_request(&block_push_protocol(), &mut slow)).expect("read");
+        assert_eq!(back.message.rlp, chunk.rlp);
+    }
+
+    /// The codec of one more connection of `peer`.
+    fn connection(codec: &BlockPushCodec, peer: PeerId) -> BlockPushCodec {
+        codec.reads.peers.connecting(peer, || codec.clone())
+    }
+
+    /// Payloads whose length has not come hold the places of their own peer,
+    /// over all its connections, and no more: a leader's push is read beside
+    /// two such peers, and also when others have taken every place there is.
+    #[test]
+    fn a_leaders_push_is_read_whatever_others_have_open() {
+        let codec = BlockPushCodec::default();
+        let mut wire = Vec::new();
+        let chunk = BlockChunk { fork_digest: [0; 4], rlp: noise(200_000) };
+        block_on(BlockPushCodec::default().write_request(&block_push_protocol(), &mut wire, chunk.into())).expect("write");
+        let push = |leader| block_on(connection(&codec, leader).read_request(&block_push_protocol(), &mut wire.as_slice()));
+        let leader = PeerId::random();
+        let mut idle = Vec::new();
+        let mut open_all = |peer: PeerId| {
+            let before = idle.len();
+            for _ in 0..4 {
+                let connection = connection(&codec, peer);
+                idle.extend((0..MAX_STREAMS).filter_map(|_| connection.reads.open().ok()));
+            }
+            idle.len() - before
+        };
+        assert_eq!([open_all(PeerId::random()), open_all(PeerId::random())], [MAX_PEER_READS; 2]);
+        let pushes: Vec<_> = (0..MAX_STREAMS).map(|_| push(leader).expect("beside two peers")).collect();
+        drop(pushes);
+        while open_all(PeerId::random()) == MAX_PEER_READS {}
+        assert_eq!(held(&codec.reads.all.count), MAX_OPEN_READS);
+        let first = push(leader).expect("the first");
+        assert!(push(leader).is_err(), "no place for a second");
+        drop(first);
+        push(leader).expect("the first again");
+        drop(idle);
+        assert_eq!((held(&codec.reads.all.count), held(&codec.reads.all.bytes)), (0, 0));
+    }
+
+    /// The behaviour gives all connections of a peer one share, whoever dialed,
+    /// and forgets it with them.
+    #[test]
+    fn connections_of_one_peer_have_one_share() {
+        let mut behaviour = block_push_behaviour(BODY_READS);
+        let address: Multiaddr = "/ip4/127.0.0.1/tcp/1".parse().expect("an address");
+        let (one, other) = (PeerId::random(), PeerId::random());
+        let mut handlers = Vec::new();
+        for (id, peer) in [one, one, one, other].into_iter().enumerate() {
+            let id = ConnectionId::new_unchecked(id);
+            handlers.push(behaviour.handle_established_inbound_connection(id, peer, &address, &address).expect("taken"));
+        }
+        let id = ConnectionId::new_unchecked(handlers.len());
+        let dialed =
+            behaviour.handle_established_outbound_connection(id, one, &address, Endpoint::Dialer, PortUse::Reuse);
+        handlers.push(dialed.expect("taken"));
+        let of = |behaviour: &BlockPushBehaviour, peer| behaviour.peers.lock().known.get(&peer).map(Weak::strong_count);
+        assert_eq!((of(&behaviour, one), of(&behaviour, other)), (Some(4), Some(1)));
+        drop(handlers);
+        assert_eq!((of(&behaviour, one), of(&behaviour, other)), (Some(0), Some(0)));
+    }
+
+    /// The longest index list there is passes; one position more does not.
+    #[test]
+    fn an_index_list_is_read_up_to_its_longest() {
+        let read = |count: usize| {
+            let request = BlockTxnsRequest { hash: B256::ZERO, indices: (0..count as u32).collect() };
+            let mut wire = Vec::new();
+            block_on(BlockTxnsCodec::default().write_request(&block_txns_protocol(), &mut wire, request.into())).expect("write");
+            block_on(BlockTxnsCodec::default().read_request(&block_txns_protocol(), &mut wire.as_slice()))
+        };
+        assert_eq!(read(MAX_BLOCK_TXNS_INDICES).expect("read").message.indices.len(), MAX_BLOCK_TXNS_INDICES);
+        assert!(read(MAX_BLOCK_TXNS_INDICES + 1).is_err());
     }
 }

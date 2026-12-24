@@ -44,7 +44,7 @@ use crate::config::gov5_gossipsub_config;
 use crate::rpc::{
     block_by_hash_behaviour, block_push_behaviour, bodies_by_range_behaviour, status_behaviour,
     BlockByHashBehaviour, BlockPushBehaviour,
-    BlockChunk, BlockReply, BlockTxnsBehaviour, BlockTxnsReply, BlockTxnsRequest,
+    BlockChunk, BlockReply, BlockTxnsBehaviour, Counted, BlockTxnsReply, BlockTxnsRequest,
     BodiesByRangeBehaviour, RangeReply, RangeRequest, StatusBehaviour,
 };
 use crate::status::Status;
@@ -204,6 +204,12 @@ pub struct TransportConfig {
     /// and [`crate::allowlist::AllowlistConfig::extra`] ones (a Profile-1
     /// validator). `None`: any peer may connect, as before.
     pub connection_allowlist: Option<crate::allowlist::AllowlistConfig>,
+    /// The gas limit of the chain's genesis: the room for block bodies is
+    /// derived from it, and stays as it is for the run. Where the headers vote
+    /// the limit up larger blocks are still read, up to the message bound, but
+    /// one longer than a peer's first body may be counts with what all peers
+    /// have here. `None`: the least room, as up to 82M.
+    pub block_gas_limit: Option<u64>,
 }
 
 impl TransportConfig {
@@ -221,7 +227,21 @@ impl TransportConfig {
             profile1: None,
             hold_consensus_gossip: false,
             connection_allowlist: None,
+            block_gas_limit: None,
         }
+    }
+
+    /// The bounds bodies are read within.
+    fn body_reads(&self) -> crate::rpc::ReadBounds {
+        let gas_limit = self.block_gas_limit.unwrap_or(0);
+        let max = crate::config::max_block_chunk();
+        let largest = crate::config::largest_body(gas_limit, max);
+        if largest as u64 == max {
+            tracing::warn!(target: "n42.h2.net", gas_limit, max, "a full block can be longer than the message bound; such a one is not carried");
+        }
+        let reads = crate::rpc::ReadBounds::bodies(largest);
+        tracing::info!(target: "n42.h2.net", gas_limit, largest, ?reads, "room for block bodies");
+        reads
     }
 
     /// Holds connections only with the fleet's peer ids plus `allowlist.extra`
@@ -285,7 +305,7 @@ impl TransportConfig {
 
 /// Where the answer to a [`TransportEvent::BlockRequest`] goes.
 #[derive(Debug)]
-pub struct BlockRequestChannel(request_response::ResponseChannel<BlockReply>, request_response::InboundRequestId);
+pub struct BlockRequestChannel(request_response::ResponseChannel<Counted<BlockReply>>, request_response::InboundRequestId);
 
 /// Where the answer to a [`TransportEvent::RangeRequest`] goes.
 #[derive(Debug)]
@@ -312,9 +332,14 @@ impl std::fmt::Debug for ServeGuard {
     }
 }
 
-/// Where an answer to a named-transactions request goes.
+/// Where an answer to a named-transactions request goes. The room the request
+/// takes is given back with it.
 #[derive(Debug)]
-pub struct BlockTxnsChannel(request_response::ResponseChannel<BlockTxnsReply>, request_response::InboundRequestId);
+pub struct BlockTxnsChannel(
+    request_response::ResponseChannel<BlockTxnsReply>,
+    request_response::InboundRequestId,
+    #[allow(dead_code)] Option<crate::rpc::OpenRead>,
+);
 
 /// A debug line for a vote or commit vote that arrived over gossip, before
 /// it is handed on: message id, topic, the peer that delivered it
@@ -985,13 +1010,14 @@ impl TransportCore {
             }
             None => (None, None),
         };
+        let body_reads = config.body_reads();
         let behaviour = H2Behaviour {
             allow: allow.into(),
             gossipsub: gossipsub::Behaviour::new(MessageAuthenticity::Anonymous, gossipsub_config)
                 .map_err(|e| TransportError::Behaviour(e.to_string()))?,
             status: status_behaviour(),
-            blocks: block_by_hash_behaviour(),
-            pushes: block_push_behaviour(),
+            blocks: block_by_hash_behaviour(body_reads),
+            pushes: block_push_behaviour(body_reads),
             ranges: bodies_by_range_behaviour(),
             ranges_v2: crate::sync_v11::bodies::range_v2_behaviour(
                 fork_digest_of(config.identity.genesis_hash),
@@ -1453,7 +1479,7 @@ impl TransportCore {
     /// speak the protocol -- then it is the error, and the caller asks for
     /// the whole body as it always did.
     pub fn request_block_txns(&mut self, peer: PeerId, request: BlockTxnsRequest) {
-        let id = self.swarm.behaviour_mut().block_txns.send_request(&peer, request.clone());
+        let id = self.swarm.behaviour_mut().block_txns.send_request(&peer, request.clone().into());
         self.txns_requests.insert(id, request);
     }
 
@@ -1518,7 +1544,7 @@ impl TransportCore {
             fork_digest: self.our_status().fork_digest(),
             rlp,
         };
-        self.swarm.behaviour_mut().pushes.send_request(&peer, chunk);
+        self.swarm.behaviour_mut().pushes.send_request(&peer, chunk.into());
     }
 
     /// Hands `rlp` to every connected peer at once, returning how many were
@@ -1554,7 +1580,7 @@ impl TransportCore {
             None => Err("block not found".to_owned()),
         };
         // A closed channel means the peer went away; nothing to do about it.
-        let _ = self.swarm.behaviour_mut().blocks.send_response(channel.0, reply);
+        let _ = self.swarm.behaviour_mut().blocks.send_response(channel.0, reply.into());
     }
 
     /// [`Self::respond_block`], holding `guard` until libp2p has sent the
@@ -1570,7 +1596,7 @@ impl TransportCore {
             Some(rlp) => Ok(BlockChunk { fork_digest: self.our_status().fork_digest(), rlp }),
             None => Err("block not found".to_owned()),
         };
-        if self.swarm.behaviour_mut().blocks.send_response(channel.0, reply).is_ok() {
+        if self.swarm.behaviour_mut().blocks.send_response(channel.0, reply.into()).is_ok() {
             self.block_guards.insert(id, guard);
         }
     }
@@ -2006,7 +2032,7 @@ impl TransportCore {
                             return Some(TransportEvent::BlockFetched {
                                 peer,
                                 hash,
-                                reply: response,
+                                reply: response.message,
                             });
                         }
                     }
@@ -2052,7 +2078,7 @@ impl TransportCore {
                         );
                         return Some(TransportEvent::BlockPushed {
                             peer,
-                            chunk: request,
+                            chunk: request.message,
                         });
                     }
                     request_response::Message::Response { .. } => {}
@@ -2131,10 +2157,11 @@ impl TransportCore {
                     request_response::Event::Message { peer, message, .. },
                 )) => match message {
                     request_response::Message::Request { request_id, request, channel } => {
+                        let Counted { message: request, room } = request;
                         return Some(TransportEvent::BlockTxnsRequested {
                             peer,
                             request,
-                            channel: BlockTxnsChannel(channel, request_id),
+                            channel: BlockTxnsChannel(channel, request_id, room),
                         });
                     }
                     request_response::Message::Response { request_id, response } => {
@@ -3101,6 +3128,21 @@ impl std::fmt::Debug for H2V4Transport {
 
 #[cfg(test)]
 mod tests {
+    /// Pushes and answers by hash are read within the bounds of the genesis'
+    /// gas limit, or the least there are.
+    #[tokio::test]
+    async fn bodies_are_read_within_the_bounds_of_the_chains_gas_limit() {
+        use super::*;
+        let identity = H2V4ChainIdentity { chain_id: 1143, genesis_hash: B256::repeat_byte(7) };
+        for (gas_limit, largest) in [(None, 0), (Some(30_000_000), 3_131_072), (Some(480_000_000), 48_131_072)] {
+            let mut config = TransportConfig::new(identity);
+            config.block_gas_limit = gas_limit;
+            let core = TransportCore::with_keypair(config, Keypair::generate_ed25519()).expect("a transport");
+            let (pushes, blocks) = (core.swarm.behaviour().pushes.bounds, core.swarm.behaviour().blocks.bounds);
+            assert_eq!([pushes, blocks], [crate::rpc::ReadBounds::bodies(largest); 2], "{gas_limit:?}");
+        }
+    }
+
     /// Whatever its kind, a message gossipsub has forgotten cannot be let
     /// through any more, nor one it was told to ignore.
     #[test]

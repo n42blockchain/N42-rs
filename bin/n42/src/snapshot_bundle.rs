@@ -13,6 +13,7 @@
 //! | `next-header.rlp` | header(P+1), raw RLP |
 //! | `commit-qc.bin` | SYNC §5.2 `commit_qc/1` payload: `qc_len u32 ‖ QC ‖ count u16 ‖ count × (u32 len ‖ header RLP)`, little-endian, headers from the QC's block down to max(P-255, 1) |
 //! | `block.rlp` | block P, gov5's `[header, txs, verifiers, rewards]` |
+//! | `next-block.rlp` | optional: block P+1 in the same form; listed in the manifest when it is there |
 //! | `bundle.json` | manifest: chain, pivot, root, anchor, sha256 of every file |
 
 use alloy_primitives::B256;
@@ -32,6 +33,8 @@ pub const NEXT_HEADER: &str = "next-header.rlp";
 pub const COMMIT_QC: &str = "commit-qc.bin";
 /// Block P.
 pub const BLOCK: &str = "block.rlp";
+/// Block P+1, optional.
+pub const NEXT_BLOCK: &str = "next-block.rlp";
 /// The manifest.
 pub const MANIFEST: &str = "bundle.json";
 /// The manifest's format tag (CP1, `docs/CP1_CHECKPOINT_START.md` ruling 6;
@@ -138,6 +141,23 @@ pub fn check_manifest(dir: &Path, chain_id: u64, genesis_hash: B256, profile1: b
         }
     }
     Ok(manifest)
+}
+
+/// The bundle's block P+1 ([`NEXT_BLOCK`]), its bytes checked against `next`,
+/// the hash of header P+1 ([`n42_h2_consensus::check_next_block`]); `None` when
+/// the bundle has none. A file that the manifest does not list, or that is not
+/// that block, refuses the bundle.
+pub fn next_block(dir: &Path, manifest: &Manifest, next: B256, profile1: bool) -> eyre::Result<Option<Vec<u8>>> {
+    let path = dir.join(NEXT_BLOCK);
+    if !manifest.files_sha256.contains_key(NEXT_BLOCK) {
+        if path.exists() {
+            eyre::bail!("bundle holds {NEXT_BLOCK} and its manifest lists no sha256 for it");
+        }
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&path).map_err(|e| eyre::eyre!("{}: {e}", path.display()))?;
+    n42_h2_consensus::check_next_block(&bytes, next, profile1).map_err(|e| eyre::eyre!("bundle file {NEXT_BLOCK}: {e}"))?;
+    Ok(Some(bytes))
 }
 
 /// Decodes a `commit_qc/1` payload: the QC's wire bytes and the headers,

@@ -1067,7 +1067,7 @@ fn the_consensus_anchor_is_the_bundles_commit_qc_byte_for_byte() {
     let _ = std::fs::remove_dir_all(&root);
     let checked: &[u8] = b"\x05\0\0\0qcqcq\0\0";
     let consensus = root.join("consensus");
-    write_consensus_anchor(checked, &consensus).expect("written");
+    write_consensus_file(CONSENSUS_ANCHOR_FILE, checked, &consensus).expect("written");
     assert_eq!(CONSENSUS_ANCHOR_FILE, "cp1-anchor-qc.bin");
     assert_eq!(std::fs::read(consensus.join(CONSENSUS_ANCHOR_FILE)).expect("read"), checked);
     assert!(!consensus.join("cp1-anchor-qc.bin.tmp").exists());

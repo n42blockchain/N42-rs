@@ -152,6 +152,11 @@ struct InitArgs {
     /// (`crates/n42/h2-node/src/cp1_anchor.rs`).
     #[arg(long, value_name = "DIR", requires = "bundle")]
     consensus_datadir: Option<PathBuf>,
+    /// Every member of the chain starts new from this bundle: refuses one
+    /// without `next-block.rlp`, the body of the block after the snapshot,
+    /// which no other member could serve then.
+    #[arg(long, requires = "consensus_datadir")]
+    all_members_new: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -276,10 +281,19 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     // what the validator's copy is written from.
     let mut checked_commit_qc = None;
     let _consensus_lock;
+    let mut next_block = None;
     let mut manifest_counts = None;
     let (anchor, ancestors) = match &args.bundle {
         Some(dir) => {
-            let (anchor, ancestors, commit_qc, counts) = bundle_anchor(&chain, dir, &header)?;
+            let CheckedBundle { anchor, ancestors, commit_qc, next_block: body, counts } = bundle_anchor(&chain, dir, &header)?;
+            if args.all_members_new && body.is_none() {
+                bail!(
+                    "the bundle has no {}, the body of block {}: with every member new nobody can serve it; export the bundle with it",
+                    bundle::NEXT_BLOCK,
+                    anchor.number
+                );
+            }
+            next_block = body;
             if let Some(consensus) = &args.consensus_datadir {
                 // Not beside a validator that runs on it: the same locks.
                 fs::create_dir_all(consensus).wrap_err("consensus datadir")?;
@@ -424,7 +438,13 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         println!("anchor: block {} {} -> {}", anchor.number, anchor.hash_slow(), path.display());
     }
     if let (Some(bytes), Some(consensus)) = (&checked_commit_qc, &args.consensus_datadir) {
-        write_consensus_anchor(bytes, consensus)?;
+        // Before the anchor: a stop in between leaves a file that nothing reads.
+        match &next_block {
+            Some(body) => write_consensus_file(CONSENSUS_NEXT_BLOCK_FILE, body, consensus)?,
+            // One of an earlier import is not this bundle's.
+            None => remove_consensus_file(CONSENSUS_NEXT_BLOCK_FILE, consensus)?,
+        }
+        write_consensus_file(CONSENSUS_ANCHOR_FILE, bytes, consensus)?;
         write_committed_head_marker(bytes, consensus)?;
     }
     println!("QMDB forest restored at block {number}; the node can start");
@@ -448,23 +468,38 @@ fn save_certified_pivot<P: ChainStateBlockWriter>(provider_rw: &P, pivot: u64) -
 /// reads.
 const CONSENSUS_ANCHOR_FILE: &str = "cp1-anchor-qc.bin";
 
-/// Writes the checked `commit-qc.bin` bytes into the validator's consensus
-/// datadir as [`CONSENSUS_ANCHOR_FILE`]: whole and fsynced before it is
-/// named, and the rename made durable by an fsync of the directory.
-fn write_consensus_anchor(bytes: &[u8], consensus: &std::path::Path) -> eyre::Result<()> {
+/// The validator's copy of the bundle's `next-block.rlp`; the name
+/// `n42_h2_node::first_start::NEXT_BLOCK_FILE` reads.
+const CONSENSUS_NEXT_BLOCK_FILE: &str = "cp1-next-block.rlp";
+
+/// Writes checked bytes of the bundle into the validator's consensus datadir
+/// as `name`: whole and fsynced before it is named, and the rename made
+/// durable by an fsync of the directory.
+fn write_consensus_file(name: &str, bytes: &[u8], consensus: &std::path::Path) -> eyre::Result<()> {
     fs::create_dir_all(consensus).wrap_err("consensus datadir")?;
-    let path = consensus.join(CONSENSUS_ANCHOR_FILE);
-    let tmp = consensus.join(format!("{CONSENSUS_ANCHOR_FILE}.tmp"));
+    let path = consensus.join(name);
+    let tmp = consensus.join(format!("{name}.tmp"));
     {
         use std::io::Write as _;
-        let mut file = fs::File::create(&tmp).wrap_err("anchor QC file")?;
+        let mut file = fs::File::create(&tmp).wrap_err_with(|| tmp.display().to_string())?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
-    fs::rename(&tmp, &path).wrap_err("anchor QC file")?;
+    fs::rename(&tmp, &path).wrap_err_with(|| path.display().to_string())?;
     fs::File::open(consensus).and_then(|dir| dir.sync_all()).wrap_err("consensus datadir fsync")?;
-    println!("consensus anchor: {} ({} bytes)", path.display(), bytes.len());
+    println!("consensus datadir: {} ({} bytes)", path.display(), bytes.len());
     Ok(())
+}
+
+/// Removes `name` from the consensus datadir, durably; nothing when it is not
+/// there.
+fn remove_consensus_file(name: &str, consensus: &std::path::Path) -> eyre::Result<()> {
+    let path = consensus.join(name);
+    match fs::remove_file(&path) {
+        Ok(()) => fs::File::open(consensus).and_then(|dir| dir.sync_all()).wrap_err("consensus datadir fsync"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).wrap_err_with(|| path.display().to_string()),
+    }
 }
 
 /// Refuses, before anything is written, a consensus datadir whose
@@ -678,14 +713,12 @@ fn read_bytes_or_hex(path: &std::path::Path) -> eyre::Result<Vec<u8>> {
 /// genesis, sha256 of every file, pivot), `commit-qc.bin`'s headers linking
 /// from the QC's block down (to genesis when they reach block 1) and holding
 /// header P and `next-header.rlp` as P+1, and [`check_anchor_chain`] on
-/// P+1.. with the payload's QC. Returns header P+1, the ancestors, and the
-/// `commit-qc.bin` bytes these checks read (the validator's copy is written
-/// from them, never from a second read).
+/// P+1.. with the payload's QC, and block P+1 where the bundle has it.
 fn bundle_anchor(
     chain: &n42_header::N42ChainSpec,
     dir: &std::path::Path,
     header: &n42_header::N42Header,
-) -> eyre::Result<(n42_header::N42Header, Vec<n42_header::N42Header>, Vec<u8>, ManifestCounts)> {
+) -> eyre::Result<CheckedBundle> {
     let genesis = chain.genesis();
     if !reth_chainspec::qmdb::deferred_execution_active_at(genesis, header.timestamp)
         || reth_chainspec::qmdb::deferred_execution_depth_at(genesis, header.timestamp) != 1
@@ -724,8 +757,28 @@ fn bundle_anchor(
             next.state_root
         );
     }
+    let next_block = bundle::next_block(dir, &manifest, next.hash_slow(), profile1)?;
     println!("bundle: pivot {} certified by a CommitQC on block {named}", header.number);
-    Ok((next, ancestors, commit_qc_bytes, manifest.extra))
+    if next_block.is_some() {
+        println!("bundle: block {} is in it", next.number);
+    }
+    Ok(CheckedBundle { anchor: next, ancestors, commit_qc: commit_qc_bytes, next_block, counts: manifest.extra })
+}
+
+/// What [`bundle_anchor`] checked. The validator's copies are written from
+/// these bytes, never from a second read.
+#[derive(Debug)]
+struct CheckedBundle {
+    /// Header P+1.
+    anchor: n42_header::N42Header,
+    /// The headers below P, lowest first.
+    ancestors: Vec<n42_header::N42Header>,
+    /// `commit-qc.bin`.
+    commit_qc: Vec<u8>,
+    /// `next-block.rlp`.
+    next_block: Option<Vec<u8>>,
+    /// The manifest's counters.
+    counts: ManifestCounts,
 }
 
 /// A bundle manifest's descriptive fields (`Manifest::extra`).
@@ -1471,13 +1524,19 @@ fn anchor(args: AnchorArgs) -> eyre::Result<()> {
     let next = above[0].clone();
     // Before anything of the anchor is written: a refused bundle stays without one.
     check_exported_root(&verified, &next)?;
+    // Block P+1, when whoever exported put it there.
+    let next_block = dir.join(bundle::NEXT_BLOCK);
+    if next_block.exists() {
+        n42_h2_consensus::check_next_block(&fs::read(&next_block)?, next.hash_slow(), n42_qmdb_reth::profile1::is_profile1(&chain.genesis))
+            .map_err(|e| eyre::eyre!("{}: {e}", next_block.display()))?;
+    }
     let mut rlp = Vec::new();
     alloy_rlp::Encodable::encode(&next, &mut rlp);
     fs::write(dir.join(bundle::NEXT_HEADER), rlp)?;
     fs::write(dir.join(bundle::COMMIT_QC), bundle::encode_commit_qc_payload(&qc, &descending)?)?;
 
     let mut files_sha256 = std::collections::BTreeMap::new();
-    for name in [bundle::STATE, bundle::HEADER, bundle::QMDB, bundle::NEXT_HEADER, bundle::COMMIT_QC, bundle::BLOCK] {
+    for name in [bundle::STATE, bundle::HEADER, bundle::QMDB, bundle::NEXT_HEADER, bundle::COMMIT_QC, bundle::BLOCK, bundle::NEXT_BLOCK] {
         if dir.join(name).exists() {
             files_sha256.insert(name.to_owned(), bundle::sha256_file(&dir.join(name))?);
         }

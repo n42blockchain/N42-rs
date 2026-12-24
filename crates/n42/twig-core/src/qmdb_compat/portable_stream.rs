@@ -17,14 +17,14 @@
 //! same state anyway), never the file.
 //!
 //! Every check of [`super::verify_portable_stream`] is made: the magic, chain
-//! and genesis, contiguous slots, the value bound, the kind-3 shape, the
-//! tombstone count, the Blake3 trailer and no trailing bytes, and the
+//! and genesis, contiguous slots, the value bound, the kind-3 shape, no
+//! all-zero leaf in a kind-2 record, the tombstone count, the Blake3 trailer and no trailing bytes, and the
 //! recomputed root against the header's. A duplicate live key is refused. On
 //! any refusal the entry files written so far are removed, so nothing
 //! usable is left behind.
 
 use super::{
-    check_dead_twig_run, null_level, Hash, PortableFormat, PortableHashingReader,
+    check_dead_twig_run, check_tombstone_leaf, null_level, Hash, PortableFormat, PortableHashingReader,
     QmdbCompatTree, QmdbPortableError, QmdbPortableVerification, Twig, TwigNodes, MAX_PORTABLE_VALUE_SIZE,
     NULL_HASH, PORTABLE_KIND_DEAD, PORTABLE_KIND_DEAD_TWIG, PORTABLE_KIND_LIVE, PORTABLE_KIND_TOMBSTONE, TWIG_SIZE,
 };
@@ -237,6 +237,7 @@ fn import<R: Read>(
                     return Err(QmdbPortableError::TombstoneCount { header: claimed_tombstones, records: tombstones });
                 }
                 let leaf: Hash = reader.array()?;
+                check_tombstone_leaf(slot, &leaf)?;
                 tree.twigs[twig_id].set_leaf_unchecked(local, leaf);
                 match &mut tree.entries {
                     Entries::File(file) => file.push_hash_only(&leaf).map_err(io)?,
@@ -520,6 +521,76 @@ mod tests {
         let err = import_portable_stream(bytes.as_slice(), CHAIN_ID, &[0; 32], Some(&path), |_, _| {}).unwrap_err();
         assert_eq!(err, QmdbPortableError::WrongGenesisHash);
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `slots` hash-only slots of leaf `key(slot)`, those of `zero` all zero,
+    /// behind one live twig: the root is the tree's own.
+    fn with_tombstones(slots: u64, zero: &[u64]) -> (Vec<u8>, Hash) {
+        let twig = TWIG_SIZE as u64;
+        let entries = (0..twig + slots)
+            .map(|slot| {
+                if slot < twig {
+                    return QmdbEntrySnapshot::new(key(slot), vec![1, 7], true);
+                }
+                let leaf = if zero.contains(&slot) { NULL_HASH } else { key(!slot) };
+                QmdbEntrySnapshot { key: NULL_HASH, value: Vec::new(), active: false, leaf_hash: Some(leaf) }
+            })
+            .collect();
+        let slots = QmdbSnapshot { next_slot: twig + slots, entries, dead_twigs: Vec::new() };
+        let root = QmdbCompatTree::from_snapshot(&slots).unwrap().root();
+        let portable =
+            QmdbPortableTree { chain_id: CHAIN_ID, genesis_hash: GENESIS, block_number: 9, block_hash: [0x22; 32], root, slots };
+        (portable.encode(PortableFormat::V2).unwrap(), root)
+    }
+
+    /// A kind-2 record's leaf hash is never all zero: refused by every reader
+    /// at whatever slot it stands, in a stream whose root is its tree's.
+    #[test]
+    fn a_zero_leaf_in_a_hash_only_record_is_refused_by_every_reader() {
+        let twig = TWIG_SIZE as u64;
+        let dir = dir("zero-leaf");
+        let path = dir.join("entries.log");
+        for (zero, first) in [
+            (vec![twig], twig),
+            (vec![twig + 20], twig + 20),
+            (vec![twig + 39], twig + 39),
+            ((twig + 30..twig + 40).collect(), twig + 30),
+        ] {
+            let (bytes, _) = with_tombstones(40, &zero);
+            let want = QmdbPortableError::ZeroLeafHash { slot: first };
+            assert_eq!(verify_portable_stream(bytes.as_slice(), CHAIN_ID, &GENESIS).unwrap_err(), want);
+            assert_eq!(QmdbPortableTree::decode(&bytes).unwrap_err(), want);
+            for file in [None, Some(path.as_path())] {
+                assert_eq!(import_portable_stream(bytes.as_slice(), CHAIN_ID, &GENESIS, file, |_, _| {}).unwrap_err(), want);
+                assert!(!path.exists());
+            }
+        }
+        // The same stream without them passes each.
+        let (bytes, root) = with_tombstones(40, &[]);
+        assert_eq!(verify_portable_stream(bytes.as_slice(), CHAIN_ID, &GENESIS).unwrap().next_slot, twig + 40);
+        QmdbPortableTree::decode(&bytes).unwrap();
+        let import = import_portable_stream(bytes.as_slice(), CHAIN_ID, &GENESIS, Some(&path), |_, _| {}).unwrap();
+        assert_eq!((import.tree.root(), import.tree.next_slot()), (root, twig + 40));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A last twig that is full and wholly dead is a state like another: one
+    /// kind-3 record, and the next append opens the twig after it.
+    #[test]
+    fn a_full_dead_last_twig_is_imported_at_its_append_position() {
+        let twig = TWIG_SIZE as u64;
+        let (bytes, root) = with_tombstones(twig, &[]);
+        assert_eq!(verify_portable_stream(bytes.as_slice(), CHAIN_ID, &GENESIS).unwrap().next_slot, 2 * twig);
+        let dir = dir("dead-last-twig");
+        for file in [None, Some(dir.join("entries.log"))] {
+            let import = import_portable_stream(bytes.as_slice(), CHAIN_ID, &GENESIS, file.as_deref(), |_, _| {}).unwrap();
+            assert_eq!(import.stats.dead_twigs, 1);
+            let mut tree = import.tree;
+            assert_eq!((tree.root(), tree.next_slot()), (root, 2 * twig));
+            tree.set(key(u64::MAX), vec![1]).unwrap();
+            assert_eq!(tree.slot_of(&key(u64::MAX)), Some(2 * twig));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

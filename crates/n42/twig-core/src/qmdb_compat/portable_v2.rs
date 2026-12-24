@@ -123,6 +123,15 @@ pub(super) fn check_dead_twig_run(slot: u64, count: u64, entry_count: u64) -> Re
     Ok(())
 }
 
+/// A kind-2 record names the leaf of a slot that was written, which is a hash
+/// and never all zero.
+pub(super) fn check_tombstone_leaf(slot: u64, leaf: &Hash) -> Result<(), QmdbPortableError> {
+    if *leaf == NULL_HASH {
+        return Err(QmdbPortableError::ZeroLeafHash { slot });
+    }
+    Ok(())
+}
+
 /// A portable snapshot over a [`QmdbSnapshot`], whose dead slots may keep only
 /// their leaf hash ([`QmdbEntrySnapshot::leaf_hash`]): what a compacting node
 /// holds, and what an importer rebuilds from either layout.
@@ -354,6 +363,7 @@ impl QmdbPortableTree {
                         return Err(QmdbPortableError::TombstoneCount { header: claimed_tombstones, records: tombstones });
                     }
                     let leaf_hash = reader.hash()?;
+                    check_tombstone_leaf(slot, &leaf_hash)?;
                     entries.push(QmdbEntrySnapshot {
                         key: NULL_HASH,
                         value: Vec::new(),

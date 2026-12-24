@@ -32,7 +32,7 @@ pub use portable_v2::{
     PortableFormat, QmdbPortableTree, PORTABLE_KIND_DEAD, PORTABLE_KIND_DEAD_TWIG, PORTABLE_KIND_LIVE,
     PORTABLE_KIND_TOMBSTONE, PORTABLE_SNAPSHOT_MAGIC_V2,
 };
-use portable_v2::check_dead_twig_run;
+use portable_v2::{check_dead_twig_run, check_tombstone_leaf};
 
 /// Keccak-256 of empty bytecode. gov5 treats both this value and zero as an empty code hash when
 /// serializing a QMDB account leaf.
@@ -352,6 +352,9 @@ pub enum QmdbPortableError {
     /// A live slot keeps only its leaf hash; only dead slots may drop their payload.
     #[error("QMDB slot {slot} is live but keeps only its leaf hash")]
     ActiveTombstone { slot: u64 },
+    /// A kind-2 record with an all-zero leaf hash, the leaf of a slot nobody wrote.
+    #[error("QMDB portable slot {slot} is a hash-only record with an all-zero leaf hash")]
+    ZeroLeafHash { slot: u64 },
 }
 
 /// Result of a bounded-memory streaming verification. Only one 2048-leaf twig
@@ -465,7 +468,9 @@ pub fn verify_portable_stream_with<R: Read>(
             }
             (PortableFormat::V2, PORTABLE_KIND_TOMBSTONE) => {
                 tombstones += 1;
-                (reader.array()?, false)
+                let leaf: Hash = reader.array()?;
+                check_tombstone_leaf(slot, &leaf)?;
+                (leaf, false)
             }
             (PortableFormat::V2, PORTABLE_KIND_DEAD_TWIG) => {
                 let count = u16::from_le_bytes(reader.array()?) as u64;

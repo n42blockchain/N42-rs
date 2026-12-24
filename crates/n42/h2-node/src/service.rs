@@ -3964,8 +3964,13 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// [`Self::add_view_report_member`]) are never evicted from the limiter; `collect` (a
     /// start with no journal and no operator floor) asks the peers in rounds
     /// until 2f + 1 counted replies of one round give N0, then sets the vote
-    /// floor `VAT(N0)`. Until then the engine abstains (Timeouts only).
-    pub fn with_view_reports(mut self, serve: bool, collect: bool) -> Self {
+    /// floor `VAT(N0)`. Until then the engine abstains: it signs nothing.
+    /// `allowed`: this start may take a floor from reports, at once with
+    /// `collect` or later, when one is given up; never without it.
+    pub fn with_view_reports(mut self, serve: bool, collect: bool, allowed: bool) -> Self {
+        if allowed {
+            self.view_reports.allow();
+        }
         if serve {
             // Members: the configured fleet's peers and any peer id the
             // validator set names (`p2p_peer_id`); hellos add more later.
@@ -4060,6 +4065,9 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// Starts a V14-1 round when one is due.
     fn view_report_round(&mut self) {
+        if !self.is_halted() {
+            self.view_reports.say_what_is_needed(&self.engine, std::time::Instant::now());
+        }
         let peers = self.transport.connected_peer_ids();
         for (peer, nonce) in self.view_reports.due_round(std::time::Instant::now(), &peers) {
             self.transport.request_view_report(peer, nonce);
@@ -4302,6 +4310,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let halt_retry_at = self.halt_unpersisted.as_ref().map(|pending| pending.next_try);
         let halt_retry_at = halt_retry_at.into_iter().chain(self.execution_halt_retry_at()).min().map(tokio::time::Instant::from_std);
         let layer_again_at = self.layer_again_at().map(tokio::time::Instant::from_std);
+        let needs_a_floor = !self.is_halted() && self.view_reports.needs_an_operator(&self.engine);
         let outbound = self.outbound_transactions.as_mut();
         let mobile_outbound = self.mobile_outbound.as_mut();
         let body_rx = self.body_rx.as_mut();
@@ -4317,10 +4326,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         // the loop without a ViewChanged output.
         self.view_certs.on_view(self.engine.current_view());
         let view_cert_at = self.view_certs.next_due().map(tokio::time::Instant::from_std);
-        let view_report_due = self.view_reports.is_collecting();
+        let view_report_due = self.view_reports.is_collecting() || needs_a_floor;
         let view_report_at = self
             .view_reports
             .next_round_at()
+            .or_else(|| self.view_reports.say_at())
             .map_or_else(tokio::time::Instant::now, tokio::time::Instant::from_std);
         let checks_at = self.checks.wake_at(std::time::Instant::now()).map(tokio::time::Instant::from_std);
 

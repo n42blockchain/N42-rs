@@ -480,7 +480,7 @@ pub enum StoreError {
     /// The vote log is corrupt. The node must not start: continuing means
     /// guessing which views were already signed, and a wrong guess is
     /// equivocation.
-    #[error("vote log at {path} failed its checksum; refusing to guess which views were signed")]
+    #[error("vote log at {path} failed its checksum; refusing to guess which views were signed. Nothing is signed. The way out: a new import into a new directory with an operator's floor, above every view found for this key (docs/OPERATOR_FAULTS.md, section 10); keep this directory and do not start it")]
     CorruptVoteLog {
         /// The file that failed.
         path: PathBuf,

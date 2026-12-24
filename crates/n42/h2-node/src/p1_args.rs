@@ -144,16 +144,18 @@ pub fn check_consensus_key(
 pub struct ViewReportRole {
     /// Answers requests: a member on profile 1.
     pub serve: bool,
-    /// Asks the members for its vote floor: one that abstains.
+    /// Asks the members for its vote floor: one that abstains and was started
+    /// with `--consensus.floor-from-reports`.
     pub collect: bool,
 }
 
 /// The [`ViewReportRole`] of a start. An observer has no part in it: its key
 /// is not a member's, so every requester refuses its report, and it needs no
-/// floor because it signs nothing.
-pub const fn view_report_role(profile1: bool, observer: bool, abstaining: bool) -> ViewReportRole {
+/// floor because it signs nothing. `allowed`: the operator lets this start take
+/// a floor from reports.
+pub const fn view_report_role(profile1: bool, observer: bool, abstaining: bool, allowed: bool) -> ViewReportRole {
     let member = profile1 && !observer;
-    ViewReportRole { serve: member, collect: member && abstaining }
+    ViewReportRole { serve: member, collect: member && abstaining && allowed }
 }
 
 /// What `--p2p.allowlist` refuses when an operator turns it on (flood fix
@@ -279,11 +281,12 @@ mod role_tests {
     #[test]
     fn only_a_profile_1_member_serves_and_only_an_abstaining_one_collects() {
         let role = |serve, collect| ViewReportRole { serve, collect };
-        assert_eq!(view_report_role(true, false, false), role(true, false));
-        assert_eq!(view_report_role(true, false, true), role(true, true));
+        assert_eq!(view_report_role(true, false, false, true), role(true, false));
+        assert_eq!(view_report_role(true, false, true, true), role(true, true));
+        assert_eq!(view_report_role(true, false, true, false), role(true, false), "not allowed");
         for abstaining in [false, true] {
-            assert_eq!(view_report_role(true, true, abstaining), role(false, false), "an observer");
-            assert_eq!(view_report_role(false, false, abstaining), role(false, false), "off profile 1");
+            assert_eq!(view_report_role(true, true, abstaining, true), role(false, false), "an observer");
+            assert_eq!(view_report_role(false, false, abstaining, true), role(false, false), "off profile 1");
         }
     }
 }

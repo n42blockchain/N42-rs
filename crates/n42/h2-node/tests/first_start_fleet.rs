@@ -327,7 +327,7 @@ async fn member(
         service = service.with_start_anchor(qc, headers);
     }
     let mut service = service
-        .with_view_reports(true, start.plan().floor.abstains())
+        .with_view_reports(true, start.plan().floor.abstains(), true)
         .with_view_certs(true)
         .with_committed_head_rule_for_tests()
         .with_committed_head_file(committed_head_marker::marker_path(dir))

@@ -156,7 +156,7 @@ impl Nodes {
         for other in (0..MEMBERS).filter(|other| *other != member) {
             v.args(["--peer", &address(other)]);
         }
-        v.arg("--p2p.allowlist");
+        v.args(["--p2p.allowlist", "--consensus.floor-from-reports"]);
         if let Some(floor) = floor {
             v.args(["--consensus.vote-floor", &floor.to_string()]);
         }

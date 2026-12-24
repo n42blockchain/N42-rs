@@ -312,7 +312,7 @@ async fn build_node_prepared(
     if store.is_some() {
         // v1.4 V14-1: every member with a store serves view reports (to any
         // peer, once a second each); a journal-less one collects W0 from them.
-        service = service.with_view_reports(true, journal_less);
+        service = service.with_view_reports(true, journal_less, true);
     }
     if gov5_profile {
         service = service.with_gov5_h2_profile(seal_key);

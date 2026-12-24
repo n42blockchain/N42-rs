@@ -518,7 +518,7 @@ async fn a_barred_wait_still_needs_a_commit_above_the_view() {
 async fn a_view_report_and_a_far_header_of_the_own_key_show_nothing() {
     let dir = tempfile::tempdir().expect("a dir");
     let mut rig = signing(dir.path()).await;
-    rig.svc = rig.svc.with_view_reports(true, true);
+    rig.svc = rig.svc.with_view_reports(true, true, true);
     let a = committed(&mut rig, 1, ID.genesis_hash, 39);
     steps_for(&mut rig, Duration::from_millis(300), |_| false).await;
     let nonce = B256::repeat_byte(0x33);
@@ -570,7 +570,7 @@ async fn the_shared_vectors_on_reports_and_headers() {
         for moment in vector["handed_back"].as_array().expect("moments") {
             let (dir, next) = (tempfile::tempdir().expect("a dir"), tempfile::tempdir().expect("a dir"));
             let mut rig = signing(dir.path()).await;
-            rig.svc = rig.svc.with_view_reports(true, true);
+            rig.svc = rig.svc.with_view_reports(true, true, true);
             let a = committed(&mut rig, 1, ID.genesis_hash, 39);
             steps_for(&mut rig, Duration::from_millis(300), |_| false).await;
             let mut report = rig.svc.engine.view_report(nonce).expect("a member that signs reports");

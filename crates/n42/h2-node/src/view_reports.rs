@@ -21,7 +21,10 @@
 //! execution layer refuses, a vote log that cannot be written, or messages of
 //! its own key from elsewhere. It counts for no other member's floor.
 //!
-//! **Collecting.** The node signs nothing until a round completes, and goes on
+//! **Collecting.** Only at a start that allows it
+//! (`--consensus.floor-from-reports`): it is off otherwise, nothing on the disk
+//! keeps it, and a member without a floor then waits for an operator's and says
+//! so at intervals. The node signs nothing until a round completes, and goes on
 //! so under the collected floor until a commit above it is durable here
 //! (`n42_h2_consensus::protocol::vote_floor`). The floor goes through
 //! `ConsensusEngine::take_collected_floor`, which persists it and never lowers
@@ -37,9 +40,12 @@ use std::time::Instant;
 use alloy_primitives::B256;
 use n42_h2_consensus::protocol::view_report::{W0Collector, W0Outcome, VIEW_REPORT_ROUND_INTERVAL};
 use n42_h2_consensus::protocol::view_report_limit::PerPeerReplyLimit;
-use n42_h2_consensus::ConsensusEngine;
+use n42_h2_consensus::{ConsensusEngine, VoteFloor};
 use n42_h2_net::PeerId;
 use tracing::{debug, info, warn};
+
+/// The pause between two lines about a missing floor.
+const SAY_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Why a request got no reply (for logs and tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +73,10 @@ pub struct ViewReports {
     serve: bool,
     /// One reply per peer per interval; members never evicted.
     limit: PerPeerReplyLimit<PeerId>,
+    /// Whether this start may take a floor from reports.
+    allowed: bool,
+    /// When the line about the missing floor is due again.
+    say_at: Option<Instant>,
     /// Collecting W0 (a Profile-1 start without journal or floor).
     collecting: Option<Collecting>,
     /// Forged replies per peer, each the weight of one gossip Reject.
@@ -79,6 +89,8 @@ impl Default for ViewReports {
     fn default() -> Self {
         Self {
             serve: false,
+            allowed: false,
+            say_at: None,
             limit: PerPeerReplyLimit::for_members(std::iter::empty()),
             collecting: None,
             penalties: HashMap::new(),
@@ -115,8 +127,22 @@ impl ViewReports {
         self.limit.is_member(peer)
     }
 
+    /// Lets this start take a floor from reports.
+    pub const fn allow(&mut self) {
+        self.allowed = true;
+    }
+
+    /// Whether this start may take a floor from reports.
+    pub const fn is_allowed(&self) -> bool {
+        self.allowed
+    }
+
     /// Collects W0 from the peers: the node abstains until a round completes.
+    /// Nothing unless this start allows it.
     pub fn collect(&mut self, engine: &ConsensusEngine) {
+        if !self.allowed {
+            return;
+        }
         self.collecting =
             Some(Collecting { w0: engine.w0_collector(), next_round: Instant::now(), responders: BTreeMap::new() });
     }
@@ -129,6 +155,28 @@ impl ViewReports {
     /// When the next round is due, while collecting.
     pub fn next_round_at(&self) -> Option<Instant> {
         self.collecting.as_ref().map(|c| c.next_round)
+    }
+
+    /// Whether the member has no floor and may collect none.
+    pub fn needs_an_operator(&self, engine: &ConsensusEngine) -> bool {
+        self.serve && !self.allowed && matches!(engine.vote_floor(), VoteFloor::Abstaining)
+    }
+
+    /// When the line about the missing floor is due.
+    pub const fn say_at(&self) -> Option<Instant> {
+        self.say_at
+    }
+
+    /// Says at intervals that the member waits for an operator's floor. Returns
+    /// whether it did.
+    pub fn say_what_is_needed(&mut self, engine: &ConsensusEngine, now: Instant) -> bool {
+        if !self.needs_an_operator(engine) || self.say_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.say_at = Some(now + SAY_EVERY);
+        warn!(target: "n42.h2.node",
+            "this member signs nothing and collects no vote floor: it needs an operator's floor (--consensus.vote-floor; where its vote record is lost: a new import into a new directory with it; docs/OPERATOR_FAULTS.md, section 10)");
+        true
     }
 
     /// The completed round, if any.

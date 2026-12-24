@@ -100,7 +100,8 @@ fn a_floor_given_to_an_abstaining_member_does_not_end_the_abstention() {
     store(dir.path()).vote_log().expect("log").record_collected_floor(20).expect("collected");
     assert_eq!(start(dir.path(), None).expect("abstains"), FloorStart::Abstain);
     assert!(matches!(refused(dir.path(), 0), StoreError::ZeroBesideFloor { held: 20, .. }));
-    assert_eq!(start(dir.path(), Some(9)).expect("given"), FloorStart::AbstainUnder(20), "the higher one counts");
+    assert!(matches!(refused(dir.path(), 19), StoreError::FloorTooLow { floor: 19, view: 20, least: 20, .. }));
+    assert_eq!(start(dir.path(), Some(20)).expect("given"), FloorStart::AbstainUnder(20));
 }
 
 /// Wherever the start that takes a floor is cut off, the next one abstains.

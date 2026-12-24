@@ -160,7 +160,8 @@ vote_floor_args() {
 
 # The connection flag for a validator with the `--peer` arguments $@ (none for a
 # binary that does not require one on profile 1): the allowlist when every peer
-# is given with its id, else --p2p.open, which is for test networks only.
+# is given with its id, else --p2p.open, which is for test networks only. Beside
+# it, as in every test fleet: a floor from view reports is allowed.
 p2p_flag() {
   "$VAL" --help 2>&1 | /usr/bin/grep -q -- --p2p.open || return 0
   local a flag=--p2p.open
@@ -168,6 +169,7 @@ p2p_flag() {
     case $a in --peer) ;; */p2p/?*) flag=--p2p.allowlist ;; *) flag=--p2p.open; break ;; esac
   done
   echo "$flag"
+  if "$VAL" --help 2>&1 | /usr/bin/grep -q -- --consensus.floor-from-reports; then echo "--consensus.floor-from-reports"; fi
 }
 
 # Refuses to start a round on a nearly full disk: on 2026-11-25 /data reached

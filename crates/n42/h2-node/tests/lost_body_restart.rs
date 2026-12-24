@@ -203,7 +203,7 @@ async fn member(
     let mut driver = start_driver(el, start.start);
     driver.set_persisted_height(Arc::new(|| PersistedHeight::Known(1)));
     let mut service = H2Service::new(transport, engine, driver, output_rx, VALIDATORS)
-        .with_view_reports(true, false)
+        .with_view_reports(true, false, false)
         .with_view_certs(true)
         // As in committed_head_fleet.rs: the mock layer cannot build profile-1
         // headers, so the committed-head rule runs without the other vote

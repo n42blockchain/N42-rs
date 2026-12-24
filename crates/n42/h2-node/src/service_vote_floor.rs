@@ -204,7 +204,11 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// it again.
     pub(super) fn collect_floor_anew(&mut self) {
         if self.engine.drop_collected_floor() || self.view_reports.is_collecting() {
-            warn!(target: "n42.h2.node", "a message was lost unchecked: the vote floor is collected anew");
+            if self.view_reports.is_allowed() {
+                warn!(target: "n42.h2.node", "a message was lost unchecked: the vote floor is collected anew");
+            } else {
+                warn!(target: "n42.h2.node", "a message was lost unchecked: the vote floor is given up, and this start collects none");
+            }
             self.view_reports.collect(&self.engine);
             self.floor_mark = None;
         }

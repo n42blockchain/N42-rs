@@ -54,8 +54,10 @@ packetd_ws() { [ "${PACKETD_WS:-}" = 1 ] && echo "-ws ws://127.0.0.1:18546"; }
 # AM43 vote floor for validator $1 (nothing for a binary without the flag).
 VF_OK=; $BIN/examples/h2_validator --help 2>&1 | grep -q -- --consensus.vote-floor && VF_OK=1
 # Only on a fresh chain: under --keep the key may have signed on it before.
+CF_OK=; $BIN/examples/h2_validator --help 2>&1 | grep -q -- --consensus.floor-from-reports && CF_OK=1
 fresh_floor() { [ -n "$KEEP" ] || : > $F/consensus-$1.fresh-floor0; }
 vf_flag() {
+  [ -z "$CF_OK" ] || echo "--consensus.floor-from-reports"
   [ -n "$VF_OK" ] || { rm -f $F/consensus-$1.fresh-floor0; return 0; }
   [ ! -e $F/consensus-$1/vote-log.bin ] || { rm -f $F/consensus-$1.fresh-floor0; return 0; }
   if [ -n "${DEVNET_VOTE_FLOOR:-}" ]; then echo "--consensus.vote-floor $DEVNET_VOTE_FLOOR"

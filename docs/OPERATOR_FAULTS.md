@@ -324,6 +324,29 @@ don't keep restarting: report it.
 
 ## 10. The vote floor is refused, or the vote record is lost (exit 1)
 
+**A vote floor is collected from the view reports of the others only at a start with
+`--consensus.floor-from-reports`.** It is off by default, nothing on the disk keeps it, and
+each start needs it anew. It is for test fleets: a launcher or a unit file of a live chain
+never has it, and the check before a restart looks that it is not there. Where this section
+says that a member collects a floor, it means a start with it. **Without it:**
+
+- A member whose vote record is lost signs nothing, follows the chain and answers no
+  request for a view report. It says once a minute `this member signs nothing and collects no vote floor: …`.
+  This directory does not come back. The way out: a new import into a new directory with
+  `--consensus.vote-floor`, on the coordinator's written word; the floor by "Working out the
+  floor" below.
+- A member that had collected a floor, and is started again without the flag before a commit
+  ended its wait, waits for an operator's floor too. That one is not below the collected one;
+  a commit above the collected one ends nothing.
+- A message lost unchecked under a floor that was given: nothing lifts the wait in this
+  directory. The way out is the same, with a floor above every view that the old directory
+  names. Read the old directory, and never start or copy it. If it cannot be read: stop and
+  report.
+
+That a `vote-log.bin` exists says nothing: look at its size and content. One of 0 bytes is a
+lost record; one of zero bytes or one that does not check is refused (`failed its checksum`),
+with the same way out.
+
 **A member whose vote record is lost** signs nothing: no vote, commit vote, proposal,
 view report, Timeout or NewView. It follows the chain. A floor collected from the other
 members does not end this: the member signs again after the line `a commit above the
@@ -425,7 +448,7 @@ in `crates/n42/h2-node/src/start_rules.rs`.
 
 | Line (after `FATAL vote floor: `) | Meaning | Operator |
 |---|---|---|
-| `vote floor <F> refused: this directory has lost its vote record …` | The vote log is missing, cut to 0 bytes or empty while another file shows an earlier life. No floor is taken here. | (1) Start without the flag: on profile 1 the member abstains until the view reports of 2f+1 other members give its floor. (2) If too few answer: a new data directory with a floor AND a bundle, on the coordinator's written word, as for up to f members above; with more than f, stop and ask. The floor: "Working out the floor" above. One member at a time. |
+| `vote floor <F> refused: this directory has lost its vote record …` | The vote log is missing, cut to 0 bytes or empty while another file shows an earlier life. No floor is taken here. | (1) In a test fleet: start without the floor and with `--consensus.floor-from-reports`; the member abstains until the view reports of 2f+1 other members give its floor. (2) Else, or if too few answer: a new data directory with a floor AND a bundle, on the coordinator's written word, as for up to f members above; with more than f, stop and ask. The floor: "Working out the floor" above. One member at a time. |
 | `vote floor <F> refused: <file or head> names view <V> at least …` | There is no whole record here, or the member abstained, and the disk or the execution layer's head shows a view from F on. V is a least view: the key may have signed later ones. | Work the floor out again: "Working out the floor" above. |
 | `vote floor <F> refused: this member's vote record is whole and …` | Nothing is lost; the flag gives a floor below what the record names, mostly one left in a script. | Take the flag out. |
 | `… The vote log is an older one: <why>` (in the first line above, or as `vote record  : …` at a start without the flag) | The vote log lacks what is written to it before the checkpoint or the block journal: an older copy was put back. It counts as lost. | As in the first line. |
@@ -440,7 +463,8 @@ left there.
 abstains): the abstention goes on until a commit above the new floor. With a collected
 floor nothing is to be done; report it with the line before it if it comes again and again.
 A floor that was GIVEN, or came with a handover file, is barred by it, on the disk too:
-- While a quorum of others commits, the member collects reports and comes back by itself.
+- While a quorum of others commits, a member started with `--consensus.floor-from-reports`
+  collects reports and comes back by itself.
 - Where so many members moved together that the others make no quorum, nobody commits or
   answers. **A floor is no way out for them:** each would wait for a commit above it that
   nobody makes. Only a handover file is, whose lock ends the wait: start each member again
@@ -476,7 +500,8 @@ What a start cannot tell:
 - Only in a directory whose floor an earlier version wrote (this one marks its own): a new
   member with the floor 0 that is stopped before its first `Timeout` or vote, while blocks
   have come, reads as a loss although the key signed nothing. On profile 1 start it again
-  without the flag: it collects a floor (at n = 4 all three others must answer). Off profile 1
+  without the floor and, in a test fleet, with `--consensus.floor-from-reports`: it collects a
+  floor (at n = 4 all three others must answer). Off profile 1
   it abstains for good. If the key has never signed on this chain, and only then, it may start
   over as a new member with new data directories for both layers and the same floor, on the
   coordinator's word.

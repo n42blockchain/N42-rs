@@ -132,6 +132,7 @@ start_v() {
   elif $B/h2_validator --help 2>&1 | grep -q -- --p2p.open; then peers+=(--p2p.open); fi
   [ "${DB_ALLOWLIST:-1}" = 1 ] && [ -s $R/r4/peer-id ] && peers+=(--allow-peer $(cat $R/r4/peer-id))
   local fl=(); [ -s $m/consensus/vote-log.bin ] || fl=(--consensus.vote-floor 0)
+  if $B/h2_validator --help 2>&1 | grep -q -- --consensus.floor-from-reports; then fl+=(--consensus.floor-from-reports); fi
   env -i PATH=/usr/bin:/bin HOME=$HOME RUST_LOG=info,n42=debug N42_H2_IDENTIFY_PRIVATE=1 "${VENV[@]}" setsid taskset -c $CPUS \
     $B/h2_validator --datadir $m/consensus --chain $G --index $i --bls-key-file $m/bls.key --node-key $m/node.key \
     --el http://127.0.0.1:$(auth $i) --el-rpc http://127.0.0.1:$(http $i) --jwt $R/jwt.hex \

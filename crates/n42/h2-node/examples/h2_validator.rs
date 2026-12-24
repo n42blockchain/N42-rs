@@ -294,6 +294,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut mobile_cert_blocks: usize = 512;
     let mut datadir: Option<String> = None;
     let mut operator_vote_floor: Option<u64> = None;
+    let mut floor_from_reports = false;
     let mut first_start_head: Option<n42_h2_node::first_start::FirstStartHead> = None;
     let mut handover_file: Option<std::path::PathBuf> = None;
     let mut handover_sealed: Option<std::path::PathBuf> = None;
@@ -346,6 +347,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--consensus.vote-floor" => {
                 operator_vote_floor = Some(args.next().ok_or("--consensus.vote-floor needs a view")?.parse()?)
             }
+            "--consensus.floor-from-reports" => floor_from_reports = true,
             "--consensus.handover" => {
                 handover_file = Some(args.next().ok_or("--consensus.handover needs the path of a handover.json")?.into());
             }
@@ -938,6 +940,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             n42_h2_node::FloorStart::None => {}
             n42_h2_node::FloorStart::Floor(floor) => println!("vote floor   : {floor} (no vote at or below it)"),
             _ if observer => println!("vote floor   : none; an observer signs nothing"),
+            n42_h2_node::FloorStart::AbstainAfterLoss(_) if profile1 && !floor_from_reports => {
+                println!("vote record  : LOST: abstaining, nothing is signed and no vote floor is collected: this directory does not come back. The way out: a new import into a new directory with --consensus.vote-floor (docs/OPERATOR_FAULTS.md, section 10). The old process has to be stopped for good and no copy of it may run");
+            }
+            n42_h2_node::FloorStart::Abstain if profile1 && !floor_from_reports => {
+                println!("vote floor   : none, abstaining, nothing is signed and no vote floor is collected: it needs an operator's --consensus.vote-floor (how to work it out: --help, and docs/OPERATOR_FAULTS.md, section 10)");
+            }
             n42_h2_node::FloorStart::AbstainAfterLoss(_) if profile1 => {
                 println!("vote record  : LOST: abstaining, nothing is signed until 2f+1 other members' reports give a floor and a commit above it is durable here; no --consensus.vote-floor is accepted here. The old process has to be stopped for good and no copy of it may run: this start cannot see one");
             }
@@ -1196,14 +1204,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_or(n42_h2_consensus::VoteRules::TODAY, n42_qmdb_reth::HotStuffGenesisConfig::vote_rules);
         // v1.4 V14-1 (Profile 1 only): every member serves signed view
         // reports to the fleet's members; one that starts with no journal and
-        // no operator floor collects them and takes the floor VAT(N0). An
-        // operator floor (`--consensus.vote-floor`) or a persisted one means
+        // no operator floor collects them and takes the floor VAT(N0), if this
+        // start allows it (`--consensus.floor-from-reports`). An operator floor (`--consensus.vote-floor`) or a persisted one means
         // no collection.
         let profile1 = hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some());
         // An observer takes no part in either.
         let abstaining = floor_start.abstains() && !halted;
-        let reports = n42_h2_node::p1_args::view_report_role(profile1, observer, abstaining);
-        service = service.with_view_reports(reports.serve, reports.collect);
+        let reports = n42_h2_node::p1_args::view_report_role(profile1, observer, abstaining, floor_from_reports);
+        service = service.with_view_reports(reports.serve, reports.collect, floor_from_reports && profile1 && !observer);
         if reports.serve {
             println!("view reports : served to any peer once a second (V14-1){}", if reports.collect { "; collecting N0 for the vote floor" } else { "" });
         }
@@ -1832,6 +1840,12 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             this key in any record, log or message; every floor ever given to
                             it; a view that it entered without a certificate. With fewer than
                             2f+1 others: no floor, wait or ask. Higher is always safe
+  --consensus.floor-from-reports
+                            profile 1: a validator without a vote floor asks the other
+                            members for signed view reports and works a floor out of them.
+                            Off by default and kept nowhere: each start needs it anew. For
+                            test fleets. Without it such a validator signs nothing, waits
+                            for --consensus.vote-floor and says so once a minute
   --consensus.handover <path>
                             profile 1: the handover.json that h2_handover wrote from the
                             validator's old directory, for the first start of a new one.

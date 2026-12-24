@@ -321,6 +321,11 @@ pub(crate) fn by_the_record(
         }
         (_, Some(floor)) => {
             above_everything(evidence, floor, el)?;
+            // A collected floor of an earlier start is the least value for a
+            // later one, which is refused below it and not raised.
+            if profile1 && floor < held {
+                return Err(StoreError::FloorTooLow { floor, view: held, what: "a vote floor recorded here before", least: least_accepted(evidence, floor, el)? });
+            }
             let floor = floor.max(held);
             Ok(if profile1 && floor > 0 { FloorStart::AbstainUnder(floor) } else { FloorStart::Floor(floor) })
         }

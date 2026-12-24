@@ -16,7 +16,7 @@ async fn recovered_node(keys: &[BlsSecretKey], set: &ValidatorSet, index: usize,
     recovered_node_with(keys, set, index, signed, Arc::new(n42_h2_consensus::NoopVoteLog)).await
 }
 
-async fn recovered_node_with(
+pub(super) async fn recovered_node_with(
     keys: &[BlsSecretKey],
     set: &ValidatorSet,
     index: usize,
@@ -127,7 +127,7 @@ async fn any_peer_is_answered_once_a_second() {
     let mut stranger = node_in(&keys, &set, 2, None).await;
     connect(&mut asker, &mut server).await;
     connect(&mut stranger, &mut server).await;
-    server.svc = server.svc.with_view_reports(true, false);
+    server.svc = server.svc.with_view_reports(true, false, false);
     assert!(server.svc.add_view_report_member(*asker.svc.transport.local_peer_id()));
 
     let nonce = B256::repeat_byte(0x31);
@@ -162,7 +162,7 @@ async fn a_silenced_server_sends_nothing_until_its_entry_reaches_s() {
     let mut server = recovered_node(&keys, &set, 1, 10).await;
     let mut asker = node_in(&keys, &set, 0, None).await;
     connect(&mut asker, &mut server).await;
-    server.svc = server.svc.with_view_reports(true, false);
+    server.svc = server.svc.with_view_reports(true, false, false);
     server.svc.add_view_report_member(*asker.svc.transport.local_peer_id());
     assert!(server.svc.engine.view_report_silenced());
 
@@ -195,7 +195,7 @@ async fn a_jc_report_crosses_the_wire_and_counts() {
     let mut server = node_in(&keys, &set, 1, None).await;
     let mut asker = node_in(&keys, &set, 0, None).await;
     connect(&mut asker, &mut server).await;
-    server.svc = server.svc.with_view_reports(true, false);
+    server.svc = server.svc.with_view_reports(true, false, false);
     server.svc.add_view_report_member(*asker.svc.transport.local_peer_id());
     let profile = server.svc.engine.signing_profile();
     let sigs = [profile.sign(&keys[2], &profile.timeout_message(11)), profile.sign(&keys[3], &profile.timeout_message(12))];
@@ -262,7 +262,7 @@ async fn a_halted_member_sends_no_view_report() {
             let _ = std::fs::remove_file(crate::execution_halt::record_path(dir.path()));
             super::halt_tests::committed_rig().await.0
         };
-        server.svc = server.svc.with_safety_halt_file(path.clone()).with_view_reports(true, false).with_view_certs(true);
+        server.svc = server.svc.with_safety_halt_file(path.clone()).with_view_reports(true, false, false).with_view_certs(true);
         if matches!(case, Case::Invalid | Case::InvalidThenConflict) {
             server.svc.halt_commit_invalid(B256::repeat_byte(0x33), Some(1), "refused".to_owned(), false);
         }
@@ -306,8 +306,8 @@ async fn a_collected_floor_covers_a_certificate_the_transport_holds() {
     let set = asker.svc.engine.epoch_manager().current_validator_set().clone();
     let mut server = node_in(&keys, &set, 1, None).await;
     connect(&mut asker, &mut server).await;
-    asker.svc = asker.svc.with_view_reports(true, true);
-    server.svc = server.svc.with_view_reports(true, false);
+    asker.svc = asker.svc.with_view_reports(true, true, true);
+    server.svc = server.svc.with_view_reports(true, false, false);
 
     // The three other members report the genesis QC.
     let peer = *server.svc.transport.local_peer_id();
@@ -377,7 +377,7 @@ async fn a_collected_floor_covers_a_report_of_an_earlier_round() {
 async fn covers_a_report_of_an_earlier_round(late: bool) {
     let (keys, set) = shared_keys();
     let mut asker = node_in(&keys, &set, 0, None).await;
-    asker.svc = asker.svc.with_view_reports(false, true);
+    asker.svc = asker.svc.with_view_reports(false, true, true);
     asker.svc.engine.abstain_without_floor();
     let peer = *asker.svc.transport.local_peer_id();
     let now = std::time::Instant::now();

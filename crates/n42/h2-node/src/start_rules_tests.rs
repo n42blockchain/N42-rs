@@ -872,3 +872,19 @@ fn a_mark_of_another_form_is_not_read() {
     std::fs::write(&path, bytes).expect("written");
     member_store(dir.path()).handover_mark().expect_err("not read");
 }
+
+/// A vote log of 32 zero bytes is not an empty one: the start is refused, with or
+/// without a floor, names the way out, and leaves the directory as it was.
+#[test]
+fn a_log_of_zero_bytes_is_refused_and_names_the_way_out() {
+    let dir = dir();
+    drop(ConsensusStore::open(dir.path()).expect("open").vote_log().expect("log"));
+    std::fs::write(dir.path().join("vote-log.bin"), [0; 32]).expect("written");
+    let before = files(dir.path());
+    for floor in [None, Some(0), Some(100)] {
+        let err = start(dir.path(), floor, GENESIS).expect_err("refused");
+        assert!(matches!(err, StoreError::CorruptVoteLog { .. }), "{err}");
+        assert!(err.to_string().contains("a new directory with an operator's floor"), "{err}");
+        assert_eq!(files(dir.path()), before);
+    }
+}

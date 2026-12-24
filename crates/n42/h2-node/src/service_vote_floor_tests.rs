@@ -23,7 +23,7 @@ pub(super) async fn steps_for(rig: &mut Rig, time: Duration, done: impl Fn(&Rig)
     }
 }
 
-fn ended(rig: &Rig) -> bool {
+pub(super) fn ended(rig: &Rig) -> bool {
     !rig.svc.engine.vote_floor().is_abstaining()
 }
 
@@ -803,6 +803,7 @@ fn hold_checks(rig: &mut Rig) -> usize {
 async fn a_message_lost_unchecked_starts_a_new_round() {
     let dir = tempfile::tempdir().expect("a dir");
     let mut rig = ready(dir.path()).await;
+    rig.svc = rig.svc.with_view_reports(false, false, true);
     let peer = member(&mut rig);
     let shown = beside_a_tc(&rig, 1, 41);
     super::checks_tests::arrives(&mut rig, peer, shown).await;
@@ -989,6 +990,7 @@ async fn the_floor_covers_a_certificate_only_a_second_copy_has() {
 async fn a_gossiped_message_lost_in_full_places_starts_a_new_round() {
     let dir = tempfile::tempdir().expect("a dir");
     let mut rig = ready(dir.path()).await;
+    rig.svc = rig.svc.with_view_reports(false, false, true);
     let (keys, set) = super::view_report_tests::shared_keys();
     let mut other = super::node_in(&keys, &set, 1, None).await;
     super::view_report_tests::connect(&mut other, &mut rig).await;
@@ -1063,16 +1065,27 @@ async fn a_later_round_does_not_end_below_an_earlier_one() {
 
 /// Member 0 starts on `dir` as `h2_validator` does, its execution layer empty.
 async fn started_again(dir: &std::path::Path, keys: &[BlsSecretKey]) -> (Rig, crate::persistence::StartPlan) {
+    started_with(dir, keys, None).await.expect("not refused")
+}
+
+/// The same with a floor in the command, or why that start is refused.
+pub(super) async fn started_with(dir: &std::path::Path, keys: &[BlsSecretKey], floor: Option<u64>) -> Result<(Rig, crate::persistence::StartPlan), crate::persistence::StoreError> {
     use crate::persistence::{checkpoint_from, ConsensusStore};
-    let store = ConsensusStore::open(dir).expect("open");
-    let plan = store.check_start_rules(None, crate::start_rules::ElHead::GENESIS).expect("not refused");
-    let held = store.load().expect("load").expect("the vote log at least");
+    let store = ConsensusStore::open(dir)?;
+    let plan = store.check_start_rules(floor, crate::start_rules::ElHead::GENESIS)?;
+    let held = store.load().expect("load");
     store.begin_start(&plan).expect("starts");
     let log = Arc::new(store.vote_log().expect("log"));
-    let mut rig = super::view_report_tests::recovered_node_from(keys, &set_of(keys), 0, held, log).await;
+    // Without a record it starts as a new one does, and abstains.
+    let mut rig = match held {
+        Some(held) => super::view_report_tests::recovered_node_from(keys, &set_of(keys), 0, held, log).await,
+        None => super::view_report_tests::recovered_node_with(keys, &set_of(keys), 0, 0, log).await,
+    };
     let engine = &mut rig.svc.engine;
+    plan.watch_own_key(engine);
     match plan.floor {
         crate::persistence::FloorStart::Floor(floor) => engine.set_vote_floor(floor).expect("on the disk already"),
+        crate::persistence::FloorStart::AbstainUnder(floor) => engine.abstain_under_given_floor(floor).expect("recorded"),
         floor => {
             assert!(floor.abstains(), "{floor:?}");
             engine.abstain_without_floor();
@@ -1083,11 +1096,11 @@ async fn started_again(dir: &std::path::Path, keys: &[BlsSecretKey]) -> (Rig, cr
     let journal = crate::block_journal::BlockJournal::open(dir.join("block-journal")).expect("journal");
     rig.svc = rig.svc.with_block_journal(journal).with_checkpoint(move |engine| store.save(&checkpoint_from(engine)).map_err(|err| err.to_string()));
     rig.svc.restore_block_journal().await.expect("replayed");
-    (rig, plan)
+    Ok((rig, plan))
 }
 
 /// The kinds of message member 0 signed since the last look.
-fn signed_since(rig: &mut Rig) -> Vec<&'static str> {
+pub(super) fn signed_since(rig: &mut Rig) -> Vec<&'static str> {
     use n42_h2_primitives::consensus::ConsensusMessage as M;
     let mut kinds = Vec::new();
     while let Ok(output) = rig.svc.outputs.try_recv() {
@@ -1311,6 +1324,7 @@ async fn a_message_lost_unchecked_bars_a_given_floor() {
     use crate::persistence::VoteFloorRecord;
     let dir = tempfile::tempdir().expect("a dir");
     let mut rig = ready_under_a_given_floor(dir.path()).await;
+    rig.svc = rig.svc.with_view_reports(false, false, true);
     let peer = member(&mut rig);
     rig.svc.checks.break_next = true;
     let lost = beside_a_tc(&rig, 2, 47);
@@ -1366,4 +1380,159 @@ async fn a_commit_without_a_shown_place_ends_nothing() {
     rig.svc.remember_body(b.0, b.2);
     rig.svc.remember_imported(b.0);
     assert_eq!(end_of(&mut rig).await, VoteFloor::At(34));
+}
+
+/// The signed reports of the three other members, to the start `rig` without a
+/// question of its own.
+async fn reports_arrive(rig: &mut Rig) {
+    let (keys, nonce) = (rig.keys.clone(), B256::repeat_byte(0x33));
+    let peer = *rig.svc.transport.local_peer_id();
+    for i in 1..4 {
+        let mut member = super::node_in(&keys, &set_of(&keys), i, None).await;
+        let body = member.svc.engine.view_report(nonce).expect("a report");
+        assert!(rig.svc.view_reports.on_reply(&mut rig.svc.engine, peer, nonce, Ok(body)).is_none());
+    }
+}
+
+/// The stopped member of `dir` has signed a vote.
+pub(super) fn votes_once(dir: &std::path::Path) {
+    use n42_h2_consensus::VoteLogWriter as _;
+    let store = crate::persistence::ConsensusStore::open(dir).expect("open");
+    store.vote_log().expect("log").record_vote(9, &QuorumCertificate::genesis()).expect("a vote");
+}
+
+/// A start that does not allow a floor from reports, beside a lost record: it
+/// asks nobody, a report of every other member changes nothing on the disk, and
+/// nothing is signed. It says what it waits for, once in each interval.
+#[tokio::test]
+async fn a_start_that_does_not_allow_it_takes_no_floor_from_reports() {
+    for emptied in [false, true] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let keys = {
+            let (rig, _) = super::view_report_tests::on_a_store(dir.path()).await;
+            rig.keys.clone()
+        };
+        votes_once(dir.path());
+        let log = dir.path().join("vote-log.bin");
+        if emptied { std::fs::write(&log, b"") } else { std::fs::remove_file(&log) }.expect("lost");
+        let (mut rig, plan) = started_again(dir.path(), &keys).await;
+        assert!(matches!(plan.floor, crate::persistence::FloorStart::AbstainAfterLoss(_)), "{:?}", plan.floor);
+        let before = on_disk(dir.path());
+        rig.svc = rig.svc.with_view_reports(true, true, false);
+        assert!(!rig.svc.view_reports.is_collecting());
+        let peer = *rig.svc.transport.local_peer_id();
+        let now = std::time::Instant::now();
+        assert_eq!(rig.svc.view_reports.due_round(now + Duration::from_secs(3_600), &[peer; 3]), []);
+        reports_arrive(&mut rig).await;
+        rig.svc.collect_floor_anew();
+        assert!(!rig.svc.view_reports.is_collecting());
+        assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Abstaining);
+        assert_eq!(on_disk(dir.path()), before, "no floor is written");
+        rig.svc.engine.on_timeout().expect("the timer");
+        assert_eq!(signed_since(&mut rig), [""; 0]);
+
+        assert!(rig.svc.view_reports.say_what_is_needed(&rig.svc.engine, now));
+        assert!(!rig.svc.view_reports.say_what_is_needed(&rig.svc.engine, now + Duration::from_secs(59)));
+        assert!(rig.svc.view_reports.say_what_is_needed(&rig.svc.engine, now + Duration::from_secs(60)));
+    }
+}
+
+/// The line comes from the service's own steps, and not from one that collects.
+#[tokio::test]
+async fn a_member_that_waits_for_the_operator_says_so_by_itself() {
+    for allowed in [false, true] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut rig, _) = super::view_report_tests::on_a_store(dir.path()).await;
+        rig.svc = rig.svc.with_view_reports(true, true, allowed);
+        steps_for(&mut rig, Duration::from_millis(300), |rig| rig.svc.view_reports.say_at().is_some()).await;
+        assert_eq!(rig.svc.view_reports.say_at().is_some(), !allowed);
+    }
+}
+
+/// A floor was collected and is on the disk; the next start does not allow it. It
+/// collects nothing, the old floor stays the least value, and a commit above it
+/// ends nothing. An operator's floor is taken from that value on. A start that
+/// allows it again collects.
+#[tokio::test]
+async fn a_restart_that_does_not_allow_it_waits_on_above_the_collected_floor() {
+    use crate::persistence::{ConsensusStore, FloorStart, VoteFloorRecord};
+    use crate::start_rules::ElHead;
+    let dir = tempfile::tempdir().expect("a dir");
+    let (rig, _) = with_a_collected_floor(dir.path()).await;
+    let keys = rig.keys.clone();
+    drop(rig);
+    let (mut rig, plan) = started_again(dir.path(), &keys).await;
+    assert_eq!((plan.floor, plan.evidence.floor), (FloorStart::Abstain, Some(32)));
+    rig.svc = rig.svc.with_view_reports(true, true, false);
+    reports_arrive(&mut rig).await;
+    assert!(!rig.svc.view_reports.is_collecting());
+    let (a, header, body) = block(1, ID.genesis_hash);
+    rig.svc.remember_block(a, &header);
+    rig.svc.remember_body(a, body);
+    rig.svc.remember_imported(a);
+    commit_in_33(&mut rig, a);
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Abstaining);
+    assert_eq!(signed_since(&mut rig), [""; 0]);
+    let file = crate::persistence::read_vote_floor(&dir.path().join("vote-floor.bin")).expect("readable");
+    assert_eq!(file, VoteFloorRecord::Collected { floor: 32, lost: false });
+    drop(rig);
+
+    let store = ConsensusStore::open(dir.path()).expect("open");
+    store.check_start_rules(Some(31), ElHead::GENESIS).expect_err("below the least value");
+    let high = store.check_start_rules(Some(100), ElHead::GENESIS).expect("taken").floor;
+    assert!(matches!(high, FloorStart::AbstainUnder(100) | FloorStart::Floor(100)), "{high:?}");
+    drop(store);
+    let (mut rig, _) = started_again(dir.path(), &keys).await;
+    rig.svc = rig.svc.with_view_reports(true, true, true);
+    assert!(rig.svc.view_reports.is_collecting());
+}
+
+/// A member with a lost record and no floor hears an old message of its own key.
+/// It may have signed above that view, so a commit above it ends nothing, in this
+/// run and after a restart. So it is where the directory says from before that it
+/// waits above that view.
+#[tokio::test]
+async fn a_view_that_is_waited_for_is_no_floor_beside_a_lost_record() {
+    use n42_h2_consensus::{OwnKeyRecord, OwnKeyState, VoteLogWriter as _};
+    const HEARD: u64 = 60;
+    for (restart, waited) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("restart {restart}, waited before {waited}");
+        let dir = tempfile::tempdir().expect("a dir");
+        let (rig, _) = super::view_report_tests::on_a_store(dir.path()).await;
+        let keys = rig.keys.clone();
+        drop(rig);
+        votes_once(dir.path());
+        if waited {
+            let record = OwnKeyRecord { state: OwnKeyState::Waits, view: HEARD, counted: true, messages: Vec::new() };
+            let store = crate::persistence::ConsensusStore::open(dir.path()).expect("open");
+            store.vote_log().expect("log").record_own_key(&record).expect("written");
+        }
+        std::fs::remove_file(dir.path().join("vote-log.bin")).expect("lost");
+        let (mut rig, plan) = started_again(dir.path(), &keys).await;
+        assert!(matches!(plan.floor, crate::persistence::FloorStart::AbstainAfterLoss(_)), "{what}: {:?}", plan.floor);
+        let peer = member(&mut rig);
+        let old = super::checks_tests::vote(&rig, 0, 0, HEARD, B256::repeat_byte(0x72), None);
+        super::checks_tests::arrives(&mut rig, peer, old).await;
+        if restart {
+            drop(rig);
+            let started = started_again(dir.path(), &keys).await;
+            assert!(started.1.least_floor() >= HEARD, "{what}: {}", started.1.least_floor());
+            rig = started.0;
+        }
+        rig.svc = rig.svc.with_view_reports(true, true, false);
+        let mut parent = ID.genesis_hash;
+        for (number, view) in [(1, HEARD), (2, HEARD + 1), (3, HEARD + 40)] {
+            let (hash, header, body) = block(number, parent);
+            rig.svc.remember_block(hash, &header);
+            rig.svc.remember_body(hash, body);
+            rig.svc.remember_imported(hash);
+            commit_in(&mut rig, view, hash);
+            steps_for(&mut rig, Duration::from_millis(700), ended).await;
+            assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Abstaining, "{what}: the commit of view {view}");
+            rig.svc.engine.on_timeout().expect("the timer");
+            assert_eq!(signed_since(&mut rig), [""; 0], "{what}: the commit of view {view}");
+            parent = hash;
+        }
+    }
 }

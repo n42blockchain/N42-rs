@@ -2126,7 +2126,7 @@ fn the_state_tables_hold_the_dumps_rows_and_no_other() {
     refused(provider_rw().into_tx(), &|tx| tx.put::<tables::HashedStorages>(keccak256(bob), slot(3, 8)).unwrap(), "2 accounts and 3 storage rows");
     refused(provider_rw().into_tx(), &|tx| tx.put::<tables::HashedStorages>(keccak256(bob), slot(1, 5)).unwrap(), "2 accounts and 3 storage rows");
     refused(provider_rw().into_tx(), &|tx| tx.put::<tables::HashedAccounts>(keccak256(gone), Account::default()).unwrap(), "3 accounts and 2 storage rows");
-    refused(provider_rw().into_tx(), &|tx| drop(tx.delete::<tables::HashedAccounts>(keccak256(alice), None).unwrap()), "1 accounts and 2 storage rows");
+    refused(provider_rw().into_tx(), &|tx| assert!(tx.delete::<tables::HashedAccounts>(keccak256(alice), None).unwrap()), "1 accounts and 2 storage rows");
 
     // `write_state_v2` makes the comparison: a dump naming an account twice.
     let scratch = Scratch::new();

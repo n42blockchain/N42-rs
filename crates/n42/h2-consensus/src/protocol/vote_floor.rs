@@ -354,13 +354,19 @@ impl ConsensusEngine {
     }
 
     /// Ends the signing of this run, also of a member that signs. Nothing is
-    /// recorded: the next start goes by what the directory has.
+    /// recorded: the next start goes by what the directory has. What is heard of
+    /// the own key is judged on by what the member had on record as it signed.
     pub fn sign_nothing_in_this_run(&mut self) {
         self.hold_abstention();
-        let floor = self.vote_floor().floor().unwrap_or(0);
         if !self.vote_floor().is_abstaining() {
-            *self.round_state.vote_floor_mut() = VoteFloor::Given(floor);
+            self.listen_while_halted(None);
+            *self.round_state.vote_floor_mut() = VoteFloor::Abstaining;
         }
+    }
+
+    /// Whether this run has no end of its abstention, whatever it hears.
+    pub const fn is_held(&self) -> bool {
+        self.entry.held
     }
 
     /// Whether the block of the lock in force is what the abstention waits for.

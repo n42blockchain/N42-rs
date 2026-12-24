@@ -157,9 +157,10 @@ impl ViewReports {
         self.collecting.as_ref().map(|c| c.next_round)
     }
 
-    /// Whether the member has no floor and may collect none.
+    /// Whether the member has no floor and may collect none. A run that signs
+    /// nothing for another reason needs none.
     pub fn needs_an_operator(&self, engine: &ConsensusEngine) -> bool {
-        self.serve && !self.allowed && matches!(engine.vote_floor(), VoteFloor::Abstaining)
+        self.serve && !self.allowed && !engine.is_held() && matches!(engine.vote_floor(), VoteFloor::Abstaining)
     }
 
     /// When the line about the missing floor is due.

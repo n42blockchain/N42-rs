@@ -92,6 +92,13 @@ fn timeout_of(e: &ConsensusEngine, sks: &Keys, me: u32, view: u64, high_qc: Quor
     ConsensusMessage::Timeout(TimeoutMessage { view, high_qc, sender: me, signature })
 }
 
+fn new_view_of(e: &ConsensusEngine, sks: &Keys, me: u32, view: u64) -> ConsensusMessage {
+    let signature = e.signing_profile.sign(&sks[me as usize], &e.signing_profile.new_view_message(view));
+    let QuorumCertificate { aggregate_signature, signers, .. } = QuorumCertificate::genesis();
+    let timeout_cert = TimeoutCertificate { view: view - 1, aggregate_signature, signers, high_qc: QuorumCertificate::genesis() };
+    ConsensusMessage::NewView(NewView { view, timeout_cert, leader: me, signature })
+}
+
 /// The messages a member has sent.
 fn sent(rx: &mut mpsc::Receiver<EngineOutput>) -> Vec<ConsensusMessage> {
     let message = |output| match output {
@@ -712,12 +719,7 @@ fn the_wait_after_the_return_halts_nothing() {
 #[test]
 fn a_new_view_counts_above_the_view_entered() {
     let me = follower_of(&[1]);
-    let new_view = |e: &ConsensusEngine, sks: &Keys, view: u64| {
-        let signature = e.signing_profile.sign(&sks[me as usize], &e.signing_profile.new_view_message(view));
-        let QuorumCertificate { aggregate_signature, signers, .. } = QuorumCertificate::genesis();
-        let timeout_cert = TimeoutCertificate { view: view - 1, aggregate_signature, signers, high_qc: QuorumCertificate::genesis() };
-        ConsensusMessage::NewView(NewView { view, timeout_cert, leader: me, signature })
-    };
+    let new_view = |e: &ConsensusEngine, sks: &Keys, view: u64| new_view_of(e, sks, me, view);
     let (mut e, sks, _rx, log) = returned(me);
     e.note_shown(&new_view(&e, &sks, 30), None);
     assert_eq!((log.state(), e.vote_floor()), (None, &VoteFloor::At(32)));
@@ -787,4 +789,36 @@ fn before_the_end_the_views_of_the_file_are_open() {
     assert_eq!(log.state(), None);
     e.note_shown(&vote_of(&e, &sks, me, 30, B256::repeat_byte(0xB0)), None);
     assert_eq!((log.state(), counted(&log)), (Some((OwnKeyState::Waits, 40)), Some(true)));
+}
+
+/// A member that signed and signs nothing more in this run goes on judging by what
+/// it had on record: after a counted case that it came back from the next one
+/// halts, and its own NewView of the view it has entered shows nothing.
+#[test]
+fn a_run_that_signs_nothing_more_keeps_what_was_on_record() {
+    let me = follower_of(&[1]);
+    let block = B256::repeat_byte(0xB0);
+    let (mut e, sks, _rx, log) = watching(me);
+    e.watch_own_key(Some(OwnKeyRecord { state: OwnKeyState::CameBack, view: 21, counted: true, messages: Vec::new() }), None);
+    e.set_vote_floor(32).expect("in force");
+    e.sign_nothing_in_this_run();
+    assert!(e.vote_floor().is_abstaining());
+    e.note_shown(&vote_of(&e, &sks, me, 32, block), None);
+    assert_eq!(log.state(), None, "an old one");
+    e.note_shown(&vote_of(&e, &sks, me, 33, block), None);
+    assert_eq!(log.state(), Some((OwnKeyState::SecondSigner, 33)));
+
+    for held in [false, true] {
+        let (mut e, sks, _rx, log) = watching(me);
+        e.set_vote_floor(3).expect("in force");
+        let view = (4..20).find(|view| e.leader_index_for_view(*view) == me).expect("a view that it leads");
+        e.round_state.advance_view(view);
+        if held {
+            e.sign_nothing_in_this_run();
+        }
+        e.note_shown(&new_view_of(&e, &sks, me, view), None);
+        assert_eq!(log.state(), None, "held {held}: its own");
+        e.note_shown(&vote_of(&e, &sks, me, view + 1, block), None);
+        assert_eq!((log.state(), counted(&log)), (Some((OwnKeyState::Waits, view + 1)), Some(true)), "held {held}");
+    }
 }

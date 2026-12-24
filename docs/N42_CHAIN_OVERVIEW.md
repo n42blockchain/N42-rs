@@ -101,7 +101,7 @@ wire contract asserted in tests, not a tuning surface.
 | --- | --- |
 | Consensus topic | `/n42/h2/4/ssz_snappy` (v4 envelopes), via `H2V4Transport` (member) or `H2V4Observer` (read-only) |
 | Block body topic | `block_gossip`: `/n42/<fork digest>/block/ssz_snappy`, fork digest = first 4 genesis-hash bytes; payload is RLP `[header, txs, verifiers, rewards]` (a proposal names only a hash, so followers need it to vote) |
-| Transactions | gov5's `transaction_v2` topic; validators with `--el-rpc` gossip their pool and hand received ones to `eth_sendRawTransaction` |
+| Transactions | gov5's `transaction_v2` topic; validators with `--el-rpc` gossip their pool and hand received ones to `n42Engine_addGossipedTransactions` on the authenticated port (Profile 1; `eth_sendRawTransaction` elsewhere) |
 | Handshake | `/rpc/status/1/ssz_snappy`; gov5 drops peers that skip it |
 | Sync RPCs | `block_by_hash` (fetch-on-miss, served and used), `bodies_by_range` (served) |
 | Identify | libp2p identify; go-libp2p-pubsub meshes only with identified peers |

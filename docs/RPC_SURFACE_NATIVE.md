@@ -35,6 +35,17 @@ The verdicts come from reading the code at reth v2.11.0. No devnet round was run
 
 - On rs, `latest` outside the logs wrapper may be one certified-but-uncommitted block ahead on a leading or syncing member; use `safe` when a committed block is needed.
 
+### The transaction pool on Profile 1
+
+- **Gossiped transactions are external.** The validator hands what it hears on the fleet's gossip to `n42Engine_addGossipedTransactions` on the authenticated port, and the pool takes it as external. A transaction submitted at this node's own `eth_sendRawTransaction` is local. The public port does not have the gossip method.
+- **The fee cap is for users of this node.** `--rpc.txfeecap` (1 ETH by default) applies to `eth_sendRawTransaction`, not to gossip.
+- **Limits.** Unless a flag says otherwise, one sender has 1,024 places (`--txpool.max-account-slots`), and the pending, base-fee and queued pools take 16,384 transactions or 64 MiB each (`--txpool.{pending,basefee,queued}-max-count` and `-max-size`). The start-up output lists the values the node set. A flag on the command line wins, each on its own. The sender limit counts for gossiped transactions, so a node started with a lower `--txpool.max-account-slots` refuses gossip above that value and says so at the start. Local transactions have no sender limit.
+- **Size** is counted as the decoded transaction (structure, input, access list), not the pool's maps. Measured growth of a process whose three pools are full: 54 MiB with 49,152 transfers (13 MiB counted), 216 MiB with 127 KiB inputs (514 transactions a pool, 192 MiB counted).
+- **A full pool** drops external transactions first, each sender's from its highest nonce down.
+- **Gossiped transactions are not saved over a restart.** Only local ones are written to the backup file at the stop. After a restart the node has the gossiped ones again only if they are sent again; the other members still hold theirs.
+- **Refusals.** Each refused gossiped transaction gives one debug line (`RUST_LOG=txpool=debug`, "gossiped transaction refused") and counts in `reth_n42_txpool_gossip_refused_total{reason=...}`: `sender_slots`, `pool_full`, `nonce_too_low`, `insufficient_funds`, `replacement_underpriced`, `underpriced`, `fee_below_minimum`, `gas_limit`, `oversized`, `type_conflict`, `malformed`, `invalid`, `internal`. One the pool already holds is not counted.
+- **Versions.** A validator that finds no gossip method at its execution layer uses `eth_sendRawTransaction` and asks again every 60 seconds; a validator that does not know the method uses `eth_sendRawTransaction` with any node.
+
 ## Left open
 
 - **`eth_simulateV1` on a gated chain.** It could take the latest registry root, as the leader does. That is left as is, because the root is a validator-side value.

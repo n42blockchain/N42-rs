@@ -546,11 +546,10 @@ question, up to 8 s, and goes on where it was cut off. The wait has no time limi
 layer does not answer and no peer serves the headers: look at the execution layer first (is
 it up, has it reached the other members' height?).
 
-Over more than 8,192 missing blocks the headers alone do not end the wait: only the upper
-1,280 are asked for, then `missing` in this line is empty. The votes wait until the
-execution layer has the blocks on its chain, or until the member pulls them. The member's
-height is then far below the others'. Let the execution layer reach them; keep the
-directory as it is.
+The headers are followed over a bounded number of blocks only. Over a longer gap they do
+not end the wait, and `missing` in this line is empty. The votes wait until the execution
+layer has the blocks on its chain, or until the member pulls them. The member's height is
+then far below the others'. Let the execution layer reach them; keep the directory as it is.
 
 The genesis block is a member's committed head only when its vote record was never lost:
 at a first start with `--consensus.vote-floor 0`, or at a restart with its own whole

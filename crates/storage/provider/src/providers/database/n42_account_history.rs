@@ -186,13 +186,32 @@ impl<TX: DbTxMut + DbTx, N: NodeTypes> DatabaseProvider<TX, N> {
         if mode.is_none() {
             rocksdb.n42_wait_history_job();
         }
-        let (done, running) = rocksdb.n42_history_job_state()?;
         let committed = first_block.saturating_sub(1);
-        let mut indexed_through = match gap {
+        let reach = |done: Option<BlockNumber>| match gap {
             Some(gap) => gap.saturating_sub(1).max(done.unwrap_or_default()).min(committed),
             None => committed,
         };
         let limit = mode.map_or(MIN_JOB_LIMIT, |every| every.saturating_mul(2).max(MIN_JOB_LIMIT));
+        let hold = limit.saturating_mul(2);
+        let (mut done, mut running) = rocksdb.n42_history_job_state()?;
+        // More blocks would wait than are held in memory: this batch waits for the job instead, so
+        // the lag stays bounded however slow the job is. The job needs nothing of this batch: it
+        // reads committed changesets and writes its own rows.
+        if running && (committed - reach(done)).saturating_add(blocks) > hold {
+            let start = std::time::Instant::now();
+            rocksdb.n42_wait_history_job();
+            (done, running) = rocksdb.n42_history_job_state()?;
+            tracing::info!(
+                target: "providers::db",
+                first_block,
+                hold,
+                waited_ms = format_args!("{:.1}", start.elapsed().as_secs_f64() * 1000.0),
+                "n42 account history index: the batch waited for the job"
+            );
+        }
+        let mut indexed_through = reach(done);
+        // A job takes at least as many blocks as this batch adds, so a lag at its bound shrinks.
+        let limit = limit.max(blocks);
         let next = indexed_through + 1..=committed.min(indexed_through.saturating_add(limit));
         // The entries of an unwind in this very transaction are not in the table yet: no job.
         let settled = self.pending_rocksdb_batches.lock().is_empty();
@@ -227,7 +246,7 @@ impl<TX: DbTxMut + DbTx, N: NodeTypes> DatabaseProvider<TX, N> {
         Ok(Some(LaggingHistory {
             indexed_through,
             write_with_batch: false,
-            hold: Some(limit.saturating_mul(2) as usize),
+            hold: Some(hold as usize),
         }))
     }
 

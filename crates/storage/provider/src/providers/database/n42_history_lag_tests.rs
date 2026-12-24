@@ -552,6 +552,58 @@ fn a_failed_job_fails_the_next_batch() {
     assert!(missing.is_err(), "a block above the static files is an error: {missing:?}");
 }
 
+/// Starts a job for block 1 that ends only when `open` is set, 200 ms from now, by a thread.
+fn gated_job(factory: &TestFactory, open: &Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::Ordering;
+    open.store(false, Ordering::SeqCst);
+    let (opener, gate) = (open.clone(), open.clone());
+    let sf = factory.static_file_provider();
+    let started = factory.rocksdb_provider().n42_start_history_job(
+        1..=1,
+        move |block| {
+            while !gate.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            super::n42_account_history::changed_accounts(&sf, block)
+        },
+        false,
+        1,
+    );
+    assert!(started);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        opener.store(true, Ordering::SeqCst);
+    });
+}
+
+/// A job that is too slow holds up the batch that would take the lag over its bound, and no batch
+/// before that; from then on the lag does not grow.
+#[test]
+fn a_slow_job_holds_up_the_batch_at_the_bound() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut rng = Rng(6);
+    let mut model = Model::default();
+    model.extend(&mut rng, 600);
+    let factory = factory_with_genesis();
+    // One block a job: up to 64 blocks a job, at most 128 waiting.
+    let _switches = Switches::lag(1);
+    save(&factory, &model, 0, 100);
+    forget(&factory);
+    let open = Arc::new(AtomicBool::new(false));
+    gated_job(&factory, &open);
+    save(&factory, &model, 100, 120);
+    assert!(!open.load(Ordering::SeqCst), "below the bound no batch waits");
+    save(&factory, &model, 120, 140);
+    assert!(open.load(Ordering::SeqCst), "at the bound the batch waited for the job");
+    assert_eq!(marker(&factory), Some(2), "and recorded what it did");
+    for from in (140..600).step_by(20) {
+        save(&factory, &model, from, from + 20);
+        let behind = from + 21 - marker(&factory).expect("marker");
+        assert!(behind <= 140, "{behind} blocks behind at {from}");
+    }
+    assert_reads(&factory, None, &model, 600, (1..=600).step_by(13), "after the bound");
+}
+
 /// The mode unset on a database that never had it: no key, no lag.
 #[test]
 fn unset_leaves_no_trace() {

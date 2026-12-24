@@ -124,8 +124,9 @@ operator-supplied number, the v1.3 transitional vote floor, is bounded from belo
    (`u32 LE length ‖ code`, ascending by keccak), and no other; `init` compares it with the code hashes in the
    live leaves of `qmdb.bin`. State rows are read to the letter: five known names, each at most once, every value
    in its written form, no empty line, a newline at the end. All of it but the rows is checked before the datadir
-   is opened. `next_state_root` is checked for its form only, and the output says so. Under `/1` these parts are
-   ignored and named in the output; a `next-block.rlp` that is listed must be block P+1. `anchor` writes `/1`.
+   is opened. `next_state_root` is checked for its form only, `root_label` and `anchor_domain` to be texts, and the
+   output says so. Under `/1` these parts are ignored and named in the output, but for `next-block.rlp`: one that is
+   listed must be block P+1, and one that is in the directory and not listed refuses the bundle. `anchor` writes `/1`.
 7. **On disk.** `init` marks the datadir (`qmdb/IMPORT-STATE`) before its first write and clears the mark as its
    last step; the node refuses a datadir whose import did not finish or was refused (`qmdb/INIT-REFUSED`), at
    genesis too: import again into a new empty directory. Before the last step `init` loads the tree again from

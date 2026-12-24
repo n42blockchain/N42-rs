@@ -831,6 +831,9 @@ fn the_only_validator_starts_a_new_chain() {
     let plan = store.check_plain_start(Some(0), GENESIS).expect("starts");
     store.begin_start(&plan).expect("written");
     assert_eq!(plan.floor, FloorStart::Floor(0));
+    // By its own mark it goes on, whatever block the execution layer has by now.
+    let head = ElHead { number: 5, view: Some(5) };
+    assert_eq!(store.check_plain_start(None, head).expect("goes on").floor, FloorStart::Floor(0));
     // It has entered a view and signed nothing: its own mark is there.
     store.vote_log().expect("log").record_view(9).expect("entered");
     assert_eq!(store.check_plain_start(None, GENESIS).expect("goes on").floor, FloorStart::Floor(0));

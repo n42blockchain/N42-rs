@@ -167,6 +167,24 @@ fn without_the_flag_the_member_abstains() {
     assert_eq!(ignored(dir.path(), &bundle.start(20)), (FloorStart::AbstainUnder(20), None));
 }
 
+/// The only validator of a chain is not left waiting beside a bundle either.
+#[test]
+fn the_only_validator_does_not_wait_with_the_flag() {
+    let bundle = bundle();
+    let dir = imported(&bundle);
+    store(dir.path()).floor_start(None, ElHead::GENESIS).expect("abstains");
+    let start = bundle.start(0);
+    let of = |only_validator| {
+        let member = StoreMember { key: member().public_key(), tenure: 1, rotate_from: None, epoch_length: 0, profile1: true, only_validator };
+        ConsensusStore::open(dir.path()).expect("open").for_member(member).check_first_start(&FirstStart { floor: None, ..start })
+    };
+    assert!(matches!(of(false), Ok(FirstStartPlan::Ignored(plan)) if plan.floor == FloorStart::Abstain));
+    let before = listing(dir.path());
+    let err = of(true).expect_err("refused").to_string();
+    assert!(err.contains("the only validator"), "{err}");
+    assert_eq!(listing(dir.path()), before);
+}
+
 /// A start that is cut off before the floor is written may be given again; from
 /// then on the member votes above the floor without the flag.
 #[test]

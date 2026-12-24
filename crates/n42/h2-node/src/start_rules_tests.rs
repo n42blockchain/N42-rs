@@ -618,3 +618,15 @@ fn a_floor_in_the_mark_is_kept_by_an_abstaining_start() {
     }
     assert_eq!(start(dir.path(), Some(9), GENESIS).expect("taken"), FloorStart::Floor(20));
 }
+
+/// A record of the first commit, damaged too, is a trace of an earlier life: a
+/// start without its vote log abstains. A temporary file alone is not.
+#[test]
+fn a_record_of_the_first_commit_shows_an_earlier_life() {
+    for (name, trace) in [("first-commit.bin", true), ("first-commit.bin.tmp", false)] {
+        let dir = dir();
+        std::fs::write(dir.path().join(name), b"cut").expect("write");
+        let evidence = ConsensusStore::open(dir.path()).expect("open").start_evidence().expect("evidence");
+        assert_eq!(evidence.traces.contains(&"the record of the first commit"), trace, "{name}");
+    }
+}

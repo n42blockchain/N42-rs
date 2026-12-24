@@ -1484,6 +1484,17 @@ impl ConsensusEngine {
         self.recheck_committed_head_hold()
     }
 
+    /// A header looked for because the rule lacked it, as
+    /// [`Self::note_header_link`]. One on a long way between a lock and the
+    /// first commit after a start is followed and not kept.
+    pub fn note_wanted_header(&mut self, hash: B256, height: u64, parent: B256) -> ConsensusResult<()> {
+        if self.committed_head.only_followed(hash) && !self.committed_head_missing_links().0.contains(&hash) {
+            self.committed_head.follow_ways(Some((hash, (height, parent))));
+            return self.recheck_committed_head_hold();
+        }
+        self.note_header_link(hash, height, parent)
+    }
+
     /// A commit of `hash` verified on the commit domain by the caller
     /// (`qc` names `hash`, or a descendant hash-linked down to it).
     pub fn note_verified_commit(&mut self, hash: B256, qc: QuorumCertificate) -> ConsensusResult<()> {
@@ -1518,24 +1529,49 @@ impl ConsensusEngine {
     }
 
     /// The execution layer's chain leads from the lock's block to the commit
-    /// `hash`: the wait ends with it.
+    /// `hash`: the wait ends with it, and the two are compared by the headers
+    /// between them as those come. Votes on the lock's chain do not wait for
+    /// them; headers that show two chains are the conflict.
     pub fn admit_first_commit(&mut self, hash: B256) -> ConsensusResult<()> {
         self.committed_head.admit(hash);
         self.recheck_committed_head_hold()
     }
 
+    /// The first commit after a start and the locks compared with it, while the
+    /// headers between them have not decided.
+    pub fn compared_first_commit(&self) -> Option<super::committed_head::ComparedCommit> {
+        self.committed_head.compared_first_commit()
+    }
+
+    /// Goes on with [`Self::compared_first_commit`] of an earlier run, whose
+    /// certificates the caller verified.
+    pub fn resume_first_commit(&mut self, compared: super::committed_head::ComparedCommit) {
+        if self.committed_head.active {
+            self.committed_head.resume_first_commit(compared);
+            self.judge_lock_against_committed_head();
+        }
+    }
+
     /// Checks the lock against the committed head the start found: both
-    /// verified and on two chains is a conflict.
+    /// verified and on two chains is a conflict. Where headers are missing,
+    /// the two stay compared as these come, also when the lock moves.
     pub fn check_lock_against_committed_head(&mut self) {
         let lock = self.round_state.locked_qc().clone();
         if self.committed_head.active && lock.view > 0 && self.resolve_qc_domain(&lock).is_known() {
             self.committed_head.judge_lock(&lock);
+            self.committed_head.follow_lock(&lock);
         }
     }
 
     /// [`Self::check_lock_against_committed_head`] while running, once for each
     /// pair of lock and head: also when a header that was missing decides it.
     pub(super) fn judge_lock_against_committed_head(&mut self) {
+        let lock = self.round_state.locked_qc();
+        if self.committed_head.way_wants(lock) {
+            let lock = lock.clone();
+            let verified = self.resolve_qc_domain(&lock).is_known();
+            self.committed_head.note_way_lock(&lock, verified);
+        }
         let lock = self.round_state.locked_qc();
         if self.committed_head.lock_unjudged(lock) {
             let lock = lock.clone();

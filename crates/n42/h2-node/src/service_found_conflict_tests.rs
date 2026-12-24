@@ -583,3 +583,22 @@ async fn a_commit_named_by_a_header_is_looked_for_and_decides() {
     assert!(crate::safety_halt::load(&m.path).is_some_and(|halt| halt.evidence().is_some()), "on disk");
     let _ = std::fs::remove_dir_all(&m.dir);
 }
+
+/// A header votes wait for and nobody served is asked for again after its
+/// second, before the next of those nothing waits for.
+#[tokio::test]
+async fn headers_nothing_waits_for_come_after_the_missed_ones() {
+    let mut m = member("order", 0).await;
+    let (waited, aside) = (B256::repeat_byte(0x99), B256::repeat_byte(0x9B));
+    for (view, hash) in [(4, waited), (1, aside)] {
+        let qc = commit_qc(&m.rig, view, hash);
+        m.rig.svc.engine.note_verified_commit(hash, qc).expect("commit");
+    }
+    assert_eq!(m.rig.svc.engine.committed_head_missing_links(), (vec![waited], vec![aside]));
+    assert_eq!(m.rig.svc.next_missing_link(), Some((waited, false)));
+    m.rig.svc.link_missed(waited, std::time::Instant::now());
+    assert_eq!(m.rig.svc.next_missing_link(), Some((aside, false)), "within the second");
+    m.rig.svc.committed_head_link_miss = None;
+    assert_eq!(m.rig.svc.next_missing_link(), Some((waited, true)), "after it");
+    let _ = std::fs::remove_dir_all(&m.dir);
+}

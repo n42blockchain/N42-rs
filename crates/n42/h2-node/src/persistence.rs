@@ -106,7 +106,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use n42_h2_consensus::dir_lock::DirLock;
-use n42_h2_consensus::{committed_head_marker, ConsensusError, ConsensusResult, VoteLogWriter};
+use n42_h2_consensus::{committed_head_marker, first_commit_file, ConsensusError, ConsensusResult, VoteLogWriter};
 use n42_h2_primitives::bls::BlsPublicKey;
 use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, QuorumCertificate};
 use serde::{Deserialize, Serialize};
@@ -612,7 +612,8 @@ impl ConsensusStore {
                 .fold(0, u64::max),
             ));
         }
-        let marker = committed_head_marker::read(&committed_head_marker::marker_path(&self.dir));
+        let marker_path = committed_head_marker::marker_path(&self.dir);
+        let marker = committed_head_marker::read(&marker_path);
         // A bundle's init writes the marker from its anchor before this
         // member ever runs: that one shows no earlier life.
         let own = match &marker {
@@ -622,6 +623,10 @@ impl ConsensusStore {
         };
         if own {
             traces.push("the committed-head marker");
+        }
+        // Only a member that ran writes this one, and a damaged one was one.
+        if !matches!(first_commit_file::read(&first_commit_file::first_commit_path(&marker_path)), Ok(None)) {
+            traces.push("the record of the first commit");
         }
         let blocks = crate::block_journal::header_views(&self.dir.join(crate::block_journal::JOURNAL_DIR));
         let mut unreadable = None;

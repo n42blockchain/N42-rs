@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::net_tests::{header_qc, prepare_qc};
 use super::*;
 use n42_h2_consensus::committed_head_marker::{self, Marker};
+use n42_h2_consensus::first_commit_file;
 use n42_h2_consensus::{ChVerdict, CommittedHead};
 use n42_h2_execution::ChainBlock;
 
@@ -2064,4 +2065,228 @@ async fn ch_a_restored_lock_that_does_not_verify_never_halts() {
         assert_eq!(rig.svc.safety_halt().is_some(), right, "the lock verifies: {right}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The layer's rows alone join the first commit after a start to the lock: the
+/// chain is held by number, the headers between the two are not to be had by
+/// hash until `serve`.
+struct ByRows {
+    keys: Vec<BlsSecretKey>,
+    set: ValidatorSet,
+    /// Block 1 (the commit), 2, 3 and 4 (the lock's).
+    blocks: Vec<(B256, Header)>,
+    dir: std::path::PathBuf,
+}
+
+impl ByRows {
+    /// The lock's chain leads to block 1, or to another block 1.
+    fn new(name: &str, one_chain: bool) -> (Self, (B256, Header)) {
+        let (keys, set) = keys(4);
+        let one = commitless(1, ID.genesis_hash).remove(0);
+        let base = if one_chain { one.clone() } else { block_with_qc(1, ID.genesis_hash, 77, Vec::new()) };
+        let mut blocks = vec![one];
+        let mut parent = base.0;
+        for number in 2..=4 {
+            blocks.push(block_with_qc(number, parent, number, Vec::new()));
+            parent = blocks[number as usize - 1].0;
+        }
+        (Self { keys, set, blocks, dir: scratch(name) }, base)
+    }
+
+    fn halt_file(&self) -> std::path::PathBuf {
+        crate::safety_halt::evidence_path(&self.dir)
+    }
+
+    /// A start in view 9 that knows no commit, then the answer of a peer: the
+    /// commit joined by the rows of the layer.
+    async fn start(&self) -> Rig {
+        let probe = ruled_in(&self.keys, &self.set).await;
+        let lock = round1_qc(&probe, &self.set, 8, self.blocks[3].0);
+        let mut rig = restarted_without_a_commit(9, lock, &self.keys, &self.set).await;
+        rig.svc = rig.svc.with_safety_halt_file(self.halt_file());
+        // An unreadable marker: no genesis rule.
+        let marker = committed_head_marker::marker_path(&self.dir);
+        std::fs::write(&marker, b"N42CHD02 of a later version").expect("write");
+        rig.svc = rig.svc.with_committed_head_file(marker);
+        hold(&rig, &bare_head(5).1);
+        rig.svc.start_committed_head().await;
+        if rig.svc.safety_halt().is_some() {
+            return rig;
+        }
+        assert!(rig.svc.engine.awaits_first_commit());
+        let four = &self.blocks[3];
+        rig.svc.remember_block(four.0, &four.1);
+        let peer = probe.svc.transport.local_peer_id().to_owned();
+        rig.svc.highest_commit_fetched(peer, highest(&commit_qc(&probe, 2, self.blocks[0].0).0, &self.blocks[0].1));
+        assert_eq!(rig.svc.committed_head(), CommittedHead::Unavailable, "links alone decide nothing");
+        // The rows of the lock's block and of block 1.
+        hold(&rig, &four.1);
+        hold(&rig, &self.blocks[0].1);
+        rig.svc.committed_head_looked = None;
+        rig.svc.fill_committed_head_links().await;
+        assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: self.blocks[0].0, height: 1 }, "the rows join them");
+        rig
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Restart {
+    No,
+    /// Nothing but the vote record is left: the start asks again.
+    BeforeTheMarker,
+    /// A later commit is the marker: the start goes on with the two kept.
+    AfterTheMarker,
+}
+
+/// The member votes at once, view after view, while nobody serves the headers
+/// below its lock, and asking for these keeps back no header votes wait for.
+/// When they come and lead to another block, the halt is on disk before
+/// anything else is signed; a start in between compares again; when they lead
+/// to the commit nothing is asked for any more.
+#[tokio::test]
+async fn ch_a_first_commit_joined_by_rows_is_compared_by_the_headers() {
+    let restarts = [Restart::No, Restart::BeforeTheMarker, Restart::AfterTheMarker];
+    for (one_chain, restart) in restarts.into_iter().flat_map(|restart| [(true, restart), (false, restart)]) {
+        let what = format!("one chain {one_chain}, restart {restart:?}");
+        let (case, base) = ByRows::new("by-rows", one_chain);
+        let mut rig = case.start().await;
+        let probe = ruled_in(&case.keys, &case.set).await;
+        let four = case.blocks[3].clone();
+        let (mut parent, mut above) = (four.0, Vec::new());
+        for view in 9..15u64 {
+            if rig.svc.engine.current_view() < view {
+                let qc = round1_qc(&probe, &case.set, view - 1, parent);
+                rig.svc.engine.adopt_qc_by(&qc, n42_h2_consensus::QcCarrier::AboveView).expect("the view");
+                assert_eq!(rig.svc.engine.current_view(), view);
+            }
+            let next = block_with_qc(view - 4, parent, view, Vec::new());
+            if rig.svc.engine.is_current_leader() {
+                rig.svc.remember_block(next.0, &next.1);
+                assert_eq!(rig.svc.engine.committed_head_child_verdict(parent), ChVerdict::Allow, "{what}: view {view}");
+            } else {
+                assert_eq!(votes_on(&mut rig, &next, round1_qc(&probe, &case.set, view - 1, parent)).await, 1, "{what}: view {view}");
+            }
+            parent = next.0;
+            above.push(next.1);
+            look_for_links(&mut rig).await;
+            assert!(rig.svc.safety_halt().is_none(), "{what}");
+            assert_eq!(rig.svc.engine.committed_head_missing_links(), (vec![], vec![case.blocks[2].0]), "{what}: view {view}");
+            assert!(!rig.svc.report_committed_head_wait(std::time::Instant::now() + committed_head::CH_WAIT_ALERT * 9), "{what}: no wait");
+        }
+        // A commit whose header votes wait for, held by the layer: found in
+        // the same call, before the other's next turn.
+        let wanted = block_with_qc(11, parent, 15, Vec::new());
+        rig.svc.engine.note_verified_commit(wanted.0, commit_qc(&probe, 15, wanted.0).1).expect("commit");
+        hold(&rig, &wanted.1);
+        rig.svc.committed_head_link_miss = None;
+        rig.svc.fill_committed_head_links().await;
+        assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: wanted.0, height: 11 }, "{what}");
+        assert!(rig.svc.engine.committed_head_missing_links().1.contains(&case.blocks[2].0), "{what}: compared further");
+        let path = first_commit_file::first_commit_path(&committed_head_marker::marker_path(&case.dir));
+        assert!(path.exists(), "{what}");
+        match restart {
+            Restart::No => {}
+            Restart::BeforeTheMarker => {
+                std::fs::remove_file(&path).expect("removed");
+                rig = case.start().await;
+            }
+            Restart::AfterTheMarker => {
+                let commit = commit_qc(&probe, 15, wanted.0).1;
+                assert!(rig.svc.commit_committed_head(wanted.0, &commit));
+                let lock = round1_qc(&probe, &case.set, 16, wanted.0);
+                rig = restarted_without_a_commit(17, lock, &case.keys, &case.set).await;
+                rig.svc = rig.svc.with_safety_halt_file(case.halt_file());
+                rig.svc = rig.svc.with_committed_head_file(committed_head_marker::marker_path(&case.dir));
+                // The lock of this start has a way of its own.
+                for header in above.iter().chain([&wanted.1, &four.1, &case.blocks[0].1]) {
+                    hold(&rig, header);
+                }
+                rig.svc.start_committed_head().await;
+                assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: wanted.0, height: 11 }, "{what}");
+            }
+        }
+        for (_, header) in case.blocks[1..3].iter().chain([&base]) {
+            assert!(rig.svc.safety_halt().is_none(), "{what}: the headers are not here");
+            hold(&rig, header);
+        }
+        for _ in 0..4 {
+            rig.svc.committed_head_link_miss = None;
+            rig.svc.committed_head_looked = None;
+            rig.svc.fill_committed_head_links().await;
+        }
+        assert_eq!(rig.svc.safety_halt().is_some(), !one_chain, "{what}");
+        let written = crate::safety_halt::load(&case.halt_file()).is_some_and(|halt| halt.evidence().is_some());
+        assert_eq!(written, !one_chain, "{what}: on disk");
+        if one_chain {
+            let asked = rig.svc.engine.committed_head_missing_links();
+            assert!(case.blocks.iter().all(|(hash, _)| !asked.0.contains(hash) && !asked.1.contains(hash)), "{what}: no more asking");
+        } else {
+            assert!(rig.svc.engine.voting_halted().is_some(), "{what}");
+        }
+        assert!(!path.exists(), "{what}: removed once decided");
+        let _ = std::fs::remove_dir_all(&case.dir);
+    }
+}
+
+/// The record of the first commit is damaged: like a damaged marker it is no
+/// source, no genesis is taken beside it, and it stays where it is. A
+/// temporary file alone is no record, as for the marker.
+#[tokio::test]
+async fn ch_a_damaged_record_of_the_first_commit_is_not_nothing() {
+    let (keys, set) = keys(4);
+    let probe = ruled_in(&keys, &set).await;
+    let wire = commit_qc(&probe, 2, B256::repeat_byte(0x61)).0;
+    let good = first_commit_file::FirstCommitRecord { height: 1, commit: wire.clone(), locks: vec![(true, wire.clone())] };
+    let mut forged = wire;
+    let last = forged.len() - 1;
+    forged[last] ^= 1;
+    let forged = first_commit_file::FirstCommitRecord { commit: forged, ..good.clone() }.encode();
+    let cut = good.encode()[..40].to_vec();
+    for (case, name, bytes, genesis) in [
+        ("cut", "first-commit.bin", cut.clone(), false),
+        ("empty", "first-commit.bin", Vec::new(), false),
+        ("a certificate that does not verify", "first-commit.bin", forged, false),
+        ("the marker cut", "committed-head.bin", cut.clone(), false),
+        ("a temporary file alone", "first-commit.bin.tmp", cut.clone(), true),
+        ("the marker's temporary file alone", "committed-head.bin.tmp", cut, true),
+    ] {
+        let dir = scratch("damaged-first");
+        std::fs::write(dir.join(name), &bytes).expect("write");
+        let mut rig = restarted_without_a_commit(1, QuorumCertificate::genesis(), &keys, &set).await;
+        rig.svc = rig.svc.with_committed_head_file(committed_head_marker::marker_path(&dir));
+        rig.svc.start_committed_head().await;
+        assert_eq!(rig.svc.committed_head() == CommittedHead::Genesis, genesis, "{case}");
+        rig.svc.committed_head_looked = None;
+        rig.svc.fill_committed_head_links().await;
+        assert_eq!(std::fs::read(dir.join(name)).expect("still there"), bytes, "{case}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// While the record cannot be written the marker names no later commit, and
+/// nothing is voted for: the process may end at any point between the two.
+#[tokio::test]
+async fn ch_the_marker_waits_for_the_record_of_the_first_commit() {
+    let (case, _) = ByRows::new("record-first", true);
+    let path = first_commit_file::first_commit_path(&committed_head_marker::marker_path(&case.dir));
+    // A directory in the place of the temporary file: every write fails.
+    let blocker = path.with_extension("bin.tmp");
+    std::fs::create_dir_all(&blocker).expect("dir");
+    let mut rig = case.start().await;
+    let probe = ruled_in(&case.keys, &case.set).await;
+    let later = block_with_qc(5, case.blocks[3].0, 9, Vec::new());
+    rig.svc.remember_block(later.0, &later.1);
+    let qc = commit_qc(&probe, 9, later.0).1;
+    rig.svc.engine.note_verified_commit(later.0, qc.clone()).expect("commit");
+    let marker = committed_head_marker::marker_path(&case.dir);
+    assert!(!rig.svc.commit_committed_head(later.0, &qc));
+    assert!(rig.svc.engine.committed_head_write_blocked());
+    assert!(committed_head_marker::read(&marker).is_err(), "not written: still the unreadable one of the start");
+    std::fs::remove_dir(&blocker).expect("removed");
+    assert!(rig.svc.commit_committed_head(later.0, &qc));
+    assert!(!rig.svc.engine.committed_head_write_blocked());
+    let record = first_commit_file::read(&path).expect("readable").expect("written");
+    assert_eq!((record.height, record.locks.len()), (1, 1));
+    assert_eq!(committed_head_marker::read(&marker).expect("readable").map(|marker| marker.hash), Some(later.0));
+    let _ = std::fs::remove_dir_all(&case.dir);
 }

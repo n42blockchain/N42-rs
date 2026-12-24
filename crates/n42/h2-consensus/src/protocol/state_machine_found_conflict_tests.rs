@@ -467,3 +467,287 @@ fn a_way_down_longer_than_the_links_kept_decides() {
         assert!(!m.e.committed_head_apart(), "nothing is left to wait for");
     }
 }
+
+/// A member that started without a commit, its lock (view 4) on [`A4`], and
+/// got the commit of view 2 on [`C`] joined to it by the execution layer's
+/// chain, no header between the two here.
+fn joined_by_rows(me: u32, verifies: bool) -> Member {
+    let (mut e, sks, vs, rx) = engine(me, true, VoteRules::PROFILE1);
+    e.set_genesis_block(b(0x01));
+    e.enable_committed_head_rule();
+    let mut lock = prepare_qc(&e, &sks, &vs, 4, A4);
+    if !verifies {
+        lock.aggregate_signature = prepare_qc(&e, &sks, &vs, 4, b(0x77)).aggregate_signature;
+    }
+    e.round_state.update_locked_qc(&lock);
+    assert_eq!(e.await_first_commit().is_ok(), verifies);
+    e.note_header_link(C, 1, b(0x01)).expect("link");
+    e.note_header_link(A4, 4, A3).expect("link");
+    let qc = commit_qc(&e, &sks, &vs, 2, C, B256::ZERO);
+    e.note_verified_commit(C, qc).expect("the commit");
+    assert_eq!(e.committed_head(), crate::CommittedHead::Unavailable, "links decide nothing");
+    e.admit_first_commit(C).expect("the rows");
+    assert_eq!(e.committed_head(), crate::CommittedHead::Known { hash: C, height: 1 });
+    e.advance_to_view(5).expect("view 5");
+    let mut m = Member { e, sks, vs, rx };
+    outputs(&mut m.rx);
+    m
+}
+
+/// The proposal of a child of `parent` in `view`, on a certificate of the view
+/// before; the Round-1 votes for it. Then its own certificate; the commit
+/// votes.
+fn extend(m: &mut Member, view: u64, height: u64, parent: B256) -> (B256, [usize; 2]) {
+    let block = B256::from(alloy_primitives::U256::from(view));
+    if m.e.current_view() < view {
+        m.e.advance_to_view(view).expect("the view");
+    }
+    outputs(&mut m.rx);
+    m.e.note_header_link(block, height, parent).expect("link");
+    m.e.remember_header_view(block, view);
+    m.e.remember_parent(block, parent);
+    let justify = prepare_qc(&m.e, &m.sks, &m.vs, view - 1, parent);
+    propose(&mut m.e, &m.sks, view, block, justify).expect("the proposal");
+    m.e.process_event(ConsensusEvent::BlockImported(block)).expect("the import");
+    m.e.process_event(ConsensusEvent::BlockDurable(block)).expect("durable");
+    let first = votes_for(&outputs(&mut m.rx), block);
+    let qc = prepare_qc(&m.e, &m.sks, &m.vs, view, block);
+    m.give(ConsensusMessage::PrepareQC(n42_h2_primitives::consensus::PrepareQC { view, block_hash: block, qc }));
+    (block, [first, commit_votes(&outputs(&mut m.rx))])
+}
+
+/// The first commit after a start, joined to the lock by the execution
+/// layer's chain: the member signs in every later view, and the one header
+/// below the lock stays asked for as one nothing waits for, while the lock and
+/// the commits move on. Links to the same commit end it, links to another
+/// block in its place are the conflict, whatever moved meanwhile.
+#[test]
+fn a_first_commit_joined_by_rows_stays_compared_by_links() {
+    for commits in [false, true] {
+        for (base, found) in [(C, false), (S, true)] {
+            let what = format!("later commits {commits}, conflict {found}");
+            let mut m = joined_by_rows(1, true);
+            let (mut parent, mut signed) = (A4, 0);
+            for view in 5..45u64 {
+                if m.e.leader_index_for_view(view) == m.e.my_index() {
+                    // Its own proposal is another test's.
+                    let block = B256::from(alloy_primitives::U256::from(view));
+                    m.e.note_header_link(block, view, parent).expect("link");
+                    parent = block;
+                    continue;
+                }
+                let (block, votes) = extend(&mut m, view, view, parent);
+                assert_eq!(votes, [1, 1], "{what}: view {view}");
+                (parent, signed) = (block, signed + 1);
+                assert_eq!(m.e.committed_head_missing_links(), (vec![], vec![A3]), "{what}: view {view}");
+                assert_eq!(m.e.committed_head.open_ways(), 1, "{what}: a lock that stands on the first adds none");
+                if commits && view % 10 == 0 {
+                    let qc = m.commit(view, block);
+                    m.e.note_verified_commit(block, qc).expect("a later commit");
+                    // The layer's rows settle the older ones, as they do.
+                    for (aside, _) in m.e.committed_head_aside() {
+                        m.e.settle_committed_head_aside(aside, true).expect("settled");
+                    }
+                }
+            }
+            assert!(signed > 25, "{what}");
+            assert!(m.e.committed_head_conflict().is_none(), "{what}");
+            m.e.note_wanted_header(A3, 3, A2).expect("link");
+            assert_eq!(m.e.committed_head_missing_links().1, vec![A2], "{what}: the next one");
+            m.e.note_wanted_header(A2, 2, base).expect("link");
+            if found && m.e.committed_head_conflict().is_none() {
+                assert_eq!(m.e.committed_head_missing_links().1, vec![S], "{what}");
+                m.e.note_wanted_header(S, 1, b(0x01)).expect("link");
+            }
+            let conflict = m.e.committed_head_conflict().map(|c| (c.head, c.other.0));
+            if found {
+                let (head, other) = conflict.expect("the headers show it");
+                assert_eq!(head, (C, Some(1)), "{what}");
+                // The lock that stands on the commit held as C, else the start's.
+                assert_eq!(other, if commits { A4 } else { parent }, "{what}");
+                assert_eq!(extend(&mut m, 62, 45, parent).1, [0, 0], "{what}: nothing is signed");
+            } else {
+                assert_eq!(conflict, None, "{what}");
+                assert_eq!(m.e.committed_head.open_ways(), 0, "{what}: off the list");
+                assert_eq!(m.e.committed_head_missing_links(), (vec![], vec![]), "{what}: no more asking");
+                assert_eq!(extend(&mut m, 62, 45, parent).1, [1, 1], "{what}");
+            }
+        }
+    }
+}
+
+/// A leader builds on the joined lock, before and after the headers came.
+#[test]
+fn a_leader_builds_on_a_lock_joined_by_rows() {
+    let leader = engine(0, true, VoteRules::PROFILE1).0.leader_index_for_view(5);
+    let mut m = joined_by_rows(leader, true);
+    assert_eq!(m.e.committed_head_child_verdict(A4), ChVerdict::Allow);
+    assert!(m.e.reserve_proposal().expect("a reservation"));
+    assert!(matches!(m.e.committed_head_verdict(S), ChVerdict::Wait(_) | ChVerdict::Refuse(_)));
+    for (hash, height, parent) in [(A3, 3, A2), (A2, 2, C)] {
+        m.e.note_wanted_header(hash, height, parent).expect("link");
+        assert_eq!(m.e.committed_head_child_verdict(A4), ChVerdict::Allow);
+    }
+    // A header-less commit the whole chain does not hold still counts.
+    let qc = m.commit(3, X);
+    m.e.note_verified_commit(X, qc).expect("the commit");
+    assert!(matches!(m.e.committed_head_child_verdict(A4), ChVerdict::Wait(_)));
+}
+
+/// A later lock whose header is missing has a way of its own; the one that
+/// leads to another block is the conflict, also when the first led to the
+/// commit and both the lock and the commits have moved on.
+#[test]
+fn a_later_lock_is_compared_with_the_first_commit_too() {
+    let (y, z) = (b(0x71), b(0x72));
+    let mut m = joined_by_rows(follower_of(&[5]), true);
+    for (view, block) in [(6, y), (7, z)] {
+        let lock = prepare_qc(&m.e, &m.sks, &m.vs, view, block);
+        m.e.adopt_verified_qc_and_enter(&lock, Some(QcDomain::Vote)).expect("the lock");
+        m.e.offer_verified_commits();
+    }
+    assert_eq!(m.e.committed_head.open_ways(), 3);
+    for (hash, height, parent) in [(z, 5, A4), (A3, 3, A2), (A2, 2, C)] {
+        m.e.note_wanted_header(hash, height, parent).expect("link");
+    }
+    assert_eq!(m.e.committed_head.open_ways(), 1, "the lock in between");
+    let qc = m.commit(8, z);
+    m.e.note_verified_commit(z, qc).expect("a later commit");
+    assert!(m.e.committed_head_conflict().is_none());
+    assert!(m.e.committed_head_missing_links().1.contains(&y));
+    m.e.note_wanted_header(y, 2, S).expect("link");
+    m.e.note_header_link(S, 1, b(0x01)).expect("link");
+    let conflict = m.e.committed_head_conflict().expect("the headers show it");
+    assert_eq!((conflict.head.0, conflict.other.0), (C, y));
+}
+
+/// A lock that does not verify proves nothing; headers that show it on
+/// another chain end the votes on it.
+#[test]
+fn a_joined_lock_that_does_not_verify_is_no_proof() {
+    let mut m = joined_by_rows(follower_of(&[5]), false);
+    assert_eq!(m.e.committed_head_child_verdict(A4), ChVerdict::Allow);
+    for (hash, height, parent) in [(A3, 3, A2), (A2, 2, S), (S, 1, b(0x01))] {
+        m.e.note_header_link(hash, height, parent).expect("link");
+    }
+    assert!(m.e.committed_head_conflict().is_none());
+    assert!(matches!(m.e.committed_head_child_verdict(A4), ChVerdict::Refuse(_)));
+}
+
+/// More headers between the lock and the first commit than links are kept:
+/// followed to the end, none of the links votes need lost, no vote held.
+#[test]
+fn a_long_way_to_the_first_commit_costs_no_link() {
+    let top = crate::protocol::committed_head::MAX_LINKS as u64 + 200;
+    let at = |height: u64| B256::from(alloy_primitives::U256::from(height + 0x1000));
+    for (base, found) in [(C, false), (S, true)] {
+        let (mut e, sks, vs, _rx) = engine(follower_of(&[5]), true, VoteRules::PROFILE1);
+        e.set_genesis_block(b(0x01));
+        e.enable_committed_head_rule();
+        let lock = prepare_qc(&e, &sks, &vs, 4, at(top));
+        e.round_state.update_locked_qc(&lock);
+        e.await_first_commit().expect("verifies");
+        e.note_header_link(C, 1, b(0x01)).expect("link");
+        e.note_header_link(at(top), top, at(top - 1)).expect("link");
+        let child = b(0x55);
+        e.note_header_link(child, top + 1, at(top)).expect("link");
+        let qc = commit_qc(&e, &sks, &vs, 2, C, B256::ZERO);
+        e.note_verified_commit(C, qc).expect("the commit");
+        e.admit_first_commit(C).expect("the rows");
+        for height in (2..top).rev() {
+            assert_eq!(e.committed_head_missing_links(), (vec![], vec![at(height)]));
+            e.note_wanted_header(at(height), height, if height == 2 { base } else { at(height - 1) }).expect("link");
+            assert!(e.header_link(&child).is_some());
+        }
+        if found {
+            e.note_wanted_header(S, 1, b(0x01)).expect("link");
+        }
+        assert_eq!(e.committed_head_conflict().is_some(), found);
+        assert_eq!(e.committed_head_verdict(child) == ChVerdict::Allow, !found, "shown by the whole way");
+        assert!(found || e.committed_head_missing_links() == (vec![], vec![]));
+    }
+}
+
+/// The locks compared are bounded. One more that stands on another by links
+/// takes no place; else the second oldest goes, the first and the newest stay.
+/// All of them are what a later start is given back.
+#[test]
+fn the_locks_compared_are_bounded() {
+    let at = |view: u64| B256::repeat_byte(0x80 + view as u8);
+    let lock_on = |m: &mut Member, view: u64, block: B256| {
+        let lock = prepare_qc(&m.e, &m.sks, &m.vs, view, block);
+        m.e.adopt_verified_qc_and_enter(&lock, Some(QcDomain::Vote)).expect("the lock");
+        m.e.offer_verified_commits();
+    };
+    let locks = |m: &Member| -> Vec<B256> {
+        m.e.compared_first_commit().expect("compared").2.iter().map(|(lock, _)| lock.block_hash).collect()
+    };
+    let mut m = joined_by_rows(follower_of(&[5]), true);
+    for view in 6..13 {
+        lock_on(&mut m, view, at(view));
+    }
+    let full: Vec<B256> = std::iter::once(A4).chain((6..13).map(at)).collect();
+    assert_eq!(locks(&m), full);
+    // The header of the next shows it on the third.
+    m.e.note_header_link(at(13), 30, at(7)).expect("link");
+    lock_on(&mut m, 13, at(13));
+    assert_eq!(locks(&m), full, "it adds nothing, none goes");
+    // A header shows one kept on another, which makes room.
+    m.e.note_header_link(at(12), 31, at(9)).expect("link");
+    assert_eq!(locks(&m), full[..7], "the last stands on another");
+    lock_on(&mut m, 14, at(14));
+    lock_on(&mut m, 15, at(15));
+    let left = [A4, at(7), at(8), at(9), at(10), at(11), at(14), at(15)];
+    assert_eq!(locks(&m), left, "the second oldest went");
+
+    let compared = m.e.compared_first_commit().expect("compared");
+    let mut later = member(follower_of(&[5]));
+    later.e.resume_first_commit(compared.clone());
+    assert_eq!(later.e.compared_first_commit(), Some(compared));
+    for m in [&mut m, &mut later] {
+        for (hash, height, parent) in [(at(8), 2, S), (S, 1, b(0x01))] {
+            m.e.note_wanted_header(hash, height, parent).expect("link");
+        }
+        assert_eq!(m.e.committed_head_conflict().map(|c| c.other.0), Some(at(8)), "one in the middle decides too");
+    }
+}
+
+/// The lock a start finds above its committed head, headers missing between
+/// the two: compared as these come, also after the lock has moved.
+#[test]
+fn a_starts_lock_stays_compared_when_it_moves() {
+    for (base, found) in [(C, false), (S, true)] {
+        let mut m = member(follower_of(&[5]));
+        m.e.note_header_link(A4, 4, A3).expect("link");
+        let lock = prepare_qc(&m.e, &m.sks, &m.vs, 4, A4);
+        m.e.round_state.update_locked_qc(&lock);
+        m.e.check_lock_against_committed_head();
+        assert!(matches!(m.e.committed_head_child_verdict(A4), ChVerdict::Wait(_)), "no rows were asked: links alone join them");
+        let qc = m.commit(6, X);
+        m.e.adopt_verified_qc_and_enter(&qc, Some(QcDomain::Commit(B256::ZERO))).expect("a later commit");
+        m.e.note_header_link(X, 40, b(0x62)).expect("link");
+        m.e.note_header_link(A3, 3, A2).expect("link");
+        m.e.note_header_link(A2, 2, base).expect("link");
+        assert_eq!(m.e.committed_head_conflict().is_some(), found);
+    }
+}
+
+/// A later lock that verifies and stands on one that does not is compared all
+/// the way itself.
+#[test]
+fn a_verified_lock_above_one_that_does_not_verify_is_proof() {
+    let mut m = joined_by_rows(follower_of(&[5]), false);
+    let above = b(0x15);
+    m.e.note_header_link(above, 5, A4).expect("link");
+    let lock = prepare_qc(&m.e, &m.sks, &m.vs, 6, above);
+    m.e.adopt_verified_qc_and_enter(&lock, Some(QcDomain::Vote)).expect("the lock");
+    m.e.offer_verified_commits();
+    let qc = m.commit(8, X);
+    m.e.adopt_verified_qc_and_enter(&qc, Some(QcDomain::Commit(B256::ZERO))).expect("a later commit");
+    m.e.note_header_link(X, 40, b(0x62)).expect("link");
+    for (hash, height, parent) in [(A3, 3, A2), (A2, 2, S), (S, 1, b(0x01))] {
+        m.e.note_wanted_header(hash, height, parent).expect("link");
+    }
+    let conflict = m.e.committed_head_conflict().expect("the headers show it");
+    assert_eq!((conflict.head.0, conflict.other.0), (C, above));
+}

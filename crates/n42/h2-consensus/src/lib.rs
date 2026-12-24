@@ -23,6 +23,7 @@ pub mod commit_qc_chain;
 pub mod committed_head_marker;
 pub mod dir_lock;
 pub mod error;
+pub mod first_commit_file;
 pub mod h2_finality;
 pub mod header_profile;
 pub mod header_rules;
@@ -95,7 +96,7 @@ pub use protocol::state_machine::{
     SyncQcJob, SyncQcVerdict, VOTERS_SEEN_WINDOW,
 };
 pub use protocol::adoption::{QcAdoption, QcCarrier};
-pub use protocol::committed_head::{ChConflict, ChVerdict, CommittedHead};
+pub use protocol::committed_head::{ChConflict, ChVerdict, CommittedHead, ComparedCommit};
 pub use protocol::RestartRepair;
 pub use protocol::equivocation::{EquivocationEvidence, EquivocationKind, SignedValue};
 pub use protocol::member_equivocation::side_verification_budget;

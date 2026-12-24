@@ -141,6 +141,40 @@ const APART: &str = "the execution layer's chain does not hold a verified commit
 const UNMET_COMMIT: &str = "a verified commit's header is missing and the block's chain leads down to the committed head without it";
 const MISSING_COMMIT: &str = "a verified commit's header is missing and the block is not shown to extend it or the lock's block";
 
+/// Locks compared at most with the first commit after a start at one time.
+const MAX_WAYS: usize = crate::first_commit_file::MAX_LOCKS;
+
+/// A first commit after a start: its block and height, its certificate, and
+/// the locks compared with it, each with whether the execution layer's chain
+/// joined it to the commit.
+pub type ComparedCommit = ((B256, u64), QuorumCertificate, Vec<(QuorumCertificate, bool)>);
+
+/// The way by checked links from a lock down to the first commit after a
+/// start: opened where the links did not reach the commit when it became C.
+#[derive(Debug)]
+struct Way {
+    /// The lock, and whether its signatures verify: one whose do not proves
+    /// nothing.
+    top: QuorumCertificate,
+    verified: bool,
+    /// The commit, its height and its certificate.
+    low: (B256, u64),
+    low_qc: QuorumCertificate,
+    /// The next block on the way, its header not here yet.
+    at: B256,
+    /// More blocks than half of [`MAX_LINKS`]: the headers are followed
+    /// without being kept, or they would push out those votes need.
+    long: bool,
+    /// The execution layer's chain leads from the lock to the commit: votes
+    /// go by the lock meanwhile.
+    joined: bool,
+    /// Its commit ended the wait of a start (else it is the head a start
+    /// found, which its files hold).
+    first: bool,
+    /// The links have led to the commit.
+    done: bool,
+}
+
 /// The rule's state (see the module documentation).
 #[derive(Debug)]
 pub(super) struct CommittedHeadRule {
@@ -171,6 +205,13 @@ pub(super) struct CommittedHeadRule {
     /// The lock (block and view) and the head last judged against each other
     /// by links that decided it.
     lock_judged: Option<(B256, ViewNumber, B256)>,
+    /// The locks still compared with the first commit after a start, the
+    /// oldest first. A later lock is added with its own way, which ends where
+    /// it meets an older one; a later commit changes nothing here. Those done
+    /// stay while the commit is C: they join a block above them to it.
+    ways: Vec<Way>,
+    /// The lock last added to [`Self::ways`].
+    way_lock: Option<(B256, ViewNumber)>,
     links: HashMap<B256, (u64, B256)>,
     link_fifo: VecDeque<B256>,
     /// The service could not write the marker of the last commit: every
@@ -193,6 +234,8 @@ impl Default for CommittedHeadRule {
             descent: None,
             by_view: BTreeMap::new(),
             lock_judged: None,
+            ways: Vec::new(),
+            way_lock: None,
             links: HashMap::new(),
             link_fifo: VecDeque::new(),
             write_blocked: false,
@@ -251,6 +294,203 @@ impl CommittedHeadRule {
             }
         }
         self.resolve();
+        self.follow_ways(None);
+    }
+
+    /// Compares `lock` with C by links from now on, wherever either moves.
+    /// `joined`: the execution layer's chain leads from one to the other.
+    fn open_way(&mut self, lock: QuorumCertificate, verified: bool, joined: bool) {
+        let (CommittedHead::Known { hash, height }, Some(low_qc)) = (self.head, self.head_qc.clone()) else {
+            return;
+        };
+        self.ways.clear();
+        self.way_lock = Some((lock.block_hash, lock.view));
+        self.add_way(Way {
+            at: lock.block_hash,
+            top: lock,
+            verified,
+            low: (hash, height),
+            low_qc,
+            long: false,
+            joined,
+            first: joined,
+            done: false,
+        });
+    }
+
+    /// Adds `way` and takes it on, which ends one that stands on a lock
+    /// compared already. Only where that leaves too many one is given up: one
+    /// done before any other, never the oldest (votes go by it) or the lock.
+    fn add_way(&mut self, way: Way) {
+        self.ways.push(way);
+        self.follow_ways(None);
+        if self.ways.len() > MAX_WAYS {
+            let lost = self.ways.remove(self.ways.iter().skip(1).position(|way| way.done).map_or(1, |index| index + 1));
+            if !lost.done {
+                tracing::error!(target: "n42::cl::committed_head", lock = %lost.top.block_hash, view = lost.top.view,
+                    "too many locks whose headers down to the first commit are missing; one is compared no more");
+            }
+        }
+    }
+
+    /// The first commit and the locks that verify, while links have not
+    /// decided.
+    pub(super) fn compared_first_commit(&self) -> Option<ComparedCommit> {
+        let open = |way: &&Way| way.first && way.verified && !way.done;
+        let way = self.ways.iter().find(open)?;
+        let locks = self.ways.iter().filter(open).filter(|other| other.low == way.low).map(|way| (way.top.clone(), way.joined));
+        Some((way.low, way.low_qc.clone(), locks.collect()))
+    }
+
+    /// [`Self::compared_first_commit`] of an earlier run, all verified: ahead
+    /// of what the start itself has to compare.
+    pub(super) fn resume_first_commit(&mut self, (low, low_qc, locks): ComparedCommit) {
+        let own = std::mem::take(&mut self.ways);
+        let kept = locks.into_iter().map(|(top, joined)| Way {
+            at: top.block_hash,
+            top,
+            verified: true,
+            low,
+            low_qc: low_qc.clone(),
+            long: false,
+            joined,
+            first: true,
+            done: false,
+        });
+        for way in kept.chain(own) {
+            self.add_way(way);
+        }
+        self.way_lock = None;
+    }
+
+    /// The start's lock against C where the links do not decide yet.
+    pub(super) fn follow_lock(&mut self, lock: &QuorumCertificate) {
+        let (CommittedHead::Known { hash, height }, Some(qc)) = (self.head, self.head_qc.clone()) else {
+            return;
+        };
+        if self.conflict.is_some() || lock.view < qc.view {
+            return;
+        }
+        let waited = self.wait_lock.replace(Box::new((lock.clone(), true)));
+        let relation = self.admits(hash, height, &qc);
+        self.wait_lock = waited;
+        if relation == Relation::Undecided {
+            self.open_way(lock.clone(), true, false);
+        }
+    }
+
+    /// Whether [`Self::note_way_lock`] has not seen `lock` yet.
+    pub(super) fn way_wants(&self, lock: &QuorumCertificate) -> bool {
+        self.conflict.is_none()
+            && self.ways.first().is_some_and(|way| lock.view >= way.low_qc.view)
+            && self.way_lock != Some((lock.block_hash, lock.view))
+    }
+
+    /// The lock moved while an earlier one is compared: it gets a way of its
+    /// own to the same commit.
+    pub(super) fn note_way_lock(&mut self, lock: &QuorumCertificate, verified: bool) {
+        self.way_lock = Some((lock.block_hash, lock.view));
+        if let Some(older) = self.ways.first().filter(|_| verified) {
+            let (low, low_qc, first) = (older.low, older.low_qc.clone(), older.first);
+            self.add_way(Way {
+                at: lock.block_hash,
+                top: lock.clone(),
+                verified,
+                low,
+                low_qc,
+                long: false,
+                joined: false,
+                first,
+                done: false,
+            });
+        }
+    }
+
+    /// Whether `hash` is only looked for to follow a long way.
+    pub(super) fn only_followed(&self, hash: B256) -> bool {
+        self.ways.iter().any(|way| !way.done && way.at == hash && way.long && way.top.block_hash != hash)
+            && !self.pending.iter().chain(&self.aside).any(|(commit, _)| *commit == hash)
+    }
+
+    /// Takes every way on, by the links kept and by `given` (a hash-checked
+    /// link: the block, its height and parent). The commit met: done. Another
+    /// block at its height or below: the conflict.
+    pub(super) fn follow_ways(&mut self, given: Option<(B256, (u64, B256))>) {
+        for mut way in std::mem::take(&mut self.ways) {
+            // Whether the way is still to be kept.
+            let kept = loop {
+                if way.done || way.at == way.low.0 {
+                    way.done = true;
+                    break true;
+                }
+                // From where an older one goes on, or started, it is the same.
+                let meets = |older: &Way| older.verified && older.low == way.low && (way.at == older.at || way.at == older.top.block_hash);
+                if self.ways.iter().any(meets) {
+                    break false;
+                }
+                let given = given.filter(|(hash, _)| *hash == way.at).map(|(_, link)| link);
+                let Some((height, parent)) = self.links.get(&way.at).copied().or(given) else {
+                    break true;
+                };
+                if way.at == way.top.block_hash {
+                    way.long = height.saturating_sub(way.low.1) > MAX_LINKS as u64 / 2;
+                }
+                if height <= way.low.1 {
+                    self.way_conflict(&way);
+                    break false;
+                }
+                way.at = parent;
+            };
+            if kept {
+                self.ways.push(way);
+            }
+        }
+        // Nothing left to compare, and C is judged by its own links.
+        if self.ways.iter().all(|way| way.done && !matches!(self.head, CommittedHead::Known { hash, .. } if hash == way.low.0)) {
+            self.ways.clear();
+        }
+    }
+
+    fn way_conflict(&mut self, way: &Way) {
+        if !way.verified {
+            tracing::error!(target: "n42::cl::committed_head", lock = %way.top.block_hash, commit = %way.low.0,
+                "the headers show a lock that does not verify on another chain than the first commit: no proof, and no vote on it");
+            return;
+        }
+        if self.conflict.is_none() {
+            let other = (way.top.block_hash, self.links.get(&way.top.block_hash).map(|(height, _)| *height));
+            tracing::error!(target: "n42::cl::committed_head", commit = %way.low.0, height = way.low.1, commit_view = way.low_qc.view,
+                lock = %other.0, lock_view = way.top.view, "the headers show the lock and the first commit on different chains");
+            self.conflict =
+                Some(ChConflict { head: (way.low.0, Some(way.low.1)), head_qc: Some(way.low_qc.clone()), other, other_qc: way.top.clone() });
+        }
+    }
+
+    /// Whether `block` is a lock joined to C by the execution layer's chain
+    /// or shown on it by a way followed to its end, or descends from one.
+    fn stands_on_joined_lock(&self, block: B256, imported_parents: &HashMap<B256, B256>) -> bool {
+        let CommittedHead::Known { hash: head, .. } = self.head else {
+            return false;
+        };
+        let tops: Vec<B256> =
+            self.ways.iter().filter(|way| way.low.0 == head && (way.joined || way.done)).map(|way| way.top.block_hash).collect();
+        let mut cursor = block;
+        for _ in 0..=if tops.is_empty() { 0 } else { VOTE_WALK_BOUND } {
+            if tops.contains(&cursor) {
+                return true;
+            }
+            let Some((_, parent)) = self.step(cursor, Some(imported_parents)) else {
+                return false;
+            };
+            cursor = parent;
+        }
+        false
+    }
+
+    /// The locks still compared with the first commit.
+    #[cfg(test)]
+    pub(super) fn open_ways(&self) -> usize {
+        self.ways.iter().filter(|way| !way.done).count()
     }
 
     /// A verified commit of `hash` (its QC names it or a descendant the
@@ -418,7 +658,8 @@ impl CommittedHeadRule {
     }
 
     /// The execution layer's chain joins the pending commit `hash` to the
-    /// lock's block: the wait ends with it.
+    /// lock's block: the wait ends with it. That is no proof: the two stay
+    /// compared by links ([`Self::ways`]) while votes go by the lock.
     pub(super) fn admit(&mut self, hash: B256) {
         let Some(index) = self.pending.iter().position(|(pending, _)| *pending == hash) else {
             return;
@@ -427,7 +668,11 @@ impl CommittedHeadRule {
             && let Some((height, _)) = self.links.get(&hash).copied()
             && let Some((_, qc)) = self.pending.remove(index)
         {
+            let lock = self.wait_lock.take();
             self.take_first_commit(hash, height, qc);
+            if let Some((lock, verified)) = lock.map(|lock| *lock) {
+                self.open_way(lock, verified, true);
+            }
             self.resolve();
         }
     }
@@ -795,11 +1040,15 @@ impl CommittedHeadRule {
             wanted.extend(commits.iter().find_map(|(_, height)| self.missing_above(lock, *height, None)));
         }
         wanted.extend(self.descent.map(|(hash, _)| hash).filter(|hash| !self.links.contains_key(hash)));
+        // Nothing waits for the headers below a lock joined to C.
+        let block = block.filter(|block| !self.stands_on_joined_lock(*block, imported_parents));
         wanted.extend(block.and_then(|block| self.missing_below(block, Some(imported_parents))));
         let mut seen = HashSet::new();
         wanted.retain(|hash| seen.insert(*hash));
         // One set aside is looked for at its height: its own header.
-        let aside = self.aside.iter().map(|(hash, _)| *hash).filter(|hash| !self.links.contains_key(hash) && !seen.contains(hash)).collect();
+        let ways = self.ways.iter().filter(|way| !way.done).map(|way| way.at);
+        let aside = self.aside.iter().map(|(hash, _)| *hash).chain(ways).filter(|hash| !self.links.contains_key(hash) && seen.insert(*hash));
+        let aside = aside.collect();
         (wanted, aside)
     }
 
@@ -902,7 +1151,7 @@ impl CommittedHeadRule {
                 match self.relation_with(block, height, hash, head_height, VOTE_WALK_BOUND, Some(imported_parents)) {
                     Relation::Extends | Relation::Ancestor => ChVerdict::Allow,
                     Relation::Conflict => ChVerdict::Refuse("the block does not extend the committed head"),
-                    Relation::Undecided if on_missing => ChVerdict::Allow,
+                    Relation::Undecided if on_missing || self.stands_on_joined_lock(block, imported_parents) => ChVerdict::Allow,
                     Relation::Undecided => ChVerdict::Wait("the block's ancestry to the committed head is not known"),
                 }
             }
@@ -960,6 +1209,9 @@ impl CommittedHeadRule {
                     return ChVerdict::Allow;
                 }
                 let Some((height, _)) = self.step(parent, Some(imported_parents)) else {
+                    if self.stands_on_joined_lock(parent, imported_parents) {
+                        return ChVerdict::Allow;
+                    }
                     if parent == genesis {
                         return ChVerdict::Refuse("building on genesis below the committed head");
                     }
@@ -970,7 +1222,7 @@ impl CommittedHeadRule {
                     Relation::Ancestor | Relation::Conflict => {
                         ChVerdict::Refuse("the parent is not the committed head or a descendant")
                     }
-                    Relation::Undecided if on_missing => ChVerdict::Allow,
+                    Relation::Undecided if on_missing || self.stands_on_joined_lock(parent, imported_parents) => ChVerdict::Allow,
                     Relation::Undecided => ChVerdict::Wait("the parent's ancestry to the committed head is not known"),
                 }
             }

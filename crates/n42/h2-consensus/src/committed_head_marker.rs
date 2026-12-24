@@ -103,12 +103,17 @@ pub fn read(path: &Path) -> Result<Option<Marker>, String> {
 /// over, the directory fsynced. An error means the marker may be the old
 /// one; the caller fails closed.
 pub fn write(path: &Path, marker: &Marker) -> std::io::Result<()> {
+    write_durably(path, &marker.encode())
+}
+
+/// See [`write`].
+pub(crate) fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let dir = path.parent().ok_or_else(|| std::io::Error::other("marker path has no directory"))?;
     let tmp = path.with_extension("bin.tmp");
     {
         let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&marker.encode())?;
+        file.write_all(bytes)?;
         file.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;

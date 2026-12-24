@@ -41,7 +41,8 @@
 
 use alloy_primitives::B256;
 use n42_h2_consensus::committed_head_marker::{self, Marker};
-use n42_h2_consensus::CommittedHead;
+use n42_h2_consensus::first_commit_file::{self, FirstCommitRecord};
+use n42_h2_consensus::{CommittedHead, ComparedCommit};
 use n42_h2_execution::ExecutionLayer;
 use n42_h2_primitives::consensus::QuorumCertificate;
 use tracing::{error, info, warn};
@@ -220,6 +221,17 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.check_committed_head_conflict();
     }
 
+    /// As [`Self::note_committed_head_link`], for a header looked for.
+    fn note_wanted_header(&mut self, block_hash: B256, header: &Header) {
+        if header.hash_slow() != block_hash {
+            return;
+        }
+        if let Err(err) = self.engine.note_wanted_header(block_hash, header.number, header.parent_hash) {
+            report_engine_error(&err, "committed-head link", &mut self.fatal);
+        }
+        self.check_committed_head_conflict();
+    }
+
     /// A pulled block authenticated below the verified anchor `qc`.
     pub(super) fn note_committed_head_sync(&mut self, block_hash: B256, header: &Header, qc: QuorumCertificate) {
         if !self.engine.committed_head_rule_active() || header.hash_slow() != block_hash {
@@ -267,6 +279,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         let height = conflict.head.1.zip(conflict.other.1).map(|(head, other)| head.min(other));
         self.enter_safety_halt(&halt, "committed-head", height);
+        self.try_keep_first_commit();
         true
     }
 
@@ -337,13 +350,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.committed_head_marker_written == Some(hash) && !self.engine.committed_head_write_blocked() {
             return true;
         }
-        let written = n42_h2_consensus::wire_bridge::qc_to_wire(&qc)
-            .map_err(|err| err.to_string())
-            .and_then(|wire| n42_h2_wire::h2_wire::encode_h2_qc(&wire).map_err(|err| err.to_string()))
-            .and_then(|qc| {
-                let marker = Marker { hash, height: Some(height), qc };
-                committed_head_marker::write(&path, &marker).map_err(|err| err.to_string())
-            });
+        // The first commit first: past this marker a start would not ask for
+        // it again.
+        let written = self.keep_first_commit().and_then(|()| {
+            let marker = Marker { hash, height: Some(height), qc: Self::qc_bytes(&qc)? };
+            committed_head_marker::write(&path, &marker).map_err(|err| err.to_string())
+        });
         let blocked = written.is_err();
         match &written {
             Err(err) => error!(target: "n42.h2.node", path = %path.display(), %err, ?hash, height, view = qc.view,
@@ -354,6 +366,68 @@ impl<E: ExecutionLayer> H2Service<E> {
             report_engine_error(&err, "committed-head marker", &mut self.fatal);
         }
         !blocked
+    }
+
+    /// A certificate in gov5's H2 wire encoding.
+    fn qc_bytes(qc: &QuorumCertificate) -> Result<Vec<u8>, String> {
+        let wire = n42_h2_consensus::wire_bridge::qc_to_wire(qc).map_err(|err| err.to_string())?;
+        n42_h2_wire::h2_wire::encode_h2_qc(&wire).map_err(|err| err.to_string())
+    }
+
+    /// Keeps the first commit after a start and the locks it is compared with
+    /// on disk ([`first_commit_file`]) while the headers between them are
+    /// missing, so that a restart after later commits goes on with it, and
+    /// removes the file once these have decided (a conflict: once the halt is
+    /// on disk).
+    fn keep_first_commit(&mut self) -> Result<(), String> {
+        let Some(path) = self.committed_head_file.as_deref().map(first_commit_file::first_commit_path) else {
+            return Ok(());
+        };
+        let halted = self.engine.committed_head_conflict().is_some() || self.safety_halt.is_some();
+        let record = match self.engine.compared_first_commit().filter(|_| !halted) {
+            Some(((_, height), commit, locks)) => {
+                let locks = locks.iter().map(|(lock, joined)| Ok((*joined, Self::qc_bytes(lock)?))).collect::<Result<_, String>>()?;
+                Some(FirstCommitRecord { height, commit: Self::qc_bytes(&commit)?, locks })
+            }
+            None => None,
+        };
+        if record == self.first_commit_kept {
+            return Ok(());
+        }
+        match &record {
+            Some(record) => first_commit_file::write(&path, record),
+            None if halted && !self.safety_halt_file.as_deref().is_some_and(|halt| crate::safety_halt::load(halt).is_some()) => return Ok(()),
+            None => first_commit_file::remove(&path),
+        }
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+        self.first_commit_kept = record;
+        Ok(())
+    }
+
+    /// [`Self::keep_first_commit`] outside the commit step, which tries again.
+    fn try_keep_first_commit(&mut self) {
+        if let Err(err) = self.keep_first_commit() {
+            error!(target: "n42.h2.node", %err, "could not write down the first commit and the locks it is compared with; tried again");
+        }
+    }
+
+    /// What [`Self::keep_first_commit`] of an earlier run left, every
+    /// certificate verified.
+    fn kept_first_commit(&self, marker: &std::path::Path) -> Result<Option<(FirstCommitRecord, ComparedCommit)>, String> {
+        let path = first_commit_file::first_commit_path(marker);
+        let Some(record) = first_commit_file::read(&path)? else {
+            return Ok(None);
+        };
+        let failed = |err: String| format!("{}: {err}", path.display());
+        let commit = self.engine.decode_commit_qc_strict(&record.commit).map_err(failed)?;
+        let mut locks = Vec::with_capacity(record.locks.len());
+        for (joined, lock) in &record.locks {
+            let wire = n42_h2_wire::h2_wire::decode_h2_qc(lock).map_err(|err| failed(err.to_string()))?;
+            let lock = self.engine.verify_header_qc(&wire).map_err(|err| failed(err.to_string()))?;
+            locks.push((lock.ok_or_else(|| failed("no validator set for a lock's view".to_owned()))?, *joined));
+        }
+        let compared = ((commit.block_hash, record.height), commit, locks);
+        Ok(Some((record, compared)))
     }
 
     /// M1: every endorsement waits while C is unavailable or a verified
@@ -459,10 +533,14 @@ impl<E: ExecutionLayer> H2Service<E> {
             if !self.engine.committed_head_aside().is_empty() {
                 Box::pin(self.settle_committed_head_aside()).await;
             }
+            self.try_keep_first_commit();
             self.say_unmet_commit();
             self.say_committed_head();
         }
         for _ in 0..64 {
+            if self.safety_halt.is_some() {
+                return;
+            }
             let Some((missing, again)) = self.next_missing_link() else {
                 return;
             };
@@ -471,7 +549,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 None => Self::el_header(self.driver.execution_layer_arc(), missing).await,
             };
             match header {
-                Some(header) => self.note_committed_head_link(missing, &header),
+                Some(header) => self.note_wanted_header(missing, &header),
                 None => {
                     let now = std::time::Instant::now();
                     // Not on the first miss: the block's own body is usually
@@ -511,22 +589,27 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     /// The next header to look for, and whether it was missed before. One
-    /// never looked for comes at once; after that one a second, the one
+    /// votes wait for comes at once; after that one missed a second, the one
     /// missed longest ago first, so a header nobody serves keeps no other
-    /// back. Those votes wait for and those of commits set aside take turns.
+    /// back; then those nothing waits for. Of the missed, those votes wait for
+    /// and the others take turns.
     pub(super) fn next_missing_link(&mut self) -> Option<(B256, bool)> {
         let (wanted, aside) = self.engine.committed_head_missing_links();
         self.committed_head_missed.retain(|hash, _| wanted.contains(hash) || aside.contains(hash));
-        if let Some(fresh) = wanted.iter().chain(&aside).find(|hash| !self.committed_head_missed.contains_key(*hash)) {
-            return Some((*fresh, false));
+        let fresh = |of: &[B256]| of.iter().find(|hash| !self.committed_head_missed.contains_key(*hash)).copied();
+        if let Some(fresh) = fresh(&wanted) {
+            return Some((fresh, false));
         }
-        if self.committed_head_link_miss.is_some_and(|(_, at)| at.elapsed() < std::time::Duration::from_secs(1)) {
-            return None;
+        if self.committed_head_link_miss.is_none_or(|(_, at)| at.elapsed() >= std::time::Duration::from_secs(1)) {
+            let turn = |of: &[B256]| of.iter().filter_map(|hash| Some((self.committed_head_missed.get(hash)?, *hash))).min().map(|(_, hash)| hash);
+            let (wanted, aside) = (turn(&wanted), turn(&aside));
+            let aside_next = wanted.is_none() || (self.committed_head_aside_next && aside.is_some());
+            if let Some(missed) = if aside_next { aside } else { wanted } {
+                self.committed_head_aside_next = !aside_next;
+                return Some((missed, true));
+            }
         }
-        let turn = |of: &[B256]| of.iter().min_by_key(|hash| self.committed_head_missed.get(*hash)).copied();
-        let aside_next = wanted.is_empty() || (self.committed_head_aside_next && !aside.is_empty());
-        self.committed_head_aside_next = !aside_next;
-        turn(if aside_next { &aside } else { &wanted }).map(|hash| (hash, true))
+        fresh(&aside).map(|hash| (hash, false))
     }
 
     /// `missing` was not found at `now`: it goes to the end of the turns.
@@ -662,6 +745,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         if !self.engine.awaits_first_commit() {
             info!(target: "n42.h2.node", head = ?self.engine.committed_head(), "a verified commit ended the wait for a committed head");
+            self.try_keep_first_commit();
         }
         if !self.check_committed_head_conflict()
             && let Err(err) = self.engine.recheck_committed_head_hold()
@@ -732,13 +816,16 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// and its height): `None` when it does not hold `top` or cannot say.
     /// `top` is compared by hash before and after `low` is read: when the
     /// layer's chain has another block there either time, the rows say
-    /// nothing. For a commit set aside, `top` is the committed head itself.
+    /// nothing. For a commit set aside, `top` is the committed head itself;
+    /// for the first commit after a start, a block of the lock's chain.
     ///
     /// What the two comparisons do not see is a layer that leaves the chain of
     /// `top` and is back on it by the second one. The row of `low` could then
     /// be another chain's, and a commit counted as settled that is not on this
     /// one, its contradiction forgotten. That takes a found fork as well as two
-    /// such moves of the layer between two reads.
+    /// such moves of the layer between two reads. It holds for a commit set
+    /// aside only: the first commit after a start and the lock stay compared
+    /// by the headers between them, whatever the rows said.
     pub(super) async fn el_joins(el: &std::sync::Arc<E>, low: (B256, u64), top: (B256, u64)) -> Option<bool> {
         if !Self::el_canonical(el, top.1, top.0).await {
             return None;
@@ -993,6 +1080,19 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
             }
         }
+        let mut first_commit = None;
+        match self.committed_head_file.as_deref().map(|path| self.kept_first_commit(path)) {
+            Some(Ok(Some(kept))) => {
+                (store_empty, marker_file) = (false, true);
+                sources.push(("first-commit", kept.1.1.clone()));
+                first_commit = Some(kept);
+            }
+            Some(Err(err)) => {
+                (store_empty, marker_file) = (false, true);
+                error!(target: "n42.h2.node", %err, "the record of the first commit is unreadable or does not verify; not a source, and what it held is not compared further: keep the file and report it");
+            }
+            _ => {}
+        }
         let checkpoint = self.engine.last_committed_qc().clone();
         let committed_view = checkpoint.view;
         if committed_view > 0 {
@@ -1069,6 +1169,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         self.settle_committed_head_aside().await;
         self.engine.check_lock_against_committed_head();
+        if let Some((record, compared)) = first_commit {
+            info!(target: "n42.h2.node", commit = %compared.0.0, locks = compared.2.len(), "an earlier run's first commit and its locks: compared further");
+            self.engine.resume_first_commit(compared);
+            self.first_commit_kept = Some(record);
+        }
         if sources.is_empty() && no_commit {
             self.take_genesis(genesis, el_number);
         }

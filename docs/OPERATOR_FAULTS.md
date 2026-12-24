@@ -85,14 +85,20 @@ moving `execution-halt.json` does not end it.
 
 `execution-halt.json` is moved only on the coordinator's written word, after the cause is
 found; `refused-commit.json` stays where it is. The next start then asks the execution layer
-for that block. If its chain holds the block and the layer has executed it itself since the
-last refusal, the start prints `execution    : the halt is over …`, keeps the record as `refused-commit.json.settled-<n>` and goes on by the member's
+for that block. If its chain holds the block and `refused-commit.json` notes an execution of
+it since the halt (`executed_at_ms`), the start prints `execution    : the halt is over …`, keeps the record as `refused-commit.json.settled-<n>` and goes on by the member's
 own vote record. If not, it writes `execution-halt.json` again and is halted (`EXECUTION
 HALT: execution-halt.json was moved and is written again`, with the reason). A layer that was
 filled from a snapshot above the block never executes it and ends nothing in this directory.
-The layer knows its own executions only while its process runs, and the last 4096 of them: do
-not restart it between the execution and the start of the validator. Without an answer of the
-execution layer there is no start.
+Without an answer of the execution layer there is no start.
+
+The halted validator makes that note itself, so leave it running: once a second it asks its
+execution layer for its last own execution of the block, and says `this execution layer has
+executed the block that it had refused` when there is one. The note counts over later
+restarts. A refusal of the same block after it takes it back, and a refusal of another
+committed block after it halts on that one. The layer knows its executions only while its
+process runs: one that came while the validator was down, or in the second before the layer
+stopped, is not noted.
 
 The other way is a new directory (section 10): on the coordinator's written word the member is
 exported with `h2_handover export … --execution-halt <block hash>`. The hash has to be the one
@@ -635,11 +641,17 @@ the member's logs before you let it run.
 `handover-halt.json` before anything else and signs nothing, whatever is committed, until one
 of two things is so:
 
-- its bundle's anchor, with a verified commit certificate, is at or above that block on the
-  same chain. The import has checked the bundle's state root against the anchor's header. The
-  start says so: `handover     : the halt on block … is over`;
-- its own execution layer has executed the block after the file was made. Until then the log
+- its bundle's anchor, with a verified commit certificate, is at or above that block, the file
+  holds the commit certificate that names the block itself, and the new execution layer has no
+  other block at that height. The import has checked the bundle's state root against the
+  anchor's header. The start says so: `handover     : the halt on block … is over`;
+- its own execution layer has executed the block while the member waited. Until then the log
   names the block once a minute.
+
+Where the file holds no such certificate (`h2_handover export` prints a note, and the start says
+`the handover file held no commit certificate of that block itself`) only the second one is
+left, and an execution layer from a bundle above the block never does it: use a bundle below
+the block.
 
 `handover-halt.json` then goes on as `handover-halt.json.settled`; nobody moves it by hand.
 

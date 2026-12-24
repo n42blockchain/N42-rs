@@ -127,7 +127,7 @@ fn halted_move() -> (Move, crate::handover::halt::TakenHalt) {
     let whole = whole();
     halted_on(&whole.sealed.dir, &whole.commit, Some(10), member().identity.chain_id);
     let (sealed, out) = (whole.sealed.dir.clone(), whole.sealed.out());
-    let file = crate::handover::export_halted(&sealed, &out, &profile1(), &whole.sealed.logs(), 1, Some(whole.commit.hash)).expect("export").path;
+    let file = crate::handover::export_halted(&sealed, &out, &profile1(), &whole.sealed.logs(), 1, Some(whole.commit.hash), |_| ()).expect("export").path;
     let new = whole.sealed.root.path().join("new");
     std::fs::create_dir(&new).expect("dir");
     let sha = Handover::read(&file).expect("read").sha256;

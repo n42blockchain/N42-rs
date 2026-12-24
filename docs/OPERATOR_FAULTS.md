@@ -610,10 +610,12 @@ the member's logs before you let it run.
 **A move with a handover file.**
 
 1. Stop the member for good. `h2_handover export` with all logs of the old directory from
-   its first start on. The old directory is never started again: the export writes
-   `handed-over` into it before it gives the file out, and every start of this version
-   refuses a directory with that mark. If the mark cannot be written there is no file: free
-   the disk and export again. A member that stopped voting (`voting halted`) because of its
+   its first start on. The old directory is never started again. When every refusal is
+   behind it the export prints `NO WAY BACK`, and then writes two marks before it gives the
+   file out: `vote-floor.bin` in a state that versions before this one refuse, and
+   `handed-over`, which every start of this version refuses. The vote log stays as it is. If
+   a mark cannot be written there is no file: free the disk and export again. A stop at any
+   of these steps is made good by the same export. A member that stopped voting (`voting halted`) because of its
    vote log may be exported, once its process has ended. One with `execution-halt.json` or
    `refused-commit.json` is exported only on the coordinator's written word, with
    `--execution-halt <block hash>` (section 2). The export and the second look hold the old

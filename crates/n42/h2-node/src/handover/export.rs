@@ -5,13 +5,22 @@
 //!
 //! The export holds the directory's locks from its first read to its end
 //! (`n42_h2_consensus::dir_lock`), and so does the second look. The directory is
-//! only read, but for one mark: before the file is given out,
-//! `handed-over` is written into the directory and synced, and no start takes the
-//! directory from then on. If that write fails there is no file. The mark holds
-//! the file itself ([`super::seal`]). An export made again, after a stop between
-//! the two or because the file was lost, gives the same bytes, with the time of
+//! only read, but for two marks, each synced before the next step, once nothing is
+//! left that could refuse:
+//!
+//! 1. the vote-floor file gets a state that no earlier build takes, where it has
+//!    none yet: those do not know the second mark. For this build it says what it
+//!    said before;
+//! 2. `handed-over`: no start takes the directory from then on. It holds the file
+//!    itself ([`super::seal`]).
+//!
+//! Then the file is given out. If one of the two writes fails there is no file.
+//! The file names the records as the marks leave them, so the second look finds
+//! them so, and the vote log is not touched. An export made again, after a stop between
+//! the steps or because the file was lost, gives the same bytes, with the time of
 //! the first one; it is refused when they would be others, and once a start has
-//! taken the file. A refusal writes nothing. No file is opened but the consensus records and the block journal;
+//! taken the file. Before the first write the caller is told that there is no way
+//! back ([`NO_WAY_BACK`]). A refusal writes nothing. No file is opened but the consensus records and the block journal;
 //! the network identity and any key file never are.
 //!
 //! The export refuses a directory that does not show what its key signed: a
@@ -43,7 +52,7 @@ use super::verify::check_body;
 use super::{io, sha256, Domain, Handover, HandoverError, HandoverFile, Member};
 use crate::block_journal::{header_views, JournalReader, JOURNAL_DIR};
 use crate::persistence::{
-    take_as_it_is, ConsensusCheckpoint, ConsensusStore, VoteFloorRecord, VoteRecord, FIRST_COMMIT_FILE, HANDED_OVER_FILE, RECORD_FILES,
+    take_as_it_is, ConsensusCheckpoint, ConsensusStore, VoteFloorRecord, VoteRecord, FIRST_COMMIT_FILE, HANDED_OVER_FILE, RECORD_FILES, VOTE_FLOOR_FILE,
 };
 use crate::start_rules::LogState;
 
@@ -65,6 +74,10 @@ const INDEX: &[u8] = b"validator    : index ";
 /// (`h2_validator`).
 const FIRST_START: (&[u8], &[u8]) = (b"state        : ", b", fresh");
 
+/// What the caller is told directly before the first write into the directory.
+pub const NO_WAY_BACK: &str = "from here on there is no way back for this directory: this version never starts it again, and versions before it \
+     refuse it. The member goes on only with the handover file, in a new directory";
+
 /// A file that was written.
 #[derive(Debug, Clone)]
 pub struct Exported {
@@ -79,13 +92,16 @@ pub struct Exported {
 /// Writes the handover file of the sealed directory `dir` into the new
 /// directory `out`. `logs` are all logs of `dir`, from its first start on.
 pub fn export(dir: &Path, out: &Path, member: &Member, logs: &[PathBuf], now: u64) -> Result<Exported, HandoverError> {
-    export_halted(dir, out, member, logs, now, None)
+    export_halted(dir, out, member, logs, now, None, |_| ())
 }
 
 /// [`export`] of a member that has halted on the committed block `halted_on`, which
 /// its execution layer refused. The block is given by the operator, from the
 /// written word that allows it, and has to be the one on record. The file names it
 /// with its height, and the new directory goes on in the halt.
+///
+/// `say` gets [`NO_WAY_BACK`] when nothing is left that could refuse, before the
+/// first write into `dir`; nothing where the directory holds both marks already.
 pub fn export_halted(
     dir: &Path,
     out: &Path,
@@ -93,6 +109,7 @@ pub fn export_halted(
     logs: &[PathBuf],
     now: u64,
     halted_on: Option<B256>,
+    say: impl FnOnce(&str),
 ) -> Result<Exported, HandoverError> {
     let dir = &std::fs::canonicalize(dir).map_err(io(dir))?;
     let mut notes = Vec::new();
@@ -110,6 +127,8 @@ pub fn export_halted(
     let given = super::seal::given_file(dir)?;
     let records = record_hashes(dir)?;
     check_logs(logs, member.index)?;
+    // A directory that gave its file has it already, or it was changed since.
+    let floor_file = if given.is_none() { store.floor_file_for_export()? } else { None };
 
     let evidence = store.start_evidence()?;
     let not_whole = |reason: String| Err(HandoverError::NotWhole(reason));
@@ -261,7 +280,7 @@ pub fn export_halted(
         public_key: Bytes::from(key.to_bytes().to_vec()),
         signed_up_to: signed_parts.highest(),
         signed_parts,
-        records: records.clone(),
+        records: marked(&records, floor_file.as_deref()),
         lock: LockEntry { domain, view: lock.view, qc: encode_qc(&lock).map_err(HandoverError::Lock)? },
         commit,
         lock_block,
@@ -295,11 +314,15 @@ pub fn export_halted(
     let part = made.write(PART_NAME, &json)?;
     Handover::read(&part)?.verify(member)?;
     if given.is_none() {
+        say(NO_WAY_BACK);
+        if let Some(bytes) = &floor_file {
+            store.write_floor_file(bytes)?;
+        }
         store.mark_handed_over(&json)?;
     }
     // A start that began before the mark was there has left its trace now, also
     // one of a version that does not ask for the locks.
-    unchanged(dir, &records, store.dir_lock())?;
+    unchanged(dir, &file.records, store.dir_lock())?;
     let path = made.path.join(FILE_NAME);
     std::fs::rename(&part, &path).map_err(io(&path))?;
     made.keep()?;
@@ -372,6 +395,17 @@ fn record_hashes(dir: &Path) -> Result<Vec<RecordHash>, HandoverError> {
         }
     }
     Ok(out)
+}
+
+/// `records` as they are once the vote-floor file holds `floor_file`.
+fn marked(records: &[RecordHash], floor_file: Option<&[u8]>) -> Vec<RecordHash> {
+    let mut records = records.to_vec();
+    if let Some(bytes) = floor_file
+        && let Some(record) = records.iter_mut().find(|record| record.name == VOTE_FLOOR_FILE)
+    {
+        *record = RecordHash { name: VOTE_FLOOR_FILE.to_owned(), len: Some(bytes.len() as u64), sha256: Some(sha256(bytes)) };
+    }
+    records
 }
 
 /// The condition on the logs: they are the member's of `index`, the first start

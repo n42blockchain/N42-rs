@@ -12,7 +12,9 @@
 //! ```
 //!
 //! `export` runs after the member's last stop. It only reads `--datadir`, but for
-//! the mark `handed-over`, after which that directory is never started again, and
+//! two marks: the vote-floor file in a state that no earlier version takes, and
+//! `handed-over`, after which that directory is never started again. Before the first
+//! one it prints `NO WAY BACK`; every refusal comes before that line. It
 //! needs all logs of that directory from its first start on. Made again, it gives
 //! the same file or none, and none once a start has taken the file. A member that
 //! has halted on a committed block, which its execution layer refused, is exported
@@ -105,7 +107,7 @@ fn main() -> Result<(), Error> {
         "export" => {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
             let out: &Path = given.out.as_deref().ok_or("--out is required")?;
-            let exported = export_halted(datadir()?, out, &own()?, &given.logs, now, given.execution_halt).map_err(|err| format!("REFUSED: {err}"))?;
+            let exported = export_halted(datadir()?, out, &own()?, &given.logs, now, given.execution_halt, |line| println!("NO WAY BACK  : {line}")).map_err(|err| format!("REFUSED: {err}"))?;
             println!("file         : {}", exported.path.display());
             println!("member       : {} {}", exported.file.member_index, exported.file.public_key);
             println!("signed up to : {}", exported.file.signed_up_to);

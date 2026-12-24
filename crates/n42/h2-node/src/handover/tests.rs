@@ -26,6 +26,7 @@ const ME: u32 = 2;
 const LOG: &str = "vote-log.bin";
 const CHECKPOINT: &str = "consensus-checkpoint.json";
 const MARK: &str = "handed-over";
+const FLOOR: &str = "vote-floor.bin";
 
 fn keys() -> Vec<BlsSecretKey> {
     (0..4u8).map(|i| BlsSecretKey::key_gen(&[0x70 + i; 32]).expect("key")).collect()
@@ -252,7 +253,7 @@ fn a_whole_directory_round_trips() {
     let verified = handover.verify(&member()).expect("verified");
     let names: Vec<(&str, bool)> = handover.file.records.iter().map(|record| (record.name.as_str(), record.len.is_some())).collect();
     assert_eq!(names.len(), crate::persistence::RECORD_FILES.len(), "each record is named, there or not: {names:?}");
-    assert!(names.contains(&(LOG, true)) && names.contains(&("vote-floor.bin", false)));
+    assert!(names.contains(&(LOG, true)) && names.contains(&("vote-floor.bin", true)));
     assert_eq!((verified.signed_up_to, verified.domain, &verified.lock), (565, Domain::Prepare, &whole.lock));
     let hashes: Vec<B256> = verified.blocks.iter().map(|block| block.hash).collect();
     assert_eq!(hashes, [whole.middle.hash, whole.top.hash], "above the commit, up to the lock");
@@ -337,8 +338,10 @@ fn an_export_reads_marks_the_directory_and_opens_no_key() {
     let looked = exported.as_ref().map(|exported| second_look(&read(exported), &whole.sealed.dir));
     let mut after = tree(&whole.sealed.dir);
     assert!(matches!(looked, Ok(Ok(_))), "{exported:?}");
-    // The one name that is new is the mark.
-    assert!(after.remove(&whole.sealed.dir.join(MARK)).is_some());
+    // The two names that are new are the marks.
+    for mark in [MARK, FLOOR] {
+        assert!(after.remove(&whole.sealed.dir.join(mark)).is_some(), "{mark}");
+    }
     for tree in [&mut before, &mut after] {
         tree.remove(&whole.sealed.dir).expect("the directory itself");
     }
@@ -1180,7 +1183,7 @@ fn halted_on(dir: &Path, block: &Block, number: Option<u64>, holder: u64) -> cra
 }
 
 fn export_on(sealed: &Sealed, block: Option<B256>) -> Result<Exported, HandoverError> {
-    super::export_halted(&sealed.dir, &sealed.out(), &member(), &sealed.logs(), 1_766_500_000, block)
+    super::export_halted(&sealed.dir, &sealed.out(), &member(), &sealed.logs(), 1_766_500_000, block, |_| ())
 }
 
 /// A member that has halted on a refused commit is exported only with that very
@@ -1733,7 +1736,121 @@ fn a_record_that_moves_after_the_mark_gives_no_file() {
     assert!(!whole.sealed.out().exists());
 }
 
-/// The mark is durable before the file is there: without it nothing is given out.
+/// The directory of [`whole`] with the vote-floor file each kind of start has left
+/// there, and the state and floor the export leaves.
+const FLOOR_FILES: [(&str, Option<(u8, u64)>, u8, u64); 4] = [
+    ("none, as an earlier build leaves it", None, 9, 0),
+    ("a floor of an earlier build", Some((1, 500)), 8, 500),
+    ("a record without a floor", Some((9, 0)), 9, 0),
+    ("a floor with its lock", Some((8, 500)), 8, 500),
+];
+
+fn with_floor_file(before: Option<(u8, u64)>) -> Whole {
+    let whole = whole();
+    if let Some((state, floor)) = before {
+        for file in [FLOOR, "vote-abstain.bin"].iter().take(if floor > 0 { 2 } else { 1 }) {
+            crate::persistence::write_floor_state(&whole.sealed.dir.join(file), state, floor).expect("written");
+        }
+    }
+    whole
+}
+
+/// The state and the floor in the vote-floor file.
+fn floor_file(dir: &Path) -> Option<(u8, u64)> {
+    let raw = std::fs::read(dir.join(FLOOR)).ok()?;
+    Some((raw[8], u64::from_le_bytes(raw[9..17].try_into().expect("8 bytes"))))
+}
+
+/// After an export no earlier build takes the directory, whatever its vote-floor
+/// file was, and the vote log is as it was. The second look finds what the file
+/// names, and an export made again gives the same bytes and writes nothing.
+#[test]
+fn an_export_keeps_earlier_builds_out() {
+    for (what, before, state, floor) in FLOOR_FILES {
+        let whole = with_floor_file(before);
+        let sealed = &whole.sealed;
+        let log = std::fs::read(sealed.dir.join(LOG)).expect("read");
+        let evidence = sealed.store().start_evidence().expect("evidence");
+        let exported = sealed.export().unwrap_or_else(|err| panic!("{what}: {err}"));
+        assert_eq!(floor_file(&sealed.dir), Some((state, floor)), "{what}");
+        assert!(crate::persistence::an_earlier_build_refuses(&sealed.dir), "{what}");
+        assert_eq!(std::fs::read(sealed.dir.join(LOG)).expect("read"), log, "{what}");
+        let after = sealed.store().start_evidence().expect("evidence");
+        assert_eq!((after.floor, after.signed, after.lock), (evidence.floor, evidence.signed, evidence.lock), "{what}");
+        second_look(&read(&exported), &sealed.dir).unwrap_or_else(|err| panic!("{what}: {err}"));
+
+        let (there, bytes) = (tree(&sealed.dir), std::fs::read(&exported.path).expect("read"));
+        std::fs::remove_dir_all(sealed.out()).expect("lost");
+        let told = std::cell::Cell::new(0);
+        let again = super::export_halted(&sealed.dir, &sealed.out(), &member(), &sealed.logs(), 1_766_599_999, None, |_| told.set(told.get() + 1));
+        assert_eq!(std::fs::read(again.expect("again").path).expect("read"), bytes, "{what}");
+        assert_eq!((tree(&sealed.dir), told.get()), (there, 0), "{what}: nothing is written");
+    }
+}
+
+/// Cut off at each write into the directory: before the first one nothing has
+/// changed, and from it on no earlier build takes the directory. There is no file
+/// before both marks stand, and the same export goes on from each place.
+#[test]
+fn an_export_that_is_cut_off_leaves_no_way_back_to_an_earlier_build() {
+    use crate::persistence::{an_earlier_build_refuses, write_cut};
+    for (what, before, state, floor) in FLOOR_FILES {
+        for writes in 0.. {
+            let whole = with_floor_file(before);
+            let sealed = &whole.sealed;
+            let refused_before = an_earlier_build_refuses(&sealed.dir);
+            write_cut::after(Some(writes));
+            let done = sealed.export();
+            write_cut::after(None);
+            if done.is_ok() {
+                assert_eq!(writes, if refused_before { 1 } else { 2 }, "{what}: one write for each mark");
+                break;
+            }
+            assert!(!sealed.out().exists(), "{what}: cut after {writes}");
+            assert!(!sealed.dir.join(MARK).exists(), "{what}: cut after {writes}, the last mark is the one that retires it");
+            assert_eq!(an_earlier_build_refuses(&sealed.dir), refused_before || writes > 0, "{what}: cut after {writes}");
+            let exported = sealed.export().unwrap_or_else(|err| panic!("{what}: cut after {writes}: {err}"));
+            assert_eq!(floor_file(&sealed.dir), Some((state, floor)), "{what}: cut after {writes}");
+            second_look(&read(&exported), &sealed.dir).unwrap_or_else(|err| panic!("{what}: cut after {writes}: {err}"));
+        }
+    }
+}
+
+/// The warning comes once every refusal is behind and before the first write.
+#[test]
+fn an_export_says_that_there_is_no_way_back_before_it_writes() {
+    let whole = whole();
+    let sealed = &whole.sealed;
+    let before = tree(&sealed.dir);
+    let told = std::cell::RefCell::new(Vec::new());
+    let export = |logs: &[PathBuf]| {
+        super::export_halted(&sealed.dir, &sealed.out(), &member(), logs, 1, None, |line| {
+            assert_eq!(tree(&sealed.dir), before, "nothing is written yet");
+            assert!(sealed.out().join("handover.json.part").exists(), "the file is whole and checked");
+            told.borrow_mut().push(line.to_owned());
+        })
+    };
+    export(&[]).expect_err("no logs");
+    assert!(told.borrow().is_empty(), "a refusal says nothing of it");
+    export(&sealed.logs()).expect("export");
+    assert_eq!(*told.borrow(), [export::NO_WAY_BACK]);
+}
+
+/// The vote-floor file is a record as before: one that changes after the export is
+/// seen, and the export made again does not mend it.
+#[test]
+fn a_floor_file_that_is_changed_after_the_export_is_seen() {
+    let whole = whole();
+    let sealed = &whole.sealed;
+    let exported = read(&sealed.export().expect("export"));
+    std::fs::remove_file(sealed.dir.join(FLOOR)).expect("gone");
+    assert!(matches!(second_look(&exported, &sealed.dir), Err(HandoverError::Changed(names)) if names == FLOOR));
+    std::fs::remove_dir_all(sealed.out()).expect("lost");
+    assert!(matches!(sealed.export(), Err(HandoverError::OtherFile { .. })));
+    assert!(!sealed.dir.join(FLOOR).exists());
+}
+
+/// The marks are durable before the file is there: without them nothing is given out.
 #[test]
 fn no_file_is_given_out_without_the_mark() {
     use crate::persistence::write_cut;
@@ -1742,7 +1859,12 @@ fn no_file_is_given_out_without_the_mark() {
     write_cut::after(Some(0));
     let err = sealed.refused();
     write_cut::after(None);
+    assert!(matches!(&err, HandoverError::Store(crate::persistence::StoreError::Io { path, .. }) if path.ends_with(FLOOR)), "{err:?}");
+    write_cut::after(Some(1));
+    let err = sealed.export().expect_err("no second mark");
+    write_cut::after(None);
     assert!(matches!(&err, HandoverError::Store(crate::persistence::StoreError::Io { path, .. }) if path.ends_with(MARK)), "{err:?}");
+    assert!(!sealed.out().exists());
 
     // The same by the disk itself: the directory cannot be written to.
     std::fs::set_permissions(&sealed.dir, std::fs::Permissions::from_mode(0o500)).expect("mode");

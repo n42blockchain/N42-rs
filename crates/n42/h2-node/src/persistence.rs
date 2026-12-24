@@ -371,7 +371,7 @@ pub fn checkpoint_lock_above_view_refusals() -> u64 {
     LOCK_ABOVE_VIEW_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// AM43: the vote floor of a node that started without its journal.
-const VOTE_FLOOR_FILE: &str = "vote-floor.bin";
+pub(crate) const VOTE_FLOOR_FILE: &str = "vote-floor.bin";
 
 /// How an operator works out a floor above 0 for a key whose record is lost.
 /// Every text that asks for such a floor ends with it.
@@ -400,6 +400,8 @@ const STATE_ORDINARY: u8 = 9;
 /// The same where the log holds no record yet and nothing else shows one. The
 /// start goes on to another state before the log gets its first entry.
 const STATE_BEGUN: u8 = 11;
+/// A floor in force together with its lock.
+const STATE_SET: u8 = 8;
 /// The highest state that an earlier build knows.
 const STATE_OF_EARLIER_BUILDS: u8 = 1;
 const VOTE_FLOOR_LEN: usize = 8 + 1 + 8 + 4;
@@ -1188,6 +1190,24 @@ impl ConsensusStore {
     /// The handover file that a start here took.
     pub(crate) fn handover_mark(&self) -> Result<Option<HandoverMark>, StoreError> {
         read_handover_mark(&self.dir)
+    }
+
+    /// The vote-floor file as an export leaves it: a state that no earlier build
+    /// takes, which says what the file says now. `None` where it is so already.
+    /// The directory holds a log with records, and its member does not abstain.
+    pub(crate) fn floor_file_for_export(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        let state = read_floor_state(&self.dir.join(VOTE_FLOOR_FILE))?;
+        Ok(match state {
+            None | Some((STATE_BEGUN, _)) => Some(floor_file(STATE_ORDINARY, 0)),
+            // Beside a signature, as at a start (`mark_started`).
+            Some((STATE_OF_EARLIER_BUILDS, held)) => Some(floor_file(STATE_SET, held)),
+            Some(_) => None,
+        })
+    }
+
+    /// Writes what [`Self::floor_file_for_export`] gave, durably.
+    pub(crate) fn write_floor_file(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        replace_durably(&self.dir.join(VOTE_FLOOR_FILE), bytes)
     }
 
     /// Marks the directory as one that is never started again, durably, and
@@ -2515,7 +2535,7 @@ pub(crate) fn write_vote_floor(path: &Path, record: VoteFloorRecord) -> Result<(
     let (state, floor) = match record {
         VoteFloorRecord::Absent => return Ok(()),
         VoteFloorRecord::NoFloor => (10u8, 0u64),
-        VoteFloorRecord::Set(floor) => (8u8, floor),
+        VoteFloorRecord::Set(floor) => (STATE_SET, floor),
         VoteFloorRecord::SetAlone(floor) => (1u8, floor),
         VoteFloorRecord::Lost(floor) => (2u8, floor),
         VoteFloorRecord::Collected { floor, lost } => (if lost { 4u8 } else { 3u8 }, floor),
@@ -2527,13 +2547,18 @@ pub(crate) fn write_vote_floor(path: &Path, record: VoteFloorRecord) -> Result<(
 
 /// Writes `state` and `floor` as [`write_vote_floor`] does, whatever they say.
 pub(crate) fn write_floor_state(path: &Path, state: u8, floor: u64) -> Result<(), StoreError> {
+    replace_durably(path, &floor_file(state, floor))
+}
+
+/// The bytes of a vote-floor file.
+fn floor_file(state: u8, floor: u64) -> Vec<u8> {
     let mut buf = Vec::with_capacity(VOTE_FLOOR_LEN);
     buf.extend_from_slice(VOTE_FLOOR_MAGIC);
     buf.push(state);
     buf.extend_from_slice(&floor.to_le_bytes());
     let crc = crc32(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
-    replace_durably(path, &buf)
+    buf
 }
 
 /// Puts `bytes` at `path`: a temporary file, synced, renamed, and the

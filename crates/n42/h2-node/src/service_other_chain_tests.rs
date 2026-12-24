@@ -243,7 +243,8 @@ async fn again_with(
 ) -> (Rig, std::path::PathBuf, std::path::PathBuf) {
     let set = m.rig.svc.engine.epoch_manager().current_validator_set().clone();
     let (keys, engine) = (m.rig.keys.clone(), &m.rig.svc.engine);
-    let state = (engine.current_view(), engine.locked_qc().clone(), engine.last_committed_qc().clone());
+    let kept = crate::persistence::checkpoint_from(engine);
+    let state = (kept.view, kept.locked_qc, kept.last_committed_qc);
     let (path, dir) = (m.path.clone(), m.dir.clone());
     drop(m);
     let mut rig = node_in_with_vote_log(&keys, &set, 0, None, Arc::new(Records::default())).await;
@@ -1290,6 +1291,59 @@ async fn a_later_commit_shows_the_one_without_a_header_on_another_chain() {
             assert_eq!(committed_events(&events), Vec::<u64>::new(), "{what}");
             let expected = if late { Moved { lock: after.lock, last_commit: after.last_commit, ..before } } else { before };
             assert_eq!(after, expected, "{what}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Two commits wait for their headers when the node stops. The checkpoint
+/// names the lower one, the lock is the higher one, and nothing the node says
+/// or serves after the start is lower than before. The headers of the higher
+/// one are compared with the lower one as without a restart.
+#[tokio::test]
+async fn two_commits_without_headers_are_both_there_after_a_restart() {
+    for fits in [true, false] {
+        let Chain { m, two, three, .. } = chain(&format!("both-{fits}")).await;
+        let (path, dir, ours) = (m.path.clone(), m.dir.clone(), m.ours.1.clone());
+        let four = block_with_qc(4, three.0, 8, Vec::new());
+        let five = block_with_qc(5, four.0, 10, Vec::new());
+        let first = if fits { four.0 } else { block_with_qc(4, three.0, 7, Vec::new()).0 };
+        let mut m = m;
+        for (view, block) in [(8, first), (10, five.0)] {
+            let qc = commit_qc(&m.rig, view, block);
+            m.rig.svc.accept_message(decide(qc));
+            drained(&mut m.rig).await;
+        }
+        let told = |rig: &Rig| {
+            let engine = &rig.svc.engine;
+            (engine.current_view(), engine.least_vote_floor(), engine.view_report_certificate().map(|(cert, view)| (view, cert.view())))
+        };
+        let (before, said) = (moved(&m.rig, &dir), told(&m.rig));
+        assert_eq!((before.last_commit, before.lock), ((five.0, 10), (five.0, 10)));
+        let kept = crate::persistence::checkpoint_from(&m.rig.svc.engine);
+        assert_eq!((kept.last_committed_qc.block_hash, kept.locked_qc.block_hash), (first, five.0), "fits {fits}");
+        let store = crate::persistence::ConsensusStore::open(dir.join("evidence")).expect("a store");
+        store.save(&kept).expect("saved");
+        let lowest = store.start_evidence().expect("evidence").least_floor(crate::start_rules::ElHead::GENESIS);
+        assert!(lowest >= 10, "the start rules see the lock: {lowest}");
+
+        let (mut rig, _, dir) = again(m, &[&ours, &two.1, &three.1]).await;
+        let after = moved(&rig, &dir);
+        assert_eq!(after, Moved { forkchoices: after.forkchoices.clone(), ..before }, "fits {fits}");
+        let now = told(&rig);
+        assert!(now.0 >= said.0 && now.1 >= said.1 && now.2 >= said.2, "{now:?} after {said:?}");
+        assert!(rig.svc.engine.known_commits().contains(&first), "fits {fits}");
+        assert_eq!(crate::persistence::checkpoint_from(&rig.svc.engine).last_committed_qc.block_hash, first);
+
+        for block in [&five, &four] {
+            rig.svc.remember_block(block.0, &block.1);
+            rig.svc.remember_imported(block.0);
+        }
+        drained(&mut rig).await;
+        assert_eq!(crate::safety_halt::load(&path).is_some(), !fits, "fits {fits}");
+        assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(if fits { five.0 } else { three.0 }));
+        if fits {
+            assert_eq!(crate::persistence::checkpoint_from(&rig.svc.engine).last_committed_qc.block_hash, five.0);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -583,9 +583,20 @@ impl<E: ExecutionLayer> H2Service<E> {
                 None => return,
             },
         };
-        let last = self.engine.last_committed_qc();
-        let (last, later) = (last.block_hash, last.view > qc.view);
+        self.check_restored_commit();
+        let view = qc.view;
         self.engine.restore_placed_commit(marker.hash, height, qc);
+        // A checkpoint names a commit that still waited for its place; the lock
+        // is then the last one.
+        let kept = self.engine.trusted_last_committed_qc().filter(|kept| kept.view > view).cloned();
+        if let Some(kept) = kept.filter(|_| self.engine.take_lock_as_last_commit()) {
+            self.note_el_links(kept.block_hash, height, Some(marker.hash)).await;
+            if !self.engine.on_placed_chain(kept.block_hash) {
+                self.hold_commit(kept);
+            }
+        }
+        let last = self.engine.last_committed_qc();
+        let (last, later) = (last.block_hash, last.view > view);
         if last != B256::ZERO && last != marker.hash {
             self.restored_waiting = later;
             self.note_el_links(last, height, Some(marker.hash)).await;

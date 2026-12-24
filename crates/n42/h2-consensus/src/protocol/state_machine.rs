@@ -2304,6 +2304,34 @@ impl ConsensusEngine {
         self.round_state.last_committed_qc()
     }
 
+    /// The commit a checkpoint names: the last one, or while the lock is that
+    /// last one, the lowest that still waits for its place below it. So both
+    /// are there after a restart, which takes the lock as the last commit again
+    /// ([`Self::take_lock_as_last_commit`]).
+    pub fn checkpoint_commit(&self) -> &QuorumCertificate {
+        let (last, lock) = (self.round_state.last_committed_qc(), self.persistable_lock());
+        if !self.committed_head.active || (lock.view, lock.block_hash) != (last.view, last.block_hash) {
+            return last;
+        }
+        self.committed_head.waiting_before(last.view).unwrap_or(last)
+    }
+
+    /// After a restart: a lock that verifies as a commit above the restored one
+    /// is the last commit, and the restored one waits for its place. `false`
+    /// when the lock is no such commit.
+    pub fn take_lock_as_last_commit(&mut self) -> bool {
+        let Some(restored) = self.trusted_last_committed_qc().cloned() else { return false };
+        let lock = self.round_state.locked_qc().clone();
+        if lock.view <= restored.view || self.verify_commit_qc_strict(&lock).is_err() {
+            return false;
+        }
+        if let Err(err) = self.note_verified_commit(restored.block_hash, restored) {
+            tracing::error!(target: "n42::cl::engine", %err, "the restored commit could not be compared");
+        }
+        self.round_state.restore_last_commit(lock);
+        true
+    }
+
     /// Marks the restored `last_committed_qc` as one that failed the full
     /// commit-domain check at load: the shortcuts that take a QC equal to
     /// it as already verified stop doing so, and such a QC is checked like

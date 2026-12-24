@@ -296,6 +296,13 @@ impl RoundState {
         self.consecutive_timeouts = 0;
     }
 
+    /// The last commit as a restart finds it: never a lower one.
+    pub(super) fn restore_last_commit(&mut self, commit_qc: QuorumCertificate) {
+        if commit_qc.view > self.last_committed_qc.view {
+            self.last_committed_qc = commit_qc;
+        }
+    }
+
     /// Advances to a new view, resetting the phase.
     /// Enforces monotonicity: the view can only move forward.
     pub fn advance_view(&mut self, new_view: ViewNumber) {

@@ -479,6 +479,14 @@ impl CommittedHeadRule {
         missing.into_iter().max_by_key(|other| other.view).cloned()
     }
 
+    /// The lowest commit that waits for its place above the placed one and was
+    /// certified before `view`.
+    pub(super) fn waiting_before(&self, view: ViewNumber) -> Option<&QuorumCertificate> {
+        let (_, base_view) = self.certified?;
+        let waits = self.pending.iter().chain(&self.aside).filter(|(hash, qc)| qc.block_hash == *hash);
+        waits.map(|(_, qc)| qc).filter(|qc| qc.view > base_view && qc.view < view).min_by_key(|qc| qc.view)
+    }
+
     fn conflict_with_left_out(&mut self, commit: (B256, u64), qc: QuorumCertificate, other: QuorumCertificate) {
         if self.conflict.is_none() {
             tracing::error!(target: "n42::cl::committed_head", commit = %commit.0, height = commit.1, view = qc.view,

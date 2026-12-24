@@ -1883,7 +1883,7 @@ pub fn checkpoint_from(engine: &n42_h2_consensus::ConsensusEngine) -> ConsensusC
         view: engine.current_view(),
         // AM35: the lock only once its block is durable here.
         locked_qc: engine.persistable_lock().clone(),
-        last_committed_qc: engine.last_committed_qc().clone(),
+        last_committed_qc: engine.checkpoint_commit().clone(),
         consecutive_timeouts: engine.consecutive_timeouts(),
         last_voted_view: engine.last_voted_view(),
         last_commit_voted_view: engine.last_commit_voted_view(),

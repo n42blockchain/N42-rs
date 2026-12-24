@@ -4576,6 +4576,15 @@ where
                 }
                 continue;
             }
+            // The transaction needs bytecode this node does not hold
+            // (`unknown_code`, which has said so): this node cannot build it
+            // in, and nothing of it was kept. It says nothing against the
+            // transaction, so it is refused as one a full block leaves out:
+            // it and the sender's later ones wait for another block.
+            Err(BlockExecutionError::Internal(err)) if err.is_other::<crate::unknown_code::CodeUnknownToBlock>() => {
+                refuse!(&pool_tx, InvalidPoolTransactionError::ExceedsGasLimit(pool_tx.gas_limit(), block_gas_limit));
+                continue;
+            }
             // this is an error that we should treat as fatal for this attempt
             Err(err) => return Err(PayloadBuilderError::evm(err)),
         };
@@ -6389,33 +6398,43 @@ mod includability_tests {
         candidate(address(sender), nonce, TransactionSigned::from(reth_ethereum_primitives::TransactionSigned::from(signed)))
     }
 
-    /// A transfer to an account whose code this node does not hold: the serial
-    /// builder's attempt fails, naming the code hash, and the parallel one
-    /// never puts the transfer in a block.
+    /// A transfer to an account whose code this node does not hold is left out
+    /// with its sender's later ones, and the block is built from the others.
+    /// Any other failure of the database still ends the build: here a block
+    /// hash the provider does not know.
     #[test]
-    fn a_build_does_not_take_a_missing_code_for_none() {
-        let hash = B256::repeat_byte(0xcd);
-        let accounts = vec![(address(11), 0, RICH), (address(12), 0, RICH), (address(900), 1, U256::ZERO)];
-        let txs = vec![call(11, 0, 100_000, address(600), 1, Bytes::new()), call(12, 0, 100_000, address(900), 1, Bytes::new())];
-        let build = |parallel: bool, missing: Option<(Address, B256)>| {
-            MISSING_CODE_FOR_TEST.with(|cell| cell.set(missing));
+    fn a_transaction_that_needs_a_missing_code_is_left_out_of_the_block() {
+        let (contract, hash) = (address(900), B256::repeat_byte(0xcd));
+        let accounts = vec![(address(11), 0, RICH), (address(12), 0, RICH), (address(13), 0, RICH), (contract, 1, U256::ZERO)];
+        let txs = vec![
+            call(11, 0, 100_000, address(600), 1, Bytes::new()),
+            call(12, 0, 100_000, contract, 1, Bytes::new()),
+            call(12, 1, 100_000, address(601), 1, Bytes::new()),
+            call(13, 0, 100_000, address(602), 1, Bytes::new()),
+        ];
+        let build = |parallel: bool, missing: Option<B256>, code: Option<Bytes>| {
+            MISSING_CODE_FOR_TEST.with(|cell| cell.set(missing.map(|hash| (contract, hash))));
+            CODE_FOR_TEST.with(|cell| *cell.borrow_mut() = code.map(|code| (contract, code)).into_iter().collect());
             PARALLEL_BUILD_FOR_TEST.with(|on| on.set(Some(parallel)));
             let listed = Listed { txs: txs.clone().into(), refused: Vec::new() };
             let built = try_build_from_with(osaka_chain(), osaka_chain(), None, None, &accounts, Box::new(listed));
             PARALLEL_BUILD_FOR_TEST.with(|on| on.set(None));
+            CODE_FOR_TEST.with(|cell| cell.borrow_mut().clear());
             MISSING_CODE_FOR_TEST.with(|cell| cell.set(None));
             built
         };
         for parallel in [false, true] {
-            let block = build(parallel, None).expect("an account without code");
-            assert_eq!(block.body().transactions.len(), 2, "parallel {parallel}");
+            let block = build(parallel, None, None).expect("an account without code");
+            assert_eq!(block.body().transactions.len(), 4, "parallel {parallel}");
+            let block = build(parallel, Some(hash), None).expect("the block is built");
+            let mut senders = block.senders().to_vec();
+            senders.sort_unstable();
+            assert_eq!(senders, [address(11), address(13)], "parallel {parallel}");
         }
-        let err = build(false, Some((address(900), hash))).expect_err("no code to run");
-        assert!(err.to_string().contains(&hash.to_string()), "the error names the code hash: {err}");
-        match build(true, Some((address(900), hash))) {
-            Err(err) => assert!(err.to_string().contains(&hash.to_string()), "the error names the code hash: {err}"),
-            Ok(block) => assert_eq!(block.senders(), [address(11)], "the transfer is left out"),
-        }
+        // blockhash(number - 2), which the provider does not have.
+        let asks = Bytes::from_static(&[0x60, 0x02, 0x43, 0x03, 0x40, 0x50, 0x00]);
+        let err = build(false, None, Some(asks)).expect_err("another failure ends the build");
+        assert!(err.to_string().contains("asks for the hash of block"), "{err}");
     }
 
     /// Item 3, EIP-7702 on the N42 paths: a block of plain transfers, a

@@ -2419,6 +2419,7 @@ async fn a_start_without_the_last_block_serves_the_commit_below_until_it_is_held
         for _ in 0..3 {
             let el = rig.svc.driver.execution_layer_arc();
             assert_eq!(resolve_serve_ceiling(&*el, rig.svc.serve_ceiling()).await, (2, None), "{what}");
+            assert_eq!(rig.svc.transport.advertised_height(), Some(2), "{what}");
             let now = moved(&rig, &dir);
             assert_eq!((now.placed, now.served_qc, now.height), (Some(three.0), Some(three.0), None), "{what}");
             assert_eq!(now.marker, before.marker, "{what}");
@@ -2427,6 +2428,7 @@ async fn a_start_without_the_last_block_serves_the_commit_below_until_it_is_held
         hold(&rig, &three.1);
         look(&mut rig).await;
         assert_eq!((rig.svc.serve_ceiling(), rig.svc.held_below_placed), (ServeCeiling::Height(3), None), "{what}");
+        assert_eq!(rig.svc.transport.advertised_height(), Some(3), "{what}");
         look(&mut rig).await;
         assert_eq!((rig.svc.serve_ceiling(), moved(&rig, &dir).placed), (ServeCeiling::Height(3), Some(three.0)), "{what}");
         let _ = std::fs::remove_dir_all(&dir);

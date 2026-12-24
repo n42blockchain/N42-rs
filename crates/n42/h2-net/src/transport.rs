@@ -2912,6 +2912,15 @@ impl H2V4Transport {
         }
     }
 
+    /// The head height advertised to peers; `None` when the swarm runs off the
+    /// loop, which holds it.
+    pub const fn advertised_height(&self) -> Option<u64> {
+        match &self.inner {
+            Inner::Inline(core) => Some(core.advertised_height),
+            Inner::OffLoop(_) => None,
+        }
+    }
+
     /// Sets the head height advertised to peers.
     pub fn set_advertised_height(&mut self, height: u64) {
         match &mut self.inner {

@@ -100,6 +100,12 @@
   截断推迟到提交（`prune_rows_deferred`），不先截断的话整段追加会写在被裁掉的字节之后；
   测试 `append_encoded_rows_after_a_deferred_prune_matches_per_row_append`。
   `static_file/writer.rs` 在上游的延迟截断之后再做 `N42_SF_DROP_CACHE` 的页缓存释放
+- `crates/storage/provider/src/providers/static_file/n42_unfinished.rs`（N42 新增文件）：新静态文件按“数据文件、`.off`、
+  `.conf`”的顺序建立，在写 `.conf` 之前被杀掉（或磁盘写满）会留下一个空的数据文件，上游从此每次启动都拒绝。以读写方式
+  打开目录、拿到写锁之后（`static_file/manager.rs` 的 `StaticFileProviderInner::new`，只加一处调用），每个段**最后**一个
+  没有 `.conf`、也没有任何行的数据文件连同 `.off` 改名为 `<名字>.aside`（不删除），打一行 WARN，继续启动；下一个块重新
+  建立它。其余没有 `.conf` 的文件（有行的、不是最后一个的、一个段里有两个的）照旧拒绝；只读打开什么都不动。
+  测试在 `static_file/n42_unfinished_tests.rs`
 - `crates/storage/provider/src/providers/n42_save_watch.rs`（N42 新增文件）：一次落盘（`save_blocks` 到同一
   provider 的 `commit` 返回）运行超过 30 s 时，由独立线程写一行 `error`（区块范围、当前步骤，RocksDB 步骤带表名），
   此后每 30 s 重复，结束时一行 `info`；只报告，不结束进程。`DatabaseProvider` 为此多了 `n42_save` 字段，

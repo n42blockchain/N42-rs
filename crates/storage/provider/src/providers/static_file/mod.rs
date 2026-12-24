@@ -19,6 +19,7 @@ mod n42_sf;
 mod writer_tests;
 
 // N42: a new static file whose `.conf` was not written before a kill.
+mod n42_unfinished;
 #[cfg(test)]
 mod n42_unfinished_tests;
 

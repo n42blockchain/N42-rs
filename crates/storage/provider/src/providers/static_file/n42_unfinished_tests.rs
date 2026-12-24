@@ -116,6 +116,13 @@ fn any_other_file_without_its_conf_is_refused() {
     lose(dir.path(), "10_19");
     assert_refused(dir.path());
 
+    // The same without its `.off`.
+    let offsets = dir.path().join(format!("{senders}_10_19.off"));
+    let bytes = std::fs::read(&offsets).unwrap();
+    std::fs::remove_file(&offsets).unwrap();
+    assert_refused(dir.path());
+    std::fs::write(&offsets, bytes).unwrap();
+
     // An empty data file, but offsets that speak of rows.
     std::fs::write(dir.path().join(format!("{senders}_10_19")), b"").unwrap();
     assert_refused(dir.path());

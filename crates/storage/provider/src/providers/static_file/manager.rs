@@ -350,6 +350,11 @@ impl<N: NodePrimitives> StaticFileProviderInner<N> {
         } else {
             None
         };
+        if _lock_file.is_some() {
+            // N42: a new file without its `.conf`, left by a kill, must not stop the start.
+            super::n42_unfinished::set_unfinished_file_aside(path.as_ref())
+                .map_err(ProviderError::other)?;
+        }
 
         let mut blocks_per_file = StaticFileMap::default();
         for segment in StaticFileSegment::iter() {

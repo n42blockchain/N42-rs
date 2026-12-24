@@ -842,3 +842,33 @@ fn the_only_validator_starts_a_new_chain() {
     assert_eq!(store.check_plain_start(None, GENESIS).expect("goes on").floor, FloorStart::Floor(0));
     assert_eq!(store.check_plain_start(Some(20), GENESIS).expect("goes on").floor, FloorStart::Floor(20));
 }
+
+/// A floor that was collected in an earlier run is the least one for the next,
+/// and no floor by itself: the start has none in force and names no kind of one.
+#[test]
+fn a_collected_floor_is_collected_anew_after_a_restart() {
+    let dir = dir();
+    assert_eq!(start(dir.path(), None, GENESIS).expect("abstains"), FloorStart::Abstain);
+    member_store(dir.path()).vote_log().expect("log").record_collected_floor(24).expect("collected");
+    let plan = member_store(dir.path()).check_start_rules(None, GENESIS).expect("starts");
+    assert_eq!((plan.floor, plan.least_floor()), (FloorStart::Abstain, 24));
+}
+
+/// The mark of a handover start is known by its first bytes as well, whatever its
+/// checksum says.
+#[test]
+fn a_mark_of_another_form_is_not_read() {
+    use crate::persistence::{crc32, write_handover_mark, HandoverMark, HandoverStep, HANDOVER_START_FILE};
+    let dir = dir();
+    let mark = HandoverMark { file: B256::ZERO, token: B256::ZERO, floor: 9, signed_up_to: 5, step: HandoverStep::Begun, ended_under: None };
+    write_handover_mark(dir.path(), mark).expect("written");
+    assert!(member_store(dir.path()).handover_mark().expect("readable").is_some());
+    let path = dir.path().join(HANDOVER_START_FILE);
+    let mut bytes = std::fs::read(&path).expect("bytes");
+    bytes[7] = b'3';
+    let end = bytes.len() - 4;
+    let sum = crc32(&bytes[..end]).to_le_bytes();
+    bytes[end..].copy_from_slice(&sum);
+    std::fs::write(&path, bytes).expect("written");
+    member_store(dir.path()).handover_mark().expect_err("not read");
+}

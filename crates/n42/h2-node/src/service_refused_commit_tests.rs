@@ -313,9 +313,12 @@ async fn an_execution_since_the_halt_is_noted_on_the_disk() {
     within(rig.svc.look_at_execution_halt()).await;
     assert_eq!(on_record(&rig, dir.path()), first, "not asked again at once");
     tokio::time::sleep(Duration::from_millis(1_050)).await;
+    // People have moved the halt file away meanwhile.
+    std::fs::remove_file(crate::execution_halt::halt_path(dir.path())).expect("moved");
     within(rig.svc.look_at_execution_halt()).await;
     let noted = on_record(&rig, dir.path());
     assert!(noted.executed_at_ms.is_some());
+    assert!(!crate::execution_halt::halt_path(dir.path()).exists(), "a note does not bring it back");
     assert_eq!(crate::execution_halt::RefusedCommit { executed_at_ms: None, ..noted.clone() }, first);
     assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"));
     assert!(!signs_a_timeout(&mut rig).await);
@@ -387,6 +390,8 @@ async fn the_record_gets_the_blocks_certificate_later() {
             decided(&mut rig, view, block).await;
         }
         decided(&mut rig, view + 1, other).await;
+        assert_eq!(rig.svc.commit_certificate_of(block).map(|qc| (qc.view, qc.block_hash)), followed.then_some((view, block)));
+        assert_eq!(rig.svc.commit_certificate_of(other).map(|qc| qc.view), Some(view + 1));
         within(rig.svc.look_at_execution_halt()).await;
         assert_eq!(on_record(&rig, dir.path()).commit_qc.map(|qc| qc.block_hash), followed.then_some(block));
     }

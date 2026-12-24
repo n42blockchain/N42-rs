@@ -1059,3 +1059,15 @@ fn a_file_above_the_view_waited_for_is_not_left_out() {
 
 #[path = "start_range_tests.rs"]
 mod start_range_tests;
+
+/// A halt that the new directory already holds refuses the file.
+#[test]
+fn a_halted_directory_takes_no_file() {
+    for (name, why) in [("safety-halt.json", "a safety halt"), ("execution-halt.json", "execution layer refused")] {
+        let moved = Move::new();
+        moved.check(F).expect("starts before");
+        std::fs::write(moved.new.join(name), b"").expect("a halt");
+        let refusal = moved.refused(F);
+        assert!(refusal.contains(why), "{refusal}");
+    }
+}

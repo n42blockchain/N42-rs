@@ -1340,3 +1340,30 @@ async fn a_bar_that_could_not_be_written_is_written_later() {
     assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Given { floor: 32, barred: true });
     assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Abstaining);
 }
+
+/// A commit whose block no header links to the placed commit ends no wait. The
+/// headers between the two come, and it does.
+#[tokio::test]
+async fn a_commit_without_a_shown_place_ends_nothing() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let (mut rig, _) = with_a_collected_floor(dir.path()).await;
+    rig.svc = rig.svc.with_committed_head_rule_for_tests().with_committed_head_file(dir.path().join("committed-head.bin"));
+    let a = block(1, ID.genesis_hash);
+    let b = block(2, a.0);
+    let c = block(3, b.0);
+    for (hash, header, body) in [&a, &c] {
+        rig.svc.remember_block(*hash, header);
+        rig.svc.remember_body(*hash, body.clone());
+        rig.svc.remember_imported(*hash);
+    }
+    commit_in(&mut rig, 5, a.0);
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    commit_in(&mut rig, 33, c.0);
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    assert!(!rig.svc.engine.on_placed_chain(c.0) && rig.svc.imported.contains(&c.0));
+    assert_eq!((rig.svc.commit_to_secure(), ended(&rig)), (None, false));
+    rig.svc.remember_block(b.0, &b.1);
+    rig.svc.remember_body(b.0, b.2);
+    rig.svc.remember_imported(b.0);
+    assert_eq!(end_of(&mut rig).await, VoteFloor::At(34));
+}

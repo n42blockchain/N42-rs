@@ -137,10 +137,11 @@ async fn a_member_halted_on_a_refused_commit_goes_on_listening() {
     rig.svc.halt_commit_invalid(B256::repeat_byte(0x33), Some(1), "refused".to_owned(), false);
     let a = committed(&mut rig, 1, ID.genesis_hash, 39);
     assert_eq!(rig.svc.engine.current_view(), 40, "it follows on");
-    for (view, highest) in [(50, 50), (60, 60), (55, 60)] {
+    for (view, highest) in [(1, 0), (20, 20), (50, 50), (60, 60), (55, 60)] {
         let message = commit_vote(&rig, view);
         hears(&mut rig, message).await;
-        assert_eq!((heard(dir.path()), counted(dir.path())), (Some((OwnKeyState::Waits, highest)), Some(true)), "{view}");
+        let expected = if highest == 0 { (None, None) } else { (Some((OwnKeyState::Waits, highest)), Some(true)) };
+        assert_eq!((heard(dir.path()), counted(dir.path())), expected, "{view}: above what was on record at the halt");
     }
     committed(&mut rig, 2, a, 80);
     steps_for(&mut rig, Duration::from_millis(1_500), ended).await;

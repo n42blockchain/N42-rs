@@ -268,6 +268,24 @@ fn a_member_that_lost_its_record_is_refused() {
     }
 }
 
+/// A member that waits because its key was heard elsewhere is no new one, also
+/// where its log and floor are gone: the flag is ignored and the member abstains.
+#[test]
+fn the_flag_is_ignored_beside_a_message_of_the_own_key() {
+    use n42_h2_consensus::{OwnKeyRecord, OwnKeyState};
+    let bundle = bundle();
+    let dir = imported(&bundle);
+    let plan = store(dir.path()).check_first_start(&bundle.start(20)).expect("taken");
+    store(dir.path()).begin_start(plan.plan()).expect("written");
+    let heard = OwnKeyRecord { state: OwnKeyState::Waits, view: 40, counted: true, messages: Vec::new() };
+    store(dir.path()).vote_log().expect("log").record_own_key(&heard).expect("written");
+    for file in ["vote-log.bin", "vote-floor.bin", "vote-abstain.bin"] {
+        std::fs::remove_file(dir.path().join(file)).expect("deleted");
+    }
+    let start = FirstStart { floor: None, ..bundle.start(20) };
+    assert!(ignored(dir.path(), &start).0.abstains());
+}
+
 /// Where the flag would be ignored a halt still refuses the start.
 #[test]
 fn a_halt_refuses_the_start_of_a_member_that_has_begun() {
@@ -295,7 +313,7 @@ fn a_directory_with_an_earlier_life_is_refused() {
     let bundle = bundle();
     let start = bundle.start(20);
     type Life<'a> = (&'a str, &'a dyn Fn(&Path), &'a str);
-    let lives: [Life<'_>; 11] = [
+    let lives: [Life<'_>; 12] = [
         ("moved", &|dir| store(dir).vote_log().expect("log").record_view(6).expect("a view"), "with records"),
         ("a cut log", &|dir| std::fs::write(dir.join("vote-log.bin"), b"").expect("cut"), "cut to 0 bytes"),
         ("a loss", &|dir| {
@@ -318,6 +336,11 @@ fn a_directory_with_an_earlier_life_is_refused() {
             committed_head_marker::write(&committed_head_marker::marker_path(dir), &marker).expect("marker");
         }, "the committed-head marker"),
         ("a handover", &|dir| std::fs::write(dir.join("handover-start.bin"), b"").expect("mark"), "handover"),
+        ("a handover's mark", &|dir| {
+            let step = crate::persistence::HandoverStep::Begun;
+            let mark = crate::persistence::HandoverMark { file: B256::ZERO, token: B256::ZERO, floor: 9, signed_up_to: 5, step, ended_under: None };
+            crate::persistence::write_handover_mark(dir, mark).expect("mark");
+        }, "was started with a handover file"),
         ("handed over", &|dir| std::fs::write(dir.join("handed-over"), b"").expect("mark"), "a handover file was written from this directory"),
         ("a halt", &|dir| std::fs::write(crate::safety_halt::evidence_path(dir), b"{}").expect("halt"), "a safety halt"),
         ("a halt's record alone", &|dir| std::fs::write(dir.join("fork-evidence.json"), b"").expect("record"), "a safety halt"),

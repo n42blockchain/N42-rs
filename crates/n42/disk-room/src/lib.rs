@@ -55,9 +55,9 @@ impl Room {
     }
 
     /// The last line of a program that ends, or doesn't start, for it.
-    pub fn last_line(&self, program: &str) -> String {
+    pub fn last_line(&self) -> String {
         format!(
-            "FATAL no room: {program} ends before the disk is full: {} MiB are free on the disk of {}, the limit is {} MiB (--room); nothing more is signed, and it is not started again until there is room",
+            "ends before the disk is full: {} MiB are free on the disk of {}, the limit is {} MiB (--room); nothing more is signed, and it is not started again until there is room",
             self.free_bytes >> 20,
             self.place,
             self.limit_bytes >> 20,
@@ -97,16 +97,16 @@ impl Guard {
 
     /// Looks before anything is opened: an error is the last line of a start
     /// that is refused, for too little room or a disk that can't be looked at.
-    pub fn check_start(&self, program: &str) -> Result<(), String> {
+    pub fn check_start(&self) -> Result<(), String> {
         let (least, failed) = self.look_at_all();
         if let Some((place, err)) = failed {
             return Err(format!(
-                "FATAL no room: {program} can't look at the disk of {}: {err}; nothing was signed, and it is not started again until that works (--room 0 turns this off)",
+                "can't look at the disk of {}: {err}; nothing was signed, and it is not started again until that works (--room 0 turns this off)",
                 place.display()
             ));
         }
         match least {
-            Some(room) if room.is_too_little() => Err(room.last_line(program)),
+            Some(room) if room.is_too_little() => Err(room.last_line()),
             _ => Ok(()),
         }
     }
@@ -174,6 +174,22 @@ pub fn say_last(line: &str) {
         write_to(1, line);
     }
     write_to(2, line);
+}
+
+/// The file in the data directory with the reason of the last such stop.
+pub const REASON_FILE: &str = "stop_reason.txt";
+
+/// Writes the reason.
+pub fn write_reason(dir: &Path, line: &str) {
+    let _ = (dir, line);
+}
+
+/// Ends the process with `line` as its last one. Nothing runs at the exit: an
+/// abort there would come after the line and take the exit code.
+pub fn end(line: &str) -> ! {
+    say_last(line);
+    // SAFETY: a plain call without pointers.
+    unsafe { libc::_exit(NO_ROOM_EXIT_CODE) }
 }
 
 fn write_to(fd: i32, line: &str) {

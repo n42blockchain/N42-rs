@@ -25,7 +25,7 @@ fn the_place_with_the_least_room_decides() {
 fn the_limit_itself_is_enough() {
     let mut guard = Guard::with_probe(1024, places(), |_| Ok(1024 * MIB));
     assert!(!guard.look().expect("a reading").is_too_little());
-    assert_eq!(guard.check_start("n42"), Ok(()));
+    assert_eq!(guard.check_start(), Ok(()));
 }
 
 #[test]
@@ -40,14 +40,12 @@ fn a_disk_that_shrinks_is_seen_at_the_next_look() {
 
 #[test]
 fn a_start_is_refused_for_too_little_room_and_for_a_disk_that_cannot_be_looked_at() {
-    let little = Guard::with_probe(1024, places(), |_| Ok(1023 * MIB)).check_start("h2_validator").expect_err("refused");
-    for part in ["h2_validator", "1023 MiB", "/a", "1024 MiB", "--room", "nothing more is signed", "not started again until there is room"] {
-        assert!(little.contains(part), "{part} in {little}");
-    }
+    let little = Guard::with_probe(1024, places(), |_| Ok(1023 * MIB)).check_start().expect_err("refused");
+    assert_eq!(little, "STOPPED: disk space: /a has 1023 MiB free, limit 1024 MiB; make room and start again, nothing else");
     let failed = Guard::with_probe(1024, places(), |path| if path == Path::new("/b") { Err(io::ErrorKind::PermissionDenied.into()) } else { Ok(u64::MAX) })
-        .check_start("n42")
+        .check_start()
         .expect_err("refused");
-    assert!(failed.contains("/b") && failed.contains("not started again until"), "{failed}");
+    assert!(failed.starts_with("STOPPED: disk space: /b can't be looked at"), "{failed}");
 }
 
 #[test]
@@ -67,9 +65,21 @@ fn zero_turns_it_off_and_a_limit_above_the_disk_refuses_on_a_real_one() {
     let here = std::env::temp_dir();
     assert!(Guard::new(0, [here.clone()]).is_none());
     let guard = Guard::new(u64::MAX, [here.clone()]).expect("a guard");
-    assert!(guard.check_start("n42").is_err());
+    assert!(guard.check_start().is_err());
     let guard = Guard::new(1, [here.join("not/there/yet")]).expect("a guard");
-    assert_eq!(guard.check_start("n42"), Ok(()), "a directory still to be made counts by the one above it");
+    assert_eq!(guard.check_start(), Ok(()), "a directory still to be made counts by the one above it");
+}
+
+#[test]
+fn the_reason_file_holds_the_line_and_a_directory_that_takes_none_stops_nothing() {
+    let dir = std::env::temp_dir().join(format!("n42-disk-room-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    std::fs::write(dir.join(REASON_FILE), "a longer reason of an earlier stop, much longer than the next\n".repeat(9)).expect("old");
+    write_reason(&dir, "STOPPED: x");
+    let text = std::fs::read_to_string(dir.join("stop_reason.txt")).expect("the file");
+    assert!(text.starts_with("STOPPED: x\nat ") && text.lines().count() == 2, "{text}");
+    std::fs::remove_dir_all(&dir).expect("gone");
+    write_reason(&dir, "STOPPED: x");
 }
 
 #[test]

@@ -75,7 +75,7 @@ async fn its_own_disk_ends_the_validator_once_it_shrinks() {
 async fn the_layers_disk_alone_ends_the_validator() {
     let layer = Layer::new(vec![Ok(reading(5000 * MIB)), Err(0), Ok(Value::Null), Ok(reading(1000 * MIB))]);
     let room = soon(own(&plenty()), Some(layer.clone())).await.expect("found");
-    assert_eq!((room.place.as_str(), room.free_bytes, room.limit_bytes), ("/layer (execution layer)", 1000 * MIB, 1024 * MIB));
+    assert_eq!((room.place.as_str(), room.free_bytes, room.limit_bytes), ("/layer", 1000 * MIB, 1024 * MIB));
     assert_eq!(layer.asked(), 4, "neither a failed call nor a layer without a guard ends it");
 }
 

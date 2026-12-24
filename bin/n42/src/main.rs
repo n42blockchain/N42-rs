@@ -315,11 +315,11 @@ fn main() {
     let log_dir = (cli.logs.log_file_max_files != Some(0)).then(|| cli.logs.log_file_directory.as_ref().to_path_buf());
     let mut room_guard = cli.as_node_command_mut().and_then(|node| {
         let datadir = node.datadir.clone().resolve_datadir(node.chain.chain());
-        n42_disk_room::Guard::new(node.ext.room, n42::room::places(&datadir, log_dir))
+        let guard = n42_disk_room::Guard::new(node.ext.room, n42::room::places(&datadir, log_dir))?;
+        Some((guard, datadir.data_dir().to_path_buf()))
     });
-    if let Some(Err(line)) = room_guard.as_ref().map(|guard| guard.check_start("n42")) {
-        n42_disk_room::say_last(&line);
-        std::process::exit(n42_disk_room::NO_ROOM_EXIT_CODE);
+    if let Some(Err(line)) = room_guard.as_ref().map(|(guard, _)| guard.check_start()) {
+        n42_disk_room::end(&line);
     }
     let layer_room = Arc::new(n42::room::LayerRoom::default());
     let node_room = Arc::clone(&layer_room);
@@ -352,8 +352,8 @@ fn main() {
         cli.run(async move |builder, n42_args: N42Args| {
             info!(target: "reth::cli", "Launching node");
             let looks = room_guard.is_some();
-            if let Some(guard) = room_guard.take() {
-                n42::room::spawn(guard, &node_room)?;
+            if let Some((guard, datadir)) = room_guard.take() {
+                n42::room::spawn(guard, datadir, &node_room)?;
             }
             let port_room = looks.then(|| Arc::clone(&node_room));
             for knob in &trusting_knobs {
@@ -1925,9 +1925,8 @@ fn main() {
             std::process::exit(1);
         }
     }
-    if let Some(room) = layer_room.ended() {
-        n42_disk_room::say_last(&room.last_line("n42"));
-        std::process::exit(n42_disk_room::NO_ROOM_EXIT_CODE);
+    if let Some(line) = layer_room.ended() {
+        n42_disk_room::end(&line);
     }
 }
 

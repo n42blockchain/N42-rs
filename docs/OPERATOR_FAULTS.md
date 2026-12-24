@@ -825,12 +825,28 @@ writes a new one it moves the unreadable one to `first-commit.bin.damaged`.
 | 3 | Fatal local fault (`ServiceError::Fatal`, e.g. the vote log) | no: copy the log, report (R10) |
 | 4 | The checkpoint's last committed QC does not verify | no: rebuild under R5 |
 | 5 | A safety halt cannot be persisted in the datadir at start, or its files cannot be read | no: fix the disk, report (R10) |
+| 6 | Too little room on a disk (`--room`), of `n42` as well; the last line is `STOPPED: disk space: …` | no: only once there is room |
 
 A systemd unit for `h2_validator` sets `Restart=on-failure` together with
-`RestartPreventExitStatus=3 4 5`, so none of these is restarted on its own. Code
-1 is not in that list, so the refusals of sections 6 and 7 would be retried for
+`RestartPreventExitStatus=3 4 5 6`, so none of these is restarted on its own; the
+unit of `n42` lists 6. Code 1 is not in that list, so the refusals of sections 6 and 7 would be retried for
 ever while the disk stays broken: bound the retries (`StartLimitIntervalSec=` and
 `StartLimitBurst=`) and alert on the unit entering `failed`.
+
+### Free room on the disks (`--room <MiB>`, exit 6)
+
+`h2_validator` and `n42 node` look at the disks they write to before a start opens
+anything, and every 10 s: datadir, static files, RocksDB, QMDB, log directory, and the
+standard output and error where those are files. Below 4 GiB an error line says so.
+Below the limit (default 1024 MiB, `0` turns it off) the member writes the reason to
+`stop_reason.txt` in its data directory, signs nothing more, writes its lock and ends. Its last
+line, on stderr and in the log, is
+`STOPPED: disk space: <path> has <n> free, limit <m>; make room and start again, nothing else`.
+No start reads that file; without room for it the line stands alone. The validator also asks its layer (`n42Engine_diskRoom`) and ends for the
+layer's disks too; the layer ends once nobody has called it for 15 s, after 60 s at the latest.
+With an older layer that doesn't know the call the validator warns once and looks at its own
+disks only. A disk that can't be looked at refuses a start; later it is an error line,
+once a minute at most, and the member goes on.
 
 ## Metrics
 

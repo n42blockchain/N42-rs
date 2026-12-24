@@ -36,7 +36,7 @@ pub struct LayerRoom {
 struct State {
     last: Option<Room>,
     called: Option<Instant>,
-    ended: Option<Room>,
+    ended: Option<String>,
 }
 
 impl LayerRoom {
@@ -59,13 +59,14 @@ impl LayerRoom {
         self.end.notified().await;
     }
 
-    /// Why the node ended, if it was for lack of room.
-    pub fn ended(&self) -> Option<Room> {
+    /// The last line of a node that ended for lack of room.
+    pub fn ended(&self) -> Option<String> {
         self.state().ended.clone()
     }
 
-    /// Looks until there is too little room and the validators are gone.
-    fn run(&self, mut guard: Guard, every: Duration, quiet: Duration, limit: Duration) {
+    /// Looks until there is too little room, hands `reason` the last line, and
+    /// waits until the validators are gone.
+    fn run(&self, mut guard: Guard, reason: impl FnOnce(&str), every: Duration, quiet: Duration, limit: Duration) {
         let little = loop {
             let room = guard.look();
             self.state().last.clone_from(&room);
@@ -74,13 +75,13 @@ impl LayerRoom {
                 _ => std::thread::sleep(every),
             }
         };
-        error!(target: "n42.room", place = %little.place, free_mib = little.free_bytes >> 20, limit_mib = little.limit_bytes >> 20,
-            "too little room on the disk: this node ends once its validator has");
+        let line = little.last_line();
+        reason(&line);
         let since = Instant::now();
         while since.elapsed() < limit && self.state().called.unwrap_or(since).max(since).elapsed() < quiet {
             std::thread::sleep(every.min(Duration::from_secs(1)));
         }
-        self.state().ended = Some(little);
+        self.state().ended = Some(line);
         self.end.notify_one();
     }
 }
@@ -98,12 +99,17 @@ impl LayerRoom {
     }
 }
 
-/// Starts looking, on a thread of its own.
-pub fn spawn(guard: Guard, shared: &Arc<LayerRoom>) -> std::io::Result<()> {
+/// Starts looking, on a thread of its own. The reason is on the disk, in
+/// `datadir`, and in the log before anything ends.
+pub fn spawn(guard: Guard, datadir: PathBuf, shared: &Arc<LayerRoom>) -> std::io::Result<()> {
     let room = Arc::clone(shared);
+    let reason = move |line: &str| {
+        n42_disk_room::write_reason(&datadir, line);
+        error!(target: "n42.room", "{line}");
+    };
     std::thread::Builder::new()
         .name("room".to_owned())
-        .spawn(move || room.run(guard, LOOK_EVERY, QUIET, WAIT_LIMIT))?;
+        .spawn(move || room.run(guard, reason, LOOK_EVERY, QUIET, WAIT_LIMIT))?;
     Ok(())
 }
 

@@ -33,7 +33,8 @@ pub async fn too_little<T: JsonRpcTransport>(mut guard: Guard, mut layer: Option
                 if let Ok(Some(room)) = serde_json::from_value::<Option<Room>>(answer)
                     && room.is_too_little()
                 {
-                    return Room { place: format!("{} (execution layer)", room.place), ..room };
+                    n42_disk_room::say_last(&format!("{} is on the disk of the execution layer, which has too little room", room.place));
+                    return room;
                 }
             }
             Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => {

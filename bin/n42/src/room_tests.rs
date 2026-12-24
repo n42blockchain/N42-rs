@@ -12,8 +12,8 @@ fn running(free: &Arc<AtomicU64>, quiet: Duration, limit: Duration) -> Arc<Layer
     let free = Arc::clone(free);
     let guard = Guard::with_probe(1024, vec!["/layer".into()], move |_| Ok(free.load(Ordering::Relaxed) * MIB));
     let shared = Arc::new(LayerRoom::default());
-    let room = Arc::clone(&shared);
-    std::thread::spawn(move || room.run(guard, 5 * MS, quiet, limit));
+    let (room, room_of_reason) = (Arc::clone(&shared), Arc::clone(&shared));
+    std::thread::spawn(move || room.run(guard, move |line| assert!(line.starts_with("STOPPED: ") && room_of_reason.ended().is_none()), 5 * MS, quiet, limit));
     shared
 }
 
@@ -44,7 +44,7 @@ async fn the_validator_ends_first_and_the_layer_after_a_quiet_time() {
     // Room that comes back changes nothing: the validator may have gone already.
     free.store(9000, Ordering::Relaxed);
     assert!(ends_within(&room, 5000 * MS).await, "nobody calls any more");
-    assert_eq!(room.ended().expect("why").free_bytes, 1000 * MIB);
+    assert!(room.ended().expect("why").contains("/layer has 1000 MiB free"));
 }
 
 #[tokio::test]

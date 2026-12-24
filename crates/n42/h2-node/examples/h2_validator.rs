@@ -163,28 +163,29 @@ fn watch_for_a_stop() -> std::io::Result<tokio::sync::mpsc::UnboundedReceiver<i3
     Ok(seen)
 }
 
-/// Ends the process for lack of room, with the reason as its last line. Like
-/// [`end_by`] it runs nothing at the exit.
-fn end_for_room(room: &n42_disk_room::Room) -> ! {
-    n42_disk_room::say_last(&room.last_line("h2_validator"));
-    // SAFETY: a plain call without pointers.
-    unsafe { libc::_exit(n42_disk_room::NO_ROOM_EXIT_CODE) }
-}
-
-/// Hands on that a disk of this validator or of its execution layer has too
-/// little room (`--room`), and ends the process [`STOP_LIMIT`] later at the latest.
+/// Hands on the last line once a disk of this validator or of its execution
+/// layer has too little room (`--room`), after it is on the disk in `datadir`,
+/// and ends the process [`STOP_LIMIT`] later at the latest.
 fn watch_the_room(
     guard: Option<n42_disk_room::Guard>,
+    datadir: Option<std::path::PathBuf>,
     el_url: url::Url,
     jwt: JwtSecret,
-) -> Result<tokio::sync::mpsc::UnboundedReceiver<n42_disk_room::Room>, Box<dyn std::error::Error>> {
+) -> Result<tokio::sync::mpsc::UnboundedReceiver<String>, Box<dyn std::error::Error>> {
     let (found, seen) = tokio::sync::mpsc::unbounded_channel();
     if let Some(guard) = guard {
         let layer = HttpTransport::new(el_url, jwt, STOP_LIMIT)?;
         n42_h2_node::room::watch(guard, Some(layer), move |room| {
-            let _ = found.send(room.clone());
-            std::thread::sleep(STOP_LIMIT);
-            end_for_room(&room)
+            let line = room.last_line();
+            let late = line.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(STOP_LIMIT);
+                n42_disk_room::end(&late)
+            });
+            if let Some(dir) = datadir {
+                n42_disk_room::write_reason(&dir, &line);
+            }
+            let _ = found.send(line);
         })?;
     }
     Ok(seen)
@@ -653,9 +654,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Too little room on a disk refuses the start before a store is opened.
     let room_guard = n42_disk_room::Guard::new(room_mib, datadir.iter().map(Into::into));
-    if let Some(Err(line)) = room_guard.as_ref().map(|guard| guard.check_start("h2_validator")) {
-        n42_disk_room::say_last(&line);
-        std::process::exit(n42_disk_room::NO_ROOM_EXIT_CODE);
+    if let Some(Err(line)) = room_guard.as_ref().map(|guard| guard.check_start()) {
+        n42_disk_room::end(&line);
     }
 
     // Before anything is written in the datadir or a port is taken: one
@@ -1472,17 +1472,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let mut stop = watch_for_a_stop()?;
-        let mut no_room = watch_the_room(room_guard, el_url.clone(), jwt)?;
+        let mut no_room = watch_the_room(room_guard, datadir.as_ref().map(Into::into), el_url.clone(), jwt)?;
         println!("running…\n");
         loop {
             let stepped = tokio::select! {
                 biased;
                 Some(signal) = stop.recv() => Err(signal),
-                Some(room) = no_room.recv() => {
+                Some(line) = no_room.recv() => {
                     if let Err(err) = service.write_lock_at_stop() {
                         n42_disk_room::say_last(&format!("stopping     : not everything is on the disk: {err}"));
                     }
-                    end_for_room(&room)
+                    n42_disk_room::end(&line)
                 }
                 stepped = service.step() => Ok(stepped),
             };

@@ -1474,6 +1474,12 @@ fn a_bundle_round_trips_through_export_anchor_and_init() {
     for key in ["accounts", "storage_slots", "qmdb_live_leaves", "empty_accounts", "empty_accounts_with_storage"] {
         assert!(manifest[key].is_u64(), "{key}: {manifest}");
     }
+    let genesis_json: serde_json::Value = serde_json::from_slice(&fs::read(&genesis).unwrap()).unwrap();
+    let chain_id = genesis_json["config"]["chainId"].as_u64().unwrap();
+    let genesis_hash: B256 = serde_json::from_value(manifest["genesis_hash"].clone()).unwrap();
+    let snapshot = fs::read(ours.join(bundle::QMDB)).unwrap();
+    let position = verify_portable_stream(snapshot.as_slice(), chain_id, &genesis_hash.0).unwrap().next_slot;
+    assert_eq!(manifest[NEXT_SLOT], serde_json::json!(position), "anchor writes the append position");
     init_bundle(&genesis, &scratch.path("datadir-2"), &ours).expect("init takes the rs bundle");
 
     // The counters are checked: one off by one is refused.
@@ -1532,6 +1538,17 @@ fn own_profile1_bundle(
     dir: &std::path::Path,
     empties: &[Address],
 ) {
+    own_profile1_bundle_with(genesis, keys, dir, empties, |_| {});
+}
+
+/// [`own_profile1_bundle`] with `more` done to the tree after its leaves are in.
+fn own_profile1_bundle_with(
+    genesis: &std::path::Path,
+    keys: &[n42_h2_primitives::BlsSecretKey],
+    dir: &std::path::Path,
+    empties: &[Address],
+    more: impl FnOnce(&mut QmdbCompatTree),
+) {
     use n42_twig_core::qmdb_compat::{QmdbPortableTree, PortableFormat};
     let chain = <SnapshotChainSpecParser as reth_cli::chainspec::ChainSpecParser>::parse(genesis.to_str().unwrap()).unwrap();
     let mut rows: BTreeMap<Address, GenesisAccount> = chain.genesis.alloc.clone().into_iter().collect();
@@ -1551,6 +1568,7 @@ fn own_profile1_bundle(
         }
         account.nonce.get_or_insert(0);
     }
+    more(&mut tree);
     let root = B256::from(tree.root());
 
     let rules = n42_engine_types::hotstuff_consensus::chain_header_rules(&*chain);
@@ -1941,4 +1959,65 @@ fn the_import_names_the_anchor_in_a_line_of_its_own() {
     );
     let next = std::path::Path::new("/d/consensus/cp1-next-block.rlp");
     assert_eq!(written_lines(CONSENSUS_NEXT_BLOCK_FILE, next, 7), ["consensus datadir: /d/consensus/cp1-next-block.rlp (7 bytes)"]);
+}
+
+/// A state whose last twig is full and holds no live slot is anchored and
+/// imported: its append position is the first slot of the twig after it.
+#[test]
+fn a_bundle_whose_last_twig_is_full_and_dead_is_imported() {
+    const TWIG: u64 = 2048;
+    let scratch = Scratch::new();
+    let genesis = scratch.path("genesis.json");
+    let keys = own_profile1_genesis(&genesis);
+    let dir = scratch.path("bundle");
+    own_profile1_bundle_with(&genesis, &keys, &dir, &[EMPTY], |tree| {
+        let key = gov5_account_key(&[0x5A; 20]);
+        assert!(tree.next_slot() < TWIG);
+        while tree.next_slot() < 2 * TWIG {
+            tree.set(key, tree.next_slot().to_be_bytes().to_vec()).unwrap();
+        }
+        assert!(tree.delete(&key));
+        assert_eq!(tree.next_slot(), 2 * TWIG);
+    });
+    anchor_dir(&genesis, &dir, &dir.with_extension("headers.hex")).expect("anchor");
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(dir.join(bundle::MANIFEST)).unwrap()).unwrap();
+    assert_eq!(manifest[NEXT_SLOT], serde_json::json!(2 * TWIG));
+    init_bundle(&genesis, &scratch.path("datadir"), &dir).expect("init");
+}
+
+/// The append position is compared again on the tree `init` built, in both
+/// storage modes, before a row of the state is read; a datadir refused there
+/// holds no forest a node starts from.
+#[test]
+fn an_append_position_refused_on_the_built_tree_leaves_nothing_to_start_from() {
+    let (alice, bob) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    for file_mode in [false, true] {
+        for (manifest, text) in [
+            (ManifestCounts::from([(NEXT_SLOT.to_owned(), 6.into())]), "qmdb_next_slot is 6, the snapshot's append position is 5"),
+            (ManifestCounts::new(), "the snapshot's append position is 5"),
+        ] {
+            let scratch = Scratch::new();
+            let header = n42_header::N42Header::from(write_snapshot_files(&scratch, alice, bob, &code));
+            let factory = open_factory!(scratch);
+            let chain = init_args(&scratch, Some("qmdb")).env.chain;
+            let dir = scratch.path("datadir").join("qmdb");
+            let state = || QmdbNodeState::new_with_entry_file(chain.inner().clone(), dir.clone(), file_mode);
+            let (head, root) = ((header.number, header.hash_slow()), header.state_root);
+            let path = scratch.path("snapshot.bin");
+            let no_row = std::iter::from_fn(|| -> Option<std::io::Result<String>> { panic!("a row of the state was read") });
+            let qmdb = state();
+            let err = if file_mode {
+                init_streamed(&factory, &qmdb, &path, &chain, head, root, no_row, Some(&manifest))
+            } else {
+                init_heap(&factory, &qmdb, &path, &chain, head, root, no_row, Some(&manifest))
+            }
+            .unwrap_err();
+            assert!(err.to_string().contains(text), "file mode {file_mode}: {err:#}");
+            refuse_datadir(&qmdb, &err);
+            drop(qmdb);
+            assert!(dir.join(REFUSED_MARKER).exists(), "file mode {file_mode}: the refusal leaves its reason");
+            assert!(state().initialize(head).is_err(), "file mode {file_mode}: a QMDB a node could start from");
+        }
+    }
 }

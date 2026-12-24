@@ -336,6 +336,9 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     let format = read_portable_format(&qmdb_path)?;
     // Profile 1 refuses a 0x01 snapshot; any unknown layout fails verification below.
     profile1_format(&chain.genesis, format)?;
+    if let Some(manifest) = &manifest_counts {
+        check_bundle_position(&qmdb_path, &chain, manifest)?;
+    }
 
     // Every refusal the inputs decide alone is above: only now is the datadir
     // opened, so a refused init leaves it as it was (absent, or empty) and a
@@ -406,26 +409,10 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
             return Err(err);
         }
     } else {
-        let heap = || -> eyre::Result<()> {
-            let portable = fs::read(&qmdb_path).wrap_err("portable snapshot")?;
-            let tree = authenticated_tree(&portable, &chain, (number, hash), root)?;
-            let mut check = DumpCheck::new(&tree, retained_empty_accounts(&tree));
-            let (accounts, slots) =
-                write_state_v2(&provider_factory, number, lines, |address, account| check.row(address, account))?;
-            let empty = check.finish()?;
-            let live = tree.len() as u64;
-            drop(tree);
-            println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
-            empty.print();
-            if let Some(manifest) = &manifest_counts {
-                check_manifest_counts(manifest, InitCounts::new(accounts, slots, live, empty))?;
-            }
-            // The forest, from the portable snapshot, checked against the header.
-            qmdb.initialize_from_portable(&portable, chain.chain().id(), chain.genesis_hash(), (number, hash), root)?;
-            Ok(())
-        };
         // As the streamed path: a refusal leaves no forest and its reason.
-        if let Err(err) = heap() {
+        if let Err(err) =
+            init_heap(&provider_factory, &qmdb, &qmdb_path, &chain, (number, hash), root, lines, manifest_counts.as_ref())
+        {
             refuse_datadir(&qmdb, &err);
             return Err(err);
         }
@@ -648,6 +635,9 @@ where
         import.stats.peak_twigs_with_nodes,
     );
     let tree = import.tree;
+    // Again on the tree itself, before a row of the state is written.
+    check_append_position(manifest_counts, tree.next_slot())?;
+    print_append_position(manifest_counts, tree.next_slot());
     let mut check = DumpCheck::new(&tree, retained_empty);
     let (accounts, slots) = write_state_v2(provider_factory, head.0, lines, |address, account| check.row(address, account))?;
     let empty = check.finish()?;
@@ -660,6 +650,47 @@ where
         )?;
     }
     qmdb.initialize_from_imported_tree(tree, head, root)?;
+    Ok(())
+}
+
+/// [`init_streamed`] with the snapshot and its tree held whole, for the
+/// storage mode without an entry file.
+#[allow(clippy::too_many_arguments)]
+fn init_heap<PF>(
+    provider_factory: &PF,
+    qmdb: &QmdbNodeState,
+    qmdb_path: &std::path::Path,
+    chain: &n42_header::N42ChainSpec,
+    head: (u64, B256),
+    root: B256,
+    lines: impl Iterator<Item = std::io::Result<String>>,
+    manifest_counts: Option<&ManifestCounts>,
+) -> eyre::Result<()>
+where
+    PF: DatabaseProviderFactory<
+        ProviderRW: StaticFileProviderFactory
+                        + DBProvider<Tx: DbTxMut>
+                        + StorageSettingsCache
+                        + RocksDBProviderFactory
+                        + reth_provider::NodePrimitivesProvider,
+    >,
+{
+    let portable = fs::read(qmdb_path).wrap_err("portable snapshot")?;
+    let tree = authenticated_tree(&portable, chain, head, root)?;
+    check_append_position(manifest_counts, tree.next_slot())?;
+    print_append_position(manifest_counts, tree.next_slot());
+    let mut check = DumpCheck::new(&tree, retained_empty_accounts(&tree));
+    let (accounts, slots) = write_state_v2(provider_factory, head.0, lines, |address, account| check.row(address, account))?;
+    let empty = check.finish()?;
+    let live = tree.len() as u64;
+    drop(tree);
+    println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
+    empty.print();
+    if let Some(manifest) = manifest_counts {
+        check_manifest_counts(manifest, InitCounts::new(accounts, slots, live, empty))?;
+    }
+    // The forest, from the portable snapshot, checked against the header.
+    qmdb.initialize_from_portable(&portable, chain.chain().id(), chain.genesis_hash(), head, root)?;
     Ok(())
 }
 
@@ -872,6 +903,42 @@ fn check_manifest_counts(manifest: &ManifestCounts, counts: InitCounts) -> eyre:
         counts.empty_accounts, counts.empty_accounts_with_storage, counts.retained_empty
     );
     Ok(())
+}
+
+/// The manifest's name for the snapshot's append position.
+const NEXT_SLOT: &str = "qmdb_next_slot";
+
+/// Reads the bundle's snapshot at `path` through, writing nothing, and
+/// compares the append position its records come to with the manifest's: a
+/// refusal leaves no datadir behind.
+fn check_bundle_position(path: &std::path::Path, chain: &n42_header::N42ChainSpec, manifest: &ManifestCounts) -> eyre::Result<()> {
+    let reader = BufReader::with_capacity(STREAM_BUFFER, fs::File::open(path).wrap_err("portable snapshot")?);
+    let verified = verify_portable_stream(reader, chain.chain().id(), &chain.genesis_hash().0)
+        .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
+    check_append_position(Some(manifest), verified.next_slot)
+}
+
+/// The snapshot's append position (the slot the next write takes) must be
+/// the bundle manifest's `qmdb_next_slot`, which every bundle carries.
+/// Without a bundle there is nothing to compare it with.
+fn check_append_position(manifest: Option<&ManifestCounts>, position: u64) -> eyre::Result<()> {
+    let Some(manifest) = manifest else { return Ok(()) };
+    let Some(theirs) = manifest.get(NEXT_SLOT) else {
+        bail!("bundle manifest: no {NEXT_SLOT:?}, which every bundle carries; the snapshot's append position is {position}");
+    };
+    if theirs.as_u64() != Some(position) {
+        bail!("bundle manifest: {NEXT_SLOT} is {theirs}, the snapshot's append position is {position}");
+    }
+    Ok(())
+}
+
+/// Says the append position of the tree `init` built, and whether anything
+/// confirmed it ([`check_append_position`] did, with a bundle).
+fn print_append_position(manifest: Option<&ManifestCounts>, position: u64) {
+    match manifest {
+        Some(_) => println!("append position: {position}, as the bundle manifest says"),
+        None => println!("append position: {position}; no bundle manifest, so nothing to compare it with"),
+    }
 }
 
 /// The headers below and at a bundle's pivot that `BLOCKHASH` can read.
@@ -1556,7 +1623,7 @@ fn anchor(args: AnchorArgs) -> eyre::Result<()> {
     extra.insert("accounts".to_owned(), serde_json::json!(accounts));
     extra.insert("storage_slots".to_owned(), serde_json::json!(slots));
     extra.insert("qmdb_live_leaves".to_owned(), serde_json::json!(verified.live_count));
-    extra.insert("qmdb_next_slot".to_owned(), serde_json::json!(verified.next_slot));
+    extra.insert(NEXT_SLOT.to_owned(), serde_json::json!(verified.next_slot));
     // gov5's empty-account counters, written together with the flag once
     // every `[0]` leaf has its row (checked above), so retained is 0.
     extra.insert("empty_counts_complete".to_owned(), serde_json::json!(true));

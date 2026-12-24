@@ -105,7 +105,13 @@ operator-supplied number, the v1.3 transitional vote floor, is bounded from belo
    An empty row that carries `"code": "0x"` is stored with bytecode hash `KECCAK_EMPTY` rather than none
    (`write_state_v2` hashes whatever code a row names). Both read as an account without code, so execution
    is the same; it is left as is.
-4. Both files come from one frozen copy of the node at H. An exporter writes the bundle only after its own
+4. **Append position.** The slot the next write takes is not in the root, so `init` checks it apart. A kind-2
+   record with an all-zero leaf hash is refused at any slot of the file. A bundle's `qmdb_next_slot` is required
+   and must equal the position the file's records come to: `init` reads `qmdb.bin` through for it before it opens
+   the datadir, and compares again on the tree it built before it writes a row of the state. A refusal names both
+   numbers. A last twig that is full and wholly dead is a state like another (the position is then a multiple of
+   2048). Without a bundle there is nothing to compare with; `init` prints the position and says so.
+5. Both files come from one frozen copy of the node at H. An exporter writes the bundle only after its own
    forest root equals the header's: gov5 `n42-qmdb-export`, `n42-init-snapshot export` `:821`.
 
 ## 5. Accepted export forms (finding 2; ruling 2: FMT_03_TOMBSTONE only)

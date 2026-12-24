@@ -156,6 +156,10 @@ pub const RESTORED_COMMIT_CORRUPT: &str = "restored_commit_corrupt";
 /// (`h2_validator` exit code 5).
 pub const SAFETY_HALT_UNWRITABLE: &str = "safety_halt_unwritable";
 
+/// The fatal reason of a safety-halt file that could not be read at start:
+/// whether this node is halted is not known (`h2_validator` exit code 5).
+pub const SAFETY_HALT_NOT_READ: &str = "safety_halt_not_read";
+
 /// How often a halt whose evidence could not be written is retried.
 const HALT_PERSIST_RETRY: Duration = Duration::from_secs(5);
 
@@ -165,6 +169,10 @@ struct HaltUnpersisted {
     evidence: crate::safety_halt::SafetyEvidence,
     next_try: std::time::Instant,
     failures: u64,
+    /// The record is not written yet.
+    record: bool,
+    /// The halt file is not written yet.
+    halt: bool,
 }
 
 /// How far the view deadline is pushed out on each step taken before the mesh
@@ -773,6 +781,9 @@ pub struct H2Service<E> {
     /// How the halt's evidence is written ([`crate::safety_halt::persist`];
     /// a test swaps in one that fails).
     safety_halt_persist: fn(&std::path::Path, &crate::safety_halt::SafetyEvidence) -> std::io::Result<()>,
+    /// How its record is written ([`crate::safety_halt::persist_record`]; a test
+    /// swaps in one that fails).
+    fork_record_persist: fn(&std::path::Path, &crate::safety_halt::ForkRecord) -> std::io::Result<()>,
     /// A halt whose evidence could not be persisted yet: the node stays
     /// halted in memory and retries the write ([`Self::retry_halt_persist`]).
     halt_unpersisted: Option<HaltUnpersisted>,
@@ -2610,6 +2621,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             safety_halt: None,
             safety_halt_file: None,
             safety_halt_persist: crate::safety_halt::persist,
+            fork_record_persist: crate::safety_halt::persist_record,
             halt_unpersisted: None,
             halt_persist_retry: HALT_PERSIST_RETRY,
             safety_halt_logged: None,
@@ -2809,9 +2821,9 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// Keeps the safety halt's evidence in `path` (`h2_validator`:
     /// `<datadir>/safety-halt.json`, [`crate::safety_halt::evidence_path`]).
-    /// A file already there -- or one that cannot be read -- means this node
-    /// halted on a conflicting commit before: it starts halted, and stays so
-    /// until the operator moves the file away and restarts it
+    /// A file already there, or its record beside it -- or one that cannot be
+    /// read -- means this node halted on a conflicting commit before: it starts
+    /// halted, and writes the one of the two that is missing
     /// ([`crate::safety_halt`]).
     ///
     /// With no file there, the place must be able to keep one: a halt that
@@ -2822,7 +2834,29 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// before it builds the service).
     #[must_use]
     pub fn with_safety_halt_file(mut self, path: std::path::PathBuf) -> Self {
-        let found = crate::safety_halt::load(&path);
+        use crate::safety_halt::{SafetyHalt, is_missing, load, load_record, record_path};
+        let record_file = record_path(&path);
+        let (halt, record) = (load(&path), load_record(&record_file, &self.halt_holder()));
+        if let Some(SafetyHalt::NotRead { path, error }) = [&halt, &record].into_iter().flatten().find(|halt| matches!(halt, SafetyHalt::NotRead { .. })) {
+            error!(target: "n42.h2.node", path = %path.display(), %error,
+                "whether this node is halted cannot be read; it refuses to run, signs nothing and writes neither file. Operator: move nothing, repair the disk or the permissions, start again (docs/OPERATOR_FAULTS.md, section 11)");
+            self.engine.halt_voting(SAFETY_HALT_NOT_READ);
+            self.fatal.get_or_insert_with(|| (SAFETY_HALT_NOT_READ, format!("cannot read {}: {error}", path.display())));
+            return self;
+        }
+        if let (Some(SafetyHalt::Proven(_)), Some(SafetyHalt::Unreadable { path, error } | SafetyHalt::Foreign { path, error })) = (&halt, &record) {
+            error!(target: "n42.h2.node", path = %path.display(), %error,
+                "the fork evidence cannot be read or is not this validator's; this node is halted. Operator: leave the file where it is and report it");
+        }
+        if let (Some(SafetyHalt::Unreadable { path, error }), None) = (&halt, &record)
+            && let Err(err) = crate::safety_halt::persist_unreadable(&record_file, &self.halt_holder(), path, error)
+        {
+            error!(target: "n42.h2.node", path = %record_file.display(), %err, "could not write the fork evidence; this node is halted. Operator: move nothing in its datadir and report (R10)");
+        }
+        let found = match (halt, record) {
+            (Some(halt @ SafetyHalt::Proven(_)), _) => Some(halt),
+            (halt, record) => record.or(halt),
+        };
         if found.is_none()
             && let Err(err) = crate::safety_halt::check_writable(&path)
         {
@@ -2833,10 +2867,39 @@ impl<E: ExecutionLayer> H2Service<E> {
                 format!("cannot persist a safety halt at {}: {err}", path.display()),
             ));
         }
+        if let Some(evidence) = found.as_ref().and_then(SafetyHalt::evidence) {
+            self.halt_unpersisted = Some(HaltUnpersisted {
+                evidence: evidence.clone(),
+                next_try: std::time::Instant::now(),
+                failures: 0,
+                record: is_missing(&record_file),
+                halt: is_missing(&path),
+            });
+        }
         self.safety_halt_file = Some(path);
         if let Some(halt) = found {
+            self.persist_halt();
             self.apply_safety_halt(halt);
         }
+        self
+    }
+
+    /// The chain and the validator a halt of this node belongs to.
+    fn halt_holder(&self) -> crate::safety_halt::Holder {
+        crate::safety_halt::Holder {
+            chain_id: self.identity.chain_id,
+            genesis_hash: self.identity.genesis_hash,
+            validator: alloy_primitives::hex::encode(self.engine.local_public_key().to_bytes()),
+        }
+    }
+
+    /// Test hook: how the halt's record is written.
+    #[cfg(test)]
+    pub(crate) fn with_fork_record_persist_for_tests(
+        mut self,
+        persist: fn(&std::path::Path, &crate::safety_halt::ForkRecord) -> std::io::Result<()>,
+    ) -> Self {
+        self.fork_record_persist = persist;
         self
     }
 
@@ -2880,20 +2943,15 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         let evidence =
             crate::safety_halt::SafetyEvidence::new(halt, source, height, |hash| self.block_headers.get(hash).cloned());
-        if let Some(path) = &self.safety_halt_file
-            && let Err(err) = (self.safety_halt_persist)(path, &evidence)
-        {
-            // Halted in memory at once, and the process stays up halted: an
-            // exit would let a supervisor restart a node whose halt is not on
-            // disk, unhalted. The write is retried until it lands.
-            error!(target: "n42.h2.node", path = %path.display(), %err,
-                "could not persist the safety halt's evidence; halted in memory, never signing, retrying the write. Operator: do not restart this validator; fix the datadir's disk, copy the log and report (R10)");
-            let now = std::time::Instant::now();
+        if self.safety_halt_file.is_some() {
             self.halt_unpersisted = Some(HaltUnpersisted {
                 evidence: evidence.clone(),
-                next_try: now + self.halt_persist_retry,
-                failures: 1,
+                next_try: std::time::Instant::now(),
+                failures: 0,
+                record: true,
+                halt: true,
             });
+            self.persist_halt();
         }
         self.apply_safety_halt(crate::safety_halt::SafetyHalt::Proven(Box::new(evidence)));
     }
@@ -2902,27 +2960,52 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// due: the node stays halted either way; an ERROR at each try until the
     /// write lands.
     pub(crate) fn retry_halt_persist(&mut self) {
-        let Some(pending) = self.halt_unpersisted.as_mut() else { return };
-        let now = std::time::Instant::now();
-        if now < pending.next_try {
-            return;
+        if self.halt_unpersisted.as_ref().is_some_and(|pending| std::time::Instant::now() >= pending.next_try) {
+            self.persist_halt();
         }
-        let Some(path) = self.safety_halt_file.as_ref() else {
-            self.halt_unpersisted = None;
-            return;
-        };
-        match (self.safety_halt_persist)(path, &pending.evidence) {
-            Ok(()) => {
-                info!(target: "n42.h2.node", path = %path.display(), failures = pending.failures,
-                    "the safety halt's evidence is persisted now; the node stays halted");
-                self.halt_unpersisted = None;
+    }
+
+    /// Writes what of the halt is not on disk yet: the record first, then the
+    /// halt file, also when the record's write failed.
+    ///
+    /// A failure leaves the node halted in memory and the process up: an exit
+    /// would let a supervisor restart a node whose halt is not on disk,
+    /// unhalted. The write is retried until it lands.
+    fn persist_halt(&mut self) {
+        let Some(mut pending) = self.halt_unpersisted.take() else { return };
+        let Some(path) = self.safety_halt_file.clone() else { return };
+        let failures = pending.failures;
+        if pending.record {
+            let file = crate::safety_halt::record_path(&path);
+            let record = crate::safety_halt::ForkRecord { holder: self.halt_holder(), evidence: pending.evidence.clone() };
+            match (self.fork_record_persist)(&file, &record) {
+                Ok(()) => {
+                    pending.record = false;
+                    info!(target: "n42.h2.node", path = %file.display(), failures, "the fork evidence is written");
+                }
+                Err(err) => error!(target: "n42.h2.node", path = %file.display(), %err, failures = failures + 1,
+                    "could not write the fork evidence; this node is halted and signs nothing, the halt file is written all the same and this write tried again. Operator: do not restart this validator, move nothing in its datadir, copy the log and report (R10)"),
             }
-            Err(err) => {
-                pending.failures += 1;
-                pending.next_try = now + self.halt_persist_retry;
-                error!(target: "n42.h2.node", path = %path.display(), %err, failures = pending.failures,
-                    "the safety halt's evidence still cannot be persisted; halted in memory, never signing. Operator: do not restart this validator; copy the log and report (R10)");
+        }
+        if pending.halt {
+            match (self.safety_halt_persist)(&path, &pending.evidence) {
+                Ok(()) => {
+                    pending.halt = false;
+                    if failures > 0 {
+                        info!(target: "n42.h2.node", path = %path.display(), failures,
+                            "the safety halt's evidence is persisted now; the node stays halted");
+                    }
+                }
+                Err(err) if failures == 0 => error!(target: "n42.h2.node", path = %path.display(), %err,
+                    "could not persist the safety halt's evidence; halted in memory, never signing, retrying the write. Operator: do not restart this validator; fix the datadir's disk, copy the log and report (R10)"),
+                Err(err) => error!(target: "n42.h2.node", path = %path.display(), %err, failures = failures + 1,
+                    "the safety halt's evidence still cannot be persisted; halted in memory, never signing. Operator: do not restart this validator; copy the log and report (R10)"),
             }
+        }
+        if pending.record || pending.halt {
+            pending.failures += 1;
+            pending.next_try = std::time::Instant::now() + self.halt_persist_retry;
+            self.halt_unpersisted = Some(pending);
         }
     }
 
@@ -2969,6 +3052,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     fn log_safety_halt(&mut self) {
         self.safety_halt_logged = Some(std::time::Instant::now());
         let file = self.safety_halt_file.as_ref().map(|p| p.display().to_string());
+        let record = self.safety_halt_file.as_ref().map(|p| crate::safety_halt::record_path(p).display().to_string());
         match &self.safety_halt {
             Some(crate::safety_halt::SafetyHalt::Proven(e)) => error!(
                 target: "n42.h2.node",
@@ -2986,19 +3070,28 @@ impl<E: ExecutionLayer> H2Service<E> {
                 second_qc_names = %e.second.qc.block_hash,
                 second_origin = %e.second.origin,
                 evidence = ?file,
+                ?record,
                 "SAFETY HALT: verified commit certificates contradict this node's committed chain (sync standard 3.3). \
                  This node no longer votes, proposes, imports or commits; it serves what it committed. Operator: stop \
-                 every member, leave the directories as they are (delete nothing, put no older copy back, start this key on \
-                 no other directory) and report; the evidence file is moved out of the datadir (keep it) only once it is \
-                 decided which chain goes on: without that decision a start may find the same two certificates and halt \
-                 again (docs/OPERATOR_FAULTS.md, section 11)"
+                 every member, seal the directories as they are (delete and move nothing, put no older copy back, start \
+                 this key on no other directory) and report. Moving the halt file does not free this member: \
+                 fork-evidence.json beside it holds the same two certificates and halts the next start; what happens to it \
+                 is decided once it is decided which chain goes on (docs/OPERATOR_FAULTS.md, section 11)"
             ),
-            Some(crate::safety_halt::SafetyHalt::Unreadable { path, error }) => error!(
+            Some(crate::safety_halt::SafetyHalt::Unreadable { path, error } | crate::safety_halt::SafetyHalt::NotRead { path, error }) => error!(
                 target: "n42.h2.node",
                 path = %path.display(),
                 %error,
                 "SAFETY HALT: a safety-halt evidence file is present but cannot be read; this node stays halted \
                  (fail closed). Operator: treat it as the halt it stands for (docs/OPERATOR_FAULTS.md, section 11)"
+            ),
+            Some(crate::safety_halt::SafetyHalt::Foreign { path, error }) => error!(
+                target: "n42.h2.node",
+                path = %path.display(),
+                %error,
+                "SAFETY HALT: the fork evidence in this directory is of another chain or validator; this node stays \
+                 halted (fail closed). Operator: seal the directory as it is and report how the file came here \
+                 (docs/OPERATOR_FAULTS.md, section 11)"
             ),
             None => {}
         }

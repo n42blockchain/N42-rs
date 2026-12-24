@@ -3,7 +3,7 @@
 
 //! The safety halt ([`crate::safety_halt`]): what is proof of a conflicting
 //! commit and what is not, what a halted node stops doing, the evidence
-//! that outlives a restart and the operator's resume -- on one service fed
+//! that outlives a restart and the move of the halt file -- on one service fed
 //! certificates by hand, then on four real services over loopback where
 //! one is shown a conflicting verified commit.
 
@@ -226,10 +226,10 @@ async fn a_halted_node_emits_no_late_vote_or_message_and_proposes_nothing() {
 }
 
 #[tokio::test]
-async fn the_halt_survives_a_restart_and_only_moving_the_evidence_away_resumes() {
+async fn the_halt_survives_a_restart_and_moving_the_halt_file_away() {
     let dir = scratch("restart");
     let path = crate::safety_halt::evidence_path(&dir);
-    {
+    let (keys, set) = {
         let (mut rig, _) = committed_rig().await;
         rig.svc = rig.svc.with_safety_halt_file(path.clone());
         let (theirs, header, _) = sibling_of_three();
@@ -237,22 +237,28 @@ async fn the_halt_survives_a_restart_and_only_moving_the_evidence_away_resumes()
         let qc = commit_qc(&rig, &[0, 1, 2], 5, theirs, theirs);
         decide(&mut rig, qc).await;
         assert!(rig.svc.safety_halt().is_some());
-    }
-    let restarted = node(4, 0, None).await;
+        (rig.keys.clone(), rig.svc.engine.epoch_manager().current_validator_set().clone())
+    };
+    let found = crate::safety_halt::load(&path);
+    let restarted = node_in(&keys, &set, 0, None).await;
     let svc = restarted.svc.with_safety_halt_file(path.clone());
     assert_eq!(svc.safety_halt().map(|h| h.reason()), Some("conflict"), "starts halted");
     assert_eq!(svc.voting_halted(), Some("commit_conflict"));
     assert!(svc.driver.is_halted());
 
-    // An evidence file that cannot be read halts all the same.
-    std::fs::write(&path, b"truncated").expect("written");
-    let svc = node(4, 0, None).await.svc.with_safety_halt_file(path.clone());
-    assert_eq!(svc.safety_halt().map(|h| h.reason()), Some("unreadable"));
-
-    // The operator's resume: the file moved out of the datadir.
+    // The halt file moved out of the datadir: the record halts the start.
     std::fs::rename(&path, dir.join("safety-halt.kept.json")).expect("moved");
-    let svc = node(4, 0, None).await.svc.with_safety_halt_file(path.clone());
-    assert!(svc.safety_halt().is_none() && svc.voting_halted().is_none(), "resumed");
+    let svc = node_in(&keys, &set, 0, None).await.svc.with_safety_halt_file(path.clone());
+    assert_eq!(svc.safety_halt(), found.as_ref(), "the same two certificates");
+    assert_eq!(svc.voting_halted(), Some("commit_conflict"));
+    assert!(svc.driver.is_halted());
+    assert_eq!(crate::safety_halt::load(&path), found, "written again");
+
+    // A halt file that cannot be read, and no record, halts all the same.
+    std::fs::remove_file(crate::safety_halt::record_path(&path)).expect("gone");
+    std::fs::write(&path, b"truncated").expect("written");
+    let svc = node_in(&keys, &set, 0, None).await.svc.with_safety_halt_file(path.clone());
+    assert_eq!(svc.safety_halt().map(|h| h.reason()), Some("unreadable"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -468,12 +474,13 @@ async fn one_member_shown_a_conflicting_commit_halts_and_the_other_three_keep_co
     assert!(crate::safety_halt::load(&path).is_some_and(|h| h.evidence().is_some()), "evidence persisted");
     drop(victim);
 
-    // Rebuilt from its datadir: halted. The file moved away: running.
+    // Rebuilt from its datadir: halted, also with the halt file moved away.
     let rebuilt = node_in(&keys, &set, 3, None).await.svc.with_safety_halt_file(path.clone());
     assert_eq!(rebuilt.voting_halted(), Some("commit_conflict"), "the halt survives the rebuild");
     drop(rebuilt);
     std::fs::rename(&path, dir.join("kept.json")).expect("moved");
-    let resumed = node_in(&keys, &set, 3, None).await.svc.with_safety_halt_file(path.clone());
-    assert!(resumed.safety_halt().is_none() && resumed.voting_halted().is_none(), "resumed by the operator");
+    let rebuilt = node_in(&keys, &set, 3, None).await.svc.with_safety_halt_file(path.clone());
+    assert_eq!(rebuilt.voting_halted(), Some("commit_conflict"), "the record beside it halts");
+    assert!(crate::safety_halt::load(&path).is_some(), "written again");
     let _ = std::fs::remove_dir_all(&dir);
 }

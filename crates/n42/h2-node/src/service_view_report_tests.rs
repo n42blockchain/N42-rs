@@ -255,6 +255,7 @@ async fn the_safety_halt_silences_view_reports_and_an_invalid_commit_does_not() 
             node(4, 0, None).await
         } else {
             let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(crate::safety_halt::record_path(&path));
             super::halt_tests::committed_rig().await.0
         };
         server.svc = server.svc.with_safety_halt_file(path.clone()).with_view_reports(true, false).with_view_certs(true);

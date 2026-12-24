@@ -434,21 +434,26 @@ Upgrade and downgrade:
 ## 11. The member is halted by a found fork
 
 `SAFETY HALT: verified commit certificates contradict this node's committed chain …`
-(an `error`, once a minute), with `safety-halt.json` in the
+(an `error`, once a minute), with `safety-halt.json` and `fork-evidence.json` in the
 consensus directory: the member holds two verified certificates for blocks on two chains.
 It gives no vote, commit vote, Timeout, proposal or view report, imports and commits
 nothing, and goes on serving what it committed. A restart changes nothing of this.
 
 Operator:
 
-1. Stop the member, and every other member you run on this chain. Start none again.
+1. Stop the member (first see below when a write failed), and every other member you run
+   on this chain. Start none again.
 2. Move, change and delete nothing: the consensus directory and the execution layer's
    directory stay as they are, and no copy is put back.
-3. Copy the logs and `safety-halt.json`.
+3. Copy the logs and `safety-halt.json` and `fork-evidence.json`.
 4. Report (R10) the line with both blocks, both heights and both views.
 5. Start this key nowhere else: on no other directory and on no other machine.
 
 Nothing else is to be done until the answer to the report is there.
+
+Both files hold the same two certificates; `fork-evidence.json` names the chain and the
+validator as well. A start that finds one of them is halted before its first signature and
+writes the other.
 
 `what this node had moved for the commit it carried out …` names a commit, the marker,
 the head and the height at the halt: send the line with the report.
@@ -460,6 +465,18 @@ names the lowest and the highest of them: send it too.
 
 `SAFETY HALT: a safety-halt evidence file is present but cannot be read …`: the halt all
 the same. The line names the file. The same five steps.
+
+`whether this node is halted cannot be read …` (exit 5): the read of one of the files
+failed (the disk, the permissions). The member does not start, signs nothing and writes
+neither file. Move nothing; repair the disk or the permissions and start it again on the
+same directory. Until it has started, treat it as halted.
+
+`SAFETY HALT: the fork evidence in this directory is of another chain or validator …`: a
+halt too. Leave the directory as it is and report how the file came there.
+
+`could not write the fork evidence …`: the member is halted and tries the write again.
+Do not restart it; copy the log and report (R10). Stop it only after the line
+`the fork evidence is written`, or when the answer to the report says so.
 
 `a verified commit is not shown on the chain this node votes for …` (an `error`): no halt.
 The member has the certificate of a commit and asks its peers for headers; the line names
@@ -482,7 +499,7 @@ writes a new one it moves the unreadable one to `first-commit.bin.damaged`.
 | 2 | Usage error | after the command line is fixed |
 | 3 | Fatal local fault (`ServiceError::Fatal`, e.g. the vote log) | no: copy the log, report (R10) |
 | 4 | The checkpoint's last committed QC does not verify | no: rebuild under R5 |
-| 5 | A safety halt cannot be persisted in the datadir at start | no: fix the disk, report (R10) |
+| 5 | A safety halt cannot be persisted in the datadir at start, or its files cannot be read | no: fix the disk, report (R10) |
 
 A systemd unit for `h2_validator` sets `Restart=on-failure` together with
 `RestartPreventExitStatus=3 4 5`, so none of these is restarted on its own. Code

@@ -256,7 +256,7 @@ cmd_status() {
     v=$(strip "$d/v.log" 2>/dev/null | /usr/bin/grep -ac 'sending vote to leader')
     led=$((led + l)); tmo=$((tmo + t)); ref=$((ref + r))
     if [ "$v" -gt 0 ]; then voters=$((voters + 1)); else silent+=("$i"); fi
-    [ -e "$d/consensus/safety-halt.json" ] && halts=$((halts + 1))
+    { [ -e "$d/consensus/safety-halt.json" ] || [ -e "$d/consensus/fork-evidence.json" ]; } && halts=$((halts + 1))
   done
   echo "validators: $(pgrep -fc "$(val_re)") alive, $voters voted (silent: ${silent[*]:-none}), views led $led, timeout lines $tmo, refusal lines $ref, halts $halts"
 }

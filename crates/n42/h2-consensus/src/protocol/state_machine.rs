@@ -1101,6 +1101,11 @@ impl ConsensusEngine {
         &mut self.pacemaker
     }
 
+    /// The public key this node signs with.
+    pub const fn local_public_key(&self) -> &n42_h2_primitives::BlsPublicKey {
+        &self.local_public_key
+    }
+
     /// Returns this node's validator index.
     pub fn my_index(&self) -> u32 {
         self.my_index

@@ -718,11 +718,11 @@ async fn the_headers_of_a_commit_count_though_its_block_cannot_be_imported() {
 }
 
 /// A certificate that was the lock while its header was missing, after the
-/// halt, a restart and the operator's step: with the header at the execution
+/// halt and a restart that finds neither file of it: with the header at the execution
 /// layer the start finds the two chains again, before anything is signed;
 /// without it the member votes for neither chain until the header comes.
 #[tokio::test]
-async fn an_undecided_lock_gets_no_vote_after_a_restart_without_the_halt_file() {
+async fn an_undecided_lock_gets_no_vote_after_a_restart_without_the_halts_files() {
     for layer_holds in [true, false] {
         let Chain { mut m, two, three, other } = chain(&format!("file-gone-{layer_holds}")).await;
         let qc = commit_qc(&m.rig, 9, other.0);
@@ -732,6 +732,7 @@ async fn an_undecided_lock_gets_no_vote_after_a_restart_without_the_halt_file() 
         m.rig.svc.remember_block(other.0, &other.1);
         assert!(m.rig.svc.safety_halt().is_some());
         std::fs::rename(&m.path, m.dir.join("kept.json")).expect("moved");
+        std::fs::rename(crate::safety_halt::record_path(&m.path), m.dir.join("kept-record.json")).expect("moved");
         let ours = m.ours.1.clone();
         let mut held = vec![&ours, &two.1, &three.1];
         held.extend(layer_holds.then_some(&other.1));
@@ -1107,7 +1108,7 @@ async fn a_long_pull_goes_on_after_a_restart_where_it_was() {
 }
 
 /// What the node logs while `act` runs.
-fn logged<T>(act: impl FnOnce() -> T) -> (T, String) {
+pub(super) fn logged<T>(act: impl FnOnce() -> T) -> (T, String) {
     let lines = Lines::default();
     let writer = lines.clone();
     let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());

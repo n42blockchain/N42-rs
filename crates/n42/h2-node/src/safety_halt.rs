@@ -44,14 +44,22 @@
 //! that finds them, before a pull is finished, a view entered, a message sent
 //! or a view report answered (`H2Service::halt_on_found_conflict`). gov5 keeps
 //! its halt in memory and relies on its chain refusing the same commit
-//! again after a restart; here the file is the halt: a node that finds it
-//! at start starts halted, and one whose file cannot be read, or that finds
-//! only the temporary file of its write, starts halted too.
+//! again after a restart; here the files are the halt: a node that finds one
+//! at start starts halted, and one whose file holds no evidence, or that finds
+//! only the temporary file of its write, starts halted too. A start that cannot
+//! read what is there is refused ([`SafetyHalt::NotRead`]).
 //!
-//! **Resume** is the operator's act alone, as in gov5 (decide which chain is
-//! right, repair this node's data if it is the wrong one, restart): stop the
-//! node, move the evidence file out of the datadir (keep it), restart.
-//! Nothing in the node clears it.
+//! **The record.** Beside that file, and durable before it, the same evidence
+//! is kept in [`RECORD_FILE`] ([`ForkRecord`]), with the chain and the validator
+//! it was found by. Either file halts a start, before anything is signed; the
+//! one of the two that is missing is written again. So moving the halt file
+//! does not free the node. A record of another chain or validator is a halt too
+//! ([`SafetyHalt::Foreign`]). Every halt of this module gets a record; the
+//! stops for a refused own block or a failing vote log prove no fork and write
+//! neither file.
+//!
+//! **Resume**: nothing in the node ends the halt. Which chain goes on, and what
+//! happens to the record, is decided by people, not by this node or a script.
 
 use std::path::{Path, PathBuf};
 
@@ -62,12 +70,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::sync_safety::{Certified, HaltKind, Origin, SyncHalt};
 
-/// Gauge, label `reason` (`conflict` | `equivocation` | `unreadable`): 1
+/// Gauge, label `reason` (`conflict` | `equivocation` | `unreadable` | `foreign`): 1
 /// while this node is halted on proof of a conflicting commit.
 pub const METRIC_SAFETY_HALTED: &str = "n42_h2_safety_halted";
 
 /// The evidence file's name under the validator's datadir.
 pub const EVIDENCE_FILE: &str = "safety-halt.json";
+
+/// The record's name beside the evidence file (module docs).
+pub const RECORD_FILE: &str = "fork-evidence.json";
 
 /// How often the halt's `error!` line is repeated.
 pub const HALT_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
@@ -148,18 +159,54 @@ impl SafetyEvidence {
     }
 }
 
+/// Whose evidence a [`ForkRecord`] is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Holder {
+    /// The chain's id.
+    pub chain_id: u64,
+    /// The hash of the chain's genesis block.
+    pub genesis_hash: B256,
+    /// The validator's BLS public key, hex.
+    pub validator: String,
+}
+
+/// The evidence of a halt with the chain and the validator it belongs to, as
+/// kept in [`RECORD_FILE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkRecord {
+    /// The chain and the validator.
+    pub holder: Holder,
+    /// Both certificates, as in the evidence file.
+    pub evidence: SafetyEvidence,
+}
+
 /// Why this node is halted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SafetyHalt {
     /// Proof of a conflicting commit, found now or read back from the
     /// evidence file at start.
     Proven(Box<SafetyEvidence>),
-    /// An evidence file exists but cannot be read: halted all the same
-    /// (fail closed).
+    /// An evidence file is there and what is in it is no evidence, or only its
+    /// begun write is there: halted all the same (fail closed).
     Unreadable {
         /// The file.
         path: PathBuf,
         /// What was wrong with it.
+        error: String,
+    },
+    /// Whether there is evidence cannot be told: the read itself failed. The
+    /// start is refused, and nothing is written.
+    NotRead {
+        /// The file.
+        path: PathBuf,
+        /// The error of the read.
+        error: String,
+    },
+    /// The record is one of another chain or validator: halted all the same.
+    Foreign {
+        /// The file.
+        path: PathBuf,
+        /// Whose it is and whose directory this is.
         error: String,
     },
 }
@@ -170,6 +217,8 @@ impl SafetyHalt {
         match self {
             Self::Proven(evidence) => evidence.reason_label(),
             Self::Unreadable { .. } => "unreadable",
+            Self::NotRead { .. } => "not_read",
+            Self::Foreign { .. } => "foreign",
         }
     }
 
@@ -177,7 +226,7 @@ impl SafetyHalt {
     pub fn evidence(&self) -> Option<&SafetyEvidence> {
         match self {
             Self::Proven(evidence) => Some(evidence),
-            Self::Unreadable { .. } => None,
+            Self::Unreadable { .. } | Self::NotRead { .. } | Self::Foreign { .. } => None,
         }
     }
 }
@@ -187,31 +236,68 @@ pub fn evidence_path(datadir: &Path) -> PathBuf {
     datadir.join(EVIDENCE_FILE)
 }
 
+/// The record's file beside the evidence file `path`.
+pub fn record_path(path: &Path) -> PathBuf {
+    path.with_file_name(RECORD_FILE)
+}
+
 /// The extension of the temporary file [`persist`] renames over the evidence.
 const TMP_EXTENSION: &str = "json.tmp";
 
 /// Reads the evidence file: `None` when there is none, a halt otherwise
-/// (one that cannot be read is a halt too). Without it, the temporary file
+/// (one that holds no evidence is a halt too, and a read that fails is
+/// [`SafetyHalt::NotRead`]). Without it, the temporary file
 /// of its write alone says that a write was begun and not finished: a halt
 /// as well, which names that file. A finished write leaves none, and the
 /// probe of [`check_writable`] has another name.
 pub fn load(path: &Path) -> Option<SafetyHalt> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    Some(match read(path)?.and_then(|bytes| parse::<SafetyEvidence>(path, &bytes)) {
+        Ok(evidence) => SafetyHalt::Proven(Box::new(evidence)),
+        Err(halt) => halt,
+    })
+}
+
+/// Reads the record at `path` as [`load`] does the evidence file; one that is
+/// not `holder`'s is [`SafetyHalt::Foreign`].
+pub fn load_record(path: &Path, holder: &Holder) -> Option<SafetyHalt> {
+    Some(match read(path)?.and_then(|bytes| parse::<ForkRecord>(path, &bytes)) {
+        Ok(record) if record.holder == *holder => SafetyHalt::Proven(Box::new(record.evidence)),
+        Ok(record) => SafetyHalt::Foreign {
+            path: path.to_owned(),
+            error: format!("the record is of {:?}, this directory's validator is {holder:?}", record.holder),
+        },
+        Err(halt) => halt,
+    })
+}
+
+/// Whether a halt stands beside or at the evidence file `path`: that file, its
+/// record or a begun write of either.
+pub fn stands(path: &Path) -> bool {
+    [path.to_owned(), record_path(path)].iter().any(|file| !is_missing(file) || !is_missing(&file.with_extension(TMP_EXTENSION)))
+}
+
+/// Whether nothing at all is at `path`.
+pub(crate) fn is_missing(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn parse<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T, SafetyHalt> {
+    serde_json::from_slice(bytes).map_err(|err| SafetyHalt::Unreadable { path: path.to_owned(), error: err.to_string() })
+}
+
+/// The bytes at `path`, `None` when neither it nor its temporary file is there.
+fn read(path: &Path) -> Option<Result<Vec<u8>, SafetyHalt>> {
+    Some(match std::fs::read(path) {
+        Ok(bytes) => Ok(bytes),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let begun = path.with_extension(TMP_EXTENSION);
-            let error = match std::fs::symlink_metadata(&begun) {
-                Ok(_) => "the write of the halt was begun and not finished".to_owned(),
+            match std::fs::symlink_metadata(&begun) {
+                Ok(_) => Err(SafetyHalt::Unreadable { path: begun, error: "the write of the halt was begun and not finished".to_owned() }),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-                Err(err) => err.to_string(),
-            };
-            return Some(SafetyHalt::Unreadable { path: begun, error });
+                Err(err) => Err(SafetyHalt::NotRead { path: begun, error: err.to_string() }),
+            }
         }
-        Err(err) => return Some(SafetyHalt::Unreadable { path: path.to_owned(), error: err.to_string() }),
-    };
-    Some(match serde_json::from_slice::<SafetyEvidence>(&bytes) {
-        Ok(evidence) => SafetyHalt::Proven(Box::new(evidence)),
-        Err(err) => SafetyHalt::Unreadable { path: path.to_owned(), error: err.to_string() },
+        Err(err) => Err(SafetyHalt::NotRead { path: path.to_owned(), error: err.to_string() }),
     })
 }
 
@@ -221,6 +307,22 @@ pub fn load(path: &Path) -> Option<SafetyHalt> {
 /// not persisted, and the caller refuses to run on (fail closed).
 pub fn persist(path: &Path, evidence: &SafetyEvidence) -> std::io::Result<()> {
     persist_with(path, evidence, sync_dir)
+}
+
+/// Writes `record` to `path` as durably as [`persist`].
+pub fn persist_record(path: &Path, record: &ForkRecord) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
+    write_durably(path, &path.with_extension(TMP_EXTENSION), &bytes, sync_dir)
+}
+
+/// Keeps what is left of the halt file at `halt`, which cannot be read, at the
+/// record's `path`: [`load_record`] finds no evidence in it and halts.
+pub fn persist_unreadable(path: &Path, holder: &Holder, halt: &Path, error: &str) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(halt)?.take(64 * 1024).read_to_end(&mut bytes)?;
+    let left = serde_json::json!({ "holder": holder, "halt_file_unreadable": error, "bytes": alloy_primitives::hex::encode(bytes) });
+    write_durably(path, &path.with_extension(TMP_EXTENSION), left.to_string().as_bytes(), sync_dir)
 }
 
 /// [`persist`] with the directory sync given, so a test can make it fail.
@@ -327,6 +429,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The record gives back both certificates to the chain and the validator it
+    /// names; to any other, and where it cannot be read, it is a halt without
+    /// evidence.
+    #[test]
+    fn a_record_is_read_by_its_holder_alone_and_halts_everyone() {
+        let dir = scratch("record");
+        let path = evidence_path(&dir);
+        let file = record_path(&path);
+        let holder = Holder { chain_id: 7, genesis_hash: B256::repeat_byte(9), validator: "ab".to_owned() };
+        assert!(load_record(&file, &holder).is_none() && !stands(&path));
+        let evidence = SafetyEvidence::new(&halt(), "test", None, |_| None);
+        persist_record(&file, &ForkRecord { holder: holder.clone(), evidence: evidence.clone() }).expect("written");
+        assert!(stands(&path) && load(&path).is_none());
+        assert_eq!(load_record(&file, &holder), Some(SafetyHalt::Proven(Box::new(evidence))));
+        for other in [
+            Holder { chain_id: 8, ..holder.clone() },
+            Holder { genesis_hash: B256::ZERO, ..holder.clone() },
+            Holder { validator: "cd".to_owned(), ..holder },
+        ] {
+            let found = load_record(&file, &other).expect("a halt");
+            assert!(matches!(&found, SafetyHalt::Foreign { path, .. } if *path == file), "{found:?}");
+            assert_eq!((found.reason(), found.evidence()), ("foreign", None));
+        }
+        std::fs::rename(&file, file.with_extension(TMP_EXTENSION)).expect("only begun");
+        assert!(stands(&path));
+        assert_eq!(load_record(&file, &holder).map(|halt| halt.reason()), Some("unreadable"));
+        std::fs::write(&file, b"{").expect("cut");
+        assert_eq!(load_record(&file, &holder).map(|halt| halt.reason()), Some("unreadable"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_failed_directory_sync_fails_the_persist() {
         let dir = scratch("dirsync");
@@ -357,7 +490,8 @@ mod tests {
     }
 
     /// Whatever stands in the evidence's place is a halt, and so is the
-    /// temporary file of a write alone; the line names the file that is there.
+    /// temporary file of a write alone; one that cannot be read at all is told
+    /// apart. The line names the file that is there.
     #[test]
     fn whatever_stands_in_the_files_place_is_a_halt() {
         use std::os::unix::fs::PermissionsExt;
@@ -380,8 +514,10 @@ mod tests {
             if case == "temporary alone" {
                 std::fs::rename(&path, named).expect("renamed");
             }
+            let failed = matches!(case, "not readable" | "a directory");
             match load(&path) {
-                Some(SafetyHalt::Unreadable { path, .. }) => assert_eq!(&path, named, "{case}"),
+                Some(SafetyHalt::Unreadable { path, .. }) if !failed => assert_eq!(&path, named, "{case}"),
+                Some(SafetyHalt::NotRead { path, .. }) if failed => assert_eq!(&path, named, "{case}"),
                 other => panic!("{case}: {other:?}"),
             }
             if case == "a directory" { std::fs::remove_dir(named) } else { std::fs::remove_file(named) }.expect("gone");

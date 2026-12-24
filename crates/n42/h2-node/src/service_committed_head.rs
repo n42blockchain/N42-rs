@@ -34,7 +34,7 @@
 //! unavailable and every endorsement waits.
 //! Different heights on one chain are normal; two verified commits where
 //! neither is an ancestor of the other are a conflict and halt
-//! (`safety-halt.json` first); an undecidable relation waits.
+//! (`fork-evidence.json`, then `safety-halt.json`, first); an undecidable relation waits.
 //!
 //! A commit is carried out (marker, header QC, forkchoice, height served and
 //! advertised, `Committed` event) once its block is shown to stand on the

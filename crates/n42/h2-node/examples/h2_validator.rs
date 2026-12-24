@@ -42,9 +42,9 @@
 //! answers with `-38006 Too deep reorg`. Without it the node runs stateless and
 //! must not be restarted into a fleet it was already voting in. The datadir
 //! also keeps `safety-halt.json`, written when the node halts on proof of a
-//! conflicting commit: while it is there the node does not vote, propose or
-//! import (move it away and restart to resume, after deciding which chain
-//! is right).
+//! conflicting commit, and `fork-evidence.json` with the same evidence: while
+//! one of them is there the node does not vote, propose or import, and a start
+//! writes the other again (`docs/OPERATOR_FAULTS.md`, section 11).
 //!
 //! AM43: a `--datadir` with no consensus journal (or a key reused on a fresh
 //! one) does not know which views the key signed. Such a node votes and
@@ -1029,12 +1029,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(dir) = &datadir {
             // The safety halt's evidence (n42_h2_node::safety_halt): a node
             // that halted on a conflicting commit finds it here at start and
-            // stays halted until the operator moves the file away.
+            // stays halted; so does one that finds its record beside it.
             let path = n42_h2_node::safety_halt::evidence_path(std::path::Path::new(dir));
             // A halt this node could not persist would be forgotten by a
             // restart: with no evidence file yet, the datadir must be able
             // to keep one, or the validator refuses to start.
-            if n42_h2_node::safety_halt::load(&path).is_none()
+            if !n42_h2_node::safety_halt::stands(&path)
                 && let Err(err) = n42_h2_node::safety_halt::check_writable(&path)
             {
                 tracing::error!(target: "n42.h2.node", path = %path.display(), %err,
@@ -1047,7 +1047,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // rule): read at start, written at every commit.
             service = service.with_committed_head_file(n42_h2_consensus::committed_head_marker::marker_path(std::path::Path::new(dir)));
             if service.safety_halt().is_some() {
-                println!("SAFETY HALT  : {} present; this node will not vote, propose or import (move it away to resume)", path.display());
+                println!("SAFETY HALT  : {} or {} present; this node will not vote, propose or import, also when one of them is moved",
+                    path.display(), n42_h2_node::safety_halt::RECORD_FILE);
             }
         }
         // Observed equivocations (E15): the signed pairs, kept in the datadir.
@@ -1277,7 +1278,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("FATAL {reason}: {detail}; stopping (see docs/OPERATOR_FAULTS.md)");
                     std::process::exit(match reason {
                         n42_h2_node::service::RESTORED_COMMIT_CORRUPT => CORRUPT_STATE_EXIT_CODE,
-                        n42_h2_node::service::SAFETY_HALT_UNWRITABLE => HALT_UNWRITABLE_EXIT_CODE,
+                        n42_h2_node::service::SAFETY_HALT_UNWRITABLE | n42_h2_node::service::SAFETY_HALT_NOT_READ => HALT_UNWRITABLE_EXIT_CODE,
                         _ => FATAL_EXIT_CODE,
                     });
                 }

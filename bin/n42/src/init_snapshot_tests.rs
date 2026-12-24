@@ -1761,8 +1761,14 @@ fn a_bundle_init_leaves_a_safety_halt_where_it_is() {
     }
     let consensus = scratch.path("consensus");
     fs::create_dir_all(&consensus).unwrap();
-    // `n42_h2_node::safety_halt::EVIDENCE_FILE` and its temporary file.
-    let files = [("safety-halt.json", b"{ a halt }".as_slice()), ("safety-halt.json.tmp", b"{ a ha".as_slice())];
+    // `n42_h2_node::safety_halt::{EVIDENCE_FILE, RECORD_FILE}` and their
+    // temporary files.
+    let files = [
+        ("safety-halt.json", b"{ a halt }".as_slice()),
+        ("safety-halt.json.tmp", b"{ a ha".as_slice()),
+        ("fork-evidence.json", b"{ a record }".as_slice()),
+        ("fork-evidence.json.tmp", b"{ a re".as_slice()),
+    ];
     for (name, bytes) in files {
         fs::write(consensus.join(name), bytes).unwrap();
     }

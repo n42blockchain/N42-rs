@@ -299,9 +299,10 @@ async fn the_halt_is_on_disk_when_the_call_that_found_it_returns() {
 /// be: a later commit on this member's own chain before the stop, the first
 /// write of the halt failed. No header is here after the start and no peer
 /// answers. Whatever asks for a signature gets none, and the vote record is
-/// not touched. Once the file is moved away the member signs again.
+/// not touched. The same with the halt file moved away: the record beside it
+/// halts the start with the same two certificates, and the file is there again.
 #[tokio::test]
-async fn a_member_started_after_a_finding_signs_nothing_until_the_file_is_moved() {
+async fn a_member_started_after_a_finding_signs_nothing_also_when_the_file_is_moved() {
     fn fails(_: &std::path::Path, _: &crate::safety_halt::SafetyEvidence) -> std::io::Result<()> {
         Err(std::io::Error::other("injected"))
     }
@@ -320,6 +321,7 @@ async fn a_member_started_after_a_finding_signs_nothing_until_the_file_is_moved(
             m.rig.svc.accept_message(decide(qc));
             assert!(m.rig.svc.safety_halt().is_some(), "{what}");
             assert_eq!(crate::safety_halt::load(&m.path).is_none(), first_write_fails, "{what}");
+            assert!(crate::safety_halt::record_path(&m.path).exists(), "{what}: the record all the same");
             if later_commit {
                 let (next, header, _) = block(2, m.ours.0);
                 m.rig.svc.remember_block(next, &header);
@@ -337,27 +339,187 @@ async fn a_member_started_after_a_finding_signs_nothing_until_the_file_is_moved(
             let set = m.rig.svc.engine.epoch_manager().current_validator_set().clone();
             let (path, dir) = (m.path.clone(), m.dir.clone());
             drop(m);
-            let (mut rig, records) = started(&keys, &set, me, &path).await;
-            assert_eq!(rig.svc.voting_halted(), Some("commit_conflict"), "{what}: halted before the first step");
-            within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
-            provoke(&mut rig).await;
-            within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
-            let written = records.take();
-            assert!(written.iter().all(|(kind, _)| !kind.contains("vote")), "{what}: {written:?}");
-            assert_eq!((rig.svc.engine.last_voted_view(), rig.svc.engine.last_commit_voted_view()), (0, 0), "{what}");
-            assert!(rig.svc.outbox.is_empty(), "{what}");
-            let answer = rig.svc.answer_view_report(&PeerId::random(), B256::repeat_byte(0x32));
-            assert_eq!(answer, Err(crate::view_reports::NoReply::SafetyHalt), "{what}");
-
-            // The operator's step.
-            drop(rig);
-            std::fs::rename(&path, dir.join("kept.json")).expect("moved");
-            let (mut rig, records) = started(&keys, &set, me, &path).await;
-            assert!(rig.svc.safety_halt().is_none(), "{what}");
-            rig.svc.engine.on_timeout().expect("the timer");
-            assert!(signed(&mut rig) > 0 && !records.take().is_empty(), "{what}: it signs again");
+            let found = crate::safety_halt::load(&path);
+            assert!(found.as_ref().is_some_and(|halt| halt.evidence().is_some()), "{what}");
+            for moved in [false, true, true] {
+                let what = format!("{what}, the halt file moved {moved}");
+                if moved {
+                    std::fs::rename(&path, dir.join("kept.json")).expect("moved");
+                }
+                let (mut rig, records) = started(&keys, &set, me, &path).await;
+                assert_eq!(rig.svc.voting_halted(), Some("commit_conflict"), "{what}: halted before the first step");
+                assert_eq!(rig.svc.safety_halt(), found.as_ref(), "{what}: the same two certificates");
+                assert_eq!(crate::safety_halt::load(&path), found, "{what}: written again");
+                within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+                provoke(&mut rig).await;
+                within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+                assert_eq!(signed(&mut rig), 0, "{what}: nothing signed");
+                let written = records.take();
+                assert!(written.iter().all(|(kind, _)| !kind.contains("vote")), "{what}: {written:?}");
+                assert_eq!((rig.svc.engine.last_voted_view(), rig.svc.engine.last_commit_voted_view()), (0, 0), "{what}");
+                assert!(rig.svc.outbox.is_empty(), "{what}");
+                let answer = rig.svc.answer_view_report(&PeerId::random(), B256::repeat_byte(0x32));
+                assert_eq!(answer, Err(crate::view_reports::NoReply::SafetyHalt), "{what}");
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+}
+
+/// The record cannot be written: an ERROR names it, the halt file is written
+/// all the same, the member signs nothing, and the write is tried again.
+#[tokio::test]
+async fn a_record_that_cannot_be_written_leaves_the_halt_and_its_file() {
+    fn fails(_: &std::path::Path, _: &crate::safety_halt::ForkRecord) -> std::io::Result<()> {
+        Err(std::io::Error::other("injected"))
+    }
+    for me in 0..4 {
+        let mut m = member("no-record", me).await;
+        let record = crate::safety_halt::record_path(&m.path);
+        m.rig.svc = m.rig.svc.with_fork_record_persist_for_tests(fails).with_halt_persist_retry_for_tests(Duration::ZERO);
+        let qc = commit_qc(&m.rig, 4, m.theirs.0);
+        let ((), said) = logged(|| m.rig.svc.accept_message(decide(qc)));
+        assert_eq!(said.matches("could not write the fork evidence").count(), 1, "member {me}: {said}");
+        assert!(said.contains("fork-evidence.json"), "member {me}: {said}");
+        assert!(!record.exists() && m.rig.svc.safety_halt_unpersisted(), "member {me}");
+        assert_found(&mut m, "the record is not written");
+        provoke(&mut m.rig).await;
+        assert_silent(&mut m, "the record is not written");
+        m.rig.svc = m.rig.svc.with_fork_record_persist_for_tests(crate::safety_halt::persist_record);
+        m.rig.svc.retry_halt_persist();
+        assert!(record.exists() && !m.rig.svc.safety_halt_unpersisted(), "member {me}");
+        let _ = std::fs::remove_dir_all(&m.dir);
+    }
+}
+
+/// The record is on the disk before the halt file's write begins.
+#[tokio::test]
+async fn the_record_is_written_before_the_halt_file() {
+    fn after_the_record(path: &std::path::Path, evidence: &crate::safety_halt::SafetyEvidence) -> std::io::Result<()> {
+        assert!(crate::safety_halt::record_path(path).exists());
+        crate::safety_halt::persist(path, evidence)
+    }
+    let mut m = member("record-first", 0).await;
+    m.rig.svc = m.rig.svc.with_safety_halt_persist_for_tests(after_the_record);
+    let qc = commit_qc(&m.rig, 4, m.theirs.0);
+    m.rig.svc.accept_message(decide(qc));
+    assert_found(&mut m, "both files");
+    let _ = std::fs::remove_dir_all(&m.dir);
+}
+
+/// What a start does with each state of the two files but both whole: it is
+/// halted in all of them, and signs nothing.
+#[tokio::test]
+async fn a_start_is_halted_by_whatever_is_left_of_the_two_files() {
+    let mut m = member("left", 0).await;
+    let qc = commit_qc(&m.rig, 4, m.theirs.0);
+    m.rig.svc.accept_message(decide(qc));
+    let keys = m.rig.keys.clone();
+    let set = m.rig.svc.engine.epoch_manager().current_validator_set().clone();
+    let (path, dir) = (m.path.clone(), m.dir.clone());
+    drop(m);
+    let record = crate::safety_halt::record_path(&path);
+    let (halt_bytes, record_bytes) = (std::fs::read(&path).expect("the halt"), std::fs::read(&record).expect("the record"));
+    let mut foreign: serde_json::Value = serde_json::from_slice(&record_bytes).expect("JSON");
+    foreign["holder"]["genesis_hash"] = serde_json::to_value(B256::repeat_byte(0x77)).expect("a hash");
+    let foreign = serde_json::to_vec(&foreign).expect("JSON");
+    let (whole, cut) = (Some(halt_bytes.as_slice()), Some(b"{".as_slice()));
+    for (what, halt, kept, reason, said_so) in [
+        ("an older version's halt file alone", whole, None, "conflict", None),
+        ("a halt file that is cut, the record whole", cut, Some(record_bytes.as_slice()), "conflict", None),
+        ("the record cut, the halt file whole", whole, cut, "conflict", Some("cannot be read or is not this validator's")),
+        ("the record cut, no halt file", None, cut, "unreadable", Some("SAFETY HALT")),
+        ("another chain's record, no halt file", None, Some(foreign.as_slice()), "foreign", Some("of another chain or validator")),
+        ("another chain's record, the halt file whole", whole, Some(foreign.as_slice()), "conflict", Some("cannot be read or is not this validator's")),
+    ] {
+        for (file, bytes) in [(&path, halt), (&record, kept)] {
+            let _ = std::fs::remove_file(file);
+            if let Some(bytes) = bytes {
+                std::fs::write(file, bytes).expect("written");
+            }
+        }
+        let records = Arc::new(Records::default());
+        let mut rig = node_in_with_vote_log(&keys, &set, 0, None, records.clone()).await;
+        let (svc, said) = logged(|| rig.svc.with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1).with_safety_halt_file(path.clone()));
+        rig.svc = svc;
+        assert_eq!(rig.svc.safety_halt().map(|halt| halt.reason()), Some(reason), "{what}");
+        assert_eq!(rig.svc.voting_halted(), Some("commit_conflict"), "{what}");
+        assert!(said_so.is_none_or(|line| said.contains("ERROR") && said.contains(line)), "{what}: {said}");
+        // What was there is not written over; what was missing is written from
+        // the other.
+        let now = |file: &std::path::Path| std::fs::read(file).ok();
+        assert_eq!(now(&path), halt.map(<[u8]>::to_vec), "{what}");
+        assert_eq!(now(&record).is_some(), kept.is_some() || reason == "conflict", "{what}");
+        assert!(kept.is_none() || now(&record).as_deref() == kept, "{what}");
+        provoke(&mut rig).await;
+        assert_eq!(signed(&mut rig), 0, "{what}");
+        assert!(rig.svc.outbox.is_empty() && records.take().iter().all(|(kind, _)| *kind == "entry"), "{what}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Either file is there and the read itself fails (a directory in its place):
+/// whatever the other one says, the start is refused, nothing is signed and
+/// nothing written.
+#[tokio::test]
+async fn a_start_that_cannot_read_either_file_is_refused() {
+    let mut m = member("not-read", 0).await;
+    let qc = commit_qc(&m.rig, 4, m.theirs.0);
+    m.rig.svc.accept_message(decide(qc));
+    let keys = m.rig.keys.clone();
+    let set = m.rig.svc.engine.epoch_manager().current_validator_set().clone();
+    let (path, dir) = (m.path.clone(), m.dir.clone());
+    drop(m);
+    let record = crate::safety_halt::record_path(&path);
+    let whole = [std::fs::read(&path).expect("the halt"), std::fs::read(&record).expect("the record")];
+    for (at, other) in [(0, None), (0, Some(1)), (1, None), (1, Some(0))] {
+        let files = [&path, &record];
+        for file in files {
+            let _ = std::fs::remove_file(file);
+            let _ = std::fs::remove_dir(file);
+        }
+        std::fs::create_dir(files[at]).expect("in its place");
+        if let Some(other) = other {
+            std::fs::write(files[other], &whole[other]).expect("written");
+        }
+        let (mut rig, records) = started(&keys, &set, 0, &path).await;
+        assert!(rig.svc.voting_halted().is_some() && rig.svc.safety_halt().is_none(), "{at} {other:?}");
+        provoke(&mut rig).await;
+        assert_eq!(signed(&mut rig), 0, "{at} {other:?}");
+        assert!(records.take().iter().all(|(kind, _)| *kind == "entry"), "{at} {other:?}");
+        let (mut rig, _) = started(&keys, &set, 0, &path).await;
+        match rig.svc.step().await {
+            Err(crate::ServiceError::Fatal { reason, .. }) => assert_eq!(reason, crate::service::SAFETY_HALT_NOT_READ),
+            told => panic!("{at} {other:?}: {told:?}"),
+        }
+        assert!(files[at].is_dir());
+        assert_eq!(files[1 - at].exists(), other.is_some(), "{at} {other:?}: nothing is written");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A halt file that cannot be read, and no record: what is left of the file is
+/// kept in the record, which halts the start after the file is moved.
+#[tokio::test]
+async fn an_unreadable_halt_file_that_is_moved_does_not_free_the_member() {
+    let (keys, set) = keys(4);
+    for left in [b"{ cut".as_slice(), b"", &[0xff; 70_000]] {
+        let dir = std::env::temp_dir().join(format!("n42-found-cut-{}-{}", left.len(), std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = crate::safety_halt::evidence_path(&dir);
+        std::fs::write(&path, left).expect("written");
+        for moved in [false, true] {
+            if moved {
+                std::fs::rename(&path, dir.join("kept.json")).expect("moved");
+            }
+            let (mut rig, _) = started(&keys, &set, 0, &path).await;
+            assert_eq!(rig.svc.safety_halt().map(|halt| halt.reason()), Some("unreadable"), "moved {moved}");
+            provoke(&mut rig).await;
+            assert_eq!(signed(&mut rig), 0, "moved {moved}");
+        }
+        let kept = std::fs::read_to_string(crate::safety_halt::record_path(&path)).expect("the record");
+        assert!(kept.contains(&alloy_primitives::hex::encode(&left[..left.len().min(64 * 1024)])));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -623,3 +785,4 @@ async fn headers_nothing_waits_for_come_after_the_missed_ones() {
 
 #[path = "service_other_chain_tests.rs"]
 mod other_chain;
+use other_chain::logged;

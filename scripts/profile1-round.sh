@@ -398,7 +398,7 @@ print(f"refusal lines        : {len(refusals)}")
 for r in refusals[:5]:
     print("  " + r)
 PY2
-  if [ -e "$d/consensus/safety-halt.json" ]; then echo "halt                 : YES ($d/consensus/safety-halt.json)"; else echo "halt                 : no"; fi
+  if [ -e "$d/consensus/safety-halt.json" ] || [ -e "$d/consensus/fork-evidence.json" ]; then echo "halt                 : YES ($d/consensus: safety-halt.json, fork-evidence.json)"; else echo "halt                 : no"; fi
 }
 
 member_alive() { pgrep -fc "^[${P1_BIN:0:1}]${P1_BIN:1}/(n42 node|examples/h2_validator) --datadir $(mdir "$1")/"; }
@@ -419,7 +419,7 @@ cmd_status() {
     led=$(strip "$d/v.log" 2>/dev/null | /usr/bin/grep -ac 'built a block to propose')
     tmo=$(strip "$d/v.log" 2>/dev/null | /usr/bin/grep -ac 'n42.h2.node: view timed out')
     ref=$(cat "$d/v.log" "$d/el.log" 2>/dev/null | strip | /usr/bin/grep -aE "$REFUSAL_RE" | /usr/bin/grep -avEc "$BENIGN_RE")
-    halt=no; [ -e "$d/consensus/safety-halt.json" ] && halt=YES
+    halt=no; { [ -e "$d/consensus/safety-halt.json" ] || [ -e "$d/consensus/fork-evidence.json" ]; } && halt=YES
     alive=$(member_alive "$i")
     local h=- hh=-
     # Never read the RPC of a port this member does not own.

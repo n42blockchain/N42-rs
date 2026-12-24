@@ -1092,7 +1092,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             service = service.with_mobile_gossip(channels.inbound, channels.outbound);
         }
         if let Some(rpc) = &el_rpc {
-            service = service.with_transaction_source(rpc.parse()?);
+            let rpc_url: url::Url = rpc.parse()?;
+            let door = HttpTransport::new(el_url.clone(), jwt, Duration::from_secs(5))?;
+            service = service.with_transaction_source(rpc_url.clone()).with_gossip_door(door, rpc_url);
             println!("transaction source: {rpc}");
         }
         if let Some(addr) = &el_ingest {

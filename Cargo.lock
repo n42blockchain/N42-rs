@@ -7516,6 +7516,7 @@ dependencies = [
  "alloy-rpc-types-engine",
  "alloy-signer",
  "alloy-signer-local",
+ "async-trait",
  "bytes",
  "ed25519-dalek",
  "futures",

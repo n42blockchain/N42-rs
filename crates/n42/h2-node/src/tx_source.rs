@@ -21,6 +21,7 @@
 //! 3-8 of the 120 transactions submitted at that member).
 
 use alloy_primitives::{map::B256HashSet, Bytes, B256};
+use n42_h2_el_rpc::{transport::METHOD_NOT_FOUND, JsonRpcTransport, TransportError};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -74,30 +75,152 @@ pub async fn forward_transactions(
     };
     while let Some(batch) = source.recv().await {
         for chunk in batch.chunks(FORWARD_CHUNK) {
-            let body: Vec<Value> = chunk
-                .iter()
-                .enumerate()
-                .map(|(id, raw)| {
-                    json!({"jsonrpc": "2.0", "id": id, "method": "eth_sendRawTransaction", "params": [raw]})
-                })
-                .collect();
-            // Every rejection here is expected traffic -- a transaction the
-            // pool already holds, one whose nonce has been mined, or a pool
-            // that is simply full -- and nothing is retried. The reply is read
-            // once, for one reason: a refused transaction must not stay marked
-            // as "heard from the fleet", or the pool admitting it later from a
-            // local submission would never gossip it.
-            let reply = match client.post(rpc_url.clone()).json(&body).send().await {
-                Ok(response) => response.bytes().await,
-                Err(err) => {
-                    debug!(target: "n42.h2.node", %err, count = chunk.len(), "could not hand transactions to the pool");
-                    continue;
-                }
-            };
-            if let (Some(refused), Ok(reply)) = (&refused, reply) {
-                note_refused(refused, refused_in_reply(&reply, chunk));
-            }
+            post_raw_transactions(&client, &rpc_url, chunk, refused.as_ref()).await;
         }
+    }
+}
+
+/// Posts one batch of `eth_sendRawTransaction` calls to the public RPC.
+async fn post_raw_transactions(
+    client: &reqwest::Client,
+    rpc_url: &url::Url,
+    chunk: &[Bytes],
+    refused: Option<&mpsc::Sender<Vec<B256>>>,
+) {
+    let body: Vec<Value> = chunk
+        .iter()
+        .enumerate()
+        .map(|(id, raw)| json!({"jsonrpc": "2.0", "id": id, "method": "eth_sendRawTransaction", "params": [raw]}))
+        .collect();
+    // Every rejection here is expected traffic -- a transaction the
+    // pool already holds, one whose nonce has been mined, or a pool
+    // that is simply full -- and nothing is retried. The reply is read
+    // once, for one reason: a refused transaction must not stay marked
+    // as "heard from the fleet", or the pool admitting it later from a
+    // local submission would never gossip it.
+    let reply = match client.post(rpc_url.clone()).json(&body).send().await {
+        Ok(response) => response.bytes().await,
+        Err(err) => {
+            debug!(target: "n42.h2.node", %err, count = chunk.len(), "could not hand transactions to the pool");
+            return;
+        }
+    };
+    if let (Some(refused), Ok(reply)) = (refused, reply) {
+        note_refused(refused, refused_in_reply(&reply, chunk));
+    }
+}
+
+/// The execution layer's method for gossiped transactions
+/// (`bin/n42/src/engine_ext.rs`), on its authenticated port.
+pub const ADD_GOSSIPED_METHOD: &str = "n42Engine_addGossipedTransactions";
+
+/// How long after a "method not found" [`ADD_GOSSIPED_METHOD`] is asked for
+/// again: the execution layer may have been upgraded meanwhile.
+const ASK_AGAIN: Duration = Duration::from_secs(60);
+
+/// The most transaction bytes in one [`ADD_GOSSIPED_METHOD`] call; as hex they
+/// are twice that, well inside the authenticated port's 128 MiB per request.
+const GOSSIP_CALL_BYTES: usize = 16 << 20;
+
+/// Hands the fleet's gossiped transactions to this node's pool as what they
+/// are, over `door`, the execution layer's authenticated transport, so that
+/// the pool takes them as external and a user's `eth_sendRawTransaction` as
+/// local. Otherwise [`forward_transactions`], its own task included.
+///
+/// An execution layer that answers "method not found" (an older one, or a
+/// chain it does not offer the method on) gets them by
+/// `eth_sendRawTransaction` at `rpc_url`, and is asked again every
+/// [`ASK_AGAIN`]. Only that answer does this: after a timeout or a failed
+/// connection the batch is dropped, as [`forward_transactions`] drops one.
+pub async fn forward_gossiped_transactions<T: JsonRpcTransport>(
+    door: T,
+    rpc_url: url::Url,
+    source: mpsc::Receiver<Vec<Bytes>>,
+    refused: Option<mpsc::Sender<Vec<B256>>>,
+) {
+    forward_gossiped_asking_again(door, rpc_url, source, refused, ASK_AGAIN).await;
+}
+
+async fn forward_gossiped_asking_again<T: JsonRpcTransport>(
+    door: T,
+    rpc_url: url::Url,
+    mut source: mpsc::Receiver<Vec<Bytes>>,
+    refused: Option<mpsc::Sender<Vec<B256>>>,
+    ask_again: Duration,
+) {
+    let client = match reqwest::Client::builder().timeout(Duration::from_secs(5)).build() {
+        Ok(client) => client,
+        Err(err) => {
+            debug!(target: "n42.h2.node", %err, "transaction forwarding: no HTTP client");
+            return;
+        }
+    };
+    // When the method was last found missing; `None` while it is served.
+    let mut missing_since: Option<std::time::Instant> = None;
+    while let Some(batch) = source.recv().await {
+        for chunk in call_chunks(&batch) {
+            if missing_since.is_none_or(|since| since.elapsed() >= ask_again) {
+                match door.call(ADD_GOSSIPED_METHOD, vec![json!(chunk)]).await {
+                    Ok(answer) => {
+                        if missing_since.take().is_some() {
+                            info!(target: "n42.h2.node", "the execution layer now has {ADD_GOSSIPED_METHOD}");
+                        }
+                        if let Some(refused) = &refused {
+                            note_refused(refused, refused_in_answer(&answer, chunk));
+                        }
+                        continue;
+                    }
+                    Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => {
+                        if missing_since.is_none() {
+                            info!(target: "n42.h2.node", "the execution layer has no {ADD_GOSSIPED_METHOD}; gossiped transactions go to eth_sendRawTransaction");
+                        }
+                        missing_since = Some(std::time::Instant::now());
+                    }
+                    Err(err) => {
+                        debug!(target: "n42.h2.node", %err, count = chunk.len(), "could not hand transactions to the pool");
+                        continue;
+                    }
+                }
+            }
+            post_raw_transactions(&client, &rpc_url, chunk, refused.as_ref()).await;
+        }
+    }
+}
+
+/// `batch` in order, in pieces of at most [`FORWARD_CHUNK`] transactions and
+/// [`GOSSIP_CALL_BYTES`] bytes (one larger transaction is a piece of its own).
+fn call_chunks(batch: &[Bytes]) -> impl Iterator<Item = &[Bytes]> {
+    let mut rest = batch;
+    std::iter::from_fn(move || {
+        let mut bytes = 0usize;
+        let fits = rest
+            .iter()
+            .take(FORWARD_CHUNK)
+            .take_while(|raw| {
+                bytes = bytes.saturating_add(raw.len());
+                bytes <= GOSSIP_CALL_BYTES
+            })
+            .count();
+        let (chunk, after) = rest.split_at(fits.max(1).min(rest.len()));
+        rest = after;
+        (!chunk.is_empty()).then_some(chunk)
+    })
+}
+
+/// The hashes of the transactions of `chunk` that an [`ADD_GOSSIPED_METHOD`]
+/// answer says the pool refused: one element per transaction, `null` for one
+/// it took, the error's text otherwise. The two errors that are no refusals
+/// are [`refused_in_reply`]'s, and an answer that does not fit the chunk says
+/// nothing, as there.
+fn refused_in_answer(answer: &Value, chunk: &[Bytes]) -> Vec<B256> {
+    match answer.as_array() {
+        Some(verdicts) if verdicts.len() == chunk.len() => verdicts
+            .iter()
+            .zip(chunk)
+            .filter(|(verdict, _)| verdict.as_str().is_some_and(|message| !pool_has_it(message)))
+            .map(|(_, raw)| alloy_primitives::keccak256(raw))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 

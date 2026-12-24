@@ -14,6 +14,7 @@ rand.workspace = true
 n42-env.workspace = true
 n42-tx-types.workspace = true
 n42-h2-consensus.workspace = true
+n42-h2-el-rpc.workspace = true
 n42-h2-execution.workspace = true
 n42-h2-net.workspace = true
 n42-h2-primitives.workspace = true
@@ -48,6 +49,7 @@ libc.workspace = true
 zeroize = "1"
 
 [dev-dependencies]
+async-trait.workspace = true
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast"] }
 alloy-signer.workspace = true
 alloy-signer-local.workspace = true
@@ -61,7 +63,6 @@ hex.workspace = true
 sha2.workspace = true
 libp2p = { workspace = true, default-features = false, features = ["secp256k1"] }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
-n42-h2-el-rpc.workspace = true
 alloy-rlp.workspace = true
 n42-qmdb-reth.workspace = true
 reth-cli.workspace = true

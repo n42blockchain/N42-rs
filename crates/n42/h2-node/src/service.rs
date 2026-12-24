@@ -3766,6 +3766,22 @@ impl<E: ExecutionLayer> H2Service<E> {
         self
     }
 
+    /// Hands gossiped transactions to the execution layer over `door`, its
+    /// authenticated transport, as gossip, so its pool takes them as external
+    /// transactions; to `rpc_url`, the public JSON-RPC, when the execution
+    /// layer has no method for it. Goes after
+    /// [`Self::with_transaction_source`] and replaces only the inbound
+    /// forwarder it set up. See
+    /// [`crate::tx_source::forward_gossiped_transactions`].
+    pub fn with_gossip_door<T: n42_h2_el_rpc::JsonRpcTransport>(mut self, door: T, rpc_url: url::Url) -> Self {
+        let (forward_tx, forward_rx) = mpsc::channel(TX_FORWARD_QUEUE);
+        let (refused_tx, refused_rx) = mpsc::channel(TX_REFUSED_QUEUE);
+        tokio::spawn(crate::tx_source::forward_gossiped_transactions(door, rpc_url, forward_rx, Some(refused_tx)));
+        self.inbound_forward = Some(forward_tx);
+        self.refused_inbound = Some(refused_rx);
+        self
+    }
+
     /// Relays gov5's mobile-verification topics: messages from them are
     /// handed to `inbound` (dropped when it is full, never awaited), and what
     /// arrives on `outbound` is published. The transport must have joined the

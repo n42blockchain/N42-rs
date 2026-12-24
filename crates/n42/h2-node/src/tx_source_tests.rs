@@ -510,3 +510,122 @@ async fn an_ingest_frame_refused_whole_is_reported_and_one_accepted_is_not() {
     let rest = tokio::time::timeout(Duration::from_secs(10), refused.recv()).await.expect("closes");
     assert_eq!(rest, None, "an accepted frame is not reported");
 }
+
+/// One call at the door: the method and its parameters.
+type Call = (String, Vec<Value>);
+
+/// The authenticated transport, scripted: records each call.
+#[derive(Clone)]
+struct Door {
+    calls: Arc<Mutex<Vec<Call>>>,
+    respond: Arc<dyn Fn(usize) -> Result<Value, TransportError> + Send + Sync>,
+}
+
+impl Door {
+    fn new(respond: impl Fn(usize) -> Result<Value, TransportError> + Send + Sync + 'static) -> Self {
+        Self { calls: Arc::default(), respond: Arc::new(respond) }
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.calls.lock().expect("calls").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl JsonRpcTransport for Door {
+    async fn call(&self, method: &str, params: Vec<Value>) -> Result<Value, TransportError> {
+        let place = {
+            let mut calls = self.calls.lock().expect("calls");
+            calls.push((method.to_owned(), params));
+            calls.len() - 1
+        };
+        (self.respond)(place)
+    }
+}
+
+fn not_found() -> TransportError {
+    TransportError::Rpc(n42_h2_el_rpc::RpcError { code: METHOD_NOT_FOUND, message: "Method not found".into() })
+}
+
+#[tokio::test]
+async fn gossip_goes_through_the_authenticated_door_and_refusals_come_back() {
+    let rpc = MockRpc::start(|_| json!([])).await;
+    let door = Door::new(|_| Ok(json!([null, "txpool is full", "already known", "nonce too low: next nonce 4, tx nonce 3"])));
+    let (sink, source) = mpsc::channel(4);
+    let (refused_tx, mut refused_rx) = mpsc::channel(4);
+    let task = tokio::spawn(forward_gossiped_transactions(door.clone(), rpc.url.clone(), source, Some(refused_tx)));
+    let batch: Vec<Bytes> = (1..=4).map(tx).collect();
+    sink.send(batch.clone()).await.expect("open");
+    let refused = tokio::time::timeout(Duration::from_secs(20), refused_rx.recv()).await.expect("in time").expect("open");
+    assert_eq!(refused, [hash(&batch[1])], "known and mined ones are no refusals");
+    assert_eq!(door.calls(), [(ADD_GOSSIPED_METHOD.to_owned(), vec![json!(batch)])]);
+    drop(sink);
+    tokio::time::timeout(Duration::from_secs(10), task).await.expect("ends with its source").expect("no panic");
+    assert!(rpc.bodies().is_empty(), "nothing went to the public port");
+}
+
+#[tokio::test]
+async fn an_execution_layer_without_the_door_gets_gossip_by_raw_transaction_until_it_has_one() {
+    let rpc = MockRpc::start(|_| json!([])).await;
+    let door = Door::new(|call| if call == 0 { Err(not_found()) } else { Ok(json!([null])) });
+    let (sink, source) = mpsc::channel(4);
+    let wait = Duration::from_millis(1500);
+    let task = tokio::spawn(forward_gossiped_asking_again(door.clone(), rpc.url.clone(), source, None, wait));
+    sink.send(vec![tx(1)]).await.expect("open");
+    sink.send(vec![tx(2)]).await.expect("open");
+    eventually("both on the public port", || rpc.bodies().len() == 2).await;
+    for (body, raw) in rpc.bodies().iter().zip([tx(1), tx(2)]) {
+        assert_eq!(body[0]["method"], "eth_sendRawTransaction");
+        assert_eq!(body[0]["params"][0], json!(raw), "the batch that found the door missing is not lost");
+    }
+    assert_eq!(door.calls().len(), 1, "not asked for every batch");
+    tokio::time::sleep(wait).await;
+    sink.send(vec![tx(3)]).await.expect("open");
+    sink.send(vec![tx(4)]).await.expect("open");
+    eventually("the door again", || door.calls().len() == 3).await;
+    drop(sink);
+    tokio::time::timeout(Duration::from_secs(10), task).await.expect("ends with its source").expect("no panic");
+    assert_eq!(rpc.bodies().len(), 2, "served again: nothing more on the public port");
+}
+
+#[tokio::test]
+async fn a_failed_call_never_turns_gossip_into_local_transactions() {
+    let rpc = MockRpc::start(|_| json!([])).await;
+    let door = Door::new(|call| match call {
+        0 => Err(TransportError::Transport("timed out".into())),
+        1 => Err(TransportError::Jwt("rejected".into())),
+        2 => Err(TransportError::Rpc(n42_h2_el_rpc::RpcError { code: -32603, message: "internal".into() })),
+        _ => Ok(json!([null])),
+    });
+    let (sink, source) = mpsc::channel(4);
+    let task = tokio::spawn(forward_gossiped_transactions(door.clone(), rpc.url.clone(), source, None));
+    for i in 0..4 {
+        sink.send(vec![tx(i)]).await.expect("open");
+    }
+    drop(sink);
+    tokio::time::timeout(Duration::from_secs(10), task).await.expect("ends with its source").expect("no panic");
+    assert_eq!(door.calls().len(), 4, "the next batch is tried at the door");
+    assert!(rpc.bodies().is_empty());
+}
+
+#[test]
+fn a_call_is_bounded_in_transactions_and_bytes() {
+    let sizes = |batch: &[Bytes]| call_chunks(batch).map(<[Bytes]>::len).collect::<Vec<_>>();
+    assert!(sizes(&[]).is_empty());
+    let small: Vec<Bytes> = (0..FORWARD_CHUNK as u32 + 1).map(tx).collect();
+    assert_eq!(sizes(&small), [FORWARD_CHUNK, 1]);
+    assert_eq!(call_chunks(&small).flatten().cloned().collect::<Vec<_>>(), small, "in order, each once");
+    let quarter = Bytes::from(vec![0u8; GOSSIP_CALL_BYTES / 4]);
+    let over = Bytes::from(vec![0u8; GOSSIP_CALL_BYTES + 1]);
+    let batch = [vec![quarter.clone(); 5], vec![over], vec![quarter]].concat();
+    assert_eq!(sizes(&batch), [4, 1, 1, 1]);
+}
+
+#[test]
+fn an_answer_that_does_not_fit_the_batch_says_nothing() {
+    let chunk = [tx(1), tx(2)];
+    assert_eq!(refused_in_answer(&json!(["txpool is full", null]), &chunk), [hash(&chunk[0])]);
+    for answer in [json!(["txpool is full"]), json!(null), json!({"error": "x"})] {
+        assert!(refused_in_answer(&answer, &chunk).is_empty());
+    }
+}

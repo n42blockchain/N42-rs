@@ -221,6 +221,81 @@ fn a_change_set_file_with_block_offsets_is_refused() {
     }
 }
 
+/// A delete that was killed before its last file leaves the `.conf` alone; a second kill, while
+/// the file is made again, has to end in the state above and not in one that is refused.
+#[test]
+#[cfg(unix)]
+fn a_kill_beside_the_conf_of_an_interrupted_delete_is_set_aside_too() {
+    for segment in [SENDERS, ACCOUNTS, STORAGES] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = open(dir.path()).unwrap();
+        write(&p, 0, 14);
+        write_changes(&p, 0, 14, 1);
+        drop(p);
+        let name = dir.path().join(format!("static_file_{}_10_19", segment.as_str()));
+        std::fs::remove_file(&name).unwrap();
+        std::fs::remove_file(name.with_extension("off")).unwrap();
+        let _ = std::fs::remove_file(name.with_extension("csoff"));
+
+        let p = open(dir.path()).unwrap();
+        assert_eq!(p.get_highest_static_file_block(segment), Some(9));
+        // It ends where the data file is made: here that fails, a kill leaves an empty one.
+        std::os::unix::fs::symlink(dir.path().join("none/file"), &name).unwrap();
+        assert!(p.get_writer(10, segment).is_err());
+        drop(p);
+        std::fs::remove_file(&name).unwrap();
+        std::fs::write(&name, b"").unwrap();
+
+        let p = open(dir.path()).unwrap_or_else(|err| panic!("{segment}: {err}"));
+        assert_eq!(p.get_highest_static_file_block(segment), Some(9));
+        assert!(files(dir.path()).keys().any(|name| name.ends_with("_10_19.aside")));
+        match segment {
+            SENDERS => {
+                let mut senders = p.get_writer(10, segment).unwrap();
+                senders.increment_block(10).unwrap();
+                senders.append_transaction_sender(10, &Address::with_last_byte(77)).unwrap();
+                senders.commit().unwrap();
+            }
+            ACCOUNTS => {
+                let mut accounts = p.get_writer(10, segment).unwrap();
+                accounts.append_account_changeset(changes(10, 2).0, 10).unwrap();
+                accounts.commit().unwrap();
+            }
+            _ => {
+                let mut storages = p.get_writer(10, segment).unwrap();
+                storages.append_storage_changeset(changes(10, 2).1, 10).unwrap();
+                storages.commit().unwrap();
+            }
+        }
+        drop(p);
+        let p = open(dir.path()).unwrap();
+        assert_eq!(p.get_highest_static_file_block(segment), Some(10));
+        match segment {
+            SENDERS => {
+                assert_eq!(p.transaction_sender(10).unwrap(), Some(Address::with_last_byte(77)))
+            }
+            ACCOUNTS => assert_eq!(p.account_block_changeset(10).unwrap(), changes(10, 2).0),
+            _ => assert_eq!(p.storage_changeset(10).unwrap()[0].0.address(), Address::new([2; 20])),
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_file_that_cannot_be_looked_at_is_not_an_absent_one() {
+    for extension in ["conf", "off", "csoff"] {
+        let dir = tempfile::tempdir().unwrap();
+        write_changes(&open(dir.path()).unwrap(), 0, 9, 1);
+        let name = dir.path().join("static_file_account-change-sets_10_19");
+        std::fs::write(&name, b"").unwrap();
+        // A link to itself: every look at it fails, and not with "not found".
+        let other = name.with_extension(extension);
+        std::os::unix::fs::symlink(&other, &other).unwrap();
+        assert!(open(dir.path()).is_err(), "{extension}");
+        assert!(name.exists(), "nothing is moved: {extension}");
+    }
+}
+
 #[test]
 fn a_read_only_open_moves_nothing() {
     let dir = tempfile::tempdir().unwrap();

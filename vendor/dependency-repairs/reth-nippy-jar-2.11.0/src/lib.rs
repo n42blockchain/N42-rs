@@ -1398,6 +1398,39 @@ mod tests {
         assert_eq!(std::fs::read(offsets).unwrap(), [8, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
 
+    /// The same for an old `.conf`, also if it was left alone: beside a new empty data file it
+    /// would speak of rows that are not there.
+    #[test]
+    #[cfg(unix)]
+    fn an_old_config_is_gone_before_the_data_file_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jar");
+        let jar = NippyJar::new_without_header(1, &path);
+        jar.freeze_config().unwrap();
+        let config = jar.config_path();
+        // The data file cannot be made.
+        std::os::unix::fs::symlink(dir.path().join("none/jar"), &path).unwrap();
+        assert!(NippyJarWriter::new(jar).is_err());
+        assert!(!config.exists());
+    }
+
+    /// A data file that cannot be looked at is not an absent one: nothing beside it is touched.
+    #[test]
+    #[cfg(unix)]
+    fn an_unreadable_data_file_is_not_taken_for_an_absent_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jar");
+        let jar = NippyJar::new_without_header(1, &path);
+        jar.freeze_config().unwrap();
+        let (config, offsets) = (jar.config_path(), jar.offsets_path());
+        std::fs::write(&offsets, [8; 89]).unwrap();
+        // A link to itself: every look at it fails, and not with "not found".
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        assert!(NippyJarWriter::new(jar).is_err());
+        assert_eq!(std::fs::read(offsets).unwrap(), [8; 89]);
+        assert!(config.exists());
+    }
+
     #[test]
     fn append_encoded_rows_rejects_other_shapes() {
         let dir = tempfile::tempdir().unwrap();

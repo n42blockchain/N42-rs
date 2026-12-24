@@ -412,7 +412,8 @@ pub const HOW_TO_WORK_OUT_A_FLOOR: &str = "How to work out the floor (docs/OPERA
      among ALL that were read (never the view that five have reached). Not the committed view. The floor is \
      at or above all of these: the view after a timeout of N; N + 8 (one tenure); one above every view found for this key in any record, \
      log or message; every floor ever given to this key; a view that it entered without a certificate. With fewer than 2f+1 others there \
-     is no floor: wait, or ask. A higher floor is always safe and costs only waiting";
+     is no floor: wait, or ask. A higher floor is never wrong and costs only waiting, but no floor and no wait makes a second \
+     process with this key safe";
 /// Rule 5e (v): the abstention again, in the format of the vote-floor file.
 /// It says "no floor" or "lost" while a restart has to abstain. Then it holds
 /// the floor a second time and stays; a member that never abstained gets it so
@@ -1122,7 +1123,8 @@ impl StartPlan {
             _ => format!("Nothing is signed until a commit above view {view} is durable here{}", not_taken()),
         };
         Some(format!(
-            "this key has signed elsewhere, in view {heard} at least; look for a second process or a copied directory. {until}"
+            "this key has signed elsewhere, in view {heard} at least; look for a second process or a copied directory: no wait shows \
+             that it has ended. {until}"
         ))
     }
 

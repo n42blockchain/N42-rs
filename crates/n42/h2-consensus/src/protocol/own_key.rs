@@ -669,8 +669,8 @@ impl ConsensusEngine {
         }
         if counts {
             tracing::error!(target: "n42::cl::own_key", view, ?kind,
-                "this key has signed elsewhere; look for a second process or a copied directory. Nothing is signed until a commit above view {above} \
-                 is durable here");
+                "this key has signed elsewhere; look for a second process or a copied directory: no wait shows that it has ended. Nothing is \
+                 signed until a commit above view {above} is durable here");
         } else {
             tracing::warn!(target: "n42::cl::own_key", view, ?kind,
                 "a message of this key from above the collected vote floor: nothing is signed until a commit above view {above} is durable here");

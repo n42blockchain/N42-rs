@@ -410,7 +410,8 @@ coordinator's written word. The member signs again after a commit above that flo
    - every floor ever given to this key;
    - a view that the member entered without a certificate, if there is one.
 
-Higher is always safe and costs only waiting. **Never take the present views of the others
+Higher is never wrong and costs only waiting, but no floor and no wait makes a second
+process with this key safe. **Never take the present views of the others
 alone.** Example with a tenure of 8: five others show 10, 10, 10, 10 and 20, so N = 20. The
 view after a timeout of 20 is 24 and one tenure above 20 is 28: the floor is 28 or higher.
 18, worked out from the 10 that four of them show, is WRONG. So is 11 where all show 10:
@@ -523,6 +524,10 @@ then, and beside a BARRED one, nothing ends the wait in this directory without
 `--consensus.floor-from-reports`: the line at the start says which. One more case
 differs: a start with a handover file that is not finished goes on with the same file and an F
 above that view (below, "A move with a handover file").
+**The wait covers what was signed up to that view, and nothing later.** Its end does not show that
+another process with this key has ended, and no program is sure to notice one: two processes that
+sign the same bytes show each other nothing. One key, one running process: check that before
+every start, and stop the member while another signer is looked for.
 `own-key.json` in the consensus directory holds the messages: keep it. After that commit
 the member signs again. It stays in this directory from then on: an export from it is refused,
 because a new directory would not know of this case and would count the next one as the first;

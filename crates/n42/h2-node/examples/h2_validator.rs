@@ -1842,7 +1842,8 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             view after a timeout of N; N + 8; one above every view found for
                             this key in any record, log or message; every floor ever given to
                             it; a view that it entered without a certificate. With fewer than
-                            2f+1 others: no floor, wait or ask. Higher is always safe
+                            2f+1 others: no floor, wait or ask. Higher is never wrong, but
+                            no floor and no wait makes a second process with this key safe
   --consensus.floor-from-reports
                             profile 1: a validator without a vote floor asks the other
                             members for signed view reports and works a floor out of them.

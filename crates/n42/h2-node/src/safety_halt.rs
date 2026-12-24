@@ -180,12 +180,26 @@ pub fn evidence_path(datadir: &Path) -> PathBuf {
     datadir.join(EVIDENCE_FILE)
 }
 
+/// The extension of the temporary file [`persist`] renames over the evidence.
+const TMP_EXTENSION: &str = "json.tmp";
+
 /// Reads the evidence file: `None` when there is none, a halt otherwise
-/// (one that cannot be read is a halt too).
+/// (one that cannot be read is a halt too). Without it, the temporary file
+/// of its write alone says that a write was begun and not finished: a halt
+/// as well, which names that file. A finished write leaves none, and the
+/// probe of [`check_writable`] has another name.
 pub fn load(path: &Path) -> Option<SafetyHalt> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let begun = path.with_extension(TMP_EXTENSION);
+            let error = match std::fs::symlink_metadata(&begun) {
+                Ok(_) => "the write of the halt was begun and not finished".to_owned(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(err) => err.to_string(),
+            };
+            return Some(SafetyHalt::Unreadable { path: begun, error });
+        }
         Err(err) => return Some(SafetyHalt::Unreadable { path: path.to_owned(), error: err.to_string() }),
     };
     Some(match serde_json::from_slice::<SafetyEvidence>(&bytes) {
@@ -209,7 +223,7 @@ pub(crate) fn persist_with(
     sync_dir: impl Fn(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(evidence).map_err(std::io::Error::other)?;
-    write_durably(path, &path.with_extension("json.tmp"), &bytes, sync_dir)
+    write_durably(path, &path.with_extension(TMP_EXTENSION), &bytes, sync_dir)
 }
 
 /// Checks at start that a halt could be persisted at `path`: its directory

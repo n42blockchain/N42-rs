@@ -46,6 +46,8 @@ fn key(qc: &QuorumCertificate) -> QcKey {
 pub struct QcDomains {
     known: HashMap<QcKey, QcDomain>,
     order: VecDeque<QcKey>,
+    /// Commit QCs recorded and not yet offered to the committed-head rule.
+    unoffered: Vec<QuorumCertificate>,
 }
 
 impl QcDomains {
@@ -103,12 +105,45 @@ impl QcDomains {
 }
 
 impl ConsensusEngine {
-    /// Records the domain `qc` was formed or verified in.
+    /// Records the domain `qc` was formed or just verified in. A commit QC the
+    /// committed-head rule has not seen is offered to it
+    /// ([`Self::offer_verified_commits`]), whatever message, header or answer
+    /// it came in.
     pub(super) fn note_qc_domain(&self, qc: &QuorumCertificate, domain: QcDomain) {
+        let offered = matches!(domain, QcDomain::Commit(_)) && self.committed_head.wants(qc);
+        self.record_qc_domain(qc, domain);
+        if offered {
+            let mut domains = self.entry.domains.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // The callers take them with the event; the bound is for one that
+            // only verifies.
+            if domains.unoffered.len() < QC_DOMAIN_MEMO {
+                domains.unoffered.push(qc.clone());
+            }
+        }
+    }
+
+    /// Records the domain of a QC that has a road of its own to the
+    /// committed-head rule or none yet: one read from this node's files (the
+    /// start judges those), a withheld entry certificate's, a pulled block's
+    /// (offered with the block).
+    pub(super) fn record_qc_domain(&self, qc: &QuorumCertificate, domain: QcDomain) {
         if domain.is_known() {
             self.name_certified(qc);
         }
         self.entry.domains.lock().unwrap_or_else(std::sync::PoisonError::into_inner).note(qc, domain);
+    }
+
+    /// Hands the committed-head rule every commit QC verified since the last
+    /// call. `true` when two verified commits are on different chains and the
+    /// service has not halted this engine yet ([`Self::halt_voting`]): until
+    /// then it enters no view, takes no event and signs nothing.
+    pub fn offer_verified_commits(&mut self) -> bool {
+        let verified =
+            std::mem::take(&mut self.entry.domains.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unoffered);
+        for qc in verified {
+            self.note_own_commit(&qc);
+        }
+        self.stands_on_conflict()
     }
 
     /// Records the domain a full verification of `qc` has just proven, over
@@ -165,7 +200,7 @@ impl ConsensusEngine {
             .and_then(|set| super::quorum::verify_qc_domain_with_profile(qc, set, &changes_hash, self.signing_profile));
         match found {
             Ok(domain) => {
-                self.note_qc_domain(qc, domain);
+                self.record_qc_domain(qc, domain);
                 domain
             }
             Err(error) => {

@@ -42,6 +42,7 @@ impl ConsensusEngine {
             let adopted = self.adopt_qc_by(&decide.commit_qc, super::adoption::QcCarrier::AboveView);
             self.note_stale_commit(&decide);
             self.note_carried_commit(&decide.commit_qc);
+            self.offer_verified_commits();
             adopted?;
             tracing::debug!(target: "n42::cl::decision", decide_view = decide.view, current_view, "ignoring stale Decide");
             return Ok(());
@@ -168,11 +169,15 @@ impl ConsensusEngine {
             // Proposal when this node becomes leader.
             None
         };
+        // The committed-head rule before anything else hears of the commit.
+        self.note_own_commit(&decide.commit_qc);
+        if self.offer_verified_commits() {
+            return Ok(());
+        }
         // Recorded only once the changes are staged: a staging failure returns
         // before this, so the commit is not left recorded without its
         // `BlockCommitted` and view advance (audit 2026-10 A-5).
         self.round_state.commit(decide.commit_qc.clone());
-        self.note_own_commit(&decide.commit_qc);
         // AM48 1.2: this Decide's own commit QC is the entry's certificate
         // and lock, not `last_committed_qc` (after a failed entry of a
         // higher Decide that one can be above the view entered here).

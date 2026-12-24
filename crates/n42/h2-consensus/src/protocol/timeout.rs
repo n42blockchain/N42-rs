@@ -569,7 +569,7 @@ impl ConsensusEngine {
             // The record is kept; the certificate names its block again.
             self.name_certified(qc);
         } else {
-            self.note_qc_domain(qc, domain);
+            self.record_qc_domain(qc, domain);
         }
     }
 
@@ -634,6 +634,9 @@ impl ConsensusEngine {
 
     /// Handles a view timeout triggered by the pacemaker.
     pub fn on_timeout(&mut self) -> ConsensusResult<()> {
+        if self.offer_verified_commits() {
+            return Ok(());
+        }
         let view = self.round_state.current_view();
 
         // Observer guard: if our local key is not a validator for this view
@@ -850,6 +853,9 @@ impl ConsensusEngine {
     }
 
     fn announce_view_with(&mut self, restart: bool) -> ConsensusResult<bool> {
+        if self.offer_verified_commits() {
+            return Ok(false);
+        }
         let view = self.round_state.current_view();
         if !self.is_local_validator_active_for_view(view) {
             return Ok(false);
@@ -1258,16 +1264,19 @@ impl ConsensusEngine {
         // AM48 1.3: the node enters `T = max(VAT, hqc + 1)`; the leader of
         // VAT still signs and sends NewView(VAT), after T is journalled
         // (exempt from journal-before-sign: it signs no vote, F5).
+        self.note_carried_commit(&tc.high_qc);
+        if self.offer_verified_commits() {
+            return Ok(());
+        }
         let entered_tc = tc.clone();
         let new_view = if self.is_leader_for_view(next_view) && !self.vote_floor().is_abstaining() {
-            let nv_message = self.signing_profile.new_view_message(next_view);
-            let nv_sig = self.signing_profile.sign(&self.secret_key, &nv_message);
-
             let leader = self.local_validator_index_for_view(next_view).ok_or(
                 ConsensusError::LocalValidatorNotInSet {
                     epoch: self.epoch_manager.current_epoch() + 1,
                 },
             )?;
+            let nv_message = self.signing_profile.new_view_message(next_view);
+            let nv_sig = self.signing_profile.sign(&self.secret_key, &nv_message);
 
             Some(NewView {
                 view: next_view,
@@ -1282,7 +1291,7 @@ impl ConsensusEngine {
         // v1.4 V14-1: the TC (or its winning HighQC) is journalled with the
         // view, and the NewView goes out only after that write.
         self.enter_by_tc(&entered_tc)?;
-        if let Some(new_view) = new_view {
+        if let Some(new_view) = new_view.filter(|_| !self.signs_nothing()) {
             self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::NewView(
                 new_view,
             )))?;

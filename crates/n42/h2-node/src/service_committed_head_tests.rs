@@ -929,10 +929,15 @@ async fn ch_an_old_marker_far_below_the_checkpoint_stops_no_vote() {
             };
             rig.svc.start_committed_head().await;
             assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: top, height: 1_400 });
-            assert_eq!((rig.svc.engine.committed_head_pending(), rig.svc.engine.committed_head_aside().len()), (0, 0));
-            assert_eq!(rig.svc.safety_halt().is_some(), other_chain);
+            // The row alone proves nothing: votes wait, the headers decide.
+            assert_eq!(rig.svc.engine.committed_head_pending(), 0);
+            assert_eq!(rig.svc.engine.committed_head_aside().len(), usize::from(other_chain));
+            assert!(rig.svc.safety_halt().is_none());
             let (child, header, _) = block(1_401, top);
             rig.svc.remember_block(child, &header);
+            assert_eq!(rig.svc.engine.committed_head_verdict(child) == ChVerdict::Allow, !other_chain);
+            look_for_links(&mut rig).await;
+            assert_eq!(rig.svc.safety_halt().is_some(), other_chain);
             assert_eq!(rig.svc.engine.committed_head_verdict(child) == ChVerdict::Allow, !other_chain);
             assert_eq!(crate::safety_halt::load(&halt).is_some_and(|h| h.evidence().is_some()), other_chain, "evidence written");
             let _ = std::fs::remove_dir_all(&dir);
@@ -1136,6 +1141,8 @@ async fn ch_a_commit_far_above_the_head_while_running_counts() {
         assert_eq!(rig.svc.engine.committed_head_verdict(*next), ChVerdict::Allow, "{case}");
         rig.svc.committed_head_looked = None;
         rig.svc.fill_committed_head_links().await;
+        assert!(rig.svc.safety_halt().is_none(), "{case}: a row alone");
+        look_for_links(&mut rig).await;
         assert_eq!(rig.svc.engine.committed_head_aside().len(), usize::from(case == "not held"), "{case}");
         assert_eq!(rig.svc.safety_halt().is_some(), case == "another chain", "{case}");
         assert_eq!(rig.svc.engine.committed_head_verdict(*next) == ChVerdict::Allow, case != "another chain", "{case}");

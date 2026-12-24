@@ -812,6 +812,14 @@ pub struct H2Service<E> {
     /// layer did not serve, and when it was asked (asked again after a
     /// second).
     committed_head_link_miss: Option<(B256, std::time::Instant)>,
+    /// The links missed so far that are still wanted, each with the number of
+    /// its last miss: the lowest is asked for next.
+    committed_head_missed: std::collections::HashMap<B256, u64>,
+    committed_head_misses: u64,
+    /// Whether the next turn is that of a commit set aside.
+    committed_head_aside_next: bool,
+    /// The commit [`Self::halt_on_found_conflict`] judged last.
+    judged_commit: Option<(u64, B256)>,
     /// When the execution layer was last asked about commits that links do
     /// not join, and when the peers were last asked for their highest commit
     /// (a member that started without one).
@@ -2591,6 +2599,10 @@ impl<E: ExecutionLayer> H2Service<E> {
             committed_head_file: None,
             committed_head_started: false,
             committed_head_link_miss: None,
+            committed_head_missed: std::collections::HashMap::new(),
+            committed_head_misses: 0,
+            committed_head_aside_next: false,
+            judged_commit: None,
             committed_head_looked: None,
             committed_head_asked: None,
             committed_head_lock: None,
@@ -3888,6 +3900,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if !self.committed_head_started {
             Box::pin(self.start_committed_head()).await;
         }
+        self.halt_on_found_conflict();
         // Boxed: the step future is near the limit of a test thread's stack.
         Box::pin(self.fill_committed_head_links()).await;
         self.report_committed_head_wait(std::time::Instant::now());
@@ -4193,7 +4206,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.driver.discard_prepared();
                 }
                 metrics::counter!(crate::ops::METRIC_VIEW_TIMEOUTS_TOTAL).increment(1);
-                self.engine.on_timeout()?;
+                let timed_out = self.engine.on_timeout();
+                self.halt_on_found_conflict();
+                timed_out?;
             },
             () = tokio::time::sleep_until(propose_at), if self.proposal_deferred => {
                 // Nothing happened; the builder is asked again -- at once when
@@ -4320,6 +4335,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         {
             report_engine_error(&err, "vote batch", &mut self.fatal);
         }
+        self.halt_on_found_conflict();
         self.engine.queued_votes() < queued
     }
 
@@ -5110,6 +5126,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             TransportEvent::ViewReportFetched { peer, nonce, reply } => {
                 let _ = self.view_reports.on_reply(&mut self.engine, peer, nonce, reply);
+                self.halt_on_found_conflict();
             }
             TransportEvent::ViewCertRequest { peer, view, channel } => {
                 // Any connected peer (R2). A refusal drops the channel (the
@@ -5149,6 +5166,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 if let Err(err) = self.view_certs.on_reply(&mut self.engine, peer, view, reply) {
                     report_engine_error(&err, "view_cert reply", &mut self.fatal);
                 }
+                self.halt_on_found_conflict();
                 self.view_certs.on_view(self.engine.current_view());
             }
             _ => {}
@@ -5161,7 +5179,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// reason: `halt_voting` keeps the first one, so a conflict proven after a
     /// `commit_invalid` would not show there.
     fn answer_view_report(&mut self, peer: &PeerId, nonce: B256) -> Result<Vec<u8>, crate::view_reports::NoReply> {
-        if self.safety_halt.is_some() {
+        if self.halt_on_found_conflict() {
             return Err(crate::view_reports::NoReply::SafetyHalt);
         }
         self.view_reports.answer(&mut self.engine, peer, nonce, std::time::Instant::now())
@@ -5289,6 +5307,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     if let Err(err) = self.engine.adopt_embedded_tc(&tc) {
                         report_engine_error(&err, "piggybacked TC", &mut self.fatal);
                     }
+                    self.halt_on_found_conflict();
                 }
                 Err(err) => debug!(target: "n42.h2.node", %err, "undecodable piggybacked TC; ignored"),
             }
@@ -5340,7 +5359,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // when this process should stop. Only a fatal local fault
         // (the vote log failing) ends the step: no peer input can
         // make one.
-        if let Err(err) = self.engine.process_event(ConsensusEvent::Message(message))
+        if let Err(err) = self.tell_engine(ConsensusEvent::Message(message))
         {
             report_engine_error(&err, "message", &mut self.fatal);
         }
@@ -5594,7 +5613,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Tells the engine the own execution layer's verdict on an own block; it
     /// ignores it off profile 1.
     fn tell_own_verdict(&mut self, block_hash: B256, valid: bool) {
-        if let Err(err) = self.engine.process_event(ConsensusEvent::OwnBlockVerdict { block_hash, valid }) {
+        if let Err(err) = self.tell_engine(ConsensusEvent::OwnBlockVerdict { block_hash, valid }) {
             report_engine_error(&err, "own block verdict", &mut self.fatal);
         }
     }
@@ -5630,7 +5649,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     ) -> Result<(), ServiceError> {
         // A halted node sends nothing, executes nothing and commits nothing
         // (crate::safety_halt): what the engine still emits is dropped here.
-        if self.safety_halt.is_some() {
+        if self.halt_on_found_conflict() {
             if matches!(
                 output,
                 EngineOutput::BroadcastMessage(_)
@@ -5758,7 +5777,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             // execution layer's includability verdict, whatever road
             // imported the block (`vote_gate_executed`).
             let event = self.driver.imported_event(*block_hash).await;
-            if let Err(err) = self.engine.process_event(event) {
+            if let Err(err) = self.tell_engine(event) {
                 debug!(target: "n42.h2.node", ?block_hash, "engine refused an import it had already been told of");
                 report_engine_error(&err, "repeated import", &mut self.fatal);
             }
@@ -6349,14 +6368,16 @@ impl<E: ExecutionLayer> H2Service<E> {
             return Ok(());
         }
         warn!(target: "n42.h2.node", view, reason, "AM42: the leader cannot build in its view; timing it out at once");
-        self.engine.on_timeout()?;
+        let timed_out = self.engine.on_timeout();
+        self.halt_on_found_conflict();
+        timed_out?;
         Ok(())
     }
 
     /// Builds and announces a block when this node is the leader of a view it
     /// has not yet proposed for.
     async fn propose_if_leader(&mut self, events: &mut Vec<ServiceEvent>) -> Result<(), ServiceError> {
-        if self.payload_attributes.is_none() || self.safety_halt.is_some() {
+        if self.payload_attributes.is_none() || self.halt_on_found_conflict() {
             return Ok(());
         }
         let view = self.engine.current_view();
@@ -6695,7 +6716,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // waits in its output channel until `send_own_proposal`
                 // below, so the body still goes out first.
                 let publish_at = std::time::Instant::now();
-                let ready = self.engine.process_event(ConsensusEvent::BlockReady(built.hash, None));
+                let ready = self.tell_engine(ConsensusEvent::BlockReady(built.hash, None));
                 let taken = self.engine.own_block_taken(view, built.hash);
                 if let Err(err) = ready {
                     warn!(target: "n42.h2.node", %err, view, taken, "engine refused our own block");
@@ -6951,7 +6972,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 {
                     self.engine.remember_parent(*block_hash, header.parent_hash);
                 }
-                if let Err(err) = self.engine.process_event(*event) {
+                if let Err(err) = self.tell_engine(*event) {
                     report_engine_error(&err, "execution event", &mut self.fatal);
                 }
             }
@@ -7076,7 +7097,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // A dropped import is no verdict on the block.
                 let verdict = reason != n42_h2_execution::HELD_IMPORT_DROPPED;
                 self.named_block_rejected(block_hash, body.as_ref(), verdict);
-                if let Err(err) = self.engine.process_event(ConsensusEvent::BlockRejected(block_hash)) {
+                if let Err(err) = self.tell_engine(ConsensusEvent::BlockRejected(block_hash)) {
                     debug!(target: "n42.h2.node", ?block_hash, "engine refused the withdrawal of import evidence");
                     report_engine_error(&err, "import withdrawal", &mut self.fatal);
                 }
@@ -8194,13 +8215,16 @@ impl<E: ExecutionLayer> H2Service<E> {
         if halt.kind == crate::sync_safety::HaltKind::Equivocation {
             metrics::counter!(crate::sync_safety::METRIC_SYNC_EQUIVOCATIONS_TOTAL).increment(1);
         }
-        if self.catch_up.as_ref().is_some_and(|c| c.sched.is_some()) {
-            self.abandon_pulled_imports();
-        }
-        self.finish_catch_up(events, false);
         // Proof of a conflicting commit stops the whole node, not only the
-        // importer (owner rule, fail closed: crate::safety_halt).
+        // importer (owner rule, fail closed: crate::safety_halt). Written
+        // before the pull ends, which then enters no view.
+        let pull = self.catch_up.take();
         self.enter_safety_halt(&halt, "sync", None);
+        if pull.is_some() {
+            self.abandon_pulled_imports();
+            self.catch_up = pull;
+            self.finish_catch_up(events, false);
+        }
     }
 
     /// The safety violation that halted the sync importer, if one did
@@ -8932,6 +8956,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             // the loop as on every other road.
             Err(err) => report_engine_error(&err, "fetched QC jump", &mut self.fatal),
         }
+        self.halt_on_found_conflict();
     }
 
     /// A range reply's verified anchor raises the lock (AM38 item 1), in the
@@ -8947,12 +8972,16 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// The end of a pull: the QC jump by the lock its QCs raised, once.
     fn enter_after_pull(&mut self) {
+        if self.halt_on_found_conflict() {
+            return;
+        }
         match self.engine.enter_after_lock() {
             Ok(true) => info!(target: "n42.h2.node", qc_view = self.engine.locked_qc().view,
                 view = self.engine.current_view(), "the pull's lock is at or above the view: QC jump"),
             Ok(false) => {}
             Err(err) => report_engine_error(&err, "pull QC jump", &mut self.fatal),
         }
+        self.halt_on_found_conflict();
     }
 
     /// What the mobile service needs of a committed block: its number and,
@@ -9860,7 +9889,7 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     fn report_durable(&mut self, block_hash: B256) {
         self.durability_pending.retain(|(pending, _)| *pending != block_hash);
-        if let Err(err) = self.engine.process_event(ConsensusEvent::BlockDurable(block_hash)) {
+        if let Err(err) = self.tell_engine(ConsensusEvent::BlockDurable(block_hash)) {
             report_engine_error(&err, "durable block", &mut self.fatal);
         }
     }
@@ -9999,8 +10028,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             if matches!(event, ConsensusEvent::BlockImported(_)) {
                 verified.insert(*hash, *parent);
             }
-            self.engine.process_event(event)?;
-            self.engine.process_event(ConsensusEvent::BlockDurable(*hash))?;
+            self.tell_engine(event)?;
+            self.tell_engine(ConsensusEvent::BlockDurable(*hash))?;
         }
         // Before the lock's block is reported below: this may raise the lock.
         self.lock_from_held_entry(&verified).await;
@@ -10014,7 +10043,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             {
                 self.remember_imported(hash);
                 let event = self.driver.imported_event(hash).await;
-                self.engine.process_event(event)?;
+                self.tell_engine(event)?;
             }
         }
         self.want_restored_lock_block().await;
@@ -10211,6 +10240,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             Ok(false) => self.view_cert_start_ask(),
             Err(err) => report_engine_error(&err, "view announcement", &mut self.fatal),
         }
+        self.halt_on_found_conflict();
     }
 
     /// Starts the `view_cert` schedule of the current view over, bounded by
@@ -10992,6 +11022,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             if self.awaiting_bodies.contains(&block_hash) {
                 self.adopt_header_qc(header);
             }
+            self.halt_on_found_conflict();
             self.block_seen.insert(block_hash, std::time::Instant::now());
             self.timestamp_order.push(block_hash);
             while self.timestamp_order.len() > REMEMBERED_TIMESTAMPS {
@@ -11459,6 +11490,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Only worth attempting when there is somewhere to send: retrying into an
     /// empty mesh just re-queues everything and burns the loop.
     fn flush_outbox(&mut self, events: &mut Vec<ServiceEvent>) {
+        self.halt_on_found_conflict();
         let v4_mesh = self.transport.mesh_size();
         if v4_mesh > 0 {
             for data in std::mem::take(&mut self.body_outbox) {

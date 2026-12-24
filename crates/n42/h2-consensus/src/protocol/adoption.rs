@@ -97,9 +97,13 @@ impl ConsensusEngine {
         if qc.view == 0 {
             return Ok(QcAdoption::Unchanged);
         }
-        let adoption = self.raise_or_enter(qc, carrier)?;
+        // The committed-head rule first: no view is entered on a commit it
+        // finds on another chain.
         self.note_carried_commit(qc);
-        Ok(adoption)
+        if self.offer_verified_commits() {
+            return Ok(QcAdoption::Unchanged);
+        }
+        self.raise_or_enter(qc, carrier)
     }
 
     fn raise_or_enter(&mut self, qc: &QuorumCertificate, carrier: QcCarrier) -> ConsensusResult<QcAdoption> {
@@ -176,6 +180,11 @@ impl ConsensusEngine {
     /// otherwise follows the entry's journal write. Returns `T`.
     pub(super) fn enter_by_tc(&mut self, tc: &TimeoutCertificate) -> ConsensusResult<ViewNumber> {
         let view = self.round_state.current_view();
+        // Its HighQC may be a commit QC: a commit like any other.
+        self.note_carried_commit(&tc.high_qc);
+        if self.offer_verified_commits() {
+            return Ok(view);
+        }
         let (target, qc_won) = self.tc_entry_target(tc);
         self.note_certificate_signers(tc.view, &tc.signers);
         self.note_high_tc(tc);

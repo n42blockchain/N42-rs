@@ -210,8 +210,8 @@ impl ConsensusEngine {
         for (cert, tag) in certs {
             match self.verify_restored_entry(&cert, tag) {
                 Ok(domain) => match &cert {
-                    EntryCertificate::Qc(qc) => self.note_qc_domain(qc, domain),
-                    EntryCertificate::Tc(tc) => self.note_qc_domain(&tc.high_qc, domain),
+                    EntryCertificate::Qc(qc) => self.record_qc_domain(qc, domain),
+                    EntryCertificate::Tc(tc) => self.record_qc_domain(&tc.high_qc, domain),
                     EntryCertificate::Jc(_) => {}
                 },
                 Err(error) => {

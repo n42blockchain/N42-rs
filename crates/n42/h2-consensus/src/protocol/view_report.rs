@@ -377,6 +377,9 @@ impl ConsensusEngine {
     /// counts as reported (the "never goes down" floor).
     pub fn view_report(&mut self, nonce: B256) -> Option<Vec<u8>> {
         let identity = self.h2_v4_identity()?;
+        if self.committed_head_conflict().is_some() {
+            return None;
+        }
         let (cert, v_m) = self.view_report_certificate()?;
         let (wire, changes_hash) = self.report_wire_cert(&cert)?;
         let mut report = ViewReport::unsigned(self.my_index, v_m, &wire, changes_hash).ok()?;

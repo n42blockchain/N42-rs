@@ -1538,9 +1538,18 @@ impl ConsensusEngine {
     }
 
     /// Settles one of [`Self::committed_head_aside`] by the execution
-    /// layer's chain: on it below the committed head, or a conflict.
-    pub fn settle_committed_head_aside(&mut self, hash: B256, on_chain: bool) {
+    /// layer's chain: on it below the committed head, it is done. Not on it
+    /// proves nothing: votes wait until the headers from the committed head
+    /// down to its height decide.
+    pub fn settle_committed_head_aside(&mut self, hash: B256, on_chain: bool) -> ConsensusResult<()> {
         self.committed_head.settle_aside(hash, on_chain);
+        self.recheck_committed_head_hold()
+    }
+
+    /// Whether votes wait for the headers that decide on a commit the
+    /// execution layer's chain does not hold.
+    pub fn committed_head_apart(&self) -> bool {
+        self.committed_head.has_apart()
     }
 
     /// Hands the rule a verified commit. The lock written before the next
@@ -1628,15 +1637,25 @@ impl ConsensusEngine {
     /// block, or the lock's block a leader would build on): the service
     /// looks it up in the execution layer.
     pub fn committed_head_missing_link(&self) -> Option<B256> {
+        self.committed_head.missing_link(self.committed_head_wanted_block(), &self.imported_parents)
+    }
+
+    /// Every such block, those votes wait for first and the headers of
+    /// commits set aside apart: the service looks for them in turn.
+    pub fn committed_head_missing_links(&self) -> (Vec<B256>, Vec<B256>) {
+        self.committed_head.missing_links(self.committed_head_wanted_block(), &self.imported_parents)
+    }
+
+    /// The hold's block, or the lock's block a leader would build on.
+    fn committed_head_wanted_block(&self) -> Option<B256> {
         use super::committed_head::ChHold;
-        let block = match self.committed_head.hold.as_ref() {
+        match self.committed_head.hold.as_ref() {
             Some(ChHold::Round1 { block_hash, .. } | ChHold::LeaderCommitVote { block_hash, .. } | ChHold::OwnBlock { block_hash, .. }) => {
                 Some(*block_hash)
             }
             Some(ChHold::CommitVote(pqc)) => Some(pqc.block_hash),
             None => Some(self.round_state.locked_qc().block_hash).filter(|hash| *hash != B256::ZERO),
-        };
-        self.committed_head.missing_link(block, &self.imported_parents)
+        }
     }
 
     /// This engine's own commit (a CommitQC it formed, a Decide it
@@ -1688,7 +1707,7 @@ impl ConsensusEngine {
             return Ok(());
         };
         // Nothing held outlives its view or a voting halt.
-        if hold.view() != self.round_state.current_view() || self.voting_halted.is_some() {
+        if hold.view() != self.round_state.current_view() || self.signs_nothing() {
             self.committed_head.hold = None;
             return Ok(());
         }
@@ -1815,6 +1834,19 @@ impl ConsensusEngine {
         self.voting_halted
     }
 
+    /// Whether the committed-head rule holds two verified commits on
+    /// different chains and voting is not halted yet: the time until the
+    /// service has written its halt.
+    pub(super) const fn stands_on_conflict(&self) -> bool {
+        self.committed_head.conflict().is_some() && self.voting_halted.is_none()
+    }
+
+    /// Whether this node signs no vote, Timeout, proposal or `NewView`:
+    /// voting is halted, or two verified commits are on different chains.
+    pub(super) const fn signs_nothing(&self) -> bool {
+        self.voting_halted.is_some() || self.committed_head.conflict().is_some()
+    }
+
     /// Counts one vote-log write's outcome. A success resets the run of
     /// failures; the failure that makes the run `vote_log_fatal_after` long
     /// halts voting and turns into [`ConsensusError::Fatal`]: a validator
@@ -1859,7 +1891,7 @@ impl ConsensusEngine {
     /// signature at that view, and one the engine then refuses to propose
     /// must not exist.
     pub fn may_propose_in(&self, view: ViewNumber) -> bool {
-        self.voting_halted.is_none() && self.round_state.may_vote_in(view)
+        !self.signs_nothing() && self.round_state.may_vote_in(view)
     }
 
     /// Whether the engine took this leader's own `block_hash` as its proposal
@@ -2277,6 +2309,9 @@ impl ConsensusEngine {
 
     /// Processes a consensus event and generates outputs.
     pub fn process_event(&mut self, event: ConsensusEvent) -> ConsensusResult<()> {
+        if self.offer_verified_commits() {
+            return Ok(());
+        }
         if self.vote_log_retry.is_some() {
             self.retry_vote_log_work()?;
         }
@@ -2324,6 +2359,9 @@ impl ConsensusEngine {
         &mut self,
         authenticated: AuthenticatedConsensusMessage,
     ) -> ConsensusResult<()> {
+        if self.offer_verified_commits() {
+            return Ok(());
+        }
         if self.vote_log_retry.is_some() {
             self.retry_vote_log_work()?;
         }
@@ -3103,6 +3141,11 @@ impl ConsensusEngine {
         let entry = self.take_pending_entry();
         // AM48 1.2: the lock this entry carries, raised only after the write.
         let entry_lock = self.entry.take_pending_lock();
+        // Every entry comes through here: none while two verified commits are
+        // on different chains and the service has not halted this node yet.
+        if self.offer_verified_commits() {
+            return Ok(());
+        }
         // Monotonicity guard: never regress the view. This can happen when buffered-message
         // replay triggers a nested advance_to_view (e.g., a replayed Decide).
         if new_view <= self.round_state.current_view() {
@@ -3378,7 +3421,7 @@ impl ConsensusEngine {
     pub(super) fn local_validator_index_for_view(&self, view: ViewNumber) -> Option<u32> {
         // A halted node is an observer: no vote, no commit vote, no timeout,
         // no proposal (every one of them is gated on this index).
-        if self.voting_halted.is_some() {
+        if self.signs_nothing() {
             return None;
         }
         self.validator_set_for_view(view)

@@ -254,20 +254,52 @@ impl<E: ExecutionLayer> H2Service<E> {
             kind: HaltKind::Conflict,
             first: Certified {
                 hash: conflict.head.0,
-                number: Some(conflict.head.1),
+                number: conflict.head.1,
                 qc: conflict.head_qc.unwrap_or_else(QuorumCertificate::genesis),
                 origin: Origin::Committed,
             },
             second: Certified {
                 hash: conflict.other.0,
-                number: Some(conflict.other.1),
+                number: conflict.other.1,
                 qc: conflict.other_qc,
                 origin: Origin::Committed,
             },
         };
-        let height = conflict.head.1.min(conflict.other.1);
-        self.enter_safety_halt(&halt, "committed-head", Some(height));
+        let height = conflict.head.1.zip(conflict.other.1).map(|(head, other)| head.min(other));
+        self.enter_safety_halt(&halt, "committed-head", height);
         true
+    }
+
+    /// Hands the engine `event` and halts on what it found
+    /// ([`Self::halt_on_found_conflict`]).
+    pub(super) fn tell_engine(&mut self, event: super::ConsensusEvent) -> n42_h2_consensus::ConsensusResult<()> {
+        let told = self.engine.process_event(event);
+        self.halt_on_found_conflict();
+        told
+    }
+
+    /// Two verified commits on different chains, found by the engine call
+    /// just made or by a header checked: the halt is written and applied
+    /// here, before a pull is finished, a message sent or a view report
+    /// answered. Follows every call that can bring the engine a commit.
+    /// `true` when this node is halted.
+    pub(super) fn halt_on_found_conflict(&mut self) -> bool {
+        if self.safety_halt.is_some() {
+            return true;
+        }
+        self.engine.offer_verified_commits();
+        if self.check_committed_head_conflict() {
+            return true;
+        }
+        // The same commit against the committed chain, which knows it by
+        // height and view: also where the rule is off.
+        let commit = self.engine.last_committed_qc();
+        if commit.view == 0 || self.judged_commit == Some((commit.view, commit.block_hash)) {
+            return false;
+        }
+        self.judged_commit = Some((commit.view, commit.block_hash));
+        let commit = commit.clone();
+        self.commit_conflicts(commit.block_hash, &commit)
     }
 
     /// The commit step's marker write, after the conflict checks and
@@ -340,6 +372,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let layer = self.committed_head_layer.as_ref().map(|look| look.why.as_str());
         let lock_apart = self.engine.lock_not_joined_to_committed_head();
         let waiting = head == CommittedHead::Unavailable
+            || self.engine.committed_head_apart()
             || lock_apart
             || !pending.is_empty()
             || layer.is_some()
@@ -429,15 +462,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.say_committed_head();
         }
         for _ in 0..64 {
-            let Some(missing) = self.engine.committed_head_missing_link() else {
+            let Some((missing, again)) = self.next_missing_link() else {
                 return;
             };
-            if self
-                .committed_head_link_miss
-                .is_some_and(|(hash, at)| hash == missing && at.elapsed() < std::time::Duration::from_secs(1))
-            {
-                return;
-            }
             let header = match self.block_headers.get(&missing).cloned() {
                 Some(header) => Some(header),
                 None => Self::el_header(self.driver.execution_layer_arc(), missing).await,
@@ -448,26 +475,57 @@ impl<E: ExecutionLayer> H2Service<E> {
                     let now = std::time::Instant::now();
                     // Not on the first miss: the block's own body is usually
                     // on its way.
-                    if self.committed_head_link_miss.is_some_and(|(hash, _)| hash == missing)
+                    if again
                         && self.catch_up.is_none()
                         && !self.imported_or_importing(&missing)
                         && self.ask_all_peers_by_hash(missing, now)
                     {
                         info!(target: "n42.h2.node", block = %missing, "a header the committed-head rule lacks; asking peers by hash");
                     }
-                    self.committed_head_link_miss = Some((missing, now));
-                    return;
+                    self.link_missed(missing, now);
+                    if again {
+                        return;
+                    }
+                    continue;
                 }
             }
-            if self.engine.committed_head_missing_link() == Some(missing) {
-                self.committed_head_link_miss = Some((missing, std::time::Instant::now()));
+            let (wanted, aside) = self.engine.committed_head_missing_links();
+            if wanted.contains(&missing) || aside.contains(&missing) {
+                self.link_missed(missing, std::time::Instant::now());
                 return;
             }
         }
     }
 
+    /// The next header to look for, and whether it was missed before. One
+    /// never looked for comes at once; after that one a second, the one
+    /// missed longest ago first, so a header nobody serves keeps no other
+    /// back. Those votes wait for and those of commits set aside take turns.
+    fn next_missing_link(&mut self) -> Option<(B256, bool)> {
+        let (wanted, aside) = self.engine.committed_head_missing_links();
+        self.committed_head_missed.retain(|hash, _| wanted.contains(hash) || aside.contains(hash));
+        if let Some(fresh) = wanted.iter().chain(&aside).find(|hash| !self.committed_head_missed.contains_key(*hash)) {
+            return Some((*fresh, false));
+        }
+        if self.committed_head_link_miss.is_some_and(|(_, at)| at.elapsed() < std::time::Duration::from_secs(1)) {
+            return None;
+        }
+        let turn = |of: &[B256]| of.iter().min_by_key(|hash| self.committed_head_missed.get(*hash)).copied();
+        let aside_next = wanted.is_empty() || (self.committed_head_aside_next && !aside.is_empty());
+        self.committed_head_aside_next = !aside_next;
+        turn(if aside_next { &aside } else { &wanted }).map(|hash| (hash, true))
+    }
+
+    /// `missing` was not found at `now`: it goes to the end of the turns.
+    fn link_missed(&mut self, missing: B256, now: std::time::Instant) {
+        self.committed_head_link_miss = Some((missing, now));
+        self.committed_head_misses += 1;
+        self.committed_head_missed.insert(missing, self.committed_head_misses);
+    }
+
     /// Verified commits below C that links do not join to it: the execution
-    /// layer's chain says whether they are on C's. Nothing waits for that.
+    /// layer's chain says whether they are on C's. Nothing waits for that
+    /// unless it holds another block there; then the headers decide.
     async fn settle_committed_head_aside(&mut self) {
         let CommittedHead::Known { hash, height } = self.engine.committed_head() else {
             return;
@@ -481,7 +539,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                 continue;
             };
             if let Some(on_chain) = Self::el_joins(&el, (aside, at), (hash, height)).await {
-                self.engine.settle_committed_head_aside(aside, on_chain);
+                if let Err(err) = self.engine.settle_committed_head_aside(aside, on_chain) {
+                    report_engine_error(&err, "committed-head aside", &mut self.fatal);
+                }
             }
         }
         self.check_committed_head_conflict();
@@ -657,12 +717,14 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// Whether the execution layer's chain holds `top` and `low` (each a hash
     /// and its height): `None` when it does not hold `top` or cannot say.
+    /// `top` is read before and after `low`: when its chain changed between
+    /// the two reads, they say nothing.
     async fn el_joins(el: &std::sync::Arc<E>, low: (B256, u64), top: (B256, u64)) -> Option<bool> {
         if !Self::el_canonical(el, top.1, top.0).await {
             return None;
         }
         let block = el.block_by_number(low.1).await.ok().flatten()?;
-        Some(block.header.hash_slow() == low.0)
+        Self::el_canonical(el, top.1, top.0).await.then(|| block.header.hash_slow() == low.0)
     }
 
     /// Reads the execution layer's chain from `head` down to the first block a

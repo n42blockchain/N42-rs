@@ -164,7 +164,7 @@ impl ConsensusEngine {
         let set = self.resolve_qc_validator_set(qc)?;
         let changes_hash = self.cached_changes_hash(&qc.block_hash);
         let domain = super::quorum::verify_qc_domain_with_profile(qc, set, &changes_hash, self.signing_profile)?;
-        self.note_qc_domain(qc, domain);
+        self.record_qc_domain(qc, domain);
         Ok(())
     }
 }

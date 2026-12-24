@@ -517,7 +517,7 @@ impl ConsensusEngine {
         }
         // A vote held for the durable write or the verdict must not outlive a
         // voting halt.
-        if self.voting_halted().is_some() || !self.own_verdict_permits_commit(view, block_hash) {
+        if self.signs_nothing() || !self.own_verdict_permits_commit(view, block_hash) {
             return Ok(false);
         }
         // The committed-head rule (Profile 1), before the record and the
@@ -730,8 +730,11 @@ impl ConsensusEngine {
         // Recorded only once the changes are staged: a staging failure returns
         // before this, so the commit is not left recorded without its Decide,
         // `BlockCommitted` and view advance (audit 2026-10 A-5).
-        self.round_state.commit(commit_qc.clone());
         self.note_own_commit(&commit_qc);
+        if self.offer_verified_commits() {
+            return Ok(());
+        }
+        self.round_state.commit(commit_qc.clone());
 
         let decide = n42_h2_primitives::consensus::Decide {
             view,

@@ -681,6 +681,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         {
             report_engine_error(&err, "piggybacked TC", &mut self.fatal);
         }
+        self.halt_on_found_conflict();
         // The engine may have had no use for an earlier copy (a view it had
         // not reached), so a repeat is given to it again, but not each one.
         let fresh = match answered {

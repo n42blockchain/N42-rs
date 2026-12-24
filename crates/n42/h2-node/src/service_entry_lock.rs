@@ -127,6 +127,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// only when the QC verifies. When it does not, that will not change.
     fn release_withheld_entry(&mut self, block: B256) {
         lock_from_entry(&mut self.engine, block);
+        self.halt_on_found_conflict();
         if !self.engine.release_withheld_entry(block) {
             self.withheld_entry.bad_qc = Some(block);
         }
@@ -231,7 +232,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         self.remember_imported(block);
         let event = self.driver.imported_event(block).await;
-        if let Err(err) = self.engine.process_event(event) {
+        if let Err(err) = self.tell_engine(event) {
             report_engine_error(&err, "the withheld entry certificate's block", &mut self.fatal);
         }
         true

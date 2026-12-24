@@ -35,7 +35,7 @@
 //! signing bytes, the wire and QC formation are unchanged. Timeouts,
 //! NewView and view reports are not gated.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use alloy_primitives::B256;
 use n42_h2_primitives::consensus::{PrepareQC, QuorumCertificate, ViewNumber};
@@ -89,12 +89,12 @@ pub enum ChVerdict {
 /// Two verified commits on different chains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChConflict {
-    /// The committed head's block and height.
-    pub head: (B256, u64),
+    /// The committed head's block, or the one certified first, and its height.
+    pub head: (B256, Option<u64>),
     /// The QC behind the committed head, when known.
     pub head_qc: Option<QuorumCertificate>,
-    /// The other verified commit's block and height.
-    pub other: (B256, u64),
+    /// The other verified commit's block and its height, when known.
+    pub other: (B256, Option<u64>),
     /// Its QC.
     pub other_qc: QuorumCertificate,
 }
@@ -131,6 +131,10 @@ enum Relation {
     Undecided,
 }
 
+/// Commit QCs remembered by view.
+const MAX_VIEWS: usize = 1_024;
+
+const APART: &str = "the execution layer's chain does not hold a verified commit below the committed head: its headers decide";
 const MISSING_COMMIT: &str = "a verified commit's header is missing and the block is not shown to extend it or the lock's block";
 
 /// The rule's state (see the module documentation).
@@ -150,6 +154,15 @@ pub(super) struct CommittedHeadRule {
     /// goes only when headers or the execution layer's chain show it to be C
     /// or an ancestor of it, never by its view or height.
     aside: Vec<(B256, QuorumCertificate)>,
+    /// Those of [`Self::aside`] the execution layer's chain does not hold at
+    /// their height. That is no proof: votes wait and C's own links, read
+    /// down to that height, decide.
+    apart: Vec<B256>,
+    /// The next block on that way down and its height, when it is begun.
+    descent: Option<(B256, u64)>,
+    /// The verified commit QCs by view, the newest [`MAX_VIEWS`]: two of one
+    /// view for two blocks need no header to contradict each other.
+    by_view: BTreeMap<ViewNumber, QuorumCertificate>,
     links: HashMap<B256, (u64, B256)>,
     link_fifo: VecDeque<B256>,
     /// The service could not write the marker of the last commit: every
@@ -168,6 +181,9 @@ impl Default for CommittedHeadRule {
             pending: VecDeque::new(),
             wait_lock: None,
             aside: Vec::new(),
+            apart: Vec::new(),
+            descent: None,
+            by_view: BTreeMap::new(),
             links: HashMap::new(),
             link_fifo: VecDeque::new(),
             write_blocked: false,
@@ -231,6 +247,7 @@ impl CommittedHeadRule {
     /// A verified commit of `hash` (its QC names it or a descendant the
     /// caller hash-linked down to it).
     pub(super) fn note_commit(&mut self, hash: B256, qc: QuorumCertificate) {
+        self.judge_view(&qc);
         if matches!(self.head, CommittedHead::Known { hash: head, .. } if head == hash) {
             // Its own certificate after its anchor's.
             if qc.block_hash == hash && !self.views_compare() {
@@ -255,23 +272,97 @@ impl CommittedHeadRule {
         self.resolve();
     }
 
+    /// Whether the rule is on and holds no commit QC of `qc`'s view and block.
+    pub(super) fn wants(&self, qc: &QuorumCertificate) -> bool {
+        self.active && self.by_view.get(&qc.view).is_none_or(|held| held.block_hash != qc.block_hash)
+    }
+
+    /// `qc` against the commit QC held of its view: for another block, no
+    /// height is needed.
+    fn judge_view(&mut self, qc: &QuorumCertificate) {
+        if qc.view == 0 {
+            return;
+        }
+        let Some(held) = self.by_view.get(&qc.view) else {
+            self.by_view.insert(qc.view, qc.clone());
+            if self.by_view.len() > MAX_VIEWS {
+                self.by_view.pop_first();
+            }
+            return;
+        };
+        if held.block_hash != qc.block_hash && self.conflict.is_none() {
+            tracing::error!(target: "n42::cl::committed_head", view = qc.view, first = %held.block_hash, second = %qc.block_hash,
+                "two verified commit certificates of one view for two blocks");
+            let side = |hash: B256| (hash, self.links.get(&hash).map(|(height, _)| *height));
+            self.conflict = Some(ChConflict {
+                head: side(held.block_hash),
+                head_qc: Some(held.clone()),
+                other: side(qc.block_hash),
+                other_qc: qc.clone(),
+            });
+        }
+    }
+
     /// Verified commits whose place under C is not proven.
     pub(super) fn aside_commits(&self) -> Vec<(B256, Option<u64>)> {
         self.aside.iter().map(|(hash, _)| (*hash, self.links.get(hash).map(|(height, _)| *height))).collect()
     }
 
     /// What the execution layer's chain, which holds C, says about a commit
-    /// set aside: below C on it (done), or another block stands there.
+    /// set aside: below C on it (done), or another block stands there, which
+    /// C's links have to show ([`Self::descend`]).
     pub(super) fn settle_aside(&mut self, hash: B256, on_chain: bool) {
-        let (CommittedHead::Known { hash: head, height: head_height }, Some((height, _)), Some(index)) =
-            (self.head, self.links.get(&hash).copied(), self.aside.iter().position(|(aside, _)| *aside == hash))
+        let (CommittedHead::Known { .. }, true, Some(index)) =
+            (self.head, self.links.contains_key(&hash), self.aside.iter().position(|(aside, _)| *aside == hash))
         else {
             return;
         };
-        let (_, qc) = self.aside.remove(index);
-        if !on_chain {
-            self.set_conflict((head, head_height), (hash, height), qc);
+        if on_chain {
+            self.aside.remove(index);
+            self.apart.retain(|apart| *apart != hash);
+        } else if !self.apart.contains(&hash) {
+            self.apart.push(hash);
+            self.descend();
         }
+    }
+
+    /// Follows C's links down to the commits of [`Self::apart`]: one of them
+    /// met is on C's chain, another block at its height is the conflict.
+    fn descend(&mut self) {
+        let CommittedHead::Known { hash: head, height: head_height } = self.head else {
+            return;
+        };
+        self.apart.retain(|apart| self.aside.iter().any(|(aside, _)| aside == apart));
+        let mut cursor = self.descent.take();
+        while let Some((hash, height)) =
+            self.apart.iter().filter_map(|hash| self.links.get(hash).map(|(height, _)| (*hash, *height))).max_by_key(|(_, height)| *height)
+        {
+            // A commit above the way already gone: from C again.
+            let mut at = cursor.filter(|(_, at)| *at >= height).unwrap_or((head, head_height));
+            while at.1 > height {
+                match self.links.get(&at.0) {
+                    Some((linked, parent)) if *linked == at.1 => at = (*parent, at.1 - 1),
+                    _ => {
+                        self.descent = Some(at);
+                        return;
+                    }
+                }
+            }
+            cursor = Some(at);
+            self.apart.retain(|apart| *apart != hash);
+            let Some(index) = self.aside.iter().position(|(aside, _)| *aside == hash) else {
+                continue;
+            };
+            let (_, qc) = self.aside.remove(index);
+            if at.0 != hash {
+                self.set_conflict((head, head_height), (hash, height), qc);
+            }
+        }
+    }
+
+    /// Whether votes wait for [`Self::descend`].
+    pub(super) fn has_apart(&self) -> bool {
+        !self.apart.is_empty()
     }
 
     /// Whether the verified commit `hash` ends the wait of a start without
@@ -336,12 +427,12 @@ impl CommittedHeadRule {
         let Some((lock, true)) = self.wait_lock.as_deref().cloned() else {
             return;
         };
-        let height = self.links.get(&lock.block_hash).map_or(commit.1, |(height, _)| *height);
+        let height = self.links.get(&lock.block_hash).map(|(height, _)| *height);
         if self.conflict.is_none() {
             tracing::error!(target: "n42::cl::committed_head", commit = %commit.0, height = commit.1, commit_view = commit_qc.view,
                 lock = %lock.block_hash, lock_view = lock.view, "the lock and a verified commit are on different chains");
             self.conflict =
-                Some(ChConflict { head: commit, head_qc: Some(commit_qc), other: (lock.block_hash, height), other_qc: lock });
+                Some(ChConflict { head: (commit.0, Some(commit.1)), head_qc: Some(commit_qc), other: (lock.block_hash, height), other_qc: lock });
         }
     }
 
@@ -350,7 +441,12 @@ impl CommittedHeadRule {
             tracing::error!(target: "n42::cl::committed_head", head = %head.0, head_height = head.1,
                 other = %other.0, other_height = other.1,
                 "two verified commits on different chains: no vote extends both");
-            self.conflict = Some(ChConflict { head, head_qc: self.head_qc.clone(), other, other_qc });
+            self.conflict = Some(ChConflict {
+                head: (head.0, Some(head.1)),
+                head_qc: self.head_qc.clone(),
+                other: (other.0, Some(other.1)),
+                other_qc,
+            });
         }
     }
 
@@ -367,6 +463,7 @@ impl CommittedHeadRule {
 
     /// C moves up to `hash` without links to the old one, which is set aside.
     fn jump_to(&mut self, hash: B256, height: u64, qc: QuorumCertificate) {
+        self.descent = None;
         if let (CommittedHead::Known { hash: old, .. }, Some(old_qc)) = (self.head, self.head_qc.replace(qc)) {
             self.set_aside(old, old_qc);
         }
@@ -425,6 +522,9 @@ impl CommittedHeadRule {
         self.place_pending();
         if !self.aside.is_empty() {
             self.judge_aside();
+        }
+        if !self.apart.is_empty() {
+            self.descend();
         }
     }
 
@@ -625,26 +725,31 @@ impl CommittedHeadRule {
         None
     }
 
-    /// See [`Self::missing_below`]: for every pending commit, then `block`.
-    pub(super) fn missing_link(&self, block: Option<B256>, imported_parents: &HashMap<B256, B256>) -> Option<B256> {
+    /// See [`Self::missing_below`]: what votes wait for (for every pending
+    /// commit, the way down to those apart, `block`), then the headers of
+    /// the commits set aside, for which nothing waits.
+    pub(super) fn missing_links(&self, block: Option<B256>, imported_parents: &HashMap<B256, B256>) -> (Vec<B256>, Vec<B256>) {
         if !self.active {
-            return None;
+            return (Vec::new(), Vec::new());
         }
-        for (hash, _) in &self.pending {
-            if let Some(missing) = self.missing_below(*hash, None) {
-                return Some(missing);
-            }
-        }
+        let mut wanted: Vec<B256> = self.pending.iter().filter_map(|(hash, _)| self.missing_below(*hash, None)).collect();
         // Waiting for a first commit: the lock's chain down to each.
-        if let Some((commits, lock)) = self.undecided_wait().filter(|(_, lock)| *lock != B256::ZERO)
-            && let Some(missing) = commits.iter().find_map(|(_, height)| self.missing_above(lock, *height, None))
-        {
-            return Some(missing);
+        if let Some((commits, lock)) = self.undecided_wait().filter(|(_, lock)| *lock != B256::ZERO) {
+            wanted.extend(commits.iter().find_map(|(_, height)| self.missing_above(lock, *height, None)));
         }
-        // One set aside is looked for at its height: its own header last.
-        block
-            .and_then(|block| self.missing_below(block, Some(imported_parents)))
-            .or_else(|| self.aside.iter().map(|(hash, _)| *hash).find(|hash| !self.links.contains_key(hash)))
+        wanted.extend(self.descent.map(|(hash, _)| hash).filter(|hash| !self.links.contains_key(hash)));
+        wanted.extend(block.and_then(|block| self.missing_below(block, Some(imported_parents))));
+        let mut seen = HashSet::new();
+        wanted.retain(|hash| seen.insert(*hash));
+        // One set aside is looked for at its height: its own header.
+        let aside = self.aside.iter().map(|(hash, _)| *hash).filter(|hash| !self.links.contains_key(hash) && !seen.contains(hash)).collect();
+        (wanted, aside)
+    }
+
+    /// The first of [`Self::missing_links`].
+    pub(super) fn missing_link(&self, block: Option<B256>, imported_parents: &HashMap<B256, B256>) -> Option<B256> {
+        let (wanted, aside) = self.missing_links(block, imported_parents);
+        wanted.first().or_else(|| aside.first()).copied()
     }
 
     /// While a verified commit's own header is missing:
@@ -678,6 +783,9 @@ impl CommittedHeadRule {
         }
         if self.conflict.is_some() {
             return ChVerdict::Wait("two verified commits on different chains");
+        }
+        if self.has_apart() {
+            return ChVerdict::Wait(APART);
         }
         let Some((height, _)) = self.step(block, Some(imported_parents)) else {
             return ChVerdict::Wait("the block's height is not known");
@@ -722,6 +830,9 @@ impl CommittedHeadRule {
         }
         if self.conflict.is_some() {
             return ChVerdict::Wait("two verified commits on different chains");
+        }
+        if self.has_apart() {
+            return ChVerdict::Wait(APART);
         }
         let parent = if parent == B256::ZERO { genesis } else { parent };
         let on_missing = match self.beside_missing_commit(parent, imported_parents, lock) {
@@ -815,8 +926,8 @@ mod tests {
         rule.note_commit(h(0x12), qc(5, h(0x12)));
         rule.note_commit(h(0x23), qc(9, h(0x23)));
         let conflict = rule.conflict().expect("conflict");
-        assert_eq!(conflict.head, (h(0x12), 2));
-        assert_eq!(conflict.other, (h(0x23), 3));
+        assert_eq!(conflict.head, (h(0x12), Some(2)));
+        assert_eq!(conflict.other, (h(0x23), Some(3)));
         // Votes keep waiting; the head is not moved onto the other chain.
         assert_eq!(rule.head(), CommittedHead::Known { hash: h(0x12), height: 2 });
         assert!(matches!(rule.verdict(h(0x13), h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Wait(_)));

@@ -52,6 +52,11 @@ impl PulledRoots {
         self.judged.clear();
     }
 
+    #[cfg(test)]
+    pub(super) const fn is_empty(&self) -> bool {
+        self.judged.is_empty()
+    }
+
     fn note(&mut self, judged: Vec<(Bytes, bool)>) {
         // Nobody else has it any more: its range was dropped.
         self.judged.retain(|(rlp, _)| !rlp.0.is_unique());

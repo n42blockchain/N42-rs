@@ -227,7 +227,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         .then_some(commit)
     }
 
-    fn blocks_of_a_pull_wait(&self) -> bool {
+    pub(super) fn blocks_of_a_pull_wait(&self) -> bool {
         !self.pending_imports.is_empty()
             || self.pulled_roots.under_way()
             || self.catch_up.as_ref().and_then(|pull| pull.sched.as_ref()).is_some_and(|sched| sched.buffered() > 0)

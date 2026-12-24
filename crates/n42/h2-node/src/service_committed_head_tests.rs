@@ -1382,6 +1382,7 @@ async fn ch_a_start_reads_the_headers_from_the_lock_down_for_commits() {
 async fn restarted_after_a_far_certificate(voted: u64, held: usize, commits: &[u64]) -> (Rig, Rig, Vec<(B256, Header)>) {
     let (keys, set) = keys(4);
     let probe = ruled_in(&keys, &set).await;
+    let (schedule, rules) = super::unnamed_tests::chain_rules(&keys, 1);
     let mut chain: Vec<(B256, Header)> = Vec::new();
     for number in 1..=205 {
         let parent = chain.last().map_or(ID.genesis_hash, |block| block.0);
@@ -1390,7 +1391,12 @@ async fn restarted_after_a_far_certificate(voted: u64, held: usize, commits: &[u
             203 => header_qc(&probe.svc, &probe.keys, &[0, 1, 2], 202, parent, B256::repeat_byte(0x77)),
             _ => Vec::new(),
         };
-        chain.push(block_with_qc(number, parent, number, qc));
+        let above = chain.last().map(|block| &block.1);
+        let mut header = super::unnamed_tests::unsealed(&schedule, parent, above, number, 0);
+        header.extra_data = n42_h2_consensus::HeaderExtra { view: number, qc, seal: Some([0; n42_h2_consensus::EXTRA_SEAL_LEN]) }.encode();
+        let leader = (0..4).find(|index| schedule.proposer(number).is_some_and(|leads| leads.bls_public_key == keys[*index].public_key()));
+        n42_h2_consensus::seal_header(&mut header, &keys[leader.expect("a leader")]).expect("sealed");
+        chain.push((header.hash_slow(), header));
     }
     let leads = |index: usize, view: u64| probe.svc.engine.leader_public_key_for_view(view) == Some(keys[index].public_key());
     let me = (0..4).find(|index| ![voted, 206].iter().any(|view| leads(*index, *view))).expect("a follower");
@@ -1443,7 +1449,12 @@ async fn restarted_after_a_far_certificate(voted: u64, held: usize, commits: &[u
     };
     assert_eq!((back.locked_qc.view, back.last_commit_voted_view, back.view), (voted, voted, 206), "the lock of its last commit vote");
     let mut peer = node_in(&keys, &set, (me + 1) % 4, None).await;
-    let mut rig = node_in(&keys, &set, me, Some(peer.addr.clone())).await;
+    let mut rig = node_in(&keys, &set, me, None).await;
+    // The blocks that come are judged by the chain's rules, as on a node.
+    rig.svc = rig.svc.with_header_profile(HeaderProfile::Gov5H2).with_header_rules(rules.clone());
+    peer.svc = peer.svc.with_header_profile(HeaderProfile::Gov5H2).with_header_rules(rules);
+    super::unnamed_tests::judge_blocks_of(&mut rig);
+    rig.svc.transport.dial(peer.addr.clone()).expect("dial");
     within(async {
         let connect = async {
             while rig.svc.transport.connected_peer_ids().is_empty() {
@@ -1518,7 +1529,11 @@ async fn ch_a_start_takes_the_commit_in_the_headers_below_a_withheld_certificate
     let wrong = block_with_qc(204, other.0, 204, commit_qc(&rig, 203, other.0).0);
     let rlp = alloy_primitives::Bytes::from(n42_h2_net::encode_block_rlp_raw(&wrong.1, &[], &[], None));
     let from = rig.svc.transport.connected_peer_ids()[0];
-    rig.svc.handle_transport_event(TransportEvent::BlockFetched { peer: from, hash: below, reply: Ok(chunk(&rlp)) }).expect("taken");
+    let road = n42_h2_net::BodyRoad::Fetched { peer: from, hash: below };
+    let refused = TransportEvent::BodyRefused { peer: from, road, block_hash: Some(wrong.0), reason: "another block".into() };
+    for event in [TransportEvent::BlockFetched { peer: from, hash: below, reply: Ok(chunk(&rlp)) }, refused] {
+        rig.svc.handle_transport_event(event).expect("taken");
+    }
     rig.svc.committed_head_looked = None;
     rig.svc.fill_committed_head_links().await;
     assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: chain[0].0, height: 1 });

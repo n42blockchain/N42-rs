@@ -47,23 +47,7 @@ impl Stage {
 
     async fn with(keys: &[BlsSecretKey], set: &ValidatorSet, tenure: u64) -> Self {
         let mut rig = node_in(keys, set, ME, None).await;
-        let schedule = ProposerSchedule {
-            validators: keys
-                .iter()
-                .enumerate()
-                .map(|(i, key)| ValidatorInfo {
-                    address: Address::with_last_byte(i as u8 + 1),
-                    bls_public_key: key.public_key(),
-                    p2p_peer_id: None,
-                })
-                .collect(),
-            leader_tenure: tenure,
-        };
-        let rules = n42_h2_consensus::HeaderRules::profile1(
-            GAS_LIMIT,
-            n42_h2_consensus::PROFILE1_MAX_BLOCK_BYTES,
-            Some(schedule.clone()),
-        );
+        let (schedule, rules) = chain_rules(keys, tenure);
         rig.svc = rig
             .svc
             .with_header_profile(HeaderProfile::Gov5H2)
@@ -188,6 +172,22 @@ impl Stage {
         }
     }
 
+    /// The commit of `block` in `view` arrives.
+    async fn decide(&mut self, view: u64, block_hash: B256) {
+        let mut commit_qc = self.qc(view, block_hash);
+        commit_qc.aggregate_signature = self.quorum(&commit_signing_message(ID, view, block_hash, B256::ZERO));
+        self.checked_message(H2Message::Decide(n42_h2_wire::h2_wire::H2Decide { view, block_hash, commit_qc })).await;
+        self.drain().await;
+    }
+
+    /// Another block 1 is committed: the halt.
+    async fn halt(&mut self) {
+        let other = sealed(&self.rig.keys[schedule_index(&self.schedule, 1)], &self.schedule, ID.genesis_hash, None, 1, 7);
+        self.rig.svc.remember_block(other.0, &other.1);
+        self.decide(3, other.0).await;
+        assert!(self.rig.svc.safety_halt().is_some());
+    }
+
     /// The fleet timed out of `view`, its highest certificate the base's.
     async fn time_out(&mut self, view: u64, high: (u64, B256)) {
         let tc = H2TimeoutCertificate {
@@ -247,7 +247,7 @@ fn sealed(
     (header.hash_slow(), header, alloy_primitives::Bytes::from(rlp))
 }
 
-fn unsealed(schedule: &ProposerSchedule, parent_hash: B256, parent: Option<&Header>, view: u64, salt: u64) -> Header {
+pub(super) fn unsealed(schedule: &ProposerSchedule, parent_hash: B256, parent: Option<&Header>, view: u64, salt: u64) -> Header {
     let number = parent.map_or(1, |parent| parent.number + 1);
     let mut header = Header::from(alloy_consensus::Header {
         parent_hash,
@@ -710,6 +710,13 @@ fn holds(stage: &Stage, hash: &B256) -> bool {
 fn other_body(block: &Block) -> Block {
     let txs = [alloy_primitives::Bytes::from(vec![0x02, 0xc0])];
     (block.0, block.1.clone(), n42_h2_net::encode_block_rlp_raw(&block.1, &txs, &[], None).into())
+}
+
+/// `block` with a reward its header does not have: the same hash and the same
+/// transactions.
+fn other_rewards(block: &Block) -> Block {
+    let rewards = [(Address::repeat_byte(9), alloy_primitives::U256::from(1_000_000_000u64))];
+    (block.0, block.1.clone(), n42_h2_net::encode_block_rlp_raw(&block.1, &[], &rewards, None).into())
 }
 
 /// A wrong copy takes neither the view's place nor a waiting one from the
@@ -1891,4 +1898,459 @@ async fn the_collected_floor_is_secured_on_a_chain_that_stands_still() {
     assert_eq!(stage.rig.svc.engine.collected_floor(), Some(floor), "tried just now");
     super::vote_floor_tests::steps_for(&mut stage.rig, Duration::from_millis(900), |rig| rig.svc.engine.collected_floor().is_none()).await;
     assert_eq!(stage.rig.svc.engine.collected_floor(), None, "tried again");
+}
+
+/// `block` as the transport hands it up once it was judged.
+fn checked(road: n42_h2_net::BodyRoad, block: &Block) -> TransportEvent {
+    let rlp = block.2.clone();
+    let block = n42_h2_consensus::decode_raw_block_body_with(&rlp, Some(&rlp), HeaderProfile::Gov5H2, true).expect("reads");
+    TransportEvent::BodyChecked { road, body: Box::new(n42_h2_net::CheckedBody { block, rlp }) }
+}
+
+/// A wrong body under a genuine header comes first, then the block: it is
+/// taken, its root not computed a second time, executed and voted for.
+#[tokio::test]
+async fn after_a_wrong_body_the_good_one_is_taken_and_voted_for() {
+    for pushed in [false, true] {
+        let mut stage = Stage::at_view_2(8).await;
+        let block = stage.block_on(&stage.base.1, 2, 0);
+        let peer = PeerId::random();
+        let road = if pushed { n42_h2_net::BodyRoad::Push { peer } } else { n42_h2_net::BodyRoad::Topic { peer, from: None } };
+        let refused = TransportEvent::BodyRefused { peer, road, block_hash: Some(block.0), reason: "not its body".into() };
+        stage.rig.svc.handle_transport_event(refused).expect("handled");
+        stage.drain().await;
+        assert!(!holds(&stage, &block.0), "pushed {pushed}");
+        let hashed = stage.rig.svc.bodies_hashed.get();
+        stage.rig.svc.handle_transport_event(checked(road, &block)).expect("handled");
+        stage.drain().await;
+        assert_eq!(stage.rig.svc.bodies_hashed.get(), hashed, "pushed {pushed}");
+        stage.propose(2, block.0, (1, stage.base.0)).await;
+        assert!(stage.rig.svc.imported.contains(&block.0), "pushed {pushed}");
+        assert_eq!(stage.rig.svc.engine.last_voted_view(), 2, "pushed {pushed}");
+    }
+}
+
+/// A block the transport had no room for is fetched as soon as it is named,
+/// before or after the drop, without the grace a body on its way gets, and
+/// voted for in the same view. A certificate from the sender counts meanwhile.
+#[tokio::test]
+async fn a_block_dropped_for_want_of_room_is_fetched_once_named_and_voted_for() {
+    for named_first in [false, true] {
+        let mut stage = Stage::new(8).await;
+        stage.rig.svc.body_grace = Duration::from_secs(600);
+        let block = stage.block_on(&stage.base.1, 2, 0);
+        let mut peer = server(&mut stage, std::slice::from_ref(&block)).await;
+        let sender = *peer.svc.transport.local_peer_id();
+        let dropped = || TransportEvent::BodyDropped { peer: sender, block_hash: block.0 };
+        if !named_first {
+            stage.rig.svc.handle_transport_event(dropped()).expect("handled");
+        }
+        stage.certify(1, stage.base.0).await;
+        assert_eq!(stage.rig.svc.engine.current_view(), 2, "the message was taken");
+        stage.propose(2, block.0, (1, stage.base.0)).await;
+        if named_first {
+            stage.rig.svc.handle_transport_event(dropped()).expect("handled");
+        }
+        until_imported(&mut stage, &mut peer, block.0).await;
+        assert_eq!(stage.rig.svc.engine.current_view(), 2, "named first {named_first}");
+        assert_eq!(stage.rig.svc.engine.last_voted_view(), 2, "named first {named_first}");
+    }
+}
+
+/// The whole way of a block the topic lets go. The member is 2,000 views
+/// behind, so the block is past the window: only its hash is noted. A
+/// certificate takes the member to the current view, the proposal names the
+/// block, and it is fetched without the grace a body on its way gets, executed
+/// and voted for. The next block comes by the topic again.
+#[tokio::test]
+async fn a_member_far_behind_fetches_the_named_block_votes_and_hears_the_topic_again() {
+    const FAR: u64 = 2_002;
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    stage.rig.svc.body_grace = Duration::from_secs(600);
+    judge_blocks(&mut stage);
+    let block = stage.block_on(&stage.base.1, FAR, 0);
+    let next = stage.block_on(&block.1, FAR + 1, 0);
+    let mut peer = server(&mut stage, std::slice::from_ref(&block)).await;
+
+    // Published until heard: the mesh forms after the connection.
+    let noted = |stage: &Stage| stage.rig.svc.unnamed.dropped().any(|gone| *gone == block.0);
+    for _ in 0..100 {
+        let _ = peer.svc.transport.publish_block(compress_block_rlp(&block.2).expect("snappy"));
+        Box::pin(drive(&mut stage, &mut [&mut peer], Duration::from_millis(200), |stage, _| noted(stage))).await;
+        if noted(&stage) {
+            break;
+        }
+    }
+    assert!(noted(&stage) && !holds(&stage, &block.0), "its hash alone");
+
+    stage.certify(FAR - 1, stage.base.0).await;
+    assert_eq!(stage.rig.svc.engine.current_view(), FAR);
+    stage.propose(FAR, block.0, (FAR - 1, stage.base.0)).await;
+    until_imported(&mut stage, &mut peer, block.0).await;
+    stage.drain().await;
+    assert_eq!(stage.rig.svc.engine.last_voted_view(), FAR);
+
+    stage.rig.svc.raise_view_hints();
+    for _ in 0..100 {
+        let _ = peer.svc.transport.publish_block(compress_block_rlp(&next.2).expect("snappy"));
+        Box::pin(drive(&mut stage, &mut [&mut peer], Duration::from_millis(200), |stage, _| holds(stage, &next.0))).await;
+        if holds(&stage, &next.0) {
+            break;
+        }
+    }
+    assert!(holds(&stage, &next.0), "by the topic");
+}
+
+/// The rules of a Profile-1 chain whose proposers are `keys` in turn.
+pub(super) fn chain_rules(keys: &[BlsSecretKey], tenure: u64) -> (ProposerSchedule, n42_h2_consensus::HeaderRules) {
+    let info = |(i, key): (usize, &BlsSecretKey)| ValidatorInfo {
+        address: Address::with_last_byte(i as u8 + 1),
+        bls_public_key: key.public_key(),
+        p2p_peer_id: None,
+    };
+    let schedule = ProposerSchedule { validators: keys.iter().enumerate().map(info).collect(), leader_tenure: tenure };
+    let rules =
+        n42_h2_consensus::HeaderRules::profile1(GAS_LIMIT, n42_h2_consensus::PROFILE1_MAX_BLOCK_BYTES, Some(schedule.clone()));
+    (schedule, rules)
+}
+
+/// The stage's transport judges blocks by the chain's rules, as a node's does.
+fn judge_blocks(stage: &mut Stage) {
+    judge_blocks_of(&mut stage.rig);
+}
+
+pub(super) fn judge_blocks_of(rig: &mut Rig) {
+    let svc = &mut rig.svc;
+    let rules = n42_h2_net::Profile1Gossip::new(4, HeaderProfile::Gov5H2).with_header_rules(svc.header_rules.clone());
+    svc.transport = H2V4Transport::new(TransportConfig::new(ID).with_profile1(rules)).expect("transport");
+    svc.commit_view_hint = svc.transport.commit_view_hint();
+    svc.current_view_hint = svc.transport.current_view_hint();
+    svc.raise_view_hints();
+}
+
+/// Publishes `blocks` from `peer` until `done`; the mesh forms after the
+/// connection.
+async fn publish_until(stage: &mut Stage, peer: &mut Rig, blocks: &[&Block], done: impl Fn(&Stage) -> bool) {
+    for _ in 0..100 {
+        for block in blocks {
+            let _ = peer.svc.transport.publish_block(compress_block_rlp(&block.2).expect("snappy"));
+        }
+        Box::pin(drive(stage, &mut [&mut *peer], Duration::from_millis(200), |stage, _| done(stage))).await;
+        if done(stage) {
+            return;
+        }
+    }
+    panic!("the topic did not bring it");
+}
+
+/// Three sealed blocks of one view. The topic brings two of them, and of the
+/// third its hash; a certificate names it, and it is fetched and taken.
+#[tokio::test]
+async fn a_third_block_of_a_view_is_fetched_once_a_certificate_names_it() {
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    stage.rig.svc.body_grace = Duration::from_secs(600);
+    judge_blocks(&mut stage);
+    let blocks = stage.siblings(2, 3);
+    let third = blocks[2].0;
+    let mut peer = server(&mut stage, &blocks[2..]).await;
+
+    publish_until(&mut stage, &mut peer, &[&blocks[0], &blocks[1]], |stage| {
+        holds(stage, &blocks[0].0) && holds(stage, &blocks[1].0)
+    })
+    .await;
+    publish_until(&mut stage, &mut peer, &[&blocks[2]], |stage| {
+        stage.rig.svc.unnamed.dropped().any(|gone| *gone == third)
+    })
+    .await;
+    assert!(!holds(&stage, &third), "its hash alone");
+
+    stage.certify(2, third).await;
+    until_imported(&mut stage, &mut peer, third).await;
+}
+
+/// A block is committed more than sixteen views after its header's. A member
+/// that has not seen it hears no copy by the topic any more, and says nothing
+/// of it; the commit names it, and it comes by hash.
+#[tokio::test]
+async fn a_block_committed_long_after_its_view_is_fetched_by_hash() {
+    const COMMITTED: u64 = 40;
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    judge_blocks(&mut stage);
+    let block = stage.block_on(&stage.base.1, 2, 0);
+    let next = stage.block_on(&block.1, COMMITTED + 1, 0);
+    // It does not serve the block yet.
+    let mut peer = server(&mut stage, &[]).await;
+
+    stage.decide(COMMITTED, block.0).await;
+    assert_eq!(stage.rig.svc.held_commits.len(), 1, "the commit waits for its header");
+    stage.rig.svc.raise_view_hints();
+    let hint = stage.rig.svc.commit_view_hint.as_ref().expect("profile 1").get();
+    assert_eq!(hint, COMMITTED);
+
+    // The block after it shows that the topic brings what is inside.
+    publish_until(&mut stage, &mut peer, &[&block, &next], |stage| holds(stage, &next.0)).await;
+    assert!(!stage.rig.svc.body_store.contains_key(&block.0), "not by the topic");
+    assert!(!stage.rig.svc.unnamed.dropped().any(|gone| *gone == block.0));
+
+    peer.svc.remember_body(block.0, block.2.clone());
+    until_imported(&mut stage, &mut peer, block.0).await;
+}
+
+/// A judged body goes to the driver as the body itself or as a payload,
+/// whichever this node hands its execution layer.
+#[tokio::test]
+async fn a_judged_body_is_kept_for_the_driver_in_the_form_it_takes() {
+    for once in [false, true] {
+        let mut stage = Stage::at_view_2(8).await;
+        let block = stage.block_on(&stage.base.1, 2, 0);
+        let TransportEvent::BodyChecked { road, body } = checked(n42_h2_net::BodyRoad::Push { peer: PeerId::random() }, &block)
+        else {
+            unreachable!()
+        };
+        stage.rig.svc.keep_checked_body(road, *body, once);
+        let driver = &stage.rig.svc.driver;
+        assert_eq!((driver.has_body(&block.0), driver.has_payload(&block.0)), (once, !once));
+        assert_eq!(stage.rig.svc.body_store[&block.0][..], block.2[..]);
+    }
+}
+
+/// A pull of block 2 whose first peer answered with a wrong body; `second`:
+/// another peer has it too.
+async fn pull_past_a_wrong_body(
+    pipelined: bool,
+    second: bool,
+    wrong_body: fn(&Block) -> Block,
+) -> (Stage, PeerId, PeerId, Block) {
+    let mut stage = Stage::at_view_2(8).await;
+    let block = stage.block_on(&stage.base.1, 2, 0);
+    let (wrong, right) = (PeerId::random(), PeerId::random());
+    stage.rig.svc.note_peer_height(wrong, 2);
+    if second {
+        stage.rig.svc.note_peer_height(right, 2);
+    }
+    let mut pull = CatchUp::new(wrong, 1, 2);
+    if pipelined {
+        pull.sched = Some(crate::sync_pipeline::RangeScheduler::with_shape(3, 1, 1));
+    }
+    stage.rig.svc.catch_up = Some(pull);
+    let request = n42_h2_net::RangeRequest { start: 2, count: 1, step: 1 };
+    stage.rig.svc.pending_imports.push((wrong, request, vec![chunk(&wrong_body(&block).2)]));
+    let mut events = Vec::new();
+    within(stage.rig.svc.import_ranges(&mut events)).await;
+    (stage, wrong, right, block)
+}
+
+/// The pull goes on with the other peer for the same block, without a
+/// proposal; the first is neither refused for the gap nor disconnected.
+#[tokio::test]
+async fn a_range_with_a_wrong_body_goes_on_with_another_peer() {
+    let mixes = [false, true].into_iter().flat_map(|pipelined| [(pipelined, other_body as fn(&Block) -> Block), (pipelined, other_rewards)]);
+    for (pipelined, wrong_body) in mixes {
+        let (mut stage, wrong, right, block) = pull_past_a_wrong_body(pipelined, true, wrong_body).await;
+        let svc = &mut stage.rig.svc;
+        let pull = svc.catch_up.as_ref().expect("the pull goes on");
+        assert_eq!(pull.next, 2, "for the same block");
+        assert!(pull.sent.contains_key(&(right, 2)), "asked at once, pipelined {pipelined}");
+        assert!(svc.asked_last.contains_key(&wrong) && !svc.refused_range_peers.contains_key(&wrong));
+        assert!(svc.sync_faults.is_empty());
+        assert!(!svc.imported.contains(&block.0));
+        let request = n42_h2_net::RangeRequest { start: 2, count: 1, step: 1 };
+        svc.pending_imports.push((right, request, vec![chunk(&block.2)]));
+        within(svc.import_ranges(&mut Vec::new())).await;
+        assert_eq!(svc.catch_up.as_ref().expect("it probes on").next, 3, "the block was taken, pipelined {pipelined}");
+    }
+}
+
+/// With nobody else to ask the pull pauses, and the peer keeps the height it
+/// is asked for afterwards.
+#[tokio::test]
+async fn the_only_peer_of_a_range_is_left_for_after_a_pause() {
+    let (stage, wrong, _, _) = pull_past_a_wrong_body(false, false, other_body).await;
+    let svc = &stage.rig.svc;
+    assert!(svc.catch_up.is_none() && svc.catch_up_retry_after.is_some());
+    assert_eq!(svc.peer_heights.get(&wrong), Some(&2), "it still has the block");
+    assert!(!svc.refused_range_peers.contains_key(&wrong));
+}
+
+/// `block` of `view` over one transaction of 600 KB, sealed again.
+fn heavy(stage: &Stage, block: &Block, view: u64) -> Block {
+    let txs = [alloy_primitives::Bytes::from(vec![0x02; 600 << 10])];
+    let mut header = block.1.clone();
+    header.transactions_root = alloy_consensus::proofs::ordered_trie_root_encoded(&txs);
+    n42_h2_consensus::seal_header(&mut header, &stage.rig.keys[schedule_index(&stage.schedule, view)]).expect("sealed");
+    let rlp = n42_h2_net::encode_block_rlp_raw(&header, &txs, &[], None);
+    (header.hash_slow(), header, rlp.into())
+}
+
+/// A range of more than 512 KiB leaves the loop for its transactions roots.
+/// What came back of it is believed for these very bytes and computes nothing
+/// again; for others with the same header the loop computes the root itself.
+#[tokio::test]
+async fn a_large_range_is_judged_off_the_loop() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Case {
+        Good,
+        Wrong,
+        ToldWrong,
+        VerdictOnACopy,
+    }
+    let cases = [Case::Good, Case::Wrong, Case::ToldWrong, Case::VerdictOnACopy];
+    for (pipelined, case) in [false, true].into_iter().flat_map(|pipelined| cases.map(|case| (pipelined, case))) {
+        let mut stage = Stage::at_view_2(8).await;
+        let light = stage.block_on(&stage.base.1, 2, 0);
+        let mut block = heavy(&stage, &light, 2);
+        if case == Case::Wrong {
+            let txs = [alloy_primitives::Bytes::from(vec![0x03; 600 << 10])];
+            block.2 = n42_h2_net::encode_block_rlp_raw(&block.1, &txs, &[], None).into();
+        }
+        let (peer, other) = (PeerId::random(), PeerId::random());
+        let svc = &mut stage.rig.svc;
+        svc.note_peer_height(peer, 2);
+        let mut request = n42_h2_net::RangeRequest { start: 2, count: 1, step: 1 };
+        let mut pull = CatchUp::new(peer, 1, 2);
+        if pipelined {
+            let mut sched = crate::sync_pipeline::RangeScheduler::with_shape(2, 1, 1);
+            request = sched.assign(2, &[(peer, 2)], Instant::now()).remove(0).1;
+            pull.sched = Some(sched);
+        }
+        svc.catch_up = Some(pull);
+        svc.note_peer_height(other, 2);
+
+        let reply = Ok(vec![chunk(&block.2)]);
+        svc.handle_transport_event(TransportEvent::RangeFetched { peer, request, reply }).expect("handled");
+        assert!(svc.pulled_roots.under_way() && svc.pending_imports.is_empty(), "off the loop");
+        let mut back = within(svc.served_txns.1.recv()).await.expect("it comes back");
+        let Served::Pulled { judged, .. } = &mut back else { panic!("a range") };
+        assert_eq!(judged.iter().map(|(_, holds)| *holds).collect::<Vec<_>>(), [case != Case::Wrong]);
+        match case {
+            Case::ToldWrong => judged[0].1 = false,
+            Case::VerdictOnACopy => judged[0] = (alloy_primitives::Bytes::copy_from_slice(&block.2), false),
+            Case::Good | Case::Wrong => {}
+        }
+        svc.respond_served(back);
+        assert!(!svc.pulled_roots.under_way());
+        within(svc.import_ranges(&mut Vec::new())).await;
+        let taken = matches!(case, Case::Good | Case::VerdictOnACopy);
+        let pull = svc.catch_up.as_ref().expect("the pull goes on");
+        assert_eq!(pull.next, if taken { 3 } else { 2 }, "{case:?}, pipelined {pipelined}");
+        assert_eq!(svc.asked_last.contains_key(&peer), !taken, "{case:?}, pipelined {pipelined}");
+    }
+}
+
+/// A pull of block 2 with more than 512 KiB in its first answer, which is
+/// being judged off the loop.
+async fn a_range_being_judged() -> (Stage, Served) {
+    let mut stage = Stage::at_view_2(8).await;
+    let light = stage.block_on(&stage.base.1, 2, 0);
+    let block = heavy(&stage, &light, 2);
+    let peer = PeerId::random();
+    let svc = &mut stage.rig.svc;
+    svc.note_peer_height(peer, 2);
+    svc.catch_up = Some(CatchUp::new(peer, 1, 2));
+    let request = n42_h2_net::RangeRequest { start: 2, count: 1, step: 1 };
+    let reply = Ok(vec![chunk(&block.2)]);
+    svc.handle_transport_event(TransportEvent::RangeFetched { peer, request, reply }).expect("handled");
+    let back = within(svc.served_txns.1.recv()).await.expect("it comes back");
+    assert!(svc.pulled_roots.under_way());
+    (stage, back)
+}
+
+/// A range that comes back judged after its pull is over, by the end of the
+/// pull or by a halt, leaves nothing and is waited for no more. A halt
+/// forgets what was judged before it.
+#[tokio::test]
+async fn a_judged_range_leaves_nothing_once_its_pull_is_over() {
+    for halted in [false, true] {
+        let (mut stage, back) = a_range_being_judged().await;
+        if halted {
+            stage.halt().await;
+        } else {
+            stage.rig.svc.finish_catch_up(&mut Vec::new(), false);
+        }
+        assert!(stage.rig.svc.catch_up.is_none());
+        stage.rig.svc.respond_served(back);
+        let svc = &stage.rig.svc;
+        assert!(!svc.pulled_roots.under_way(), "halted {halted}");
+        assert!(svc.pulled_roots.is_empty() && svc.pending_imports.is_empty(), "halted {halted}");
+    }
+    let (mut stage, back) = a_range_being_judged().await;
+    stage.rig.svc.respond_served(back);
+    assert!(!stage.rig.svc.pulled_roots.is_empty(), "control: the pull runs");
+    stage.halt().await;
+    assert!(stage.rig.svc.pulled_roots.is_empty() && stage.rig.svc.pending_imports.is_empty());
+}
+
+/// The bodies of commits that wait to be carried out stay in the queue while
+/// others give way.
+#[tokio::test]
+async fn the_body_of_a_waiting_commit_does_not_give_way_first() {
+    let mut stage = Stage::at_view_2(8).await;
+    let two = stage.block_on(&stage.base.1, 2, 0);
+    let three = stage.block_on(&two.1, 3, 0);
+    let later = stage.block_on(&three.1, 9, 0);
+    stage.decide(5, three.0).await;
+    // The highest certificate is another block's.
+    stage.certify(9, later.0).await;
+    let svc = &mut stage.rig.svc;
+    assert_eq!(svc.held_commits.iter().map(|qc| qc.block_hash).collect::<Vec<_>>(), [three.0]);
+    assert!(![svc.engine.standing_proposal_block(), Some(svc.proposal_parent())].contains(&Some(three.0)));
+    svc.name_bodies_to_keep();
+    let largest = chunk(&alloy_primitives::Bytes::from(vec![0u8; 64 << 20]));
+    let mut fetched = |hash| {
+        svc.transport.queue_event_for_tests(TransportEvent::BlockFetched { peer: PeerId::random(), hash, reply: Ok(largest.clone()) });
+    };
+    fetched(three.0);
+    for other in 1..=3 {
+        fetched(B256::repeat_byte(other));
+    }
+    let (mut here, mut gone) = (Vec::new(), Vec::new());
+    while here.len() + gone.len() < 4 {
+        match within(svc.transport.next_event()).await {
+            Some(TransportEvent::BlockFetched { hash, .. }) => here.push(hash),
+            Some(TransportEvent::BodyDropped { block_hash, .. }) => gone.push(block_hash),
+            _ => {}
+        }
+    }
+    assert!(here.contains(&three.0), "{here:?}");
+    assert_eq!(gone, [B256::repeat_byte(1)]);
+}
+
+/// Nothing of a judged body is kept by a node that is halted, nor by one
+/// that its header halts.
+#[tokio::test]
+async fn a_judged_body_leaves_nothing_after_a_halt() {
+    let peer = PeerId::random();
+    for own_header in [false, true] {
+        for once in [false, true] {
+            let mut stage = Stage::at_view_2(8).await;
+            let block = if own_header {
+                // On another block 1; its commit comes before its header.
+                let mut parent = stage.base.1.clone();
+                parent.state_root = B256::repeat_byte(5);
+                let block = stage.block_on(&parent, 2, 0);
+                stage.decide(3, block.0).await;
+                assert!(stage.rig.svc.safety_halt().is_none(), "nothing shows it yet");
+                block
+            } else {
+                stage.halt().await;
+                stage.block_on(&stage.base.1, 2, 0)
+            };
+            for road in [
+                n42_h2_net::BodyRoad::Fetched { peer, hash: block.0 },
+                n42_h2_net::BodyRoad::Push { peer },
+                n42_h2_net::BodyRoad::Topic { peer, from: None },
+            ] {
+                let TransportEvent::BodyChecked { road, body } = checked(road, &block) else { unreachable!() };
+                stage.rig.svc.keep_checked_body(road, *body, once);
+                let svc = &stage.rig.svc;
+                assert!(svc.safety_halt().is_some(), "{road:?}");
+                assert!(!svc.body_store.contains_key(&block.0), "{road:?}, own header {own_header}");
+                assert!(!svc.driver.has_body(&block.0) && !svc.driver.has_payload(&block.0), "{road:?}");
+                assert!(svc.ready_bodies.is_empty() && svc.received_bodies.is_empty(), "{road:?}");
+            }
+            let executed = stage.executed();
+            stage.drain().await;
+            assert_eq!(stage.executed(), executed);
+        }
+    }
 }

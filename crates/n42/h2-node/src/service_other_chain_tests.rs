@@ -698,8 +698,10 @@ async fn the_headers_of_a_commit_count_though_its_block_cannot_be_imported() {
             }
             let asked = m.rig.svc.engine.committed_head_missing_links();
             assert!(asked.0.contains(&block.0) || asked.1.contains(&block.0), "asked for: {asked:?}");
-            let reply = Ok(chunk(&body_of(&block.1)));
-            m.rig.svc.handle_transport_event(TransportEvent::BlockFetched { peer: PeerId::random(), hash: block.0, reply }).expect("taken");
+            let rlp = body_of(&block.1);
+            let body = Box::new(n42_h2_net::CheckedBody { block: m.rig.svc.decode_body_shared(&rlp).expect("reads"), rlp });
+            let road = n42_h2_net::BodyRoad::Fetched { peer: PeerId::random(), hash: block.0 };
+            m.rig.svc.handle_transport_event(TransportEvent::BodyChecked { road, body }).expect("taken");
             drained(&mut m.rig).await;
             assert!(!m.rig.svc.imported.contains(&block.0));
         }
@@ -889,11 +891,25 @@ async fn a_head_beside_the_committed_chain_goes_back_when_the_headers_come() {
         let states = rig.el.calls().into_iter().filter_map(|call| if let ElCall::ForkchoiceUpdated(state) = call { Some(state) } else { None });
         assert!(states.into_iter().all(|state| state.safe_block_hash != other.0 && state.finalized_block_hash != other.0));
 
+        // A pull runs, and a range of it is being judged off the loop.
+        let peer = PeerId::random();
+        let request = n42_h2_net::RangeRequest { start: 4, count: 1, step: 1 };
+        let own = rig.svc.header_rules.clone();
+        rig.svc.header_rules = super::super::unnamed_tests::chain_rules(&rig.keys, 1).1;
+        rig.svc.catch_up = Some(CatchUp::new(peer, 3, 9));
+        rig.svc.range_came(peer, request, Ok(vec![chunk(&Bytes::from(vec![0; 600 << 10]))]));
+        rig.svc.header_rules = own;
+        let judged = within(rig.svc.served_txns.1.recv()).await.expect("it comes back");
+
         for block in [&three, &two] {
             rig.svc.remember_block(block.0, &block.1);
         }
         rig.svc.head_looked = None;
         let events = drained(&mut rig).await;
+        assert!(rig.svc.catch_up.is_none(), "the pull is over");
+        assert!(rig.svc.blocks_of_a_pull_wait(), "its range is still out");
+        rig.svc.respond_served(judged);
+        assert!(!rig.svc.blocks_of_a_pull_wait() && rig.svc.pending_imports.is_empty());
         let to = if holds_two { two.0 } else { ours.0 };
         assert_eq!(rig.svc.driver.head(), to);
         assert_eq!(forkchoices(&rig).last(), Some(&to));

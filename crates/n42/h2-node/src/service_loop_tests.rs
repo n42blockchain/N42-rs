@@ -568,19 +568,24 @@ async fn a_single_validator_leads_commits_and_announces_each_block() {
 }
 
 /// AM36 item 6: the transport judges staleness by the latest commit QC's
-/// view, which the loop hands it every step.
+/// view, and the block topic by that one and the view this node is in. The loop
+/// hands it both every step.
 #[tokio::test]
 async fn the_step_hands_the_transport_its_latest_commit_view() {
     let rig = node(1, 0, None).await;
     let mut svc = rig.svc.with_payload_attributes(|context| Some(attributes_for(&context)));
     let hint = n42_h2_net::CommitViewHint::new();
     svc.commit_view_hint = Some(hint.clone());
+    let current = n42_h2_net::CommitViewHint::new();
+    svc.current_view_hint = Some(current.clone());
     step_until(&mut svc, |_, events| events.iter().filter(|e| matches!(e, ServiceEvent::Committed { .. })).count() >= 2)
         .await;
     svc.step().await.expect("a step");
     let committed = svc.engine.last_committed_qc().view;
     assert!(committed >= 2, "two commits: {committed}");
     assert!(hint.get() >= 2 && hint.get() <= committed, "hint {} vs commit view {committed}", hint.get());
+    let view = svc.engine.current_view();
+    assert!(current.get() > hint.get() && current.get() <= view, "hint {} vs view {view}", current.get());
 }
 
 /// Section 6.9 of `docs/MATURITY_HARDENING_2026_10.md`: a leader under

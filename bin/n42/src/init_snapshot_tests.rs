@@ -2343,13 +2343,15 @@ fn init_refuses_what_does_not_load_back_from_disk() {
             let dir = scratch.path("datadir").join("qmdb");
             assert!(!dir.join("entries.log").exists() && !dir.join("forest.ckpt").exists());
             assert!(!dir.join("forest.bin").exists());
+            let reason = fs::read_to_string(dir.join(REFUSED_MARKER)).unwrap();
+            assert!(reason.contains("new empty directory") && reason.contains("no vote-log.bin and no journal"), "{reason}");
             // The refusal alone refuses the start, without the sign too.
             fs::remove_file(dir.join(import_sign::SIGN_FILE)).unwrap();
             let chain = init_args(&scratch, Some("qmdb")).env.chain;
             let node = QmdbNodeState::new_with_entry_file(chain.inner().clone(), &dir, file_mode);
             for at in [(header.number, header.hash_slow()), (0, chain.genesis_hash())] {
                 let err = node.initialize(at).expect_err(what).to_string();
-                assert!(err.contains("was refused") && err.contains("new empty directory"), "{err}");
+                assert!(err.contains("was refused") && err.contains("no vote-log.bin and no journal"), "{err}");
             }
         }
     }

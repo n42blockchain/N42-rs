@@ -2574,6 +2574,7 @@ fn a_first_start_after_an_import_needs_the_root_record() {
             let err = open().initialize((3, head)).expect_err(what);
             assert!(matches!(err, NodeStateError::ImportUnchecked { number: 3, .. }), "{what}: {err}");
             assert!(err.to_string().contains("new empty directory"), "{what}: {err}");
+            assert!(err.to_string().contains("no vote-log.bin and no journal"), "{what}: {err}");
         };
         std::fs::remove_file(&roots).expect("remove");
         refused("no record");

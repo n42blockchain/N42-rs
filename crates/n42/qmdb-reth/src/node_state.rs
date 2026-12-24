@@ -618,8 +618,8 @@ pub enum NodeStateError {
     /// The first start after an import found no usable record of the
     /// imported head's root, so what it loaded cannot be checked.
     #[error(
-        "the first start after the import of block {number} ({hash}) cannot check the state it loaded: {reason}; \
-         import again into a new empty directory"
+        "the first start after the import of block {number} ({hash}) cannot check the state it loaded: {reason}; {}",
+        crate::import_sign::WAY_OUT
     )]
     ImportUnchecked {
         /// The imported head's number.

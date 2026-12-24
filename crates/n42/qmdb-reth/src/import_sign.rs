@@ -19,7 +19,11 @@ pub const SIGN_FILE: &str = "IMPORT-STATE";
 /// Why an import refused this datadir, inside the QMDB directory.
 pub const REFUSED_FILE: &str = "INIT-REFUSED";
 const UNFINISHED: &str = "unfinished";
-const WAY_OUT: &str = "import again into a new empty directory";
+/// What to do with a datadir an import left unusable, and with the consensus
+/// datadir beside it.
+pub const WAY_OUT: &str = "import again into a new empty directory; take a new empty consensus directory as well, but \
+                           only if the old one holds no vote-log.bin and no journal: one with a vote log is never \
+                           emptied, ask first";
 
 /// What [`SIGN_FILE`] says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

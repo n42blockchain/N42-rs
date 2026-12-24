@@ -788,7 +788,7 @@ fn refuse_datadir(qmdb: &QmdbNodeState, err: &eyre::Report) {
         // A heap-mode refusal may come before the QMDB directory exists.
         let _ = fs::create_dir_all(dir);
         let marker = dir.join(REFUSED_MARKER);
-        let text = format!("n42-init-snapshot init refused this datadir: {err:#}\nwipe it before another init\n");
+        let text = format!("n42-init-snapshot init refused this datadir: {err:#}\n{}\n", import_sign::WAY_OUT);
         if fs::write(&marker, text).is_ok() {
             eprintln!("init refused; the reason is in {}", marker.display());
         }

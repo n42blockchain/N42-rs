@@ -1717,8 +1717,11 @@ impl ConsensusStore {
         }
         let refuse = |why: String| Err(StoreError::OnlyValidator { why, dir: self.dir.clone() });
         let plan = match plan {
-            Err(StoreError::FloorAfterLoss { floor, .. } | StoreError::FloorTooLow { floor, .. }) => {
+            Err(StoreError::FloorAfterLoss { floor, .. }) => {
                 return refuse(format!("vote floor {floor} is given beside a vote record that is lost"));
+            }
+            Err(StoreError::FloorTooLow { floor, view, what, .. }) => {
+                return refuse(format!("vote floor {floor} is given where {what} names view {view}"));
             }
             plan => plan?,
         };

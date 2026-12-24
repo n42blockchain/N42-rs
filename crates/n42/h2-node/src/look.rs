@@ -34,7 +34,7 @@
 //! | waits | needs-layer | the execution layer's head decides between `ok` and `lost` |
 //! | no | retired | a handover file was written from here |
 //! | no | halted | |
-//! | no | lost, older-record | the start itself would abstain |
+//! | no | lost, older-record | the start itself would abstain; that of an only validator is refused |
 //! | no | no-record | a first start is no restart |
 //! | no | floor-unfinished | an earlier start with a floor was cut off before the floor was written |
 //! | no | record-damaged | |
@@ -354,6 +354,14 @@ fn look_in(store: ConsensusStore, member: &Member, follower: bool) -> Result<Loo
             notes.push(format!("the start refuses: {err}"));
             (None, (Restart::No, "floor-unfinished"))
         }
+        // Nothing is damaged: nobody else can make the commit it would wait for.
+        Err(err @ StoreError::OnlyValidator { .. }) => {
+            notes.push(format!("the start refuses: {err}"));
+            let lost = store.start_evidence().is_ok_and(|evidence| {
+                matches!(crate::start_rules::decide(&evidence, None, ElHead::GENESIS, profile1), Ok(FloorStart::AbstainAfterLoss(_)))
+            });
+            (None, (Restart::No, if lost { "lost" } else { "no-record" }))
+        }
         Err(err) => (None, damaged(&err, &mut notes)),
     };
     let evidence = match &plan {
@@ -405,8 +413,8 @@ fn look_in(store: ConsensusStore, member: &Member, follower: bool) -> Result<Loo
         Some(FloorStart::AbstainUnder(floor)) => (floor, floor),
         Some(FloorStart::None | FloorStart::Abstain | FloorStart::AbstainAfterLoss(_)) | None => (0, 0),
     };
-    if verdict.0 == Restart::No && matches!(verdict.1, "lost" | "older-record" | "no-record") {
-        notes.push("a start without a floor would not be refused: it would abstain, and sign nothing until it has collected a floor and a commit above it is durable here".to_owned());
+    if verdict.0 == Restart::No && matches!(verdict.1, "lost" | "older-record" | "no-record") && plan.is_some() {
+        notes.push("a start without a floor would not be refused: it would abstain, and sign nothing until it has a floor, from its operator or with --consensus.floor-from-reports from the others, and a commit above it is durable here".to_owned());
     }
     if let Some(why) = evidence.as_ref().and_then(|evidence| evidence.stale.as_ref()) {
         notes.push(format!("the vote log is older than the files beside it: {why}"));

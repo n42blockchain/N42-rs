@@ -798,6 +798,7 @@ fn the_only_validator_does_not_wait_for_a_commit() {
         ("a head", nothing, None, head(5)),
         ("a head and the floor 0", nothing, Some(0), head(5)),
         ("a record that has moved, without a signature", moved, None, GENESIS),
+        ("a record that has moved and the floor 0", moved, Some(0), GENESIS),
     ];
     for (what, write, floor, el) in cases.drain(..) {
         let dir = dir();
@@ -810,6 +811,7 @@ fn the_only_validator_does_not_wait_for_a_commit() {
             for part in ["the only validator", "nothing is signed", "a new genesis"] {
                 assert!(err.to_string().contains(part), "{what}: {err}");
             }
+            assert!(!what.starts_with("a record") || !err.to_string().contains("is lost"), "{what}: {err}");
         }
         assert_eq!(files(dir.path()), before, "{what}");
         let other = alone(dir.path(), false).check_plain_start(floor, el);

@@ -523,3 +523,25 @@ fn a_directory_that_an_earlier_build_would_start_is_named_in_the_notes() {
     store(dir.path()).floor_start(None, GENESIS).expect("starts");
     assert!(!named(seen(dir.path())));
 }
+
+/// The start of an only validator is refused where another one would wait. Its
+/// record is lost then and not damaged, and nothing says that it would abstain.
+#[test]
+fn a_lost_record_of_the_only_validator_is_not_called_damaged() {
+    let mut alone = member();
+    alone.validators = ValidatorSet::new(&alone.validators.validator_infos()[..1], 0);
+    let lost: fn(&Path) = |dir| {
+        begun(dir, Some(9));
+        std::fs::remove_file(dir.join(LOG)).expect("lost");
+    };
+    for (write, reason) in [(lost, "lost"), (|dir| entered(dir, 12), "no-record")] {
+        let dir = tempfile::tempdir().expect("a dir");
+        write(dir.path());
+        let of = |member: &Member| look_in(ConsensusStore::existing(dir.path()).expect("free"), member, false).expect("a look");
+        let looked = of(&alone);
+        assert_eq!((looked.restart, looked.reason), (Restart::No, reason));
+        let notes = looked.notes.join("\n");
+        assert!(notes.contains("the only validator") && !notes.contains("would not be refused"), "{notes}");
+        assert!(!of(&member()).notes.join("\n").contains("the only validator"));
+    }
+}

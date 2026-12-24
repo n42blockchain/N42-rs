@@ -450,6 +450,8 @@ Operator:
 
 Nothing else is to be done until the answer to the report is there.
 
+`a verified commit was waiting for its headers at the halt`: send it too.
+
 `SAFETY HALT: a safety-halt evidence file is present but cannot be read …`: the halt all
 the same. The line names the file. The same five steps.
 

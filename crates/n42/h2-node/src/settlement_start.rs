@@ -221,6 +221,7 @@ pub async fn decide_start<E: ExecutionLayer>(
     retry: StartRetry,
 ) -> Result<StartDecision, ElError> {
     let el_head = retry.run("the execution layer's head could not be read", || read_el_head(el)).await?;
+    let checkpoint = carried_start(el, engine, checkpoint, datadir, retry).await?;
     // The driver starts where the execution layer actually is: the
     // checkpoint's last committed block may be one this node committed on
     // the fleet's certificates while behind, without ever importing it.
@@ -291,6 +292,56 @@ pub async fn decide_start<E: ExecutionLayer>(
         entry_commit_lock,
         anchor_commit,
     })
+}
+
+/// How many headers [`carried_start`] reads below the checkpoint's block.
+const CARRIED_WALK: u64 = 1280;
+
+/// The committed block the driver starts at: the checkpoint's when the
+/// execution layer's headers show it on the chain of the block the
+/// committed-head marker names, else the marker's. A checkpoint may name a
+/// commit that was not carried out (its headers were missing, or show
+/// another chain): the head after a restart is the one before it.
+async fn carried_start<E: ExecutionLayer>(
+    el: &E,
+    engine: &ConsensusEngine,
+    checkpoint: Option<B256>,
+    datadir: Option<&Path>,
+    retry: StartRetry,
+) -> Result<Option<B256>, ElError> {
+    use n42_h2_consensus::committed_head_marker::{marker_path, read};
+    let (Some(last), Some(dir)) = (checkpoint, datadir) else { return Ok(checkpoint) };
+    let Some(marker) = read(&marker_path(dir)).ok().flatten().filter(|marker| marker.hash != last) else {
+        return Ok(checkpoint);
+    };
+    let Some(qc) = engine.decode_commit_qc_strict(&marker.qc).ok().filter(|qc| qc.block_hash == marker.hash) else {
+        return Ok(checkpoint);
+    };
+    let header = |hash: B256| async move {
+        Ok::<_, ElError>(retry.run("a committed block could not be looked up", || el.block_by_hash(hash)).await?.map(|block| block.header))
+    };
+    // Written before the checkpoint: a marker of a later view is one the
+    // checkpoint had not followed yet, when its block is held.
+    let marked = header(marker.hash).await?;
+    let Some(height) = marked.as_ref().map(|header| header.number).or(marker.height) else {
+        return Ok(checkpoint);
+    };
+    if marked.is_none() && qc.view > engine.last_committed_qc().view {
+        return Ok(checkpoint);
+    }
+    let mut cursor = last;
+    for _ in 0..CARRIED_WALK {
+        if cursor == marker.hash {
+            return Ok(checkpoint);
+        }
+        match header(cursor).await? {
+            Some(header) if header.number > height => cursor = header.parent_hash,
+            _ => break,
+        }
+    }
+    warn!(target: "n42.h2.node", checkpoint = %last, marker = %marker.hash, height,
+        "the checkpoint's commit is not shown to stand on the marker's block; the driver starts at the marker's");
+    Ok(Some(marker.hash))
 }
 
 /// Whether the execution layer's chain holds the anchor: the highest block

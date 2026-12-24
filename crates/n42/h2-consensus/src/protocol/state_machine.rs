@@ -1459,6 +1459,28 @@ impl ConsensusEngine {
         self.committed_head.pending_len()
     }
 
+    /// The commit this node carries out, its height and its certificate: the
+    /// highest one shown to stand on every commit before it. The committed
+    /// head ([`Self::committed_head`]) may be above it while headers between
+    /// the two are missing.
+    pub fn placed_commit(&self) -> Option<(B256, u64, &QuorumCertificate)> {
+        self.committed_head.placed().map(|(hash, height, qc)| (*hash, *height, qc))
+    }
+
+    /// Whether `block` is on the chain of [`Self::placed_commit`], above or
+    /// below it, by the header links held. `true` where the rule is off.
+    pub fn on_placed_chain(&self, block: B256) -> bool {
+        !self.committed_head.active || self.committed_head.on_placed_chain(block)
+    }
+
+    /// Takes the commit an earlier run had placed (its marker's), verified by
+    /// the caller. Before any verified commit is noted.
+    pub fn restore_placed_commit(&mut self, hash: B256, height: u64, qc: QuorumCertificate) {
+        if self.committed_head.active {
+            self.committed_head.restore_placed(hash, height, qc);
+        }
+    }
+
     /// Two verified commits on different chains, if the rule found them:
     /// the service enters the safety halt on it.
     pub const fn committed_head_conflict(&self) -> Option<&super::committed_head::ChConflict> {

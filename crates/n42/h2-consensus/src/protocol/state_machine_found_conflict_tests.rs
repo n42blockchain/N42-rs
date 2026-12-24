@@ -751,3 +751,64 @@ fn a_verified_lock_above_one_that_does_not_verify_is_proof() {
     let conflict = m.e.committed_head_conflict().expect("the headers show it");
     assert_eq!((conflict.head.0, conflict.other.0), (C, above));
 }
+
+/// A commit on another chain stages none of the validator changes it
+/// certifies, asks for no sync and is announced to nobody, whether a Decide
+/// brings it or this node's own votes make it; one on the committed chain
+/// does all of that.
+#[test]
+fn a_commit_on_another_chain_stages_no_validator_change() {
+    // A child of the committed head, and another block at the head's height.
+    const NEXT: B256 = b(0x12);
+    for own_votes in [false, true] {
+        for block in [S, NEXT] {
+            let what = format!("own votes {own_votes}, {block}");
+            let (mut e, sks, vs, mut rx) = engine(0, false, VoteRules::PROFILE1);
+            e.epoch_manager = EpochManager::with_epoch_length(vs.clone(), 1_000);
+            e.set_genesis_block(b(0x01));
+            e.enable_committed_head_rule();
+            for (hash, height, parent) in [(C, 1, b(0x01)), (S, 1, b(0x01)), (NEXT, 2, C)] {
+                e.note_header_link(hash, height, parent).expect("link");
+            }
+            let first = commit_qc(&e, &sks, &vs, 2, C, B256::ZERO);
+            e.note_verified_commit(C, first).expect("C");
+            let view = (5..40).find(|view| e.leader_index_for_view(*view) == 0).expect("a view to lead");
+            e.advance_to_view(if own_votes { view } else { 5 }).expect("entered");
+            let info = crate::validator_info::ValidatorInfo {
+                address: alloy_primitives::Address::repeat_byte(0x77),
+                bls_public_key: super::profile1_tests::key(0x77).public_key(),
+                p2p_peer_id: None,
+            };
+            e.epoch_manager.propose_add_validator(info).expect("queued");
+            let changes = e.epoch_manager.pending_changes_hash();
+            outputs(&mut rx);
+            let lock = e.locked_qc().clone();
+            if own_votes {
+                e.pending_changes_hashes.insert(block, changes);
+                e.commit_collector = Some(crate::protocol::quorum::VoteCollector::new(view, block, 4));
+                let message = e.signing_profile.commit_message(view, block, changes);
+                for voter in 1..4u32 {
+                    let signature = e.signing_profile.sign(&sks[voter as usize], &message);
+                    let vote = n42_h2_primitives::consensus::CommitVote { view, block_hash: block, voter, signature };
+                    let _ = e.process_event(ConsensusEvent::Message(ConsensusMessage::CommitVote(vote)));
+                }
+            } else {
+                let commit_qc = commit_qc(&e, &sks, &vs, 12, block, changes);
+                let decide = Decide { view: 12, block_hash: block, commit_qc, validator_changes_hash: changes };
+                e.process_event(ConsensusEvent::Message(ConsensusMessage::Decide(decide))).expect("a true Decide");
+            }
+            let out = outputs(&mut rx);
+            let own_chain = block == NEXT;
+            assert_eq!(e.committed_head_conflict().is_some(), !own_chain, "{what}");
+            assert_eq!(e.epoch_manager.has_staged_next(), own_chain, "{what}");
+            assert_eq!(e.epoch_manager.has_pending_changes(), !own_chain, "{what}: still queued");
+            assert_eq!(e.last_committed_qc().block_hash == block, own_chain, "{what}");
+            assert_eq!(*e.locked_qc() == lock, !own_chain, "{what}");
+            assert_eq!(e.placed_commit().map(|(hash, ..)| hash), Some(if own_chain { NEXT } else { C }), "{what}");
+            let told = |o: &EngineOutput| {
+                matches!(o, EngineOutput::BlockCommitted { .. } | EngineOutput::SyncRequired { .. } | EngineOutput::BroadcastMessage(_))
+            };
+            assert_eq!(out.iter().any(told), own_chain, "{what}: {out:?}");
+        }
+    }
+}

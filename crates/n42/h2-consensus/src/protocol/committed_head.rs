@@ -30,6 +30,12 @@
 //! the lock's chain as well: its header decides
 //! ([`CommittedHeadRule::unmet_commit`]).
 //!
+//! C decides about votes and may move up to a commit before the headers have
+//! joined it to the one before. What a node carries out goes by the *placed*
+//! commit ([`CommittedHeadRule::placed`]): the highest one shown to stand on
+//! every commit placed before it. The marker names it, and the execution
+//! layer follows no commit that is not on its chain.
+//!
 //! A start that finds no commit waits, and any verified commit QC, old or
 //! new, ends that wait once it agrees with the lock
 //! ([`CommittedHeadRule::admits`]).
@@ -182,6 +188,11 @@ pub(super) struct CommittedHeadRule {
     pub(super) active: bool,
     head: CommittedHead,
     head_qc: Option<QuorumCertificate>,
+    /// The placed commit (module docs), its height and its certificate, which
+    /// may name a block above it (a pulled block's).
+    placed: Option<(B256, u64, QuorumCertificate)>,
+    /// How far down C's links lead: C and the lowest block reached.
+    head_way: Option<(B256, B256)>,
     pending: VecDeque<(B256, QuorumCertificate)>,
     /// Set once the start found no commit: the lock (and whether it is
     /// verified) a commit has to agree with before it ends the wait
@@ -227,6 +238,8 @@ impl Default for CommittedHeadRule {
             active: false,
             head: CommittedHead::Unavailable,
             head_qc: None,
+            placed: None,
+            head_way: None,
             pending: VecDeque::new(),
             wait_lock: None,
             aside: Vec::new(),
@@ -293,8 +306,116 @@ impl CommittedHeadRule {
                 }
             }
         }
+        // A commit that waited for this header may stand on the placed one
+        // whatever its place against C.
+        let waiting = self.pending.iter().chain(&self.aside).find(|(commit, _)| *commit == hash).map(|(_, qc)| qc.clone());
+        if let Some(qc) = waiting {
+            self.place(hash, &qc);
+            if self.conflict.is_some() {
+                return;
+            }
+        }
         self.resolve();
         self.follow_ways(None);
+    }
+
+    /// The placed commit (module docs).
+    pub(super) const fn placed(&self) -> Option<&(B256, u64, QuorumCertificate)> {
+        self.placed.as_ref()
+    }
+
+    /// Takes the commit an earlier run had placed, before any other is noted.
+    pub(super) fn restore_placed(&mut self, hash: B256, height: u64, qc: QuorumCertificate) {
+        if self.placed.is_none() && self.head == CommittedHead::Unavailable && self.pending.is_empty() {
+            self.placed = Some((hash, height, qc));
+        }
+    }
+
+    /// Whether `block` is the placed commit or on its chain, above or below,
+    /// by links.
+    pub(super) fn on_placed_chain(&self, block: B256) -> bool {
+        let Some((placed, at, _)) = &self.placed else {
+            return false;
+        };
+        block == *placed
+            || self.links.get(&block).is_some_and(|(height, _)| {
+                matches!(self.relation(block, *height, *placed, *at, MAX_LINKS as u64), Relation::Extends | Relation::Ancestor)
+            })
+            || self.above_joined_lock(block, *placed)
+    }
+
+    /// Whether `block` is, or descends by links from, a lock that the
+    /// execution layer's chain or a way followed to its end joins to the
+    /// commit `low`. The headers between the two go on being compared.
+    fn above_joined_lock(&self, block: B256, low: B256) -> bool {
+        self.ways.iter().filter(|way| way.low.0 == low && (way.joined || way.done)).any(|way| {
+            let (top, block) = (way.top.block_hash, (block, self.links.get(&block)));
+            top == block.0
+                || matches!((block.1, self.links.get(&top)), (Some((height, _)), Some((top_height, _)))
+                    if height > top_height && self.relation(block.0, *height, top, *top_height, MAX_LINKS as u64) == Relation::Extends)
+        })
+    }
+
+    /// The verified commit `hash` becomes the placed one when links show it
+    /// above that on its chain. On another chain it is the conflict.
+    fn place(&mut self, hash: B256, qc: &QuorumCertificate) {
+        let Some((placed, at, placed_qc)) = &mut self.placed else {
+            return;
+        };
+        if *placed == hash {
+            // Its own certificate after its anchor's.
+            if qc.block_hash == hash && placed_qc.block_hash != hash {
+                *placed_qc = qc.clone();
+            }
+            return;
+        }
+        let (placed, at) = (*placed, *at);
+        let Some((height, _)) = self.links.get(&hash).copied() else {
+            return;
+        };
+        match self.relation(hash, height, placed, at, MAX_LINKS as u64) {
+            Relation::Extends => self.placed = Some((hash, height, qc.clone())),
+            Relation::Conflict => {
+                let placed_qc = self.placed.as_ref().map(|(_, _, qc)| qc.clone());
+                self.conflict_between((placed, at), placed_qc, (hash, height), qc.clone());
+            }
+            Relation::Undecided if height > at && self.above_joined_lock(hash, placed) => {
+                self.placed = Some((hash, height, qc.clone()));
+            }
+            Relation::Ancestor | Relation::Undecided => {}
+        }
+    }
+
+    /// C becomes the placed commit when its links lead down to that one, or
+    /// when nothing was placed before. The way down is walked once, however
+    /// the headers come.
+    fn place_head(&mut self) {
+        let (CommittedHead::Known { hash, height }, Some(qc)) = (self.head, self.head_qc.clone()) else {
+            return;
+        };
+        let Some((placed, at, placed_qc)) = &self.placed else {
+            self.placed = Some((hash, height, qc));
+            return;
+        };
+        if *placed == hash {
+            if *placed_qc != qc && qc.block_hash == hash {
+                self.placed = Some((hash, height, qc));
+            }
+            return;
+        }
+        let (placed, at) = (*placed, *at);
+        let mut cursor = self.head_way.filter(|(top, _)| *top == hash).map_or(hash, |(_, cursor)| cursor);
+        while let Some((height, parent)) = self.links.get(&cursor) {
+            if *height <= at {
+                self.place(hash, &qc);
+                break;
+            }
+            cursor = *parent;
+        }
+        self.head_way = Some((hash, cursor));
+        if !self.links.contains_key(&cursor) && self.above_joined_lock(hash, placed) {
+            self.placed = Some((hash, height, qc));
+        }
     }
 
     /// Compares `lock` with C by links from now on, wherever either moves.
@@ -497,6 +618,12 @@ impl CommittedHeadRule {
     /// caller hash-linked down to it).
     pub(super) fn note_commit(&mut self, hash: B256, qc: QuorumCertificate) {
         self.judge_view(&qc, true);
+        if !matches!(self.head, CommittedHead::Known { hash: head, .. } if head == hash) {
+            self.place(hash, &qc);
+        }
+        if self.conflict.is_some() {
+            return;
+        }
         if matches!(self.head, CommittedHead::Known { hash: head, .. } if head == hash) {
             // Its own certificate after its anchor's.
             if qc.block_hash == hash && !self.views_compare() {
@@ -580,6 +707,11 @@ impl CommittedHeadRule {
             return;
         };
         if on_chain {
+            if self.placed.as_ref().is_some_and(|(placed, ..)| *placed == hash)
+                && let (CommittedHead::Known { hash, height }, Some(qc)) = (self.head, &self.head_qc)
+            {
+                self.placed = Some((hash, height, qc.clone()));
+            }
             self.aside.remove(index);
             self.apart.retain(|apart| *apart != hash);
         } else if !self.apart.contains(&hash) {
@@ -739,13 +871,23 @@ impl CommittedHeadRule {
     }
 
     fn set_conflict(&mut self, head: (B256, u64), other: (B256, u64), other_qc: QuorumCertificate) {
+        self.conflict_between(head, self.head_qc.clone(), other, other_qc);
+    }
+
+    fn conflict_between(
+        &mut self,
+        head: (B256, u64),
+        head_qc: Option<QuorumCertificate>,
+        other: (B256, u64),
+        other_qc: QuorumCertificate,
+    ) {
         if self.conflict.is_none() {
             tracing::error!(target: "n42::cl::committed_head", head = %head.0, head_height = head.1,
                 other = %other.0, other_height = other.1,
                 "two verified commits on different chains: no vote extends both");
             self.conflict = Some(ChConflict {
                 head: (head.0, Some(head.1)),
-                head_qc: self.head_qc.clone(),
+                head_qc,
                 other: (other.0, Some(other.1)),
                 other_qc,
             });
@@ -822,6 +964,7 @@ impl CommittedHeadRule {
     /// keep waiting, the service halts). Strict: hash-checked links only.
     fn resolve(&mut self) {
         self.place_pending();
+        self.place_head();
         if !self.aside.is_empty() {
             self.judge_aside();
         }
@@ -1047,9 +1190,24 @@ impl CommittedHeadRule {
         wanted.retain(|hash| seen.insert(*hash));
         // One set aside is looked for at its height: its own header.
         let ways = self.ways.iter().filter(|way| !way.done).map(|way| way.at);
-        let aside = self.aside.iter().map(|(hash, _)| *hash).chain(ways).filter(|hash| !self.links.contains_key(hash) && seen.insert(*hash));
+        // And the way from C down to the placed commit, which the execution
+        // layer waits for.
+        let unplaced = self.missing_to_placed();
+        let aside = self.aside.iter().map(|(hash, _)| *hash).chain(ways).chain(unplaced).filter(|hash| !self.links.contains_key(hash) && seen.insert(*hash));
         let aside = aside.collect();
         (wanted, aside)
+    }
+
+    /// The first header missing on the way from C down to the placed commit.
+    /// None over more blocks than half of [`MAX_LINKS`]: reading them would
+    /// push out the links votes need, and a pull or the execution layer's
+    /// chain joins the two.
+    fn missing_to_placed(&self) -> Option<B256> {
+        let (CommittedHead::Known { hash, height }, Some((placed, at, _))) = (self.head, &self.placed) else {
+            return None;
+        };
+        let (_, cursor) = self.head_way.filter(|(top, _)| *top == hash && hash != *placed)?;
+        (height.saturating_sub(*at) <= MAX_LINKS as u64 / 2 && !self.links.contains_key(&cursor)).then_some(cursor)
     }
 
     /// The first of [`Self::missing_links`].

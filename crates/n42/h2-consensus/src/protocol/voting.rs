@@ -688,12 +688,19 @@ impl ConsensusEngine {
         let commit_msg = self
             .signing_profile
             .commit_message(view, block_hash, changes_hash);
+        let votes = collector.vote_count();
         let commit_qc =
             collector.build_qc_with_profile_message(view_set, &commit_msg, self.signing_profile)?;
         self.note_qc_domain(&commit_qc, self.signing_profile.commit_domain(changes_hash));
+        // The committed-head rule first: a commit on another chain moves
+        // nothing, the staged validator changes included.
+        self.note_own_commit(&commit_qc);
+        if self.offer_verified_commits() {
+            return Ok(());
+        }
 
         self.view_timing.commit_qc_formed = Some(std::time::Instant::now());
-        self.view_timing.commit_vote_count = collector.vote_count() as u32;
+        self.view_timing.commit_vote_count = votes as u32;
 
         tracing::info!(target: "n42::cl::voting", view, %block_hash,
             consensus_timing = %self.view_timing.summary(),
@@ -730,10 +737,6 @@ impl ConsensusEngine {
         // Recorded only once the changes are staged: a staging failure returns
         // before this, so the commit is not left recorded without its Decide,
         // `BlockCommitted` and view advance (audit 2026-10 A-5).
-        self.note_own_commit(&commit_qc);
-        if self.offer_verified_commits() {
-            return Ok(());
-        }
         self.round_state.commit(commit_qc.clone());
 
         let decide = n42_h2_primitives::consensus::Decide {

@@ -841,6 +841,12 @@ pub struct H2Service<E> {
     committed_head_wait_on: n42_h2_consensus::CommittedHead,
     /// The block the committed-head marker last named (written this run).
     committed_head_marker_written: Option<B256>,
+    /// Verified commits not carried out yet: their blocks are not shown to
+    /// stand on the placed commit ([`Self::hold_commit`]).
+    held_commits: Vec<QuorumCertificate>,
+    /// The checkpoint names a later commit than the marker: the run before
+    /// had not carried it out.
+    restored_waiting: bool,
     /// Since when every endorsement has waited on the committed-head rule
     /// (C unavailable or a commit pending), and when that was last reported.
     committed_head_wait: Option<(std::time::Instant, Option<std::time::Instant>)>,
@@ -2617,6 +2623,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             committed_head_said: false,
             committed_head_wait_on: n42_h2_consensus::CommittedHead::Unavailable,
             committed_head_marker_written: None,
+            held_commits: Vec::new(),
+            restored_waiting: false,
             committed_head_wait: None,
             start_anchor: None,
             start_record: committed_head::StartRecord::default(),
@@ -2931,6 +2939,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.held_bodies.clear();
         self.unnamed.halt();
         self.unchecked_commits.clear();
+        self.say_held_commits();
         self.proposal_deferred = false;
         if self.catch_up.take().is_some() {
             self.pending_imports.clear();
@@ -3470,9 +3479,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// nil)`. A certificate that does not encode keeps the previous bytes.
     #[allow(clippy::needless_pass_by_ref_mut)] // hot-path method; the receiver is kept
     fn refresh_header_qc(&mut self) {
+        let carried = self.carried_commit();
         let mut held = self.header_qc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // A restored QC that failed its check embeds nothing, as genesis.
-        let Some(qc) = self.engine.trusted_last_committed_qc() else {
+        let Some(qc) = carried else {
             held.view = 0;
             held.current = Vec::new();
             return;
@@ -3480,7 +3490,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if held.view == qc.view {
             return;
         }
-        match wire_bridge::qc_to_wire(qc)
+        match wire_bridge::qc_to_wire(&qc)
             .map_err(|err| err.to_string())
             .and_then(|wire| n42_h2_wire::h2_wire::encode_h2_qc(&wire).map_err(|err| err.to_string()))
         {
@@ -5011,7 +5021,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     let back = self.served_txns.0.clone();
                     let ceiling = self.serve_ceiling();
                     // A restored QC that failed its check is never served.
-                    let last = self.engine.trusted_last_committed_qc().and_then(|last| wire_bridge::qc_to_wire(last).ok());
+                    let last = self.carried_commit().and_then(|last| wire_bridge::qc_to_wire(&last).ok());
                     tokio::spawn(async move {
                         let (head, restored) = resolve_serve_ceiling(&*el, ceiling).await;
                         let source = ElCommitQcSource { el: &*el, head, last };
@@ -5529,6 +5539,12 @@ impl<E: ExecutionLayer> H2Service<E> {
             moved = true;
             self.handle_output(output, events).await?;
         }
+        // A commit whose headers have come since.
+        if let Some(commit_qc) = self.placed_held_commit() {
+            moved = true;
+            let (view, block_hash) = (commit_qc.view, commit_qc.block_hash);
+            self.handle_output(EngineOutput::BlockCommitted { view, block_hash, commit_qc, validator_changes: None }, events).await?;
+        }
         Ok(moved)
     }
 
@@ -5690,6 +5706,20 @@ impl<E: ExecutionLayer> H2Service<E> {
         // AM35: a commit vote waits for this block's durable write.
         if let EngineOutput::DurabilityWanted(block_hash) = output {
             self.make_durable(block_hash).await;
+            return Ok(());
+        }
+        // Carried out only once its block is here and on the placed commit's
+        // chain; until then it is a certificate to fetch that block by.
+        if let EngineOutput::BlockCommitted { view, block_hash, commit_qc, .. } = &output
+            && !self.engine.on_placed_chain(*block_hash)
+        {
+            self.hold_commit(commit_qc.clone());
+            if let Err(error) = self.write_checkpoint() {
+                self.checkpoint_failures += 1;
+                metrics::counter!(METRIC_CHECKPOINT_FAILURES_TOTAL).increment(1);
+                error!(target: "n42.h2.node", %error, view, ?block_hash, failures = self.checkpoint_failures, "could not persist consensus state");
+            }
+            self.import_unimported_ancestor(*block_hash);
             return Ok(());
         }
         // The engine's committed QC has moved: the next header this node
@@ -8162,12 +8192,15 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// `block_hash` at `number`, after moving the head to it if it was on
     /// another block and is not past that height.
     async fn make_pulled_canonical(&mut self, number: u64, block_hash: B256) -> bool {
+        if self.safety_halt.is_some() {
+            return false;
+        }
         let el = self.driver.execution_layer_arc();
         if Self::el_canonical(&el, number, block_hash).await {
             return true;
         }
         let current = self.block_numbers.get(&self.driver.head()).copied();
-        if current.is_some_and(|current| current > number) {
+        if current.is_some_and(|current| current > number) || !self.may_head_pulled(number, block_hash).await {
             return false;
         }
         if let Err(err) = self.driver.head_to_pulled(block_hash).await {
@@ -8184,6 +8217,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let Err(halt) = self.sync_safety.note_committed(number, commit_qc) {
             self.halt_sync(halt, events);
         }
+        self.anchor_by_commit(commit_qc);
+    }
+
+    /// A verified commit as an anchor of this pull and of those started later.
+    fn anchor_by_commit(&mut self, commit_qc: &QuorumCertificate) {
         if self.recent_commit_qcs.len() >= RECENT_COMMIT_QCS {
             self.recent_commit_qcs.pop_front();
         }
@@ -8520,7 +8558,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         let current = self.block_numbers.get(&self.driver.head()).copied();
         if let Some((head_number, head, certified)) = head.filter(|(number, ..)| current.is_none_or(|current| *number > current)) {
             let at = std::time::Instant::now();
-            let headed = self.driver.head_to_pulled(head).await;
+            let headed = if self.may_head_pulled(head_number, head).await {
+                self.driver.head_to_pulled(head).await
+            } else {
+                Err(n42_h2_execution::ElError::new(NOT_ON_PLACED_CHAIN))
+            };
             // A head a certificate proves is committed: a build ahead may name
             // it the head. One in the unproven tail is not, and a build ahead
             // on it waits for the next commit.
@@ -8613,7 +8655,12 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// forkchoice that makes it the head -- each timed into the pull's
     /// [`crate::sync_pipeline::CatchUpTimes`].
     async fn import_pulled_timed(&mut self, payload: alloy_rpc_types_engine::ExecutionData) -> Result<(), n42_h2_execution::ElError> {
-        let block_hash = payload.block_hash();
+        let (number, block_hash) = (payload.block_number(), payload.block_hash());
+        // Its payload was made from a header that hashes to its name.
+        self.note_payload_link(number, block_hash, payload.parent_hash());
+        if self.safety_halt.is_some() {
+            return Err(n42_h2_execution::ElError::new(NOT_ON_PLACED_CHAIN));
+        }
         self.driver.note_pulled(&payload);
         let at = std::time::Instant::now();
         let el = self.driver.execution_layer_arc();
@@ -8621,7 +8668,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         let new_payload = at.elapsed();
         let at = std::time::Instant::now();
         let headed = match executed {
-            Ok(()) => self.driver.head_to_pulled(block_hash).await,
+            Ok(()) if self.may_head_pulled(number, block_hash).await => self.driver.head_to_pulled(block_hash).await,
+            Ok(()) => Err(n42_h2_execution::ElError::new(NOT_ON_PLACED_CHAIN)),
             Err(err) => Err(err),
         };
         if let Some(c) = self.catch_up.as_mut() {
@@ -9176,7 +9224,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     async fn unproven_after_restart(&mut self) -> Option<u64> {
         self.check_restored_commit();
         // A restored QC that failed its check is absent: a fresh state.
-        let qc = self.engine.trusted_last_committed_qc()?;
+        let qc = self.carried_commit()?;
         let el = self.driver.execution_layer_arc();
         let committed = el.block_by_hash(qc.block_hash).await.ok().flatten()?.header.number;
         self.learn_restored_commit((qc.block_hash, committed));
@@ -9200,7 +9248,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         // Nothing committed, or only a restored QC that failed its check
         // (absent): genesis only.
-        let Some(qc) = self.engine.trusted_last_committed_qc() else {
+        let Some(qc) = self.carried_commit() else {
             return ServeCeiling::Height(0);
         };
         if let Some((hash, number)) = self.restored_committed
@@ -9233,10 +9281,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.transport.set_advertised_height(restored.1);
             self.committed_height = Some(restored.1);
         }
-        let qc = self.engine.last_committed_qc().clone();
-        if qc.block_hash != restored.0 {
+        let Some(qc) = self.carried_commit().filter(|qc| qc.block_hash == restored.0) else {
             return;
-        }
+        };
         // Only a verified commit is recorded: a corrupt checkpoint QC must
         // not halt the node through sync safety.
         if let Err(err) = self.committed_qc_verdict(&qc) {
@@ -9961,7 +10008,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         // reorganised it (AM37, run am35-am37rs4 kill 2).
         // A restored commit QC that failed its check is absent: no journalled
         // block is taken as committed by it.
-        let committed_block = self.engine.trusted_last_committed_qc().map_or(B256::ZERO, |qc| qc.block_hash);
+        self.restore_placed_commit().await;
+        let committed_block = self.carried_commit().map_or(B256::ZERO, |qc| qc.block_hash);
         let committed_chain = journal_committed_chain(&entries, committed_block);
         let mut imported = 0;
         let mut restored = Vec::new();
@@ -12270,6 +12318,7 @@ mod checks;
 #[path = "service_committed_head.rs"]
 mod committed_head;
 pub use committed_head::StartRecord;
+use committed_head::NOT_ON_PLACED_CHAIN;
 
 #[path = "service_entry_lock.rs"]
 mod entry_lock;

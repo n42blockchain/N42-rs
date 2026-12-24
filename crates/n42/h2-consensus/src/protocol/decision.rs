@@ -90,6 +90,12 @@ impl ConsensusEngine {
             self.signing_profile,
         )?;
         self.note_qc_domain(&decide.commit_qc, self.signing_profile.commit_domain(decide.validator_changes_hash));
+        // The committed-head rule before anything else hears of the commit: on
+        // another chain it moves nothing, the staged validator changes included.
+        self.note_own_commit(&decide.commit_qc);
+        if self.offer_verified_commits() {
+            return Ok(());
+        }
         self.note_certificate_signers(decide.commit_qc.view, &decide.commit_qc.signers);
 
         // Cache the committed block's changes hash so a late Proposal for the same
@@ -169,11 +175,6 @@ impl ConsensusEngine {
             // Proposal when this node becomes leader.
             None
         };
-        // The committed-head rule before anything else hears of the commit.
-        self.note_own_commit(&decide.commit_qc);
-        if self.offer_verified_commits() {
-            return Ok(());
-        }
         // Recorded only once the changes are staged: a staging failure returns
         // before this, so the commit is not left recorded without its
         // `BlockCommitted` and view advance (audit 2026-10 A-5).

@@ -602,3 +602,6 @@ async fn headers_nothing_waits_for_come_after_the_missed_ones() {
     assert_eq!(m.rig.svc.next_missing_link(), Some((waited, true)), "after it");
     let _ = std::fs::remove_dir_all(&m.dir);
 }
+
+#[path = "service_other_chain_tests.rs"]
+mod other_chain;

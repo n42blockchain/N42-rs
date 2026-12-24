@@ -36,6 +36,11 @@
 //! neither is an ancestor of the other are a conflict and halt
 //! (`safety-halt.json` first); an undecidable relation waits.
 //!
+//! A commit is carried out (marker, header QC, forkchoice, height served and
+//! advertised, `Committed` event) once its block is shown to stand on the
+//! placed commit ([`H2Service::hold_commit`]); on every road, a restart
+//! included. On another chain it is evidence for the halt and moves nothing.
+//!
 //! Exactly two marker writers: [`H2Service::commit_committed_head`] and
 //! `n42-init-snapshot` (a verified bundle anchor). Start-up only reads.
 
@@ -50,6 +55,12 @@ use tracing::{error, info, warn};
 use super::{report_engine_error, H2Service, Header};
 use crate::persistence::FloorStart;
 use crate::sync_safety::{Certified, HaltKind, Origin, SyncHalt};
+
+/// Verified commits held until their headers place them.
+const MAX_HELD_COMMITS: usize = 16;
+
+/// Why a pulled block is not made the execution layer's head.
+pub(super) const NOT_ON_PLACED_CHAIN: &str = "the block is not shown to stand on this node's committed chain";
 
 /// How far start-up walks the execution layer's parent links (from a
 /// source down to a lower one, or from the head to the block its QC
@@ -337,15 +348,18 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         // Nothing placed yet (genesis, or the first commit still pending):
         // the existing marker stays; the commit's QC reaches the checkpoint.
-        let (CommittedHead::Known { hash, height }, Some(qc)) =
-            (self.engine.committed_head(), self.engine.committed_head_qc().cloned())
-        else {
+        let Some((hash, height, qc)) = self.engine.placed_commit().map(|(hash, height, qc)| (hash, height, qc.clone())) else {
             return true;
         };
         if hash != block_hash {
             warn!(target: "n42.h2.node", committed = ?block_hash, view = commit_qc.view, head = %hash, height,
                 pending = self.engine.committed_head_pending(),
                 "a commit not yet placed against the committed head (a header link missing): the marker keeps the placed head");
+        }
+        // A pulled block's certificate names one above it: not a marker a start
+        // could check. The next commit writes it.
+        if qc.block_hash != hash {
+            return true;
         }
         if self.committed_head_marker_written == Some(hash) && !self.engine.committed_head_write_blocked() {
             return true;
@@ -366,6 +380,126 @@ impl<E: ExecutionLayer> H2Service<E> {
             report_engine_error(&err, "committed-head marker", &mut self.fatal);
         }
         !blocked
+    }
+
+    /// Keeps a verified commit whose block is not shown to stand on the placed
+    /// one: nothing is carried out by it, a pull takes it as an anchor, and
+    /// it is looked at again whenever a header comes ([`Self::placed_held_commit`]).
+    pub(super) fn hold_commit(&mut self, commit_qc: QuorumCertificate) {
+        if self.held_commits.iter().any(|held| held.block_hash == commit_qc.block_hash) {
+            return;
+        }
+        info!(target: "n42.h2.node", block = %commit_qc.block_hash, view = commit_qc.view,
+            placed = ?self.engine.placed_commit().map(|(hash, height, _)| (hash, height)),
+            "a verified commit is not carried out yet: the headers between it and the committed chain are missing");
+        self.anchor_by_commit(&commit_qc);
+        self.held_commits.push(commit_qc);
+        // The newest decide; the rule keeps the certificate of one let go.
+        if self.held_commits.len() > MAX_HELD_COMMITS
+            && let Some(lowest) = (0..self.held_commits.len()).min_by_key(|at| self.held_commits[*at].view)
+        {
+            self.held_commits.remove(lowest);
+        }
+    }
+
+    /// The highest held commit whose block is on the placed commit's chain by
+    /// now. Those below it on that chain go with it.
+    pub(super) fn placed_held_commit(&mut self) -> Option<QuorumCertificate> {
+        if self.held_commits.is_empty() || self.halt_on_found_conflict() {
+            return None;
+        }
+        let engine = &self.engine;
+        let (placed, held): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.held_commits).into_iter().partition(|qc| engine.on_placed_chain(qc.block_hash));
+        self.held_commits = held;
+        let highest = placed.into_iter().max_by_key(|qc| qc.view)?;
+        // One carried out meanwhile covers it.
+        let number = self.known_height(&highest.block_hash);
+        let covered = number.zip(self.committed_height).is_some_and(|(number, committed)| self.live_commit && number < committed);
+        (!covered).then_some(highest)
+    }
+
+    /// Names, at a halt, what verified commits that were not carried out had
+    /// moved while their headers were missing.
+    pub(super) fn say_held_commits(&mut self) {
+        for held in std::mem::take(&mut self.held_commits) {
+            let (lock, last) = (self.engine.locked_qc(), self.engine.last_committed_qc());
+            error!(target: "n42.h2.node", block = %held.block_hash, view = held.view,
+                lock = %lock.block_hash, lock_view = lock.view, last_commit = %last.block_hash, last_commit_view = last.view,
+                placed = ?self.engine.placed_commit().map(|(hash, height, _)| (hash, height)),
+                "a verified commit was waiting for its headers at the halt: the lock and the checkpoint's last commit may name it, the committed-head marker and the execution layer do not follow it");
+        }
+    }
+
+    /// The commit this node carries out: the engine's last one when its block
+    /// is on the placed commit's chain, else the placed one. A restored one
+    /// that failed its check is absent.
+    pub(super) fn carried_commit(&self) -> Option<QuorumCertificate> {
+        let last = self.engine.trusted_last_committed_qc();
+        match self.engine.placed_commit() {
+            Some((hash, _, qc)) if last.is_none_or(|last| !self.engine.on_placed_chain(last.block_hash)) => {
+                // A pulled block's certificate names one above it.
+                (qc.block_hash == hash).then(|| qc.clone())
+            }
+            _ => last.cloned(),
+        }
+    }
+
+    /// The link of a pulled payload.
+    pub(super) fn note_payload_link(&mut self, number: u64, block_hash: B256, parent: B256) {
+        if let Err(err) = self.engine.note_header_link(block_hash, number, parent) {
+            report_engine_error(&err, "committed-head link", &mut self.fatal);
+        }
+        self.check_committed_head_conflict();
+    }
+
+    /// Whether the execution layer's head may go to the pulled block: not
+    /// when this node is halted, and above the placed commit only to a block
+    /// shown to descend from it. One below it is on the way there.
+    pub(super) async fn may_head_pulled(&mut self, number: u64, block_hash: B256) -> bool {
+        if self.halt_on_found_conflict() {
+            return false;
+        }
+        let Some((placed, at, _)) = self.engine.placed_commit() else {
+            return true;
+        };
+        if self.engine.on_placed_chain(block_hash) || number < at {
+            return true;
+        }
+        self.note_el_links(block_hash, at, Some(placed)).await;
+        let joined = !self.check_committed_head_conflict() && self.engine.on_placed_chain(block_hash);
+        if !joined {
+            warn!(target: "n42.h2.node", number, %block_hash, %placed, placed_height = at,
+                "a pulled block is not shown to stand on the committed chain; the execution layer's head stays");
+        }
+        joined
+    }
+
+    /// The commit the marker names, taken as placed before any other source.
+    pub(super) async fn restore_placed_commit(&mut self) {
+        if !self.engine.committed_head_rule_active() || self.engine.placed_commit().is_some() {
+            return;
+        }
+        let Some(marker) = self.committed_head_file.as_deref().and_then(|path| committed_head_marker::read(path).ok().flatten()) else {
+            return;
+        };
+        let Some(qc) = self.engine.decode_commit_qc_strict(&marker.qc).ok().filter(|qc| qc.block_hash == marker.hash) else {
+            return;
+        };
+        let height = match marker.height {
+            Some(height) => height,
+            None => match Self::el_header(self.driver.execution_layer_arc(), marker.hash).await {
+                Some(header) => header.number,
+                None => return,
+            },
+        };
+        let last = self.engine.last_committed_qc();
+        let (last, later) = (last.block_hash, last.view > qc.view);
+        self.engine.restore_placed_commit(marker.hash, height, qc);
+        if last != B256::ZERO && last != marker.hash {
+            self.restored_waiting = later;
+            self.note_el_links(last, height, Some(marker.hash)).await;
+        }
     }
 
     /// A certificate in gov5's H2 wire encoding.
@@ -1049,6 +1183,8 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// only: nothing is written here.
     pub(super) async fn start_committed_head(&mut self) {
         self.committed_head_started = true;
+        // Also on a halted start: what is served goes by it.
+        self.restore_placed_commit().await;
         if !self.engine.committed_head_rule_active() || self.safety_halt.is_some() {
             return;
         }
@@ -1169,6 +1305,13 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         self.settle_committed_head_aside().await;
         self.engine.check_lock_against_committed_head();
+        // One the run before had not carried out is, once it is placed.
+        let waits = |qc: &&QuorumCertificate| {
+            !self.engine.on_placed_chain(qc.block_hash) || (self.restored_waiting && self.driver.head() != qc.block_hash)
+        };
+        if let Some(last) = self.engine.trusted_last_committed_qc().filter(waits).cloned() {
+            self.hold_commit(last);
+        }
         if let Some((record, compared)) = first_commit {
             info!(target: "n42.h2.node", commit = %compared.0.0, locks = compared.2.len(), "an earlier run's first commit and its locks: compared further");
             self.engine.resume_first_commit(compared);

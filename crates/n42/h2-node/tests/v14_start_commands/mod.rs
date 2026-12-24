@@ -64,6 +64,8 @@ struct Chain {
     scratch: TempDir,
     keys: Vec<BlsSecretKey>,
     set: ValidatorSet,
+    /// A member that is in no certificate either, where there are enough.
+    without: std::cell::Cell<u32>,
 }
 
 impl Chain {
@@ -75,13 +77,13 @@ impl Chain {
             p2p_peer_id: None,
         };
         let infos: Vec<ValidatorInfo> = keys.iter().enumerate().map(info).collect();
-        Self { scratch: TempDir::new(name), set: ValidatorSet::new(&infos, (members as u32 - 1) / 3), keys }
+        Self { scratch: TempDir::new(name), set: ValidatorSet::new(&infos, (members as u32 - 1) / 3), keys, without: std::cell::Cell::new(ME) }
     }
 
     /// 2f+1 members, the member of the vectors only where it takes all.
     fn signers(&self) -> Vec<u32> {
         let all = self.keys.len() as u32;
-        (0..all).filter(|i| *i != ME || all == 1).take((2 * ((all - 1) / 3) + 1) as usize).collect()
+        (0..all).filter(|i| (*i != ME && *i != self.without.get()) || all == 1).take((2 * ((all - 1) / 3) + 1) as usize).collect()
     }
 
     fn qc(&self, view: u64, block: B256, message: &[u8]) -> QuorumCertificate {
@@ -517,6 +519,7 @@ fn a_collected_floor_covers_the_key() {
         let mut collected = None;
         for other in case["others_that_are_asked"].as_array().expect("others") {
             let index = other["member"].as_u64().expect("a member") as u32;
+            chain.without.set(index);
             let mut life = Life::new(&chain, &format!("{what}-{index}"), index);
             life.started(Some(0));
             if other["reports_genesis_falsely"] != true {

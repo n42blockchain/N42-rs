@@ -301,7 +301,7 @@ async fn ends_while_commits_come(profile1: bool, late: Option<Duration>) {
         rig.el.hold_block(n42_h2_execution::ChainBlock { header, transactions: Vec::new(), withdrawals: Some(Vec::new()) });
         let view = 34 + n;
         let message = commit_signing_message(ID, view, hash, B256::ZERO);
-        let signatures: Vec<_> = rig.keys[..3].iter().map(|key| key.sign_h2_v4(&message)).collect();
+        let signatures: Vec<_> = rig.keys[1..4].iter().map(|key| key.sign_h2_v4(&message)).collect();
         let aggregate = n42_h2_primitives::bls::AggregateSignature::aggregate(&signatures.iter().collect::<Vec<_>>()).expect("aggregate");
         let commit_qc = n42_h2_wire::h2_wire::H2QuorumCertificate { aggregate_signature: aggregate.to_bytes().to_vec(), ..qc(&rig, view, hash) };
         decides.push(super::checks_tests::envelope(H2Message::Decide(n42_h2_wire::h2_wire::H2Decide { view, block_hash: hash, commit_qc })));

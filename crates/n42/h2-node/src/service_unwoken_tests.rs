@@ -120,7 +120,7 @@ async fn an_import_a_late_commit_asks_for_starts_in_that_drain() {
     let block = blocks[1].0;
     let mut commit_qc = qc(&rig, 2, block);
     let message = commit_signing_message(ID, 2, block, B256::ZERO);
-    let signatures: Vec<_> = rig.keys[..3].iter().map(|key| key.sign_h2_v4(&message)).collect();
+    let signatures: Vec<_> = rig.keys[1..4].iter().map(|key| key.sign_h2_v4(&message)).collect();
     commit_qc.aggregate_signature =
         AggregateSignature::aggregate(&signatures.iter().collect::<Vec<_>>()).expect("aggregate").to_bytes().to_vec();
     let decide = envelope(H2Message::Decide(H2Decide { view: 2, block_hash: block, commit_qc }));

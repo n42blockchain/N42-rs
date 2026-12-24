@@ -651,11 +651,12 @@ fn v6_timeout_certificate_verdicts() {
     let H2Message::Proposal(after) = v6.wire("proposal_after_tc") else { panic!("a proposal") };
     let (mut engine, mut rx) = v6.engine(after.proposer);
     assert_eq!((nv.view % 4) as u32, after.proposer);
-    // It enters by the TC before its own NewView comes back to it.
-    engine.watch_own_key(None, None);
+    // It enters by the TC before its own NewView comes back to it. The TC lists
+    // its own Timeout, which this engine did not sign: it looks from then on.
     let ConsensusMessage::NewView(own) = new_view_with(&v6, |_| {}) else { panic!("a NewView") };
     engine.adopt_embedded_tc(&own.timeout_cert).expect("the TC");
     assert_eq!(engine.current_view(), nv.view);
+    engine.watch_own_key(None, None);
     let back = ConsensusMessage::NewView(own);
     engine.note_shown(&back, None);
     engine.process_event(ConsensusEvent::Message(back)).expect("the NewView");

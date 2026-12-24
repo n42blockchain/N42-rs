@@ -378,8 +378,8 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// A message that names this member's key could not be judged. That says
     /// nothing against it, so this run signs nothing any more.
     fn wait_unread(&mut self, peer: PeerId, subject: Subject) {
-        self.engine.hold_abstention();
-        self.checks.unread.get_or_insert((peer, subject, Instant::now()));
+        self.engine.sign_nothing_in_this_run();
+        self.checks.unread.get_or_insert_with(|| (peer, subject, Instant::now()));
     }
 
     /// The look at a message that names this member's key is done. One that the key
@@ -644,12 +644,19 @@ impl<E: ExecutionLayer> H2Service<E> {
         if broken {
             error!(target: "n42.h2.node", %peer, ?subject, "the check of a consensus message broke off; the message is lost");
             self.checks.queue.checked(&peer, true);
+            let above = self.engine.own_key_news_above();
+            let beside = arrived.high_tc.as_ref().and_then(|tc| wire_bridge::tc_to_engine(tc, self.validator_count).ok());
+            let names_own_key = above.is_some_and(|above| {
+                (subject.view > above && self.engine.may_be_own_key(subject.sender, subject.view))
+                    || self.engine.certificates_name_own_key_above(&message, beside.as_ref(), above)
+            });
             self.give_back(arrived);
             for copy in self.checks.under_way.remove(&id).unwrap_or_default() {
                 self.give_back(copy);
             }
-            // What names this member's key was looked at before.
-            if self.engine.own_message_counts_above().is_none() {
+            if names_own_key {
+                self.wait_unread(peer, subject);
+            } else if above.is_none() {
                 self.collect_floor_anew();
             }
             return self.start_checks();
@@ -684,6 +691,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             // Whatever the engine makes of it: a floor covers what it shows.
             if whole {
                 self.engine.note_shown(&message, high_tc.as_ref());
+            } else if verdict.is_some() {
+                self.engine.note_own_certificates(&message, high_tc.as_ref());
             }
             self.take_message(arrived, message, high_tc, clean, whole.then_some(verdict.is_some()));
         } else {

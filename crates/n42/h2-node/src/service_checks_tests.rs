@@ -44,16 +44,16 @@ pub(super) fn genesis_qc() -> H2QuorumCertificate {
     wire_bridge::qc_to_wire(&n42_h2_primitives::consensus::QuorumCertificate::genesis()).unwrap_or(NO_QC)
 }
 
-/// A Round-1 QC of members 0 to 2.
+/// A Round-1 QC of members 1 to 3.
 pub(super) fn qc(rig: &Rig, view: u64, block: B256) -> H2QuorumCertificate {
     let message = vote_signing_message(ID, view, block);
-    let signatures: Vec<_> = rig.keys[..3].iter().map(|key| key.sign_h2_v4(&message)).collect();
+    let signatures: Vec<_> = rig.keys[1..4].iter().map(|key| key.sign_h2_v4(&message)).collect();
     let aggregate = AggregateSignature::aggregate(&signatures.iter().collect::<Vec<_>>()).expect("aggregate");
     H2QuorumCertificate {
         view,
         block_hash: block,
         aggregate_signature: aggregate.to_bytes().to_vec(),
-        signers_bitmap: vec![4, 0, 0b0111],
+        signers_bitmap: vec![4, 0, 0b1110],
     }
 }
 
@@ -68,15 +68,15 @@ pub(super) fn vote(rig: &Rig, voter: u32, by: usize, view: u64, block_hash: B256
     envelope(H2Message::Vote(H2Vote { view, block_hash, voter, signature, high_tc }))
 }
 
-/// A TC of members 0 to 2 for `view`, on the genesis QC.
+/// A TC of members 1 to 3 for `view`, on the genesis QC.
 pub(super) fn tc(rig: &Rig, view: u64) -> H2TimeoutCertificate {
     let message = timeout_signing_message(ID, view);
-    let signatures: Vec<_> = rig.keys[..3].iter().map(|key| key.sign_h2_v4(&message)).collect();
+    let signatures: Vec<_> = rig.keys[1..4].iter().map(|key| key.sign_h2_v4(&message)).collect();
     let aggregate = AggregateSignature::aggregate(&signatures.iter().collect::<Vec<_>>()).expect("aggregate");
     H2TimeoutCertificate {
         view,
         aggregate_signature: aggregate.to_bytes().to_vec(),
-        signers_bitmap: vec![4, 0, 0b0111],
+        signers_bitmap: vec![4, 0, 0b1110],
         high_qc: genesis_qc(),
     }
 }
@@ -480,7 +480,7 @@ async fn a_made_up_envelope_around_a_true_certificate_does_not_stand_for_it() {
     let mut rig = p1_node(0).await;
     let (unsound, honest) = (PeerId::random(), PeerId::random());
     let message = n42_h2_wire::h2_v4::commit_signing_message(ID, 1, BLOCK, B256::ZERO);
-    let signatures: Vec<_> = rig.keys[..3].iter().map(|key| key.sign_h2_v4(&message)).collect();
+    let signatures: Vec<_> = rig.keys[1..4].iter().map(|key| key.sign_h2_v4(&message)).collect();
     let aggregate = AggregateSignature::aggregate(&signatures.iter().collect::<Vec<_>>()).expect("aggregate");
     let commit_qc = H2QuorumCertificate { aggregate_signature: aggregate.to_bytes().to_vec(), ..qc(&rig, 1, BLOCK) };
     let decide = |view: u64, block_hash: B256| {
@@ -1441,7 +1441,7 @@ async fn a_malformed_tc_is_dropped_and_its_copy_not_sent_on() {
         let genuine = timeout(&rig, 1, 1, 5, genesis_qc());
         let id = id_of(&genuine);
         for malformed in [
-            H2TimeoutCertificate { signers_bitmap: vec![9, 0, 0b0111, 0], ..sound.clone() },
+            H2TimeoutCertificate { signers_bitmap: vec![9, 0, 0b1110, 0], ..sound.clone() },
             H2TimeoutCertificate { aggregate_signature: vec![0xff; 96], ..sound.clone() },
         ] {
             let copy = beside(&rig, malformed);

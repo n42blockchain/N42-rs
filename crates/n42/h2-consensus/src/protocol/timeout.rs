@@ -547,6 +547,7 @@ impl ConsensusEngine {
     /// whether the QC was taken (raised the lock, or is now the highest
     /// held).
     pub fn adopt_verified_qc(&mut self, qc: &n42_h2_primitives::consensus::QuorumCertificate) -> bool {
+        self.note_own_quorum(qc);
         if qc.view == 0 || qc.view <= self.round_state.locked_qc().view {
             return false;
         }
@@ -1239,6 +1240,7 @@ impl ConsensusEngine {
             tracing::debug!(target: "n42::cl::timeout", tc_view = tc.view, source, %err, "TC's high QC does not verify; ignored");
             return Ok(CertAdoption::Forged(format!("TC high QC: {err}")));
         }
+        self.note_own_timeouts(tc);
         tracing::info!(target: "n42::cl::timeout", current_view, target_view, source, "TC ahead of this node: catching up to the fleet");
         // AM33: a TC never resets the consecutive-timeout count, one adopted
         // from a piggyback included (gov5 dropped its SyncInfo reset). AM48

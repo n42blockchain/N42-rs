@@ -97,6 +97,7 @@ impl ConsensusEngine {
         if qc.view == 0 {
             return Ok(QcAdoption::Unchanged);
         }
+        self.note_own_quorum(qc);
         // The committed-head rule first: no view is entered on a commit it
         // finds on another chain.
         self.note_carried_commit(qc);

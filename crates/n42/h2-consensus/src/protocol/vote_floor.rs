@@ -280,6 +280,7 @@ impl ConsensusEngine {
         if self.names_own_key(message) {
             self.judge_own_message(message);
         }
+        self.note_own_certificates(message, high_tc);
         if !self.vote_floor().is_abstaining() {
             return;
         }
@@ -350,6 +351,16 @@ impl ConsensusEngine {
     /// handover file is written in part, and only that start goes on.
     pub fn hold_abstention(&mut self) {
         self.entry.held = true;
+    }
+
+    /// Ends the signing of this run, also of a member that signs. Nothing is
+    /// recorded: the next start goes by what the directory has.
+    pub fn sign_nothing_in_this_run(&mut self) {
+        self.hold_abstention();
+        let floor = self.vote_floor().floor().unwrap_or(0);
+        if !self.vote_floor().is_abstaining() {
+            *self.round_state.vote_floor_mut() = VoteFloor::Given(floor);
+        }
     }
 
     /// Whether the block of the lock in force is what the abstention waits for.

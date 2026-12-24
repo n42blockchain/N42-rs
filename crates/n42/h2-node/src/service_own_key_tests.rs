@@ -663,3 +663,132 @@ async fn a_leader_that_hears_its_key_before_its_slot_seals_nothing() {
         assert_eq!(rig.el.calls().len() > calls, !hears_it, "{what}: a build");
     }
 }
+
+/// `signers` of a certificate of `view`, over the bytes that `message` gives.
+fn aggregate(rig: &Rig, signers: [usize; 3], message: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let signatures: Vec<_> = signers.iter().map(|i| rig.keys[*i].sign_h2_v4(message)).collect();
+    let aggregate = n42_h2_primitives::bls::AggregateSignature::aggregate(&signatures.iter().collect::<Vec<_>>()).expect("aggregate");
+    (aggregate.to_bytes().to_vec(), vec![4, 0, signers.iter().map(|i| 1u8 << i).sum()])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Brings {
+    /// A round-1 certificate, as the high QC of a Timeout.
+    Vote,
+    /// A round-2 certificate, in a Decide.
+    Commit,
+    /// A TC beside a vote.
+    Timeout,
+    /// The same round-1 certificate, from a pulled block's header.
+    Pulled,
+}
+
+/// Certificate of `view` signed by `signers`, brought to the member.
+async fn certificate_comes(rig: &mut Rig, brings: Brings, signers: [usize; 3], view: u64, sound: bool) {
+    use n42_h2_wire::h2_v4::{timeout_signing_message, vote_signing_message};
+    use n42_h2_wire::h2_wire::{H2Decide, H2QuorumCertificate, H2TimeoutCertificate};
+    let message = match brings {
+        Brings::Vote | Brings::Pulled => vote_signing_message(ID, view, BLOCK).to_vec(),
+        Brings::Commit => commit_signing_message(ID, view, BLOCK, B256::ZERO).to_vec(),
+        Brings::Timeout => timeout_signing_message(ID, view).to_vec(),
+    };
+    let (mut aggregate_signature, signers_bitmap) = aggregate(rig, signers, &message);
+    if !sound {
+        aggregate_signature = aggregate(rig, signers, b"other bytes").0;
+    }
+    if brings == Brings::Timeout {
+        let tc = H2TimeoutCertificate { view, aggregate_signature, signers_bitmap, high_qc: genesis_qc() };
+        let beside = vote(rig, 1, 1, view + 1, BLOCK, Some(tc));
+        return hears(rig, beside).await;
+    }
+    let qc = H2QuorumCertificate { view, block_hash: BLOCK, aggregate_signature, signers_bitmap };
+    match brings {
+        Brings::Commit => hears(rig, super::checks_tests::envelope(H2Message::Decide(H2Decide { view, block_hash: BLOCK, commit_qc: qc }))).await,
+        Brings::Pulled => {
+            if let Ok(Some(qc)) = rig.svc.engine.verify_header_qc(&qc) {
+                rig.svc.engine.adopt_verified_qc(&qc);
+            }
+        }
+        _ => {
+            let message = timeout(rig, 1, 1, view + 1, qc);
+            hears(rig, message).await;
+        }
+    }
+}
+
+/// The floor given is too low: a certificate above it lists this member's key.
+/// It counts like a message of the key. One that does not list it, one that does
+/// not verify and one below the floor leave the floor as it is.
+#[tokio::test]
+async fn a_certificate_that_lists_this_key_counts_like_a_message_of_it() {
+    for brings in [Brings::Vote, Brings::Commit, Brings::Timeout, Brings::Pulled] {
+        for (signers, view, sound, waits) in [([0, 1, 2], 50, true, true), ([1, 2, 3], 50, true, false), ([0, 1, 2], 50, false, false), ([0, 1, 2], 30, true, false)] {
+            let what = format!("{brings:?} of {signers:?} in view {view}, sound {sound}");
+            let dir = tempfile::tempdir().expect("a dir");
+            let (mut rig, _) = on_a_store(dir.path()).await;
+            rig.svc.engine.abstain_under_given_floor(32).expect("recorded");
+            certificate_comes(&mut rig, brings, signers, view, sound).await;
+            let floor = if waits { 50 } else { 32 };
+            assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Given(floor), "{what}");
+            assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Given { floor, barred: false }, "{what}");
+            assert_eq!(heard(dir.path()), waits.then_some((OwnKeyState::Waits, 50)), "{what}");
+            if waits {
+                let a = committed(&mut rig, 1, ID.genesis_hash, 50);
+                steps_for(&mut rig, Duration::from_millis(700), ended).await;
+                assert!(!ended(&rig), "{what}: nothing at or below its view");
+                assert_eq!(start(dir.path(), None).expect("starts"), FloorStart::AbstainUnder(50), "{what}");
+                committed(&mut rig, 2, a, 51);
+                steps_for(&mut rig, Duration::from_secs(10), ended).await;
+                assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::At(52), "{what}");
+            }
+        }
+    }
+}
+
+/// So it is for a member that signs, and for one whose record is lost: there it
+/// is the least value of any floor.
+#[tokio::test]
+async fn a_certificate_that_lists_this_key_counts_while_the_member_signs_or_has_no_floor() {
+    for signs in [true, false] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut rig, _) = on_a_store(dir.path()).await;
+        if signs {
+            rig.svc.engine.set_vote_floor(0).expect("in force");
+        }
+        certificate_comes(&mut rig, Brings::Vote, [1, 2, 3], 45, true).await;
+        assert_eq!(!ended(&rig), !signs);
+        certificate_comes(&mut rig, Brings::Vote, [0, 1, 2], 50, true).await;
+        let expected = if signs { (VoteFloor::Given(50), Some((OwnKeyState::Waits, 50))) } else { (VoteFloor::Abstaining, None) };
+        assert_eq!((*rig.svc.engine.vote_floor(), heard(dir.path())), expected);
+        let least = looked_at(dir.path(), |store| store.start_evidence().expect("readable").least_floor(ElHead::GENESIS));
+        assert!(least >= 50, "{least}");
+    }
+}
+
+/// The check of a message whose certificate lists this member's key breaks off:
+/// this run signs nothing more, also when the member signed so far.
+#[tokio::test]
+async fn a_check_that_breaks_off_beside_the_own_key_ends_the_signing() {
+    for signs in [true, false] {
+        for (brings, signers, named) in [
+            (Brings::Vote, [0, 1, 2], true),
+            (Brings::Vote, [1, 2, 3], false),
+            (Brings::Timeout, [0, 1, 2], true),
+            (Brings::Timeout, [1, 2, 3], false),
+        ] {
+            let dir = tempfile::tempdir().expect("a dir");
+            let (mut rig, _) = on_a_store(dir.path()).await;
+            if signs {
+                rig.svc.engine.set_vote_floor(0).expect("in force");
+            } else {
+                rig.svc.engine.abstain_under_given_floor(32).expect("recorded");
+            }
+            let before = on_disk(dir.path()).0;
+            rig.svc.checks.break_next = true;
+            certificate_comes(&mut rig, brings, signers, 50, true).await;
+            assert_eq!(rig.svc.checks.unread.is_some(), named, "signs {signs}");
+            assert_eq!(ended(&rig), signs && !named, "signs {signs}, named {named}");
+            assert_eq!(on_disk(dir.path()).0, before, "the next start begins the check anew");
+        }
+    }
+}

@@ -95,14 +95,14 @@ impl Run {
 
     fn commit(&mut self, view: u64) {
         let block = B256::from(alloy_primitives::U256::from(view));
-        let decide = Decide { view, block_hash: block, commit_qc: qc(view, block, Domain::Commit), validator_changes_hash: B256::ZERO };
+        let decide = Decide { view, block_hash: block, commit_qc: qc_of_others(view, block, Domain::Commit), validator_changes_hash: B256::ZERO };
         self.engine().process_event(ConsensusEvent::Message(ConsensusMessage::Decide(decide))).expect("the commit");
         self.is_durable(block);
     }
 
     /// Enters `view` by a certificate and signs its Timeout there.
     fn times_out_in(&mut self, view: u64) {
-        let entry = qc(view - 1, B256::repeat_byte(0x61), Domain::Prepare);
+        let entry = qc_of_others(view - 1, B256::repeat_byte(0x61), Domain::Prepare);
         self.engine().adopt_verified_qc_and_enter(&entry, Some(QcDomain::Vote)).expect("entered");
         assert_eq!(self.engine().current_view(), view);
         self.engine().on_timeout().expect("the timer");
@@ -493,7 +493,7 @@ fn an_end_by_a_commit_that_was_cut_off_still_has_the_views() {
     let mut run = Run::new(moved);
     run.start(With::Nothing);
     let (view, block) = (TOP + 1, B256::repeat_byte(0x71));
-    let decide = Decide { view, block_hash: block, commit_qc: qc(view, block, Domain::Commit), validator_changes_hash: B256::ZERO };
+    let decide = Decide { view, block_hash: block, commit_qc: qc_of_others(view, block, Domain::Commit), validator_changes_hash: B256::ZERO };
     run.engine().process_event(ConsensusEvent::Message(ConsensusMessage::Decide(decide))).expect("the commit");
     run.engine().process_event(ConsensusEvent::BlockDurable(block)).expect("noted");
     write_cut::after(Some(1));

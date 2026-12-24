@@ -69,8 +69,10 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use alloy_primitives::{Bytes, B256};
+use bitvec::order::Msb0;
+use bitvec::slice::BitSlice;
 use n42_h2_primitives::bls::BlsSignature;
-use n42_h2_primitives::consensus::{ConsensusMessage, ViewNumber};
+use n42_h2_primitives::consensus::{ConsensusMessage, QuorumCertificate, TimeoutCertificate, ViewNumber};
 use n42_h2_wire::h2_v4::encode_envelope;
 use serde::{Deserialize, Serialize};
 
@@ -244,6 +246,10 @@ impl OwnKey {
     }
 }
 
+/// A certificate that lists this member's key: as what the key signed, the view,
+/// and the block if it names one.
+type OwnCertificate = (OwnKind, ViewNumber, Option<B256>);
+
 const fn signer_of(message: &ConsensusMessage) -> Option<u32> {
     match message {
         ConsensusMessage::Proposal(m) => Some(m.proposer),
@@ -414,6 +420,95 @@ impl ConsensusEngine {
         Some(MessageCheck::of_signature(self.signing_profile, self.secret_key.public_key(), signature.clone(), messages))
     }
 
+    /// Whether `signers` of a certificate of `view` list this member's key.
+    fn lists_own_key(&self, view: ViewNumber, signers: &BitSlice<u8, Msb0>) -> bool {
+        view > 0
+            && signers.get(self.my_index as usize).is_some_and(|bit| *bit)
+            && self.epoch_manager.known_validator_set_for_view(view).is_some()
+            && self.may_be_own_key(self.my_index, view)
+    }
+
+    /// The certificates in `message`, and in `high_tc` beside it, that list this
+    /// member's key. Nothing is verified here.
+    fn own_certificates(&self, message: &ConsensusMessage, high_tc: Option<&TimeoutCertificate>) -> Vec<OwnCertificate> {
+        let mut found = Vec::new();
+        // Either round's: the lower kind.
+        let mut quorum = |kind: OwnKind, qc: &QuorumCertificate| {
+            if self.lists_own_key(qc.view, &qc.signers) {
+                found.push((kind, qc.view, Some(qc.block_hash)));
+            }
+        };
+        let mut timeouts: Vec<&TimeoutCertificate> = high_tc.into_iter().collect();
+        match message {
+            ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_) => {}
+            ConsensusMessage::Timeout(m) => quorum(OwnKind::Vote, &m.high_qc),
+            ConsensusMessage::Proposal(m) => {
+                quorum(OwnKind::Vote, &m.justify_qc);
+                if let Some(qc) = &m.prepare_qc {
+                    quorum(OwnKind::Vote, qc);
+                }
+            }
+            ConsensusMessage::NewView(m) => timeouts.push(&m.timeout_cert),
+            ConsensusMessage::PrepareQC(m) => quorum(OwnKind::Vote, &m.qc),
+            ConsensusMessage::Decide(m) => quorum(OwnKind::CommitVote, &m.commit_qc),
+        }
+        for tc in &timeouts {
+            quorum(OwnKind::Vote, &tc.high_qc);
+        }
+        found.extend(timeouts.iter().filter(|tc| self.lists_own_key(tc.view, &tc.signers)).map(|tc| (OwnKind::Timeout, tc.view, None)));
+        found
+    }
+
+    /// Whether a certificate in `message`, or in `high_tc` beside it, lists this
+    /// member's key in a view above `above`. Nothing is verified here.
+    pub fn certificates_name_own_key_above(&self, message: &ConsensusMessage, high_tc: Option<&TimeoutCertificate>, above: ViewNumber) -> bool {
+        self.own_certificates(message, high_tc).iter().any(|(_, view, _)| *view > above)
+    }
+
+    /// The view above which a message of this key, or a certificate that lists
+    /// it, is news to a member that signs or that waits under an operator's
+    /// floor; `None` for any other member.
+    pub fn own_key_news_above(&self) -> Option<ViewNumber> {
+        let own = &self.entry.own_key;
+        match *self.vote_floor() {
+            VoteFloor::Off => own.watched.then(|| self.entered_on_record()),
+            VoteFloor::At(floor) => own.watched.then(|| self.entered_on_record().max(floor)),
+            _ => self.own_message_counts_above(),
+        }
+    }
+
+    /// Takes the certificates in `message`, and `high_tc` beside it, which hold:
+    /// one that lists this member's key counts like a message of the key.
+    pub fn note_own_certificates(&mut self, message: &ConsensusMessage, high_tc: Option<&TimeoutCertificate>) {
+        if self.entry.own_key.watched {
+            for (kind, view, block_hash) in self.own_certificates(message, high_tc) {
+                self.judge_own_certificate(kind, view, block_hash);
+            }
+        }
+    }
+
+    /// The same for a quorum certificate that came by another road.
+    pub fn note_own_quorum(&mut self, qc: &QuorumCertificate) {
+        if self.entry.own_key.watched && self.lists_own_key(qc.view, &qc.signers) {
+            self.judge_own_certificate(OwnKind::Vote, qc.view, Some(qc.block_hash));
+        }
+    }
+
+    /// The same for a timeout certificate, with the certificate in it.
+    pub(super) fn note_own_timeouts(&mut self, tc: &TimeoutCertificate) {
+        self.note_own_quorum(&tc.high_qc);
+        if self.entry.own_key.watched && self.lists_own_key(tc.view, &tc.signers) {
+            self.judge_own_certificate(OwnKind::Timeout, tc.view, None);
+        }
+    }
+
+    fn judge_own_certificate(&mut self, kind: OwnKind, view: ViewNumber, block_hash: Option<B256>) {
+        if self.entry.own_key.has_halted() || !matches!(self.signing_profile, ConsensusSigningProfile::H2V4(_)) {
+            return;
+        }
+        self.judge_heard(kind, view, block_hash, None);
+    }
+
     /// Whether the sender of `message` is this member's key, by the set of its
     /// view.
     pub(super) fn names_own_key(&self, message: &ConsensusMessage) -> bool {
@@ -475,6 +570,13 @@ impl ConsensusEngine {
         if self.entry.own_key.has_halted() {
             return;
         }
+        self.judge_heard(kind, view, block_hash, Some(message));
+    }
+
+    /// What it means that this key has signed in `view`: by `message`, or by a
+    /// certificate that lists it.
+    fn judge_heard(&mut self, kind: OwnKind, view: ViewNumber, block_hash: Option<B256>, message: Option<&ConsensusMessage>) {
+        let handed = self.entry.own_key.handed().filter(|handed| handed.holds(view));
         // What was heard and is on record already is no news.
         let (signed_in, entered) = (self.signed_on_record(), self.entered_on_record());
         let own = &self.entry.own_key;
@@ -515,7 +617,10 @@ impl ConsensusEngine {
             }
             return;
         }
-        let heard = self.heard(message, kind, view, block_hash);
+        let heard = match message {
+            Some(message) => self.heard(message, kind, view, block_hash),
+            None => OwnMessage { kind, view, block_hash, message: None },
+        };
         // The one place that decides between waiting and halting. A halted member
         // that had come back before is one that signed.
         let came_back = |record: &OwnKeyRecord| record.state == OwnKeyState::CameBack && halted_from.is_some();

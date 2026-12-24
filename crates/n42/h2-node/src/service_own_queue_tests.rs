@@ -31,6 +31,20 @@ fn given(dir: &std::path::Path) -> VoteFloorRecord {
     on_disk(dir).0
 }
 
+/// More messages that name `sender` than a peer has places among the messages
+/// of all, none of them true.
+pub(super) fn flood(rig: &mut Rig, peer: PeerId, sender: u32) {
+    let message = timeout(rig, sender, 1, 40, genesis_qc());
+    for number in 0..3 * crate::check_queue::Limits::default().member.burst as u64 + 2_000 {
+        let mut message = message.clone();
+        if let H2Message::Timeout(timeout) = &mut message.message {
+            timeout.view = 40 + number % 8;
+            timeout.signature = rig.keys[1].sign_h2_v4(&number.to_be_bytes());
+        }
+        by_gossip(rig, peer, message);
+    }
+}
+
 /// More messages of others than there are places, by gossip: they are lost, and
 /// the floor stays. So it does when a check of one breaks off.
 #[tokio::test]
@@ -41,15 +55,11 @@ async fn messages_of_others_that_are_lost_leave_a_given_floor() {
         rig.svc.checks.at_once = 1;
         let peer = member(&mut rig);
         rig.svc.checks.break_next = breaks;
-        let count = if breaks { 1 } else { 3 * crate::check_queue::Limits::default().member.burst as u64 + 2_000 };
-        let message = timeout(&rig, 1, 1, 40, genesis_qc());
-        for view in 0..count {
-            let mut message = message.clone();
-            if let H2Message::Timeout(timeout) = &mut message.message {
-                timeout.view = 40 + view % 8;
-                timeout.signature = rig.keys[1].sign_h2_v4(&view.to_be_bytes());
-            }
+        if breaks {
+            let message = timeout(&rig, 1, 1, 40, genesis_qc());
             by_gossip(&mut rig, peer, message);
+        } else {
+            flood(&mut rig, peer, 1);
         }
         assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Given(32), "breaks {breaks}");
         assert_eq!(given(dir.path()), VoteFloorRecord::Given { floor: 32, barred: false });

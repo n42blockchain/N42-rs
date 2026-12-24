@@ -434,6 +434,11 @@ impl ConsensusEngine {
         let Ok(qc) = wire_bridge::qc_to_engine(wire, set_len, "view report QC") else {
             return Ok(false);
         };
+        if let ViewReportCert::Tc(tc) = &report.cert
+            && let Ok(tc) = wire_bridge::tc_to_engine(tc, set_len)
+        {
+            self.note_own_timeouts(&tc);
+        }
         if qc.view == 0 {
             return Ok(false);
         }

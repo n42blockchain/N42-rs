@@ -287,7 +287,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         above.sort_unstable_by_key(|(view, key, _)| std::cmp::Reverse((*view, *key)));
         above.dedup_by_key(|(_, key, _)| *key);
         for (view, _, header) in above.iter().take(WAITING_CERTIFICATES) {
-            if matches!(self.check_header_qc(header), Ok(Some(_))) {
+            if let Ok(Some(qc)) = self.check_header_qc(header) {
+                self.engine.note_own_quorum(&qc);
                 self.engine.note_shown_view(view.saturating_add(1));
                 return true;
             }

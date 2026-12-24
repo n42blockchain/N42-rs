@@ -53,14 +53,24 @@ pub(in crate::handover) fn member() -> Member {
 }
 
 pub(in crate::handover) fn qc(view: u64, block: B256, domain: Domain) -> QuorumCertificate {
+    qc_by([0, 1, ME], view, block, domain)
+}
+
+/// The same signed by the others alone.
+pub(in crate::handover) fn qc_of_others(view: u64, block: B256, domain: Domain) -> QuorumCertificate {
+    qc_by([0, 1, 3], view, block, domain)
+}
+
+fn qc_by(signers: [u32; 3], view: u64, block: B256, domain: Domain) -> QuorumCertificate {
     let member = member();
     let message = match domain {
         Domain::Prepare => member.signing.vote_message(view, block),
         Domain::Commit => member.signing.commit_message(view, block, B256::ZERO),
     };
     let mut collector = VoteCollector::new(view, block, 4);
-    for (i, key) in keys().iter().enumerate().take(3) {
-        collector.add_vote(i as u32, member.signing.sign(key, &message)).expect("a vote");
+    let keys = keys();
+    for i in signers {
+        collector.add_vote(i, member.signing.sign(&keys[i as usize], &message)).expect("a vote");
     }
     collector.build_qc_with_profile_message(&member.validators, &message, member.signing).expect("a QC")
 }

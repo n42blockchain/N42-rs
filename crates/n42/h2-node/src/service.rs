@@ -11214,6 +11214,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 Ok(checked) => match self.engine.verify_sync_anchor_qc(&checked.qc) {
                     n42_h2_consensus::SyncQcVerdict::Anchor(qc) => {
                         self.engine.note_shown_view(qc.view.saturating_add(1));
+                        self.engine.note_own_quorum(&qc);
                         let number = checked.headers[0].1.number;
                         info!(target: "n42.h2.node", %peer, tail = request.number, qc_view = qc.view, certified = number, "commit_qc/1 anchors the pulled tail");
                         CommitQcAsk::Verified { hash: request.hash, number, qc: *qc }

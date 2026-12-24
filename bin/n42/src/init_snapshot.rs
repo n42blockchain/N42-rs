@@ -281,7 +281,7 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
         Some(dir) => {
             let (anchor, ancestors, commit_qc, counts) = bundle_anchor(&chain, dir, &header)?;
             if let Some(consensus) = &args.consensus_datadir {
-                // Not beside a validator that runs on it.
+                // Not beside a validator that runs on it: the same locks.
                 fs::create_dir_all(consensus).wrap_err("consensus datadir")?;
                 _consensus_lock = n42_h2_consensus::dir_lock::DirLock::take(consensus)
                     .wrap_err_with(|| format!("consensus datadir {}: cannot take it, is its validator running?", consensus.display()))?;

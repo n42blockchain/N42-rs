@@ -357,13 +357,23 @@ left there.
 abstains): the abstention goes on until a commit above the new floor. Nothing is to
 be done; report it with the line before it if it comes again and again.
 
-A validator takes its consensus directory for itself (`consensus.lock` in it) and holds it
-until the process ends, a kill included. A second one on the same directory exits with 1 and
-the line `… in use by process <pid>…`, and changes nothing. Leave the file where it is; it is
-no part of the journal. An older version takes no lock: an old and a new version beside each
-other on one directory are NOT refused, nor is a start after somebody deleted the lock file.
-So check the running processes and the open files of the directory before every start, as
-before.
+A validator takes its consensus directory for itself: it locks the directory and
+`consensus.lock` in it for as long as it runs, and a kill ends that too. A second one on the
+same directory exits with 1 and the line `… is in use (last holder: process <pid>)…`, and
+changes nothing. The number is the one that the lock file names: that process may have ended,
+and in a container it is the container's own count. `lsof` or `fuser` on the directory shows
+who holds it now. `n42-init-snapshot init --bundle` takes the same locks. The file is no part
+of the journal; leave it where it is. Not refused are:
+
+- a directory on a network file system or in a shared folder, whose locks may hold on one
+  host only or not at all (one without locks refuses every start): use a local disk;
+- a copy of the directory: it is another directory with the same key's records;
+- a new directory at the old path after the first one was moved away while in use;
+- an older version, which takes no lock, beside a new one, whichever starts first.
+
+So check the running processes and the open files of the directory before every start.
+Whoever may open the directory can lock it and so keep the validator from starting: on a host
+with other users make it 0700.
 
 What a start cannot tell:
 

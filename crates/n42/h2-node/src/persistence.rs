@@ -246,11 +246,11 @@ pub enum StoreError {
         source: std::io::Error,
     },
     /// Another store holds the directory: a validator runs on it.
-    #[error("consensus directory {dir} is in use by {holder}; refusing to start a second validator on it, nothing was written")]
+    #[error("consensus directory {dir} is in use ({holder}); refusing to start a second validator on it, nothing was written")]
     InUse {
         /// The store's directory.
         dir: PathBuf,
-        /// Who holds it, as far as it is known.
+        /// What its lock file says of the last holder.
         holder: String,
     },
     /// The vote log is corrupt. The node must not start: continuing means

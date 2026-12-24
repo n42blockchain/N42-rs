@@ -641,7 +641,7 @@ fn a_directory_is_taken_until_its_store_and_its_vote_log_are_gone() {
         let before = files();
         match ConsensusStore::open(&dir.0) {
             Err(StoreError::InUse { dir: named, holder }) => {
-                assert_eq!((named, holder), (dir.0.clone(), format!("process {}", std::process::id())), "{what}");
+                assert_eq!((named, holder), (dir.0.clone(), format!("last holder: process {}", std::process::id())), "{what}");
             }
             other => panic!("{what}: {other:?}"),
         }

@@ -548,7 +548,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let jwt = JwtSecret::from_file(Path::new(&jwt_path.ok_or("--jwt is required")?))?;
 
     // Before anything is written in the datadir or a port is taken: one
-    // validator to a consensus directory. Held until the process ends.
+    // validator to a consensus directory. The store and its vote log hold it.
     let store = datadir.as_ref().map(ConsensusStore::open).transpose().map_err(|err| err.to_string())?;
 
     // The libp2p identity has to outlive the process. A fleet is wired with

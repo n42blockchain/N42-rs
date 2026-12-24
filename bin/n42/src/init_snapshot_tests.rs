@@ -1770,7 +1770,12 @@ fn a_bundle_init_refuses_to_overwrite_a_marker_that_is_not_an_ancestor_of_its_an
         let path = committed_head_marker::marker_path(&consensus);
         fs::create_dir_all(&consensus).unwrap();
         committed_head_marker::write(&path, &existing).unwrap();
-        let _validator = taken.then(|| n42_h2_consensus::dir_lock::DirLock::take(&consensus).unwrap());
+        // Its lock file deleted: the directory is the validator's all the same.
+        let _validator = taken.then(|| {
+            let held = n42_h2_consensus::dir_lock::DirLock::take(&consensus).unwrap();
+            fs::remove_file(consensus.join(n42_h2_consensus::dir_lock::LOCK_FILE)).unwrap();
+            held
+        });
         let args = InitArgs::parse_from([
             "init".to_owned(),
             "--chain".to_owned(),

@@ -213,19 +213,23 @@ async fn steps_until(rig: &mut Rig, mut done: impl FnMut(&Rig) -> bool) {
     }
 }
 
-/// Twelve blocks held back, each making room for the next: one import a drain,
-/// every one without an event from outside, and a view timer that falls due and
-/// a message that arrives meanwhile get their turn between two imports.
+/// Blocks held back, each making room for the next: one import a drain, every
+/// one without an event from outside, and a view timer that is due and a message
+/// that arrives meanwhile get their turn between two imports. Counted in steps
+/// and imports: how long either takes on this machine must not matter.
 #[tokio::test]
 async fn a_chain_of_held_blocks_does_not_hold_the_loop() {
+    const LAST: usize = 40;
     set_profile1(true);
     let (keys, set) = keys(4);
     let mut a = node_in(&keys, &set, 0, None).await;
     let mut b = node_in(&keys, &set, 1, Some(a.addr.clone())).await;
     set_profile1(false);
     pump_all(&mut [&mut a, &mut b], |rigs| rigs.iter().all(|rig| rig.svc.transport.mesh_size() > 0)).await;
-    let blocks = give_chain(&mut b, 14);
-    let slow = MockBehaviour { new_payload_delay: Some(Duration::from_millis(50)), ..Default::default() };
+    let other = ExecutionDriver::new(b.el.clone(), ID.genesis_hash);
+    b.svc.driver = std::mem::replace(&mut b.svc.driver, other).with_max_cached_payloads(LAST + 1);
+    let blocks = give_chain(&mut b, LAST as u64 + 1);
+    let slow = MockBehaviour { new_payload_delay: Some(Duration::from_millis(10)), ..Default::default() };
     b.el.set_behaviour(slow);
     let imports = |rig: &Rig| blocks.iter().filter(|block| executed(rig, block)).count();
     b.svc.ready_bodies.extend(blocks[1..].iter().map(|block| block.0));
@@ -240,27 +244,33 @@ async fn a_chain_of_held_blocks_does_not_hold_the_loop() {
     *b.svc.engine.pacemaker_mut() = n42_h2_consensus::Pacemaker::new(60, 60_000);
     let sent = timeout(&a, 0, 0, 1, genesis_qc());
     a.svc.transport.publish(&sent).expect("sent");
+    // The sender's own swarm moves on whenever this node waits.
+    let sender = tokio::spawn(async move { while a.svc.transport.next_event().await.is_some() {} });
     let heard = |rig: &Rig| rig.svc.checks.ledger.holds_block(&timeout_of(0, 1), &B256::ZERO);
     let (mut timer_at, mut heard_at) = (None, None);
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(b.svc.engine.pacemaker().is_timed_out());
-    while imports(&b) < 13 {
-        // The sender's own swarm moves on a little.
-        let _ = tokio::time::timeout(Duration::from_millis(2), a.svc.transport.next_event()).await;
+    assert_eq!(b.svc.engine.pacemaker().armed_deadline_ms(), None, "not handled yet");
+    while imports(&b) < LAST {
         let before = imports(&b);
         within(b.svc.step()).await.expect("a step");
         let now = imports(&b);
-        assert!(now > before && now <= before + 3, "one an drain: {before} -> {now}");
-        if !b.svc.engine.pacemaker().is_timed_out() {
+        assert!(now > before && now <= before + 3, "one a drain: {before} -> {now}");
+        // Handled, it is armed anew. Whether it is due says nothing: the new
+        // one may have run out within the same step.
+        if b.svc.engine.pacemaker().armed_deadline_ms().is_some() {
             timer_at.get_or_insert(now);
         }
         if heard(&b) {
             heard_at.get_or_insert(now);
         }
+        // How long a signature takes beside the loop is not the loop's.
+        checked(&b, b.svc.checks.under_way.len()).await;
     }
+    sender.abort();
     println!("timer handled at import {timer_at:?}, message at {heard_at:?}");
-    assert!(timer_at.is_some_and(|at| at < 13), "the timer waited for the chain: {timer_at:?}");
-    assert!(heard_at.is_some_and(|at| at < 13), "the message waited for the chain: {heard_at:?}");
+    assert!(timer_at.is_some_and(|at| at < LAST), "the timer waited for the chain: {timer_at:?}");
+    assert!(heard_at.is_some_and(|at| at < LAST), "the message waited for the chain: {heard_at:?}");
 }
 
 /// The same chain with nothing else to wake the loop.

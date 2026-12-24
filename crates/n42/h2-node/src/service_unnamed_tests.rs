@@ -2354,3 +2354,52 @@ async fn a_judged_body_leaves_nothing_after_a_halt() {
         }
     }
 }
+
+/// Nothing is noted of a body that comes to a halted node; one that was here
+/// before the halt is neither handed on nor imported, and moves nothing.
+#[tokio::test]
+async fn a_halted_node_notes_nothing_of_a_body_and_imports_none_it_has() {
+    for stored in [false, true] {
+        for once in [false, true] {
+            let mut stage = Stage::at_view_2(8).await;
+            let block = stage.block_on(&stage.base.1, 2, 0);
+            if stored {
+                stage.rig.svc.remember_block(block.0, &block.1);
+                stage.rig.svc.remember_body(block.0, block.2.clone());
+            }
+            stage.halt().await;
+            let place = |stage: &Stage| {
+                let svc = &stage.rig.svc;
+                (svc.engine.current_view(), svc.committed_height, svc.imported_height, stage.executed())
+            };
+            let before = place(&stage);
+            for road in ["topic", "push", "fetched"] {
+                let peer = PeerId::random();
+                let by = match road {
+                    "topic" => n42_h2_net::BodyRoad::Topic { peer, from: None },
+                    "push" => n42_h2_net::BodyRoad::Push { peer },
+                    _ => n42_h2_net::BodyRoad::Fetched { peer, hash: block.0 },
+                };
+                let TransportEvent::BodyChecked { road: by, body } = checked(by, &block) else { unreachable!() };
+                stage.rig.svc.keep_checked_body(by, *body, once);
+                let (svc, what) = (&stage.rig.svc, format!("{road}, stored {stored}, once {once}"));
+                assert!(!svc.peer_heights.contains_key(&peer), "{what}");
+                assert_eq!(svc.block_headers.contains_key(&block.0), stored, "{what}");
+                assert_eq!(svc.body_store.contains_key(&block.0), stored, "{what}");
+                assert!(!svc.driver.has_body(&block.0) && !svc.driver.has_payload(&block.0), "{what}");
+                assert!(svc.ready_bodies.is_empty() && svc.received_bodies.is_empty(), "{what}");
+            }
+            stage.drain().await;
+            assert_eq!(place(&stage), before, "stored {stored}, once {once}");
+
+            // Even one the driver holds and that waits for its import.
+            let payload = stage.rig.svc.decode_body_shared(&block.2).expect("reads").execution_data();
+            stage.rig.svc.driver.cache_payload(block.0, payload);
+            stage.rig.svc.import_eagerly(block.0);
+            stage.drain().await;
+            stage.drain().await;
+            assert_eq!(place(&stage), before, "stored {stored}, once {once}: not imported");
+            assert!(!stage.rig.svc.imported.contains(&block.0));
+        }
+    }
+}

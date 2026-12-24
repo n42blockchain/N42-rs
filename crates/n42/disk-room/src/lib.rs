@@ -178,7 +178,7 @@ impl Guard {
 /// The path of the file that the open descriptor `fd` writes to, if it is one.
 fn file_behind(fd: i32) -> Option<PathBuf> {
     let link = PathBuf::from(format!("/proc/self/fd/{fd}"));
-    std::fs::metadata(&link).is_ok_and(|file| file.is_file()).then_some(link)
+    std::fs::metadata(&link).is_ok_and(|file| file.is_file()).then(|| std::fs::read_link(&link).unwrap_or(link))
 }
 
 /// The bytes free for this user on the disk of `path`, or of the nearest

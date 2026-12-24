@@ -2534,8 +2534,9 @@ fn propose(rig: &mut Rig, top: B256, child: B256) {
 /// or after. Where these blocks are on the layer's chain, one answer is enough
 /// however many they are, and none of their headers is read, but the one next
 /// below the commit's block while the layer has not executed that. Where they
-/// are not, as none is before its commit is carried out, the headers are read by
-/// hash down to the chain.
+/// are not and the layer serves them by hash all the same, the headers are read
+/// down to the chain. One of this node serves none it only executed: these cases
+/// show how the question goes on, not what such a layer answers.
 #[tokio::test]
 async fn a_vote_above_a_gap_the_layer_has_executed_leaves_in_the_same_view() {
     for (between, on_chain) in [(1, true), (64, true), (5_000, true), (1, false), (64, false), (5_000, false)] {
@@ -2744,6 +2745,39 @@ async fn an_answer_about_the_commit_counts_for_the_next_block_on_it() {
     assert!(rig.svc.engine.last_voted_view() < 11);
     assert_eq!(drained_asking(&mut rig).await, 1);
     assert_eq!((rig.svc.engine.last_voted_view(), rig.svc.engine.current_view()), (11, 11));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Over more blocks than the headers are followed for, only the upper ones are
+/// asked for: the votes wait until the layer has them on its chain, and leave
+/// then.
+#[tokio::test]
+async fn a_gap_too_long_for_the_headers_waits_for_the_layers_chain() {
+    let Gap { mut rig, dir, three, between, top, child, .. } = gap("too-long", 8_200).await;
+    hold(&rig, &three.1);
+    let qc = commit_qc(&rig, 9, top.0);
+    executed(&mut rig, &top);
+    rig.svc.accept_message(decide(qc));
+    propose(&mut rig, top.0, child.0);
+    executed(&mut rig, &child);
+    look(&mut rig).await;
+    assert!(rig.svc.engine.last_voted_view() < 10);
+    assert!(matches!(rig.svc.engine.committed_head_child_verdict(top.0), n42_h2_consensus::ChVerdict::Wait(_)));
+    // Headers that come one by one, from peers.
+    let mut asked = 0;
+    while let Some(missing) = rig.svc.engine.committed_head_missing_links().0.first().copied() {
+        let (_, header) = between.iter().rev().skip(asked).find(|(hash, _)| *hash == missing).expect("one of the gap");
+        rig.svc.note_committed_head_link(missing, header);
+        asked += 1;
+    }
+    assert_eq!(asked, 1_280);
+    let now = std::time::Instant::now();
+    assert!(!rig.svc.report_committed_head_wait(now) && rig.svc.report_committed_head_wait(now + Duration::from_secs(61)), "reported");
+    for block in between.iter().chain([&top]) {
+        hold(&rig, &block.1);
+    }
+    look(&mut rig).await;
+    assert_eq!((rig.svc.engine.last_voted_view(), rig.svc.engine.current_view()), (10, 10));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -537,9 +537,20 @@ directory as it is; report it when the line stays while other members commit.
 
 It is also logged while a later commit is here and the blocks between it and the last one
 this member placed are not (`passed` and `missing` name them). The execution layer is
-asked first, in the same step, so a member whose layer executed those blocks does not wait.
-The wait has no time limit when the layer does not answer or lacks them: look at the
-execution layer first (is it up, has it reached the other members' height?).
+asked first, in the same step, so a member whose layer has those blocks on its chain does
+not wait. Blocks the layer only executed do not count: it serves none by hash before its
+head is on them. Those this member executed since its start it knows without asking; after a
+restart the block journal brings them back, and what neither has is asked of the peers by
+hash, one header after the other. A layer that answers slowly is given more time with each
+question, up to 8 s, and goes on where it was cut off. The wait has no time limit when the
+layer does not answer and no peer serves the headers: look at the execution layer first (is
+it up, has it reached the other members' height?).
+
+Over more than 8,192 missing blocks the headers alone do not end the wait: only the upper
+1,280 are asked for, then `missing` in this line is empty. The votes wait until the
+execution layer has the blocks on its chain, or until the member pulls them. The member's
+height is then far below the others'. Let the execution layer reach them; keep the
+directory as it is.
 
 The genesis block is a member's committed head only when its vote record was never lost:
 at a first start with `--consensus.vote-floor 0`, or at a restart with its own whole

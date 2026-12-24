@@ -1,0 +1,454 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Messages of this member's own key that its record does not hold.
+//!
+//! Every signature is on record before it leaves, so a message of the own key
+//! in a view above the highest one on record was signed somewhere else. The
+//! member then waits for a commit above that view before it signs again
+//! ([`OwnKeyState::Waits`]), whatever floor or lock it had: written first, so a
+//! restart waits too. While it waits, whatever it waits for, a further message
+//! only raises that view. After it has come back the next one is judged by what
+//! was counted before ([`OwnKeyRecord::counted`]). With a counted one it shows
+//! another signer and not a lost record: the member halts
+//! ([`OwnKeyState::SecondSigner`]). Without one it waits again, and that is the
+//! counted one. Heard while the member signed, or above a given or a handed
+//! floor, a message is counted. Heard under a collected floor it is not: it is
+//! of the life before the loss. When people have looked at a halt and let the
+//! member start again it waits first, above the highest view heard, and its halt
+//! stays counted.
+//!
+//! A proposal, a vote or a commit vote of a view on record that names another
+//! block than the one signed here is a second signature of that view: a halt
+//! that no start ends ([`OwnKeyState::DoubleSigned`]), at any time: also while the
+//! member waits, whatever for, and after a halt for a second signer. A Timeout and a NewView may
+//! honestly go out twice with different certificates: only their view counts.
+//! The kinds looked at are those written before they leave: a proposal and a
+//! vote with their view, a Timeout with both marks, a NewView with the view
+//! entered. A view report is on no record and shows nothing. Where nothing is on record for a view
+//! and kind (after a restart, or in a new directory) an old message of the key
+//! says nothing new.
+//!
+//! A view on record is one signed in or entered, the last one heard, or one not
+//! above the last commit. While the member abstains under
+//! a floor it is one signed in, or not above the floor. While it has no floor
+//! yet its earlier life is all it can hear of: such a message raises the least
+//! floor, on the disk too, and is not counted.
+//!
+//! Only a message whose signature and certificates hold gets here, and only one
+//! of a chain with H2-v4 signatures, which name the chain, is looked at. An observer,
+//! which signs nothing, does not look.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use alloy_primitives::{Bytes, B256};
+use n42_h2_primitives::bls::BlsSignature;
+use n42_h2_primitives::consensus::{ConsensusMessage, ViewNumber};
+use n42_h2_wire::h2_v4::encode_envelope;
+use serde::{Deserialize, Serialize};
+
+use super::quorum::ConsensusSigningProfile;
+use super::state_machine::ConsensusEngine;
+use super::vote_floor::VoteFloor;
+
+/// How many own signatures are kept to compare with, the latest ones.
+const KEPT_SIGNATURES: usize = 4096;
+/// How many heard messages a record names, the latest ones.
+const KEPT_MESSAGES: usize = 16;
+/// How often a waiting member says that it has heard its key again.
+const SAY_EVERY: Duration = Duration::from_secs(60);
+
+/// What the line of a halt on messages of the own key begins with, at the halt
+/// and at a start that shows it.
+pub const LINE_OWN_KEY_HALT: &str = "OWN KEY HALT";
+
+/// The kind of a signed message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnKind {
+    /// A proposal.
+    Proposal,
+    /// A Round 1 vote.
+    Vote,
+    /// A Round 2 vote.
+    CommitVote,
+    /// A Timeout.
+    Timeout,
+    /// A NewView.
+    NewView,
+}
+
+/// A message under this member's key: what is on record of one signed here, and
+/// all of one that was heard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnMessage {
+    /// Its kind.
+    pub kind: OwnKind,
+    /// Its view.
+    pub view: ViewNumber,
+    /// The block it names, if its kind names one.
+    pub block_hash: Option<B256>,
+    /// The message as it is sent, of one that was heard.
+    pub message: Option<Bytes>,
+}
+
+/// What a member does about its key's messages from elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnKeyState {
+    /// It waits for a commit above [`OwnKeyRecord::view`].
+    Waits,
+    /// That commit came, and it signs again.
+    CameBack,
+    /// It heard one after it had come back, and one was counted before: it signs
+    /// nothing until people have looked, and waits then.
+    SecondSigner,
+    /// Its key has signed two blocks of one view: it signs nothing more.
+    DoubleSigned,
+}
+
+impl OwnKeyState {
+    /// Whether the member has halted.
+    pub const fn is_halt(self) -> bool {
+        matches!(self, Self::SecondSigner | Self::DoubleSigned)
+    }
+}
+
+/// The record of it, kept beside the vote log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnKeyRecord {
+    /// What the member does.
+    pub state: OwnKeyState,
+    /// The highest view heard that the vote record did not hold.
+    pub view: ViewNumber,
+    /// One of the messages was counted, or a halt was: after the member has come
+    /// back the next message halts it.
+    pub counted: bool,
+    /// The messages. For two of one view and kind the first is the one signed
+    /// here.
+    pub messages: Vec<OwnMessage>,
+}
+
+/// A floor that a lost message has barred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarredFloor {
+    /// The floor.
+    pub floor: ViewNumber,
+    /// It was given, or handed over with a lock, and not collected.
+    pub given: bool,
+}
+
+/// The engine's part.
+#[derive(Debug, Default)]
+pub(super) struct OwnKey {
+    /// Whether this node looks at all: a validator with a store does.
+    watched: bool,
+    record: Option<OwnKeyRecord>,
+    /// The vote log does not have `record` yet.
+    unwritten: bool,
+    /// A floor that is barred: what counts is still what is above it.
+    barred_floor: Option<BarredFloor>,
+    /// What this process signed, by view and kind.
+    signed: BTreeMap<(ViewNumber, OwnKind), B256>,
+    /// The least floor by what was heard without a floor, and the one of it that
+    /// the vote log has.
+    least: (ViewNumber, ViewNumber),
+    /// An old message was named in the log.
+    said_old: bool,
+    /// When a waiting member last named a message in the log.
+    said_waiting: Option<Instant>,
+    #[cfg(test)]
+    lines: usize,
+    #[cfg(test)]
+    seen: usize,
+}
+
+impl OwnKey {
+    fn has_halted(&self) -> bool {
+        self.record.as_ref().is_some_and(|record| record.state.is_halt())
+    }
+}
+
+const fn signer_of(message: &ConsensusMessage) -> Option<u32> {
+    match message {
+        ConsensusMessage::Proposal(m) => Some(m.proposer),
+        ConsensusMessage::Vote(m) => Some(m.voter),
+        ConsensusMessage::CommitVote(m) => Some(m.voter),
+        ConsensusMessage::Timeout(m) => Some(m.sender),
+        ConsensusMessage::NewView(m) => Some(m.leader),
+        ConsensusMessage::PrepareQC(_) | ConsensusMessage::Decide(_) => None,
+    }
+}
+
+fn parts(message: &ConsensusMessage) -> Option<(OwnKind, ViewNumber, Option<B256>, &BlsSignature)> {
+    Some(match message {
+        ConsensusMessage::Proposal(m) => (OwnKind::Proposal, m.view, Some(m.block_hash), &m.signature),
+        ConsensusMessage::Vote(m) => (OwnKind::Vote, m.view, Some(m.block_hash), &m.signature),
+        ConsensusMessage::CommitVote(m) => (OwnKind::CommitVote, m.view, Some(m.block_hash), &m.signature),
+        ConsensusMessage::Timeout(m) => (OwnKind::Timeout, m.view, None, &m.signature),
+        ConsensusMessage::NewView(m) => (OwnKind::NewView, m.view, None, &m.signature),
+        ConsensusMessage::PrepareQC(_) | ConsensusMessage::Decide(_) => return None,
+    })
+}
+
+impl ConsensusEngine {
+    /// Has this node look at messages of its own key from now on, with the
+    /// record an earlier start left and the barred floor on its disk. For a
+    /// validator that keeps a store, before its floor is set.
+    pub fn watch_own_key(&mut self, record: Option<OwnKeyRecord>, barred_floor: Option<BarredFloor>) {
+        if let Some(record) = record.as_ref().filter(|record| record.state == OwnKeyState::Waits) {
+            self.entry.own_voted_view = self.entry.own_voted_view.max(record.view);
+            self.note_shown_view(record.view);
+        }
+        let own = &mut self.entry.own_key;
+        (own.watched, own.record, own.barred_floor) = (true, record, barred_floor);
+    }
+
+    /// The record of the own key's messages from elsewhere.
+    pub const fn own_key_record(&self) -> Option<&OwnKeyRecord> {
+        self.entry.own_key.record.as_ref()
+    }
+
+    /// The view that a commit has to be above because of such a message.
+    pub(super) fn own_key_waits(&self) -> Option<ViewNumber> {
+        self.entry.own_key.record.as_ref().filter(|record| record.state == OwnKeyState::Waits).map(|record| record.view)
+    }
+
+    /// Whether this member has halted on messages of its own key.
+    pub(super) fn own_key_has_halted(&self) -> bool {
+        self.entry.own_key.has_halted()
+    }
+
+    /// Whether no abstention may end now: this member has stopped, or what it
+    /// heard is not on the disk yet.
+    pub(super) fn own_key_bars_the_end(&self) -> bool {
+        self.entry.own_key.unwritten || self.entry.own_key.has_halted()
+    }
+
+    #[cfg(test)]
+    pub(super) const fn own_messages_seen(&self) -> usize {
+        self.entry.own_key.seen
+    }
+
+    #[cfg(test)]
+    pub(super) const fn own_key_lines(&self) -> usize {
+        self.entry.own_key.lines
+    }
+
+    pub(super) const fn note_barred_floor(&mut self, barred: BarredFloor) {
+        self.entry.own_key.barred_floor = Some(barred);
+    }
+
+    /// Keeps the block of a signature given here, to compare with what comes
+    /// back.
+    pub(super) fn note_own_signature(&mut self, kind: OwnKind, view: ViewNumber, block_hash: B256) {
+        let own = &mut self.entry.own_key;
+        if !own.watched {
+            return;
+        }
+        own.signed.insert((view, kind), block_hash);
+        while own.signed.len() > KEPT_SIGNATURES {
+            own.signed.pop_first();
+        }
+    }
+
+    /// Looks at `message`, whose signature and certificates hold, if it is one
+    /// of this key.
+    pub(super) fn judge_own_message(&mut self, message: &ConsensusMessage) {
+        if signer_of(message) != Some(self.my_index) || !self.entry.own_key.watched {
+            return;
+        }
+        // Nothing goes beyond this halt. Beside the other one, which people can
+        // let go on, a second signature still counts.
+        if self.entry.own_key.record.as_ref().is_some_and(|record| record.state == OwnKeyState::DoubleSigned) {
+            return;
+        }
+        // Only these signatures name the chain they are for.
+        if !matches!(self.signing_profile, ConsensusSigningProfile::H2V4(_)) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.entry.own_key.seen += 1;
+        }
+        let Some((kind, view, block_hash, signature)) = parts(message) else { return };
+        // The index is the own one in the current set; the key decides.
+        let key = self.secret_key.public_key();
+        let set = self.epoch_manager.known_validator_set_for_view(view);
+        if set.and_then(|set| set.get_public_key(self.my_index).ok()) != Some(&key) {
+            return;
+        }
+        // A progress vote has the form of a vote and is none.
+        if let (OwnKind::Vote, Some(block), true) = (kind, block_hash, self.vote_rules.progress_votes_allowed())
+            && !self.signing_profile.verify_single(&key, &self.signing_profile.vote_message(view, block), signature)
+        {
+            return;
+        }
+        if let Some(block) = block_hash
+            && let Some(signed) = self.entry.own_key.signed.get(&(view, kind)).copied()
+        {
+            if signed != block {
+                tracing::error!(target: "n42::cl::own_key", view, ?kind, here = %signed, heard = %block,
+                    "{LINE_OWN_KEY_HALT}: this key has signed two blocks of one view; this member signs nothing more. Look for a second process or a copied directory");
+                let here = OwnMessage { kind, view, block_hash: Some(signed), message: None };
+                let heard = self.heard(message, kind, view, block_hash);
+                self.halt_own_key(OwnKeyState::DoubleSigned, vec![here, heard]);
+            }
+            return;
+        }
+        if self.entry.own_key.has_halted() {
+            return;
+        }
+        let signed_in = self.round_state.last_voted_view().max(self.round_state.last_commit_voted_view());
+        // What was heard and is on record already is no news.
+        let own = &self.entry.own_key;
+        let signed_in = signed_in.max(own.record.as_ref().map_or(0, |record| record.view));
+        let entered = signed_in.max(self.current_view()).max(self.journalled_enter()).max(self.last_committed_qc().view);
+        // Whether the member signs, whether a message counts, and what is on
+        // record.
+        let (signs, counts, on_record) = match *self.vote_floor() {
+            VoteFloor::Off => (true, true, entered),
+            VoteFloor::At(floor) => (true, true, entered.max(floor)),
+            VoteFloor::Given(floor) | VoteFloor::Handed(floor) => (false, true, signed_in.max(floor)),
+            VoteFloor::Collected(floor) => (false, false, signed_in.max(floor)),
+            VoteFloor::Abstaining => match own.barred_floor {
+                Some(barred) => (false, barred.given, signed_in.max(barred.floor)),
+                // Its earlier life is what such a member hears of.
+                None => return self.raise_least_floor(view),
+            },
+        };
+        if view <= on_record {
+            if signs && block_hash.is_some() && !std::mem::replace(&mut self.entry.own_key.said_old, true) {
+                tracing::warn!(target: "n42::cl::own_key", view, ?kind, on_record,
+                    "an old message of this key, of a view that nothing is kept of here; named once");
+            }
+            return;
+        }
+        let heard = self.heard(message, kind, view, block_hash);
+        // The one place that decides between waiting and halting.
+        if signs && self.entry.own_key.record.as_ref().is_some_and(|record| record.counted) {
+            tracing::error!(target: "n42::cl::own_key", view, ?kind, on_record,
+                "{LINE_OWN_KEY_HALT}: this key has signed elsewhere again: there is a second signer, and this member signs nothing until people have \
+                 looked. Look for a second process or a copied directory");
+            return self.halt_own_key(OwnKeyState::SecondSigner, vec![heard]);
+        }
+        self.say_waiting(signs, counts, kind, view, on_record);
+        self.wait_above(heard, counts);
+    }
+
+    /// Names a message that the member waits for now. One that waits already
+    /// says it at a bounded rate.
+    fn say_waiting(&mut self, signs: bool, counts: bool, kind: OwnKind, view: ViewNumber, on_record: ViewNumber) {
+        let own = &mut self.entry.own_key;
+        if !signs && own.said_waiting.is_some_and(|at| at.elapsed() < SAY_EVERY) {
+            return;
+        }
+        own.said_waiting = Some(Instant::now());
+        #[cfg(test)]
+        {
+            own.lines += 1;
+        }
+        if counts {
+            tracing::error!(target: "n42::cl::own_key", view, ?kind, on_record,
+                "this key has signed elsewhere; look for a second process or a copied directory. Nothing is signed until a commit above view {view} \
+                 is durable here");
+        } else {
+            tracing::warn!(target: "n42::cl::own_key", view, ?kind, on_record,
+                "a message of this key from above the collected vote floor: nothing is signed until a commit above view {view} is durable here");
+        }
+    }
+
+    /// Nothing is signed until a commit above the view of `heard`. In force in
+    /// memory at once, and on the disk before any end.
+    fn wait_above(&mut self, heard: OwnMessage, counts: bool) {
+        let view = heard.view;
+        self.note_shown_view(view);
+        self.entry.own_voted_view = self.entry.own_voted_view.max(view);
+        let raised = self.vote_floor().floor().map_or(view, |floor| floor.max(view));
+        // The floor that is there stays in force as a least one. A handed lock
+        // ends nothing any more: it is older than what was signed.
+        *self.round_state.vote_floor_mut() = match self.vote_floor() {
+            VoteFloor::Abstaining => VoteFloor::Abstaining,
+            VoteFloor::Collected(_) => VoteFloor::Collected(raised),
+            VoteFloor::Off | VoteFloor::At(_) | VoteFloor::Given(_) | VoteFloor::Handed(_) => VoteFloor::Given(raised),
+        };
+        self.write_own_key(OwnKeyState::Waits, view, counts, vec![heard]);
+    }
+
+    fn halt_own_key(&mut self, state: OwnKeyState, heard: Vec<OwnMessage>) {
+        *self.round_state.vote_floor_mut() = VoteFloor::Abstaining;
+        let view = heard.iter().map(|message| message.view).max().unwrap_or(0);
+        self.write_own_key(state, view, true, heard);
+    }
+
+    /// `message` as evidence. One that has no wire form here is named by its
+    /// parts alone.
+    fn heard(&self, message: &ConsensusMessage, kind: OwnKind, view: ViewNumber, block_hash: Option<B256>) -> OwnMessage {
+        let bytes = match self.signing_profile {
+            ConsensusSigningProfile::H2V4(identity) => {
+                crate::wire_bridge::to_wire(message, identity, B256::ZERO).ok().and_then(|envelope| encode_envelope(&envelope).ok())
+            }
+            ConsensusSigningProfile::Native | ConsensusSigningProfile::Gov5Legacy => None,
+        };
+        OwnMessage { kind, view, block_hash, message: bytes.map(Bytes::from) }
+    }
+
+    /// A message of an earlier life in `view`: no floor is below it, after a
+    /// restart either.
+    fn raise_least_floor(&mut self, view: ViewNumber) {
+        if view <= self.entry.own_key.least.0.max(self.entry.disk_view) {
+            return;
+        }
+        self.entry.own_key.least.0 = view;
+        self.note_shown_view(view);
+        tracing::warn!(target: "n42::cl::own_key", view, "a message of this key from before the loss of its record: no vote floor is below that view");
+        self.record_own_key();
+    }
+
+    fn write_own_key(&mut self, state: OwnKeyState, view: ViewNumber, counts: bool, heard: Vec<OwnMessage>) {
+        let own = &mut self.entry.own_key;
+        let before = own.record.take();
+        let view = before.as_ref().map_or(view, |record| record.view.max(view));
+        let counted = counts || before.as_ref().is_some_and(|record| record.counted);
+        let mut messages = before.map(|record| record.messages).unwrap_or_default();
+        messages.extend(heard);
+        messages.drain(..messages.len().saturating_sub(KEPT_MESSAGES));
+        own.record = Some(OwnKeyRecord { state, view, counted, messages });
+        own.unwritten = true;
+        self.record_own_key();
+    }
+
+    /// Writes the record if that is still to be done: the node calls it again
+    /// after a write that failed.
+    pub(super) fn record_own_key(&mut self) {
+        let without_a_floor = matches!(self.vote_floor(), VoteFloor::Abstaining);
+        let own = &mut self.entry.own_key;
+        if without_a_floor && own.barred_floor.is_none() && own.least.0 > own.least.1 {
+            match self.vote_log.record_collected_floor(own.least.0) {
+                Ok(()) => own.least.1 = own.least.0,
+                Err(error) => tracing::warn!(target: "n42::cl::own_key", %error, "could not record the least vote floor; tried again"),
+            }
+        }
+        let Some(record) = own.record.as_ref().filter(|_| own.unwritten) else { return };
+        match self.vote_log.record_own_key(record) {
+            Ok(()) => own.unwritten = false,
+            Err(error) => tracing::error!(target: "n42::cl::own_key", %error,
+                "could not record a message of this key from elsewhere; nothing is signed, and it is tried again"),
+        }
+    }
+
+    /// The commit above the view is durable and the floor that covers it is
+    /// recorded: written before the member signs.
+    pub(super) fn own_key_came_back(&mut self) -> crate::ConsensusResult<()> {
+        if self.own_key_waits().is_none() {
+            return Ok(());
+        }
+        let own = &mut self.entry.own_key;
+        let Some(record) = own.record.as_ref() else { return Ok(()) };
+        let back = OwnKeyRecord { state: OwnKeyState::CameBack, ..record.clone() };
+        self.vote_log.record_own_key(&back)?;
+        own.record = Some(back);
+        Ok(())
+    }
+}

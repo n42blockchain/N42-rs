@@ -15,6 +15,7 @@
 //! See `Plan #1` in `~/.claude/plans/atomic-dreaming-hare.md`.
 
 use crate::error::{ConsensusError, ConsensusResult};
+use crate::protocol::own_key::OwnKeyRecord;
 use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, QuorumCertificate};
 
 /// A sink that durably records the highest R1 and R2 views this validator has
@@ -50,6 +51,37 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
     /// leaves its member abstaining rather than ending the abstention early.
     fn record_collected_floor(&self, floor: u64) -> ConsensusResult<()> {
         Err(ConsensusError::VoteLogFsync(format!("this vote log cannot record the collected floor {floor}")))
+    }
+
+    /// Record a floor above 0 that the operator gave to a member that abstains:
+    /// it goes on abstaining, and a restart does too, under this floor. MUST
+    /// `fsync` before returning and MUST never lower a floor already recorded.
+    /// The default refuses, as for [`Self::record_collected_floor`].
+    fn record_given_floor(&self, floor: u64) -> ConsensusResult<()> {
+        Err(ConsensusError::VoteLogFsync(format!("this vote log cannot record the given floor {floor}")))
+    }
+
+    /// As [`Self::record_given_floor`], for a floor beside which the lock of
+    /// this key is recorded already: a restart waits for that lock's block. The
+    /// default refuses.
+    fn record_handed_floor(&self, floor: u64) -> ConsensusResult<()> {
+        Err(ConsensusError::VoteLogFsync(format!("this vote log cannot record the handed floor {floor}")))
+    }
+
+    /// Record that a given floor ends no abstention any more
+    /// ([`Self::record_given_floor`] takes that back). MUST `fsync` before
+    /// returning. The default refuses.
+    fn record_floor_barred(&self) -> ConsensusResult<()> {
+        Err(ConsensusError::VoteLogFsync("this vote log cannot record a barred floor".to_owned()))
+    }
+
+    /// Record what this member does about messages of its key that its record
+    /// does not hold ([`crate::protocol::own_key`]), in the place of an earlier
+    /// such record. While it waits, a restart MUST abstain until a commit above
+    /// the view named, and once it has stopped, sign nothing. MUST `fsync` before
+    /// returning. The default refuses, and the member then signs nothing more.
+    fn record_own_key(&self, _record: &OwnKeyRecord) -> ConsensusResult<()> {
+        Err(ConsensusError::VoteLogFsync("this vote log cannot record a message of the own key".to_owned()))
     }
 
     /// AM38 item 9: record `view` as the view this node is in, on entering
@@ -151,6 +183,22 @@ impl VoteLogWriter for NoopVoteLog {
     }
 
     fn record_collected_floor(&self, _floor: u64) -> ConsensusResult<()> {
+        Ok(())
+    }
+
+    fn record_handed_floor(&self, _floor: u64) -> ConsensusResult<()> {
+        Ok(())
+    }
+
+    fn record_given_floor(&self, _floor: u64) -> ConsensusResult<()> {
+        Ok(())
+    }
+
+    fn record_floor_barred(&self) -> ConsensusResult<()> {
+        Ok(())
+    }
+
+    fn record_own_key(&self, _record: &OwnKeyRecord) -> ConsensusResult<()> {
         Ok(())
     }
 }

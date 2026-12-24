@@ -9278,6 +9278,10 @@ mod am38_tests;
 mod am43_tests;
 
 #[cfg(test)]
+#[path = "state_machine_own_key_tests.rs"]
+mod own_key_tests;
+
+#[cfg(test)]
 #[path = "state_machine_am48_tests.rs"]
 mod am48_tests;
 

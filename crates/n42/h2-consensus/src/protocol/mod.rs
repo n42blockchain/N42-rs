@@ -6,6 +6,7 @@ mod entry_cert;
 pub mod equivocation;
 pub mod member_equivocation;
 pub mod message_check;
+pub mod own_key;
 mod own_verdict;
 #[cfg(test)]
 mod member_equivocation_tests;

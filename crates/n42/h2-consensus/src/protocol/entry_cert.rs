@@ -97,6 +97,13 @@ pub struct EntryState {
     /// The highest view that a vote, a commit vote or a proposal of this key
     /// among them shows it may have voted in.
     pub(super) own_voted_view: ViewNumber,
+    /// A given floor is barred and the vote log does not say so yet.
+    pub(super) floor_bar_unwritten: bool,
+    /// No commit and no block ends the abstention of this run
+    /// ([`ConsensusEngine::hold_abstention`]).
+    pub(super) held: bool,
+    /// Messages of this member's key that its record does not hold.
+    pub(super) own_key: super::own_key::OwnKey,
     /// The signing domains of the QCs this engine formed, verified or
     /// restored ([`super::qc_domain`]). Behind a lock so the `&self`
     /// verification paths can record what they found.

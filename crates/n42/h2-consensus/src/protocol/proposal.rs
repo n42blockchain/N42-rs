@@ -1,6 +1,7 @@
 use alloy_primitives::B256;
 use n42_h2_primitives::consensus::{ConsensusMessage, PrepareQC, Proposal, QuorumCertificate, ViewNumber};
 
+use super::own_key::OwnKind;
 use super::round::Phase;
 use super::state_machine::{ConsensusEngine, EngineOutput};
 use crate::error::{ConsensusError, ConsensusResult};
@@ -460,6 +461,7 @@ impl ConsensusEngine {
             .signing_profile
             .proposal_message(view, block_hash, &validator_changes);
         let signature = self.signing_profile.sign(&self.secret_key, &prop_msg);
+        self.note_own_signature(OwnKind::Proposal, view, block_hash);
         let vote_msg = self.signing_profile.vote_message(view, block_hash);
 
         // Use the epoch-aware index for the proposer field.  In the epoch-drift zone
@@ -522,6 +524,7 @@ impl ConsensusEngine {
             tracing::error!(target: "n42::interop::h2v4", view, %block_hash, "no Round-1 vote with this proposal: this node's execution layer once called its block INVALID");
         } else {
             let leader_vote_sig = self.signing_profile.sign(&self.secret_key, &vote_msg);
+            self.note_own_signature(OwnKind::Vote, view, block_hash);
             if let Some(ref mut collector) = self.vote_collector {
                 collector.add_verified_vote(self.my_index, leader_vote_sig)?;
             }
@@ -1015,6 +1018,7 @@ impl ConsensusEngine {
             .signing_profile
             .commit_message(view, pqc.block_hash, changes_hash);
         let commit_sig = self.signing_profile.sign(&self.secret_key, &commit_msg);
+        self.note_own_signature(OwnKind::CommitVote, view, pqc.block_hash);
         let leader = self.leader_index_for_view(view);
 
         let commit_vote = n42_h2_primitives::consensus::CommitVote {
@@ -1090,6 +1094,7 @@ impl ConsensusEngine {
         let leader = self.leader_index_for_view(view);
         let vote_msg = self.signing_profile.vote_message(view, block_hash);
         let vote_sig = self.signing_profile.sign(&self.secret_key, &vote_msg);
+        self.note_own_signature(OwnKind::Vote, view, block_hash);
 
         let vote = n42_h2_primitives::consensus::Vote {
             view,

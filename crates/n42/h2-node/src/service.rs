@@ -5363,13 +5363,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         Ok(())
     }
 
-    /// This node's signed view report for `peer`, or why it sends none. None
-    /// in the safety halt. Read from the halt itself, not from the engine's
-    /// reason: `halt_voting` keeps the first one, so a conflict proven after a
-    /// `commit_invalid` would not show there.
+    /// This node's signed view report for `peer`, or why it sends none. A halted
+    /// one sends none.
     fn answer_view_report(&mut self, peer: &PeerId, nonce: B256) -> Result<Vec<u8>, crate::view_reports::NoReply> {
-        if self.halt_on_found_conflict() {
-            return Err(crate::view_reports::NoReply::SafetyHalt);
+        if self.halt_on_found_conflict() || self.engine.voting_halted().is_some() {
+            return Err(crate::view_reports::NoReply::Halted);
         }
         self.view_reports.answer(&mut self.engine, peer, nonce, std::time::Instant::now())
     }

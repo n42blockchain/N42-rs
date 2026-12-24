@@ -234,14 +234,16 @@ async fn ask_cert(asker: &mut Rig, server: &mut Rig) -> bool {
     .await
 }
 
-/// The safety halt silences view reports: after a proven conflict, after a
-/// conflict that follows a `commit_invalid` halt (whose reason the engine
-/// keeps), and after a restart into the halt. A `commit_invalid` halt alone
-/// does not. `view_cert/1` answers in all of them.
+/// A halted member sends no view report: after a proven conflict, after a
+/// restart into that halt, after a committed block that its execution layer
+/// refuses, and after a vote log that cannot be written. `view_cert/1` answers
+/// in all of them, and one that is not halted answers both.
 #[tokio::test]
-async fn the_safety_halt_silences_view_reports_and_an_invalid_commit_does_not() {
+async fn a_halted_member_sends_no_view_report() {
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Case {
+        Runs,
+        VoteLog,
         Invalid,
         Conflict,
         InvalidThenConflict,
@@ -249,7 +251,7 @@ async fn the_safety_halt_silences_view_reports_and_an_invalid_commit_does_not() 
     }
     let dir = tempfile::tempdir().expect("datadir");
     let path = crate::safety_halt::evidence_path(dir.path());
-    for case in [Case::Invalid, Case::Conflict, Case::InvalidThenConflict, Case::Restart] {
+    for case in [Case::Runs, Case::VoteLog, Case::Invalid, Case::Conflict, Case::InvalidThenConflict, Case::Restart] {
         let mut server = if case == Case::Restart {
             // The evidence of the case before is in the datadir.
             node(4, 0, None).await
@@ -265,8 +267,16 @@ async fn the_safety_halt_silences_view_reports_and_an_invalid_commit_does_not() 
         if matches!(case, Case::Conflict | Case::InvalidThenConflict) {
             super::halt_tests::conflicted(&mut server).await;
         }
-        let reason = if matches!(case, Case::Conflict | Case::Restart) { "commit_conflict" } else { "commit_invalid" };
-        assert_eq!(server.svc.voting_halted(), Some(reason), "{case:?}");
+        if case == Case::VoteLog {
+            server.svc.engine.halt_voting("vote_log");
+        }
+        let reason = match case {
+            Case::Runs => None,
+            Case::VoteLog => Some("vote_log"),
+            Case::Conflict | Case::Restart => Some("commit_conflict"),
+            Case::Invalid | Case::InvalidThenConflict => Some("commit_invalid"),
+        };
+        assert_eq!(server.svc.voting_halted(), reason, "{case:?}");
         assert!(!server.svc.engine.view_report_silenced(), "{case:?}: only the halt can silence it");
 
         let set = server.svc.engine.epoch_manager().current_validator_set().clone();
@@ -274,7 +284,7 @@ async fn the_safety_halt_silences_view_reports_and_an_invalid_commit_does_not() 
         connect(&mut asker, &mut server).await;
         let nonce = B256::repeat_byte(0x61);
         let reply = ask(&mut asker, &mut server, nonce).await;
-        if case == Case::Invalid {
+        if case == Case::Runs {
             asker.svc.engine.check_view_report(&reply.expect("answered"), nonce).expect("counts");
         } else {
             assert!(reply.is_err(), "{case:?}: no reply ({reply:?})");
@@ -425,6 +435,7 @@ pub(super) async fn on_a_store(dir: &std::path::Path) -> (Rig, Arc<std::sync::at
         counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     });
+    rig.svc.engine.watch_own_key(None, None);
     rig.svc.engine.abstain_without_floor();
     (rig, saves)
 }

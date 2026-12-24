@@ -187,7 +187,7 @@ fn assert_silent(m: &mut Member, what: &str) {
     assert_eq!(m.rig.svc.voting_halted(), Some("commit_conflict"), "{what}");
     assert_eq!(signed(&mut m.rig), 0, "{what}: nothing signed");
     let answer = m.rig.svc.answer_view_report(&PeerId::random(), B256::repeat_byte(0x31));
-    assert_eq!(answer, Err(crate::view_reports::NoReply::SafetyHalt), "{what}");
+    assert_eq!(answer, Err(crate::view_reports::NoReply::Halted), "{what}");
 }
 
 /// Everything that makes a member sign: a proposal, a Prepare QC, votes, its
@@ -359,7 +359,7 @@ async fn a_member_started_after_a_finding_signs_nothing_also_when_the_file_is_mo
                 assert_eq!((rig.svc.engine.last_voted_view(), rig.svc.engine.last_commit_voted_view()), (0, 0), "{what}");
                 assert!(rig.svc.outbox.is_empty(), "{what}");
                 let answer = rig.svc.answer_view_report(&PeerId::random(), B256::repeat_byte(0x32));
-                assert_eq!(answer, Err(crate::view_reports::NoReply::SafetyHalt), "{what}");
+                assert_eq!(answer, Err(crate::view_reports::NoReply::Halted), "{what}");
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -558,7 +558,7 @@ async fn a_pull_that_finds_a_conflict_enters_no_view() {
 async fn a_view_request_in_the_same_drain_finds_the_halt() {
     let mut m = member("report", 0).await;
     let before = m.rig.svc.answer_view_report(&PeerId::random(), B256::repeat_byte(0x30));
-    assert!(!matches!(before, Err(crate::view_reports::NoReply::SafetyHalt)), "control");
+    assert!(!matches!(before, Err(crate::view_reports::NoReply::Halted)), "control");
     let qc = commit_qc(&m.rig, 4, m.theirs.0);
     let _ = m.rig.svc.engine.process_event(ConsensusEvent::Message(decide(qc)));
     assert!(m.rig.svc.safety_halt().is_none());
@@ -568,7 +568,7 @@ async fn a_view_request_in_the_same_drain_finds_the_halt() {
 
 fn assert_found_by_report(m: &mut Member) {
     let answer = m.rig.svc.answer_view_report(&PeerId::random(), B256::repeat_byte(0x31));
-    assert_eq!(answer, Err(crate::view_reports::NoReply::SafetyHalt));
+    assert_eq!(answer, Err(crate::view_reports::NoReply::Halted));
     assert_found(m, "a view request");
 }
 

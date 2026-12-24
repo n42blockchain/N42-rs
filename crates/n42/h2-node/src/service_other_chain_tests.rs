@@ -1286,7 +1286,7 @@ async fn a_halt_that_cannot_be_written_signs_nothing_and_says_so_at_each_try() {
             let written = m.records.take();
             assert!(written.iter().all(|(kind, _)| *kind == "entry"), "member {me}: {written:?}");
             let answer = m.rig.svc.answer_view_report(&PeerId::random(), B256::repeat_byte(0x31));
-            assert_eq!(answer, Err(crate::view_reports::NoReply::SafetyHalt), "member {me}");
+            assert_eq!(answer, Err(crate::view_reports::NoReply::Halted), "member {me}");
         }
         assert!(crate::safety_halt::load(&m.path).is_none() && m.rig.svc.safety_halt_unpersisted());
         let _ = std::fs::remove_dir_all(&m.dir);

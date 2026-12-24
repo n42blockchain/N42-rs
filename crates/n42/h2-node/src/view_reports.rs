@@ -16,12 +16,10 @@
 //! nor starve a member. No global limit ("Serve load"). The silence is
 //! looked at before the limiter, so a silent node spends no peer's turn.
 //!
-//! After the safety halt (`crate::safety_halt`) the service answers none, also
-//! after a restart: two conflicting commits prove that the quorum rules were
-//! broken or that this node's chain is wrong, so its certificates are no base
-//! for another member's floor. A halt because the own execution layer refuses
-//! a committed block (`commit_invalid`) silences nothing: the certificates are
-//! valid and S still holds.
+//! A halted member answers none, whatever halted it: the safety halt
+//! (`crate::safety_halt`), also after a restart, a committed block that its own
+//! execution layer refuses, a vote log that cannot be written, or messages of
+//! its own key from elsewhere. It counts for no other member's floor.
 //!
 //! **Collecting.** The node signs nothing until a round completes, and goes on
 //! so under the collected floor until a commit above it is durable here
@@ -53,8 +51,8 @@ pub enum NoReply {
     /// The E < S silence: no journalled certificate enters the highest view
     /// this key may have signed in (the vote record's, or the vote floor).
     Silenced,
-    /// The safety halt: a conflicting commit is proven here.
-    SafetyHalt,
+    /// This member is halted.
+    Halted,
     /// Answered within the last second.
     Limited,
     /// Nothing the engine can report (off H2-v4, or a certificate it cannot

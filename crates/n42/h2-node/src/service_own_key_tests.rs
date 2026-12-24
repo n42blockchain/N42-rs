@@ -623,3 +623,43 @@ async fn the_shared_vectors_on_reports_and_headers() {
         }
     }
 }
+
+/// A leader waits for its slot, or has its proposal reserved and builds again,
+/// and hears its key in a later view. From then on it builds and seals nothing
+/// for the view it is in: a seal is a signature of that view.
+#[tokio::test]
+async fn a_leader_that_hears_its_key_before_its_slot_seals_nothing() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    for (reserved, hears_it) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("reserved {reserved}, heard {hears_it}");
+        let dir = tempfile::tempdir().expect("a dir");
+        let mut rig = signing(dir.path()).await;
+        let (slot, seals) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (open, sealed) = (Arc::clone(&slot), Arc::clone(&seals));
+        rig.svc = rig.svc.with_payload_attributes(move |context| {
+            open.load(Ordering::Relaxed).then(|| super::loop_tests::attributes_for(&context))
+        });
+        rig.svc.driver.set_payload_normalizer(move |_, _, _| {
+            sealed.fetch_add(1, Ordering::Relaxed);
+            Err("counted".into())
+        });
+        committed(&mut rig, 1, ID.genesis_hash, 3);
+        let view = rig.svc.engine.current_view();
+        assert!(rig.svc.engine.is_current_leader() && view == 4, "{what}: view {view}");
+        within(rig.svc.propose_if_leader(&mut Vec::new())).await.expect("ok");
+        assert_eq!((rig.svc.proposed_view, rig.svc.proposal_deferred), (None, true), "{what}: it waits for its slot");
+        if reserved {
+            assert!(rig.svc.engine.reserve_proposal().expect("recorded"), "{what}");
+        }
+        if hears_it {
+            let message = timeout(&rig, 0, 0, 40, genesis_qc());
+            hears(&mut rig, message).await;
+            assert!(!ended(&rig), "{what}");
+        }
+        slot.store(true, Ordering::Relaxed);
+        let calls = rig.el.calls().len();
+        let _ = within(rig.svc.propose_if_leader(&mut Vec::new())).await;
+        assert_eq!(seals.load(Ordering::Relaxed), usize::from(!hears_it), "{what}");
+        assert_eq!(rig.el.calls().len() > calls, !hears_it, "{what}: a build");
+    }
+}

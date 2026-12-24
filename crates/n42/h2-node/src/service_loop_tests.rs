@@ -17,7 +17,7 @@ fn committed(view: u64, block_hash: B256) -> EngineOutput {
     EngineOutput::BlockCommitted { view, block_hash, commit_qc: QuorumCertificate::genesis(), validator_changes: None }
 }
 
-fn attributes_for(context: &ProposalContext) -> PayloadAttributes {
+pub(super) fn attributes_for(context: &ProposalContext) -> PayloadAttributes {
     PayloadAttributes {
         timestamp: 1_700_000_000 + context.view,
         prev_randao: B256::ZERO,

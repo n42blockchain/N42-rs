@@ -136,6 +136,18 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
         offsets: &Path,
     ) -> Result<(File, File, bool), NippyJarError> {
         let is_created = !data.exists() || !offsets.exists();
+        // First byte of the offset file is the size of one offset in bytes. The last offset should
+        // always represent the data file len, which is 0 on creation.
+        let mut fresh = [0; 1 + OFFSET_SIZE_BYTES as usize];
+        fresh[0] = OFFSET_SIZE_BYTES;
+
+        if !data.exists() && offsets.exists() {
+            // N42: left by a `delete` that ended after the data file. Nothing behind the fresh
+            // start may stay, and it goes before there is a data file for it to be read with.
+            let mut offsets_file = OpenOptions::new().write(true).open(offsets)?;
+            offsets_file.write_all(&fresh)?;
+            offsets_file.set_len(fresh.len() as u64)?;
+        }
 
         if !data.exists() {
             // File::create is write-only (no reading possible)
@@ -152,16 +164,7 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
 
         let mut offsets_file = OpenOptions::new().read(true).write(true).open(offsets)?;
         if is_created {
-            let mut buf = Vec::with_capacity(1 + OFFSET_SIZE_BYTES as usize);
-
-            // First byte of the offset file is the size of one offset in bytes
-            buf.write_all(&[OFFSET_SIZE_BYTES])?;
-
-            // The last offset should always represent the data file len, which is 0 on
-            // creation.
-            buf.write_all(&[0; OFFSET_SIZE_BYTES as usize])?;
-
-            offsets_file.write_all(&buf)?;
+            offsets_file.write_all(&fresh)?;
             offsets_file.seek(SeekFrom::End(0))?;
         }
 

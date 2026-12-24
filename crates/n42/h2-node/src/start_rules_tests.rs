@@ -348,7 +348,7 @@ pub(crate) fn key(seed: u8) -> n42_h2_primitives::BlsSecretKey {
 
 /// The member with key 1, at a tenure of 8 that rotates on timeout.
 fn member_store(dir: &Path) -> ConsensusStore {
-    let member = crate::persistence::StoreMember { key: key(1).public_key(), tenure: 8, rotate_from: Some(0), epoch_length: 0, profile1: false };
+    let member = crate::persistence::StoreMember { key: key(1).public_key(), tenure: 8, rotate_from: Some(0), epoch_length: 0, profile1: false, only_validator: false };
     ConsensusStore::open(dir).expect("open").for_member(member)
 }
 
@@ -679,7 +679,7 @@ fn a_record_of_the_first_commit_shows_an_earlier_life() {
 #[test]
 fn a_floor_given_again_to_an_abstaining_member_is_named() {
     let dir = dir();
-    let member = crate::persistence::StoreMember { key: key(1).public_key(), tenure: 8, rotate_from: Some(0), epoch_length: 0, profile1: true };
+    let member = crate::persistence::StoreMember { key: key(1).public_key(), tenure: 8, rotate_from: Some(0), epoch_length: 0, profile1: true, only_validator: false };
     let store = ConsensusStore::open(dir.path()).expect("open").for_member(member);
     store.floor_start(Some(17), GENESIS).expect("given");
     store.vote_log().expect("log").record_view(32).expect("a view");
@@ -770,4 +770,72 @@ fn a_halt_in_the_directory_refuses_a_start_that_takes_a_floor() {
             start(dir.path(), None, GENESIS).expect("without it");
         }
     }
+}
+
+/// The only validator of a chain, on `dir`.
+fn alone(dir: &Path, only_validator: bool) -> ConsensusStore {
+    let member = crate::persistence::StoreMember { key: key(1).public_key(), tenure: 8, rotate_from: Some(0), epoch_length: 0, profile1: true, only_validator };
+    ConsensusStore::open(dir).expect("open").for_member(member)
+}
+
+/// Nobody else makes the commit that the only validator would wait for: where its
+/// record does not say what its key signed it is refused, and the directory stays
+/// as it was. With more members it waits or is told of another way.
+#[test]
+fn the_only_validator_does_not_wait_for_a_commit() {
+    type Write = fn(&Path);
+    let head = |number| ElHead { number, view: Some(number) };
+    let nothing: Write = |_| {};
+    let block: Write = |dir| journal(dir, Some(16));
+    let snapshot: Write = |dir| std::fs::write(dir.join(crate::cp1_anchor::ANCHOR_QC_FILE), b"a commit").expect("written");
+    let moved: Write = |dir| alone(dir, true).vote_log().expect("log").record_view(9).expect("entered");
+    let mut cases = vec![
+        ("a floor beside nothing", nothing, Some(20), GENESIS),
+        ("a block", block, None, GENESIS),
+        ("a block and a floor", block, Some(17), GENESIS),
+        ("a snapshot", snapshot, None, GENESIS),
+        ("a snapshot and the floor 0", snapshot, Some(0), GENESIS),
+        ("a head", nothing, None, head(5)),
+        ("a head and the floor 0", nothing, Some(0), head(5)),
+        ("a record that has moved, without a signature", moved, None, GENESIS),
+    ];
+    for (what, write, floor, el) in cases.drain(..) {
+        let dir = dir();
+        std::fs::create_dir_all(dir.path()).expect("a directory");
+        write(dir.path());
+        let before = files(dir.path());
+        for _ in 0..2 {
+            let err = alone(dir.path(), true).check_plain_start(floor, el).map(|plan| plan.floor).expect_err(what);
+            assert!(matches!(err, StoreError::OnlyValidator { .. }), "{what}: {err}");
+            for part in ["the only validator", "nothing is signed", "a new genesis"] {
+                assert!(err.to_string().contains(part), "{what}: {err}");
+            }
+        }
+        assert_eq!(files(dir.path()), before, "{what}");
+        let other = alone(dir.path(), false).check_plain_start(floor, el);
+        assert!(!matches!(other, Err(StoreError::OnlyValidator { .. })), "{what}: {other:?}");
+    }
+}
+
+/// A first start of the only validator, and one that was stopped before its first
+/// signature, sign. Without the floor 0 it waits to be given it.
+#[test]
+fn the_only_validator_starts_a_new_chain() {
+    let new = dir();
+    let store = alone(new.path(), true);
+    for _ in 0..2 {
+        let plan = store.check_plain_start(None, GENESIS).expect("starts");
+        assert_eq!(plan.floor, FloorStart::Abstain);
+        store.begin_start(&plan).expect("written");
+    }
+    let plan = store.check_plain_start(Some(0), GENESIS).expect("starts");
+    store.begin_start(&plan).expect("written");
+    assert_eq!(plan.floor, FloorStart::Floor(0));
+    // It has entered a view and signed nothing: its own mark is there.
+    store.vote_log().expect("log").record_view(9).expect("entered");
+    assert_eq!(store.check_plain_start(None, GENESIS).expect("goes on").floor, FloorStart::Floor(0));
+    // A complete record binds, and a floor on it as with more members.
+    store.vote_log().expect("log").record_vote(9, &QuorumCertificate::genesis()).expect("vote");
+    assert_eq!(store.check_plain_start(None, GENESIS).expect("goes on").floor, FloorStart::Floor(0));
+    assert_eq!(store.check_plain_start(Some(20), GENESIS).expect("goes on").floor, FloorStart::Floor(20));
 }

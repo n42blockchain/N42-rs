@@ -288,6 +288,7 @@ impl Fleet {
             rotate_from: Some(0),
             epoch_length: EPOCH_LENGTH,
             profile1,
+            only_validator: false,
         });
         let plan = check(&store)?;
         let loaded = store.load()?;

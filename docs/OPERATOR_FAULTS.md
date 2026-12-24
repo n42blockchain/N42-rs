@@ -397,7 +397,8 @@ there it is 18 or higher.
 cannot see that a NEW directory belongs to a key that has signed before: a floor above 0 is
 taken there and the member signs at once, so nothing but this procedure keeps the key from
 signing a view twice. A single member has no others to read N from: there is no floor for it,
-ask. A true first start needs `--consensus.vote-floor 0`; without a floor the member abstains
+ask. The rules of profile 1 refuse the start of such a member where its record is lost, where it is given a
+floor above 0 beside no record, and where it has moved without a signature and without the mark of a start. A true first start needs `--consensus.vote-floor 0`; without a floor the member abstains
 for good.
 
 **More than f such members at once: STOP and ask.** A floor does not bring them back, and
@@ -428,6 +429,7 @@ in `crates/n42/h2-node/src/start_rules.rs`.
 | `vote floor <F> refused: <file or head> names view <V> at least …` | There is no whole record here, or the member abstained, and the disk or the execution layer's head shows a view from F on. V is a least view: the key may have signed later ones. | Work the floor out again: "Working out the floor" above. |
 | `vote floor <F> refused: this member's vote record is whole and …` | Nothing is lost; the flag gives a floor below what the record names, mostly one left in a script. | Take the flag out. |
 | `… The vote log is an older one: <why>` (in the first line above, or as `vote record  : …` at a start without the flag) | The vote log lacks what is written to it before the checkpoint or the block journal: an older copy was put back. It counts as lost. | As in the first line. |
+| `this member is the only validator of the chain, and <why> …` | Nobody else can make the commit that a wait would end with, and blocks this member committed may be with followers. | The way out is a new genesis with new directories. Keep the old directory. |
 | `vote floor <F> refused: there is no whole vote record here, and …` | The head names no view, or a journalled block cannot be read. | Start without the flag, or repair what is named. |
 
 `vote record  : LOST: abstaining …` is the start of way (1). Off profile 1 no view

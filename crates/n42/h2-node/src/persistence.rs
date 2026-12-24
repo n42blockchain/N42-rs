@@ -658,6 +658,19 @@ pub enum StoreError {
         /// The store's directory.
         dir: PathBuf,
     },
+    /// The only validator of a profile 1 chain, whose record does not say what its
+    /// key signed.
+    #[error(
+        "this member is the only validator of the chain, and {why} ({dir}). It cannot wait for its record to be made good: nobody else can \
+         make a commit, and blocks it committed may be with followers. Nothing was written and nothing is signed. The way out is a new \
+         genesis with new directories; keep this directory as it is (docs/OPERATOR_FAULTS.md, section 10)"
+    )]
+    OnlyValidator {
+        /// What the directory shows.
+        why: String,
+        /// The store's directory.
+        dir: PathBuf,
+    },
     /// A given floor was barred: one given again is not below it.
     #[error(
         "vote floor {floor} refused: the floor {held} was given here before and a message was lost since. Work the floor out again; \
@@ -777,6 +790,9 @@ pub struct StoreMember {
     /// abstention by itself, and a record that has moved without a signature of
     /// this key abstains.
     pub profile1: bool,
+    /// The member is the only validator of the chain: nobody else can make the
+    /// commit that ends an abstention.
+    pub only_validator: bool,
 }
 
 impl StoreMember {
@@ -1684,11 +1700,52 @@ impl ConsensusStore {
         let own_key = evidence.own_key_halt();
         let own_halt = own_key.as_ref().and_then(|_| decide(&evidence, None, el, self.profile1()).err());
         let Some(text) = stands.as_ref().or(own_halt.as_ref()).map(ToString::to_string) else {
-            return self.floor_plan(operator, el);
+            return self.not_a_lost_only_validator(self.floor_plan(operator, el));
         };
         let floor = by_the_record(&evidence, None, el, self.profile1())?;
         let halt = Some(Halt { text, safety: halts.safety, execution: halts.execution, own_key });
         Ok(StartPlan { floor, evidence, el, left_out: None, handover: None, halt, operator, held: false })
+    }
+
+    /// `plan`, but for the only validator of a profile 1 chain a refusal where it
+    /// would wait for a commit that nobody can make, or begin anew beside a sign that
+    /// it took part before. A start that has its own mark goes on by it, and so does
+    /// one with a handover file, which waits for a block and not for a commit.
+    pub(crate) fn not_a_lost_only_validator(&self, plan: Result<StartPlan, StoreError>) -> Result<StartPlan, StoreError> {
+        if !self.profile1() || !self.member.as_ref().is_some_and(|member| member.only_validator) {
+            return plan;
+        }
+        let refuse = |why: String| Err(StoreError::OnlyValidator { why, dir: self.dir.clone() });
+        let plan = match plan {
+            Err(StoreError::FloorAfterLoss { floor, .. } | StoreError::FloorTooLow { floor, .. }) => {
+                return refuse(format!("vote floor {floor} is given beside a vote record that is lost"));
+            }
+            plan => plan?,
+        };
+        let evidence = &plan.evidence;
+        let snapshot = std::fs::symlink_metadata(self.dir.join(crate::cp1_anchor::ANCHOR_QC_FILE)).is_ok();
+        let began = matches!(evidence.record, VoteFloorRecord::Given { .. } | VoteFloorRecord::Handed(_));
+        match plan.floor {
+            FloorStart::AbstainAfterLoss(_) => refuse("its vote record is lost".to_owned()),
+            FloorStart::AbstainUnder(floor) if !began && evidence.heard_elsewhere().is_none() => {
+                refuse(format!("vote floor {floor} is given beside no vote record"))
+            }
+            FloorStart::Abstain if evidence.shows_no_signature(true) => {
+                refuse("its vote record has moved and holds neither a signature nor the mark of a start".to_owned())
+            }
+            FloorStart::Abstain | FloorStart::Floor(_)
+                if evidence.log != LogState::Records && matches!(evidence.record, VoteFloorRecord::Absent | VoteFloorRecord::NoFloor) =>
+            {
+                if snapshot {
+                    return refuse("a snapshot is there beside no vote record".to_owned());
+                }
+                if plan.el.number > 0 {
+                    return refuse(format!("the execution layer has block {} beside no vote record", plan.el.number));
+                }
+                Ok(plan)
+            }
+            _ => Ok(plan),
+        }
     }
 
     /// An observer's start: it signs nothing, so nothing is refused, and no

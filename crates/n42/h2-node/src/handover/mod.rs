@@ -126,6 +126,7 @@ impl Member {
             rotate_from: self.rotate_from,
             epoch_length: self.epoch_length,
             profile1: self.profile1,
+            only_validator: self.validators.len() == 1,
         })
     }
 

@@ -93,7 +93,7 @@ fn store(dir: &Path) -> ConsensusStore {
 }
 
 fn store_on(dir: &Path, profile1: bool) -> ConsensusStore {
-    let member = StoreMember { key: member().public_key(), tenure: 1, rotate_from: None, epoch_length: 0, profile1 };
+    let member = StoreMember { key: member().public_key(), tenure: 1, rotate_from: None, epoch_length: 0, profile1, only_validator: false };
     ConsensusStore::open(dir).expect("open").for_member(member)
 }
 

@@ -723,6 +723,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rotate_from: rotate_on_timeout_view,
                 epoch_length: hotstuff_config.as_ref().map_or(0, |config| config.epoch_length),
                 profile1: hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some()),
+                only_validator: validator_set.len() == 1,
             })
         });
         // The execution layer's head has to be recovered alongside the view. A

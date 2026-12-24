@@ -62,6 +62,11 @@
 //! such sign (`VoteFloorRecord::SetAlone`); beside a signature of this key it
 //! binds as before.
 //!
+//! Where the member is the only validator of the chain nobody else can make the
+//! commit that ends an abstention: rows B, D, F, H, J, M and N and a floor above 0 in
+//! row A are refused, and so is row A beside a snapshot or a block of the execution
+//! layer (`ConsensusStore::check_plain_start`).
+//!
 //! An empty L beside a trace counts as B unless a floor k is there (then D).
 //! H is a log that an old copy was put back for: it lacks what is written to it
 //! before the checkpoint or the block journal (`ConsensusStore::older_log`).

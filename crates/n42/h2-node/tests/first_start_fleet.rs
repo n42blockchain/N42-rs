@@ -253,7 +253,7 @@ async fn member(
     let identity = identity();
     let key = replay.keys[index].clone();
     let public = key.public_key();
-    let member = StoreMember { key: public.clone(), tenure: 1, rotate_from: None, epoch_length: 0, profile1: true };
+    let member = StoreMember { key: public.clone(), tenure: 1, rotate_from: None, epoch_length: 0, profile1: true, only_validator: false };
     let store = ConsensusStore::open(dir).expect("store").for_member(member);
     let number = el.latest_block_number().await.expect("answers").expect("a head");
     let block = el.block_by_number(number).await.expect("answers").expect("the head");

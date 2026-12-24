@@ -177,7 +177,8 @@ impl ConsensusStore {
         {
             // The floor of the command counts as at any start: it is left out
             // once the member has gone on above it.
-            return Ok(FirstStartPlan::Ignored(self.check_start_rules(start.floor, start.el)?));
+            let plan = self.not_a_lost_only_validator(self.check_start_rules(start.floor, start.el));
+            return Ok(FirstStartPlan::Ignored(plan?));
         }
         let Some(floor) = start.floor else {
             return refuse("it needs --consensus.vote-floor".to_owned());

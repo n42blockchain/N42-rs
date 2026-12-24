@@ -14,7 +14,7 @@ const FLOOR: &str = "vote-floor.bin";
 const MARK: &str = "vote-abstain.bin";
 
 pub(crate) fn store(dir: &Path) -> ConsensusStore {
-    let member = StoreMember { key: key(1).public_key(), tenure: 8, rotate_from: Some(0), epoch_length: 0, profile1: true };
+    let member = StoreMember { key: key(1).public_key(), tenure: 8, rotate_from: Some(0), epoch_length: 0, profile1: true, only_validator: false };
     ConsensusStore::open(dir).expect("open").for_member(member)
 }
 

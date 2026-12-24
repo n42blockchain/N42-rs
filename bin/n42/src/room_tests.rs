@@ -77,8 +77,8 @@ fn every_directory_of_its_own_disk_is_looked_at() {
         datadir: reth_node_core::args::DatadirArgs,
     }
     let line = Line::parse_from(["n42", "--datadir", "/d", "--datadir.static-files", "/s", "--datadir.rocksdb", "/r"]);
-    let places = places(&line.datadir.resolve_datadir(reth_chainspec::Chain::from_id(94)), Some("/l".into()));
-    for place in ["/d", "/d/db", "/s", "/r", "/d/qmdb", "/l"] {
+    let places = places(&line.datadir.resolve_datadir(reth_chainspec::Chain::from_id(94)));
+    for place in ["/d", "/d/db", "/s", "/r", "/d/qmdb"] {
         assert!(places.contains(&PathBuf::from(place)), "{place} in {places:?}");
     }
 }

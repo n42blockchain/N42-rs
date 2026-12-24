@@ -64,9 +64,9 @@ fn a_disk_that_cannot_be_looked_at_while_running_ends_nothing_and_hides_no_other
 fn zero_turns_it_off_and_a_limit_above_the_disk_refuses_on_a_real_one() {
     let here = std::env::temp_dir();
     assert!(Guard::new(0, [here.clone()]).is_none());
-    let guard = Guard::new(u64::MAX, [here.clone()]).expect("a guard");
+    let mut guard = Guard::new(u64::MAX, [here.clone()]).expect("a guard");
     assert!(guard.check_start().is_err());
-    let guard = Guard::new(1, [here.join("not/there/yet")]).expect("a guard");
+    let mut guard = Guard::new(1, [here.join("not/there/yet")]).expect("a guard");
     assert_eq!(guard.check_start(), Ok(()), "a directory still to be made counts by the one above it");
 }
 
@@ -87,4 +87,21 @@ fn a_reading_goes_over_the_wire_by_these_names() {
     let guard = &mut Guard::with_probe(1, places(), |_| Ok(7));
     let room = guard.look().expect("a reading");
     assert_eq!((room.place.as_str(), room.free_bytes, room.limit_bytes), ("/a", 7, MIB));
+}
+
+#[test]
+fn a_full_disk_of_the_debug_log_is_told_and_nothing_else() {
+    for free in [Ok(0), Err(io::ErrorKind::PermissionDenied)] {
+        let probe = move |path: &Path| if path == Path::new("/log") { free.map_err(io::Error::from) } else { Ok(9000 * MIB) };
+        let mut guard = Guard::with_probe(1024, places(), probe).only_tell(Some("/log".into()));
+        let line = guard.tell().expect("told");
+        assert!(line.contains("/log") && line.contains("goes on"), "{line}");
+        assert_eq!(guard.tell(), None, "not again within the minute");
+        assert_eq!(guard.check_start(), Ok(()));
+        let room = guard.look().expect("a reading");
+        assert_eq!((room.place.as_str(), room.is_too_little()), ("/a", false), "the log is in no answer");
+        assert_eq!(guard.failed_said, None);
+    }
+    let mut guard = Guard::with_probe(1024, places(), |_| Ok(9000 * MIB)).only_tell(Some("/log".into()));
+    assert_eq!(guard.tell(), None, "there is room");
 }

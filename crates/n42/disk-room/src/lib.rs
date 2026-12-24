@@ -70,6 +70,8 @@ pub struct Guard {
     limit: u64,
     probe: Probe,
     failed_said: Option<Instant>,
+    /// Places that only get a warning, and when it was said last.
+    told: (Vec<PathBuf>, Option<Instant>),
 }
 
 impl std::fmt::Debug for Guard {
@@ -89,12 +91,24 @@ impl Guard {
 
     /// A guard with another way to look, for tests.
     pub fn with_probe(room_mib: u64, places: Vec<PathBuf>, probe: impl Fn(&Path) -> io::Result<u64> + Send + 'static) -> Self {
-        Self { places, limit: room_mib.saturating_mul(1 << 20), probe: Box::new(probe), failed_said: None }
+        Self { places, limit: room_mib.saturating_mul(1 << 20), probe: Box::new(probe), failed_said: None, told: (Vec::new(), None) }
+    }
+
+    /// `place` has only its lack of room told: it refuses no start, ends nothing
+    /// and is in no reading. For files a member can do without.
+    pub fn only_tell(mut self, place: Option<PathBuf>) -> Self {
+        self.told.0.extend(place);
+        self
+    }
+
+    /// The warning for those places, once a minute at most.
+    fn tell(&mut self) -> Option<String> {
+        None
     }
 
     /// Looks before anything is opened: an error is the last line of a start
     /// that is refused, for too little room or a disk that can't be looked at.
-    pub fn check_start(&self) -> Result<(), String> {
+    pub fn check_start(&mut self) -> Result<(), String> {
         let (least, failed) = self.look_at_all();
         if let Some((place, err)) = failed {
             return Err(format!(

@@ -165,10 +165,11 @@ fn watch_for_a_stop() -> std::io::Result<tokio::sync::mpsc::UnboundedReceiver<i3
 
 /// Hands on the last line once a disk of this validator or of its execution
 /// layer has too little room (`--room`), after it is on the disk in `datadir`,
-/// and ends the process [`STOP_LIMIT`] later at the latest.
+/// and ends the process [`STOP_LIMIT`] later at the latest, `stop` set before.
 fn watch_the_room(
     guard: Option<n42_disk_room::Guard>,
     datadir: Option<std::path::PathBuf>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
     el_url: url::Url,
     jwt: JwtSecret,
 ) -> Result<tokio::sync::mpsc::UnboundedReceiver<String>, Box<dyn std::error::Error>> {
@@ -180,7 +181,7 @@ fn watch_the_room(
             let late = line.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(STOP_LIMIT);
-                n42_disk_room::end(&late)
+                n42_h2_node::room::end_late(&stop, || n42_disk_room::end(&late));
             });
             if let Some(dir) = datadir {
                 n42_disk_room::write_reason(&dir, &line);
@@ -653,8 +654,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let jwt = JwtSecret::from_file(Path::new(&jwt_path.ok_or("--jwt is required")?))?;
 
     // Too little room on a disk refuses the start before a store is opened.
-    let room_guard = n42_disk_room::Guard::new(room_mib, datadir.iter().map(Into::into));
-    if let Some(Err(line)) = room_guard.as_ref().map(|guard| guard.check_start()) {
+    let mut room_guard = n42_disk_room::Guard::new(room_mib, datadir.iter().map(Into::into));
+    if let Some(Err(line)) = room_guard.as_mut().map(|guard| guard.check_start()) {
         n42_disk_room::end(&line);
     }
 
@@ -1168,6 +1169,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let stored = store.is_some();
+        let signing_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        engine.stop_signing_on(Arc::clone(&signing_stop));
         let mut service = H2Service::new(transport, engine, driver, output_rx, validator_count)
             .with_start_record(n42_h2_node::StartRecord::at_start(
                 floor_start,
@@ -1472,7 +1475,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let mut stop = watch_for_a_stop()?;
-        let mut no_room = watch_the_room(room_guard, datadir.as_ref().map(Into::into), el_url.clone(), jwt)?;
+        let mut no_room = watch_the_room(room_guard, datadir.as_ref().map(Into::into), signing_stop, el_url.clone(), jwt)?;
         println!("running…\n");
         loop {
             let stepped = tokio::select! {

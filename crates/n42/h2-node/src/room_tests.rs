@@ -1,13 +1,13 @@
 // Copyright (c) 2017-2025 N42 Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::room::{DISK_ROOM_METHOD, too_little};
+use crate::room::{DISK_ROOM_METHOD, end_late, too_little};
 use n42_disk_room::{Guard, Room};
 use n42_h2_el_rpc::transport::{JsonRpcTransport, METHOD_NOT_FOUND, RpcError, TransportError};
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -102,4 +102,21 @@ async fn a_layer_that_answers_nonsense_or_not_at_all_ends_nothing() {
 async fn an_own_disk_that_cannot_be_looked_at_ends_nothing() {
     let guard = Guard::with_probe(1024, vec!["/own".into()], |_| Err(std::io::ErrorKind::PermissionDenied.into()));
     assert_eq!(soon(guard, None).await, None);
+}
+
+#[test]
+fn the_late_end_stops_the_signatures_before_an_output_that_blocks() {
+    let (stop, (said, blocked)) = (Arc::new(AtomicBool::new(false)), std::sync::mpsc::channel());
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let flag = Arc::clone(&stop);
+    let end = std::thread::spawn(move || {
+        end_late(&flag, || {
+            said.send(()).expect("the test waits");
+            let _ = wait.recv();
+        });
+    });
+    blocked.recv_timeout(Duration::from_secs(5)).expect("the output is reached");
+    assert!(stop.load(Ordering::SeqCst), "the output blocks and the engine still signs");
+    drop(go_on);
+    end.join().expect("no panic");
 }

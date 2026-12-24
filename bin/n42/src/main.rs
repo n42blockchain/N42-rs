@@ -315,10 +315,10 @@ fn main() {
     let log_dir = (cli.logs.log_file_max_files != Some(0)).then(|| cli.logs.log_file_directory.as_ref().to_path_buf());
     let mut room_guard = cli.as_node_command_mut().and_then(|node| {
         let datadir = node.datadir.clone().resolve_datadir(node.chain.chain());
-        let guard = n42_disk_room::Guard::new(node.ext.room, n42::room::places(&datadir, log_dir))?;
+        let guard = n42_disk_room::Guard::new(node.ext.room, n42::room::places(&datadir))?.only_tell(log_dir);
         Some((guard, datadir.data_dir().to_path_buf()))
     });
-    if let Some(Err(line)) = room_guard.as_ref().map(|(guard, _)| guard.check_start()) {
+    if let Some(Err(line)) = room_guard.as_mut().map(|(guard, _)| guard.check_start()) {
         n42_disk_room::end(&line);
     }
     let layer_room = Arc::new(n42::room::LayerRoom::default());

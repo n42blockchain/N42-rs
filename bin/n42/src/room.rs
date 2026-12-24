@@ -113,21 +113,17 @@ pub fn spawn(guard: Guard, datadir: PathBuf, shared: &Arc<LayerRoom>) -> std::io
     Ok(())
 }
 
-/// The directories an `n42 node` writes to; the log directory only if there
-/// are log files.
+/// The directories an `n42 node` can't do without; its debug log is none.
 pub fn places(
     datadir: &reth_node_core::dirs::ChainPath<reth_node_core::dirs::DataDirPath>,
-    log_dir: Option<PathBuf>,
 ) -> Vec<PathBuf> {
-    let mut places = vec![
+    vec![
         datadir.data_dir().to_path_buf(),
         datadir.db(),
         datadir.static_files(),
         datadir.rocksdb(),
         datadir.data_dir().join("qmdb"),
-    ];
-    places.extend(log_dir);
-    places
+    ]
 }
 
 #[cfg(test)]

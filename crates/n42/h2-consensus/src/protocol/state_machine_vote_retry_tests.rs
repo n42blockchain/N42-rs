@@ -133,7 +133,7 @@ impl crate::vote_log::VoteLogWriter for Switchable {
     }
 }
 
-fn follower_with(log: Arc<Switchable>) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>) {
+fn follower_with(log: Arc<dyn crate::vote_log::VoteLogWriter>) -> (ConsensusEngine, mpsc::Receiver<EngineOutput>) {
     let sks: Vec<_> = (0..4u8)
         .map(|i| n42_h2_primitives::BlsSecretKey::key_gen(&[0x30 + i; 32]).expect("key"))
         .collect();
@@ -164,7 +164,7 @@ fn follower_with(log: Arc<Switchable>) -> (ConsensusEngine, mpsc::Receiver<Engin
 #[test]
 fn consecutive_vote_log_failures_are_fatal_on_the_third_and_a_success_resets_the_run() {
     let log = Arc::new(Switchable::default());
-    let (mut engine, mut rx) = follower_with(Arc::clone(&log));
+    let (mut engine, mut rx) = follower_with(Arc::<Switchable>::clone(&log));
     let hash = B256::repeat_byte(0x91);
     assert_eq!(engine.vote_log_fatal_after, crate::DEFAULT_VOTE_LOG_FATAL_AFTER);
 
@@ -202,7 +202,7 @@ fn consecutive_vote_log_failures_are_fatal_on_the_third_and_a_success_resets_the
 #[test]
 fn a_vote_log_fatal_threshold_of_zero_is_never_fatal() {
     let log = Arc::new(Switchable::default());
-    let (mut engine, mut rx) = follower_with(Arc::clone(&log));
+    let (mut engine, mut rx) = follower_with(Arc::<Switchable>::clone(&log));
     engine.set_vote_log_fatal_after(0);
     let hash = B256::repeat_byte(0x92);
     log.fail.store(true, Ordering::SeqCst);
@@ -369,4 +369,50 @@ fn retries_of_a_failed_leader_write_do_not_count_toward_the_fatal_run() {
     assert_eq!(engine.last_voted_view(), 1, "and the leader proposed");
     assert_eq!(engine.vote_log_failures_in_a_row(), 0);
     drop(rx.try_recv());
+}
+
+/// Sets its flag in the middle of every write, as a thread does that ends the
+/// process while a slow disk holds the step.
+#[derive(Debug)]
+struct StopsMeanwhile(Arc<AtomicBool>);
+
+impl crate::vote_log::VoteLogWriter for StopsMeanwhile {
+    fn record_vote(&self, _view: u64, _lock: &QuorumCertificate) -> ConsensusResult<()> {
+        self.0.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn record_commit_vote(&self, view: u64, lock: &QuorumCertificate) -> ConsensusResult<()> {
+        self.record_vote(view, lock)
+    }
+}
+
+fn messages(rx: &mut mpsc::Receiver<EngineOutput>) -> usize {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|output| matches!(output, EngineOutput::SendToValidator(..) | EngineOutput::BroadcastMessage(_)))
+        .count()
+}
+
+#[test]
+fn nothing_is_signed_once_the_stop_is_set() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (mut engine, mut rx) = follower_with(Arc::new(Switchable::default()));
+    engine.stop_signing_on(Arc::clone(&stop));
+    assert!(engine.may_propose_in(1) && engine.local_validator_index_for_view(1).is_some(), "not set yet");
+    stop.store(true, Ordering::SeqCst);
+    assert!(!engine.may_propose_in(1));
+    assert_eq!(engine.local_validator_index_for_view(1), None);
+    let _ = engine.on_timeout();
+    assert_eq!(messages(&mut rx), 0);
+}
+
+#[test]
+fn a_stop_during_the_record_keeps_the_vote_unsent() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (mut engine, mut rx) = follower_with(Arc::new(StopsMeanwhile(Arc::clone(&stop))));
+    engine.stop_signing_on(stop);
+    assert!(engine.send_vote(1, B256::repeat_byte(0x91)).is_err());
+    assert_eq!(messages(&mut rx), 0);
+    assert_eq!(engine.last_voted_view(), 1, "the record stands");
+    assert_eq!(engine.vote_log_failures_in_a_row(), 0, "and is no failure of the log");
 }

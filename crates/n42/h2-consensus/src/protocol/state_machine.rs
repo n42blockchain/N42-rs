@@ -747,6 +747,8 @@ pub struct ConsensusEngine {
     /// Why this node no longer votes, proposes or times out, if it does not
     /// (see [`Self::halt_voting`]). It keeps following.
     voting_halted: Option<&'static str>,
+    /// Set by another thread that ends the process ([`Self::stop_signing_on`]).
+    signing_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The view this leader's self-vote was recorded in ahead of its own
     /// block's seal ([`Self::reserve_proposal`]); `on_block_ready` then
     /// proposes in it without recording it again.
@@ -900,6 +902,7 @@ impl ConsensusEngine {
             vote_log_failures_total: 0,
             tcs_formed_total: 0,
             voting_halted: None,
+            signing_stop: None,
             reserved_proposal: None,
             own_proposal: None,
             high_tc: None,
@@ -1054,6 +1057,7 @@ impl ConsensusEngine {
             vote_log_failures_total: 0,
             tcs_formed_total: 0,
             voting_halted: None,
+            signing_stop: None,
             reserved_proposal: None,
             own_proposal: None,
             high_tc: None,
@@ -1987,6 +1991,13 @@ impl ConsensusEngine {
             tracing::error!(target: "n42::cl", reason, "voting halted; this node now only follows");
             self.voting_halted = Some(reason);
         }
+    }
+
+    /// Nothing is signed any more once `stop` is set, by a thread that ends the
+    /// process while a step may still run. A record under way then is the last
+    /// one, and its signature stays unsent.
+    pub fn stop_signing_on(&mut self, stop: Arc<std::sync::atomic::AtomicBool>) {
+        self.signing_stop = Some(stop);
     }
 
     /// Why voting is halted, if it is (see [`Self::halt_voting`]).

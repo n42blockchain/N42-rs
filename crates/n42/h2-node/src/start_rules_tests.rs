@@ -122,22 +122,27 @@ fn a_new_member_keeps_its_floor_through_restarts() {
     assert_eq!(start(lone.path(), Some(0), GENESIS).expect("a new chain"), FloorStart::Floor(0));
 }
 
-/// The name of a new consensus directory is synced in its parent: a parent that
-/// cannot be opened for it gives no store.
+/// The name of a new consensus directory is synced in its parent: where the
+/// parent cannot be opened for it there is no store, at the next start neither.
+/// A directory that was there already is opened all the same.
 #[test]
-fn a_store_is_opened_once_its_directory_has_a_durable_name() {
+fn a_new_directory_needs_a_durable_name_and_an_old_one_opens_without() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = dir();
     let parent = dir.path().join("a/b");
     drop(ConsensusStore::open(parent.join("consensus")).expect("two directories above it are new as well"));
     let mode = |mode| std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).expect("mode");
     mode(0o300);
-    let opened = ["consensus", "another"].map(|name| ConsensusStore::open(parent.join(name)));
+    let old = ConsensusStore::open(parent.join("consensus")).map(drop);
+    let new = [0, 1].map(|_| ConsensusStore::open(parent.join("c/another")).map(drop));
     mode(0o700);
-    for opened in opened {
-        assert!(matches!(opened, Err(StoreError::Io { path, .. }) if path == parent));
+    old.expect("in use before");
+    // "c" can be opened, its own parent cannot.
+    for new in new {
+        assert!(matches!(new, Err(StoreError::Io { path, .. }) if path == parent));
     }
-    crate::persistence::sync_parent(std::path::Path::new("consensus")).expect("a name in the working directory");
+    assert!(!parent.join("c").exists(), "nothing stays that a later start would take for an old one");
+    crate::persistence::sync_parent(Path::new("consensus")).expect("a name in the working directory");
 }
 
 /// A with an execution layer that has blocks: a snapshot, or a directory

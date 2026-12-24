@@ -1133,15 +1133,31 @@ impl StartPlan {
 impl ConsensusStore {
     /// Opens (creating if needed) a store in `dir`, and takes the directory
     /// for this store and its vote log ([`DirLock`]) before it reads or writes
-    /// anything else in it. The directory's own name is on the disk before.
+    /// anything else in it. The name of a directory made here
+    /// is on the disk before; where that fails there is no store.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let dir = dir.into();
         let missing = dir.ancestors().take_while(|at| !at.as_os_str().is_empty() && !at.exists()).count();
         std::fs::create_dir_all(&dir).map_err(io(&dir))?;
-        // Each new directory's name, and the name of this one in any case: a
-        // start that made it may have been cut off here.
-        for at in dir.ancestors().take(missing.max(1)) {
-            sync_parent(at)?;
+        if missing > 0 {
+            // Without a durable name the new directories go again, so that the
+            // next start does not find them as if they had one.
+            if let Err(error) = dir.ancestors().take(missing).try_for_each(sync_parent) {
+                for made in dir.ancestors().take(missing) {
+                    let _ = std::fs::remove_dir(made);
+                }
+                return Err(error);
+            }
+        } else {
+            // A start that made it may have been cut off here. The parent of
+            // one that is in use may be closed to this user.
+            match sync_parent(&dir) {
+                Err(StoreError::Io { path, source }) if source.kind() == std::io::ErrorKind::PermissionDenied => {
+                    warn!(target: "n42.h2.store", dir = %dir.display(), parent = %path.display(), %source,
+                        "the parent of the consensus directory cannot be opened: the directory's name is not synced here");
+                }
+                synced => synced?,
+            }
         }
         let lock = DirLock::take(&dir).map_err(|error| in_use(&dir, error))?;
         Ok(Self { dir, member: None, lock: Arc::new(lock) })

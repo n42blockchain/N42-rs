@@ -9,11 +9,14 @@
 //! end in good order with [`NO_ROOM_EXIT_CODE`], the reason as the last line.
 //! The meaning of `--room` is the one it has at the other client that has it.
 
+use std::ffi::CString;
 use std::io::{self, Write as _};
+use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tracing::error;
 
 /// The limit in MiB where `--room` says nothing. A full block of 30M gas takes
 /// about 0.55 MB, a checkpoint of the state tree about 20 MB.
@@ -81,8 +84,9 @@ impl Guard {
     /// The guard for `--room`; none for 0, which turns it off. The standard
     /// output and error are looked at too where they are files.
     pub fn new(room_mib: u64, places: impl IntoIterator<Item = PathBuf>) -> Option<Self> {
-        let _ = (room_mib, places);
-        None
+        let outputs = ["/proc/self/fd/1", "/proc/self/fd/2"].map(PathBuf::from);
+        let outputs = outputs.into_iter().filter(|path| std::fs::metadata(path).is_ok_and(|file| file.is_file()));
+        (room_mib > 0).then(|| Self::with_probe(room_mib, places.into_iter().chain(outputs).collect(), free_bytes))
     }
 
     /// A guard with another way to look, for tests.
@@ -93,8 +97,17 @@ impl Guard {
     /// Looks before anything is opened: an error is the last line of a start
     /// that is refused, for too little room or a disk that can't be looked at.
     pub fn check_start(&self, program: &str) -> Result<(), String> {
-        let _ = program;
-        Ok(())
+        let (least, failed) = self.look_at_all();
+        if let Some((place, err)) = failed {
+            return Err(format!(
+                "FATAL no room: {program} can't look at the disk of {}: {err}; nothing was signed, and it is not started again until that works (--room 0 turns this off)",
+                place.display()
+            ));
+        }
+        match least {
+            Some(room) if room.is_too_little() => Err(room.last_line(program)),
+            _ => Ok(()),
+        }
     }
 
     /// Looks while the program runs. The place with the least room, if any
@@ -102,21 +115,62 @@ impl Guard {
     /// looked at ends nothing: a signature waits for its record on the disk, so
     /// it is named, once a minute at most.
     pub fn look(&mut self) -> Option<Room> {
-        let _ = (&self.probe, SAY_FAILED_EVERY, self.failed_said);
-        None
+        let (least, failed) = self.look_at_all();
+        let failed = failed.map(|(place, err)| (place.to_owned(), err));
+        if let Some((place, err)) = failed
+            && self.failed_said.is_none_or(|said| said.elapsed() >= SAY_FAILED_EVERY)
+        {
+            self.failed_said = Some(Instant::now());
+            error!(target: "n42.room", place = %place.display(), %err, "can't look at how much room the disk has; going on");
+        }
+        if let Some(room) = least.as_ref().filter(|room| !room.is_too_little() && room.free_bytes < LITTLE_ROOM) {
+            error!(target: "n42.room", place = %room.place, free_mib = room.free_bytes >> 20, limit_mib = room.limit_bytes >> 20,
+                "little room is left on the disk; this member ends below the limit");
+        }
+        least
+    }
+
+    /// The place with the least room, and the first that can't be looked at.
+    fn look_at_all(&self) -> (Option<Room>, Option<(&Path, io::Error)>) {
+        let (mut least, mut failed) = (None::<Room>, None);
+        for place in &self.places {
+            match (self.probe)(place) {
+                Ok(free) if least.as_ref().is_none_or(|room| free < room.free_bytes) => {
+                    least = Some(Room { place: place.display().to_string(), free_bytes: free, limit_bytes: self.limit });
+                }
+                Ok(_) => {}
+                Err(err) => failed = failed.or(Some((place.as_path(), err))),
+            }
+        }
+        (least, failed)
     }
 }
 
 /// The bytes free for this user on the disk of `path`, or of the nearest
 /// directory above it that is there.
 pub fn free_bytes(path: &Path) -> io::Result<u64> {
-    let _ = path;
-    Err(io::ErrorKind::Unsupported.into())
+    let place = path.ancestors().find(|place| place.exists()).unwrap_or_else(|| Path::new("."));
+    let name = CString::new(place.as_os_str().as_bytes())?;
+    // SAFETY: `name` ends with a zero byte and lives over the call; `disk` is
+    // plain numbers, for which all zeros are valid, and is written by it.
+    let disk = unsafe {
+        let mut disk: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(name.as_ptr(), &raw mut disk) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        disk
+    };
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)] // the widths differ between systems
+    Ok((disk.f_bavail as u64).saturating_mul(disk.f_frsize as u64))
 }
 
 /// Writes `line` to the standard output and error, once where both are one
 /// file. No failure stops it: the disk of either may be full.
 pub fn say_last(line: &str) {
+    let file = |fd: &str| std::fs::metadata(fd).ok().map(|file| (file.dev(), file.ino()));
+    if file("/proc/self/fd/1") != file("/proc/self/fd/2") {
+        let _ = writeln!(io::stdout(), "{line}");
+    }
     let _ = writeln!(io::stderr(), "{line}");
 }
 

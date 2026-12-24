@@ -954,6 +954,23 @@ fn main() {
                             reth_provider::BlockHashReader::block_hash(&headers, number).ok().flatten()
                         })
                     };
+                    // Profile 1: gossiped transactions enter the pool as
+                    // external ones, by a method of their own on the
+                    // authenticated transport only; `eth_sendRawTransaction`
+                    // stays the users' door (`gossip_admission`).
+                    let add_gossiped: Option<n42::engine_ext::AddGossiped> = {
+                        use reth_provider::ChainSpecProvider;
+                        reth_chainspec::qmdb::is_profile1(ctx.provider().chain_spec().genesis()).then(|| {
+                            let pool = ctx.pool().clone();
+                            let add: n42::engine_ext::AddGossiped = std::sync::Arc::new(move |transactions| {
+                                let pool = pool.clone();
+                                Box::pin(async move {
+                                    n42_engine_types::gossip_admission::add_gossiped(&pool, transactions).await
+                                })
+                            });
+                            add
+                        })
+                    };
                     let engine_ext = N42EngineExt {
                         payloads: ctx.node().payload_builder_handle().clone(),
                         raw_endpoint,
@@ -963,6 +980,7 @@ fn main() {
                         blocks_by_range: Some(blocks_by_range),
                         import_range,
                         includability,
+                        add_gossiped,
                     };
 
                     // A QMDB chain proves state from the forest: `n42_getProof`

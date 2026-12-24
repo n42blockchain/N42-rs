@@ -66,7 +66,7 @@ fn ext(script: Script, raw_endpoint: Option<std::net::SocketAddr>) -> N42EngineE
             }
         }
     });
-    N42EngineExt { payloads: PayloadBuilderHandle::new(tx), raw_endpoint, in_memory_blocks: None, persisted_block: None, committed: None, blocks_by_range: None, import_range: None, includability: None }
+    N42EngineExt { payloads: PayloadBuilderHandle::new(tx), raw_endpoint, in_memory_blocks: None, persisted_block: None, committed: None, blocks_by_range: None, import_range: None, includability: None, add_gossiped: None }
 }
 
 #[tokio::test]
@@ -185,4 +185,21 @@ fn a_range_import_answer_has_the_shape_the_validator_reads() {
     assert_eq!(json["refused"], "block 4: bad");
     assert!(json["unavailable"].is_null());
     assert!(json["timesUs"].is_array());
+}
+
+#[tokio::test]
+async fn gossiped_transactions_are_answered_in_order_and_only_where_the_node_offers_the_door() {
+    let mut ext = ext(Script::Unknown, None);
+    let raw = |n: u8| Bytes::from(vec![n]);
+    let err = ext.add_gossiped_transactions(vec![raw(1)]).await.unwrap_err();
+    assert_eq!(err.code(), jsonrpsee::types::error::METHOD_NOT_FOUND_CODE, "as a node without the method");
+
+    ext.add_gossiped = Some(Arc::new(|transactions| {
+        Box::pin(async move { transactions.iter().map(|raw| (raw[0] == 2).then(|| "refused".to_owned())).collect() })
+    }));
+    let answers = ext.add_gossiped_transactions(vec![raw(1), raw(2), raw(3)]).await.unwrap();
+    assert_eq!(answers, [None, Some("refused".to_owned()), None]);
+
+    let err = ext.add_gossiped_transactions(vec![raw(1); MAX_GOSSIP_BATCH + 1]).await.unwrap_err();
+    assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
 }

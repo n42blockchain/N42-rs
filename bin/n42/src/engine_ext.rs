@@ -24,7 +24,7 @@ use jsonrpsee::{
     proc_macros::rpc,
     types::{error::INTERNAL_ERROR_CODE, ErrorObject},
 };
-use n42_engine_types::N42BuiltPayload;
+use n42_engine_types::{gossip_admission::MAX_GOSSIP_BATCH, N42BuiltPayload};
 use reth_payload_builder::PayloadBuilderHandle;
 use reth_payload_primitives::{BuiltPayload, PayloadKind, PayloadTypes};
 use serde::{Deserialize, Serialize};
@@ -130,7 +130,23 @@ pub trait N42EngineApi {
         &self,
         payloads: Vec<alloy_rpc_types_engine::ExecutionData>,
     ) -> RpcResult<Option<crate::catchup_import::RangeImport>>;
+
+    /// Adds transactions the validator heard on the fleet's gossip to the
+    /// pool as external ones (`n42_engine_types::gossip_admission`): EIP-2718
+    /// bytes in, one element per transaction out, in order, `null` for one
+    /// the pool took and otherwise the text `eth_sendRawTransaction` would
+    /// have answered. Offered on Profile 1; elsewhere it is answered "method
+    /// not found" and the validator hands them to `eth_sendRawTransaction`.
+    #[method(name = "addGossipedTransactions")]
+    async fn add_gossiped_transactions(&self, transactions: Vec<Bytes>) -> RpcResult<Vec<Option<String>>>;
 }
+
+/// Runs one [`N42EngineApi::add_gossiped_transactions`] call.
+pub type AddGossiped = std::sync::Arc<
+    dyn Fn(Vec<Bytes>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Option<String>>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// The most blocks one [`N42EngineApi::import_range`] call takes.
 pub const MAX_IMPORT_RANGE: usize = 1024;
@@ -203,6 +219,8 @@ pub struct N42EngineExt<T: PayloadTypes> {
     /// Profile 1: the includability verdict computed for a block with none
     /// stored (`p1_includability::verdict_or_compute`).
     pub includability: Option<IncludabilityOnDemand>,
+    /// The pool's door for gossiped transactions, on Profile 1.
+    pub add_gossiped: Option<AddGossiped>,
 }
 
 /// Computes a block's includability verdict on request; see
@@ -315,6 +333,24 @@ where
             ));
         }
         Ok(Some(import(payloads).await))
+    }
+
+    async fn add_gossiped_transactions(&self, transactions: Vec<Bytes>) -> RpcResult<Vec<Option<String>>> {
+        let Some(add) = self.add_gossiped.clone() else {
+            return Err(ErrorObject::owned(
+                jsonrpsee::types::error::METHOD_NOT_FOUND_CODE,
+                jsonrpsee::types::error::METHOD_NOT_FOUND_MSG,
+                Option::<()>::None,
+            ));
+        };
+        if transactions.len() > MAX_GOSSIP_BATCH {
+            return Err(ErrorObject::owned(
+                jsonrpsee::types::error::INVALID_PARAMS_CODE,
+                format!("{} transactions; at most {MAX_GOSSIP_BATCH} a call", transactions.len()),
+                Option::<()>::None,
+            ));
+        }
+        Ok(add(transactions).await)
     }
 }
 

@@ -92,7 +92,9 @@ impl Blocks {
     }
 
     fn contains(&self, block: BlockNumber) -> bool {
-        self.0.get(block as usize / 64).is_some_and(|word| word & (1 << (block % 64)) != 0)
+        self.0
+            .get(block as usize / 64)
+            .is_some_and(|word| word & (1 << (block % 64)) != 0)
     }
 
     fn iter(&self) -> impl Iterator<Item = BlockNumber> + '_ {
@@ -101,7 +103,10 @@ impl Blocks {
 
     /// The first few blocks of `self` that `other` lacks.
     fn missing_in(&self, other: &Self) -> Vec<BlockNumber> {
-        self.iter().filter(|block| !other.contains(*block)).take(5).collect()
+        self.iter()
+            .filter(|block| !other.contains(*block))
+            .take(5)
+            .collect()
     }
 }
 
@@ -120,7 +125,9 @@ impl Reach {
         )?;
         let tx = db.tx()?;
         let block = |key: &str| -> Result<Option<BlockNumber>> {
-            Ok(tx.get::<tables::StageCheckpoints>(key.to_string())?.map(|c| c.block_number))
+            Ok(tx
+                .get::<tables::StageCheckpoints>(key.to_string())?
+                .map(|c| c.block_number))
         };
         Ok(Self {
             tip: block("Finish")?.ok_or_else(|| eyre!("no Finish checkpoint"))?,
@@ -139,8 +146,9 @@ impl Reach {
 fn changed(files: &StaticFileProvider<EthPrimitives>, block: BlockNumber) -> Result<Vec<Address>> {
     let jar =
         files.get_segment_provider_for_block(StaticFileSegment::AccountChangeSets, block, None)?;
-    let offset =
-        jar.read_changeset_offset(block)?.ok_or_else(|| eyre!("no changeset of block {block}"))?;
+    let offset = jar
+        .read_changeset_offset(block)?
+        .ok_or_else(|| eyre!("no changeset of block {block}"))?;
     let mut cursor = jar.cursor()?;
     offset
         .changeset_range()
@@ -166,8 +174,16 @@ fn check(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
     let (tip, marker) = (reach.tip, reach.marker());
     println!(
         "tip {tip}; index marker {}{}",
-        reach.gap.map_or("none (index written with its blocks)".to_string(), |gap| gap.to_string()),
-        if reach.lagging { ", index written beside the batches" } else { "" }
+        reach
+            .gap
+            .map_or("none (index written with its blocks)".to_string(), |gap| {
+                gap.to_string()
+            }),
+        if reach.lagging {
+            ", index written beside the batches"
+        } else {
+            ""
+        }
     );
     ensure!(tip > 0, "no blocks");
 
@@ -176,7 +192,10 @@ fn check(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
         .build::<EthPrimitives>()
         .wrap_err("static files")?;
     let highest = files.get_highest_static_file_block(StaticFileSegment::AccountChangeSets);
-    ensure!(highest >= Some(tip), "changesets reach block {highest:?}, the tip is {tip}");
+    ensure!(
+        highest >= Some(tip),
+        "changesets reach block {highest:?}, the tip is {tip}"
+    );
     let parts: Vec<Mutex<HashMap<Address, Blocks>>> = (0..256).map(|_| Mutex::default()).collect();
     let rows = (0..=tip)
         .into_par_iter()
@@ -193,7 +212,10 @@ fn check(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
         })
         .collect::<Result<Vec<_>>>()?;
     let truth: Vec<HashMap<Address, Blocks>> = parts.into_iter().map(Mutex::into_inner).collect();
-    let last_loaded = rows.iter().rposition(|rows| *rows >= LOADED).unwrap_or_default() as u64;
+    let last_loaded = rows
+        .iter()
+        .rposition(|rows| *rows >= LOADED)
+        .unwrap_or_default() as u64;
     let mut accounts: Vec<Address> = truth.iter().flat_map(|part| part.keys().copied()).collect();
     accounts.sort_unstable();
     println!(
@@ -203,7 +225,11 @@ fn check(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
         accounts.len(),
         start.elapsed().as_secs_f64()
     );
-    ensure!(accounts.len() >= SAMPLE, "only {} changed accounts: no sample", accounts.len());
+    ensure!(
+        accounts.len() >= SAMPLE,
+        "only {} changed accounts: no sample",
+        accounts.len()
+    );
 
     let mut differences = 0u64;
     let mut differ = |what: String| {
@@ -214,10 +240,14 @@ fn check(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
     };
     let must_reach = through.max(last_loaded);
     if marker <= must_reach {
-        differ(format!("the index is complete below block {marker} only, not through {must_reach}"));
+        differ(format!(
+            "the index is complete below block {marker} only, not through {must_reach}"
+        ));
     }
     if tip < must_reach || marker > tip + 1 {
-        differ(format!("marker {marker} and block {must_reach} against the tip {tip}"));
+        differ(format!(
+            "marker {marker} and block {must_reach} against the tip {tip}"
+        ));
     }
 
     // What the index says: every row, in key order.
@@ -252,7 +282,9 @@ fn check(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
             let more = matches!(rows.peek(), Some(Ok((next, _))) if next.key == address);
             let highest = key.highest_block_number;
             if more && Some(highest) != last || !more && highest != u64::MAX {
-                differ(format!("{address}: shard key {highest}, last entry {last:?}"));
+                differ(format!(
+                    "{address}: shard key {highest}, last entry {last:?}"
+                ));
             }
             if !more {
                 break;
@@ -261,16 +293,23 @@ fn check(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
         }
         sharded += u64::from(shards > 1);
         let Some(truth) = truth[usize::from(address[0])].get(&address) else {
-            differ(format!("{address}: no block changed it, but the index has {shards} rows"));
+            differ(format!(
+                "{address}: no block changed it, but the index has {shards} rows"
+            ));
             continue;
         };
         let mut expected = Blocks::default();
-        truth.iter().filter(|block| *block < marker).for_each(|block| {
-            expected.insert(block);
-        });
+        truth
+            .iter()
+            .filter(|block| *block < marker)
+            .for_each(|block| {
+                expected.insert(block);
+            });
         let (missing, extra) = (expected.missing_in(&below), below.missing_in(&expected));
         if !missing.is_empty() || !extra.is_empty() {
-            differ(format!("{address}: not in the index {missing:?}, only in the index {extra:?}"));
+            differ(format!(
+                "{address}: not in the index {missing:?}, only in the index {extra:?}"
+            ));
         }
         checked += 1;
         entries += expected.len();
@@ -279,7 +318,9 @@ fn check(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
     for address in &accounts {
         let first = truth[usize::from(address[0])][address].iter().next();
         if !seen.contains_key(address) && first.is_some_and(|block| block < marker) {
-            differ(format!("{address}: changed in block {first:?}, but the index has no row"));
+            differ(format!(
+                "{address}: changed in block {first:?}, but the index has no row"
+            ));
         }
     }
 
@@ -294,9 +335,12 @@ fn check(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
     for address in &sample {
         let mut found = Blocks::default();
         for (_, shard) in index.account_history_shards(*address)? {
-            shard.iter().filter(|block| *block < marker).for_each(|block| {
-                found.insert(block);
-            });
+            shard
+                .iter()
+                .filter(|block| *block < marker)
+                .for_each(|block| {
+                    found.insert(block);
+                });
         }
         let truth = &truth[usize::from(address[0])][address];
         if (0..marker).any(|block| truth.contains(block) != found.contains(block)) {
@@ -315,11 +359,16 @@ fn check(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
             }
             unchanged += 1;
             if !index.account_history_shards(address)?.is_empty() {
-                differ(format!("{address}: no block changed it, but the index has a row"));
+                differ(format!(
+                    "{address}: no block changed it, but the index has a row"
+                ));
             }
         }
     }
-    ensure!(checked > 0 && entries > 0 && unchanged > 0, "nothing was compared");
+    ensure!(
+        checked > 0 && entries > 0 && unchanged > 0,
+        "nothing was compared"
+    );
 
     println!(
         "sample (seed {seed}): {SAMPLE} drawn and the {} changed most ({} to {} times), \
@@ -356,22 +405,34 @@ impl Rows {
             .map(|b| (word(&b[..8]), word(&b[8..])))
             .take(tip as usize + 1)
             .collect();
-        ensure!(blocks.len() as u64 == tip + 1, "changesets of {} blocks", blocks.len());
+        ensure!(
+            blocks.len() as u64 == tip + 1,
+            "changesets of {} blocks",
+            blocks.len()
+        );
         let offsets = File::open(path.with_extension("off"))?;
         let mut width = [0];
         offsets.read_exact_at(&mut width, 0)?;
         ensure!(width == [8], "offsets of {width:?} bytes");
-        Ok(Self { data: File::open(&path)?, offsets, blocks })
+        Ok(Self {
+            data: File::open(&path)?,
+            offsets,
+            blocks,
+        })
     }
 
     /// The addresses of the rows `from..to` of a block.
     fn read(&self, block: BlockNumber, from: u64, to: u64) -> Result<Vec<Address>> {
         let first = self.blocks[block as usize].0;
         let mut offsets = vec![0; (to - from + 1) as usize * 8];
-        self.offsets.read_exact_at(&mut offsets, 1 + (first + from) * 8)?;
+        self.offsets
+            .read_exact_at(&mut offsets, 1 + (first + from) * 8)?;
         let offsets: Vec<u64> = offsets.chunks_exact(8).map(word).collect();
         let (start, end) = (offsets[0], offsets[offsets.len() - 1]);
-        ensure!(start <= end && end - start <= (to - from) * 200, "offsets of block {block}");
+        ensure!(
+            start <= end && end - start <= (to - from) * 200,
+            "offsets of block {block}"
+        );
         let mut data = vec![0; (end - start) as usize];
         self.data.read_exact_at(&mut data, start)?;
         let addresses = offsets
@@ -383,7 +444,10 @@ impl Rows {
                     .ok_or_else(|| eyre!("a short row in block {block}"))
             })
             .collect::<Result<Vec<_>>>()?;
-        ensure!(addresses.is_sorted(), "rows of block {block} are not sorted by address");
+        ensure!(
+            addresses.is_sorted(),
+            "rows of block {block} are not sorted by address"
+        );
         Ok(addresses)
     }
 
@@ -399,7 +463,10 @@ impl Rows {
         let mut margin = 250;
         loop {
             let guess = (*place * len as f64) as u64;
-            let (from, to) = (guess.saturating_sub(margin).min(len), (guess + margin).min(len));
+            let (from, to) = (
+                guess.saturating_sub(margin).min(len),
+                (guess + margin).min(len),
+            );
             let rows = self.read(block, from, to)?;
             // Both ends must be seen, or be the block's own.
             let low = from == 0 || rows.first().is_some_and(|first| *first < range.0);
@@ -419,14 +486,25 @@ impl Rows {
 
 /// A little-endian number.
 fn word(bytes: &[u8]) -> u64 {
-    bytes.iter().rev().fold(0, |word, byte| word << 8 | u64::from(*byte))
+    bytes
+        .iter()
+        .rev()
+        .fold(0, |word, byte| word << 8 | u64::from(*byte))
 }
 
 /// This process's processor time in seconds and its reads in MB: asked for, and from the disk.
 fn cost() -> Result<(f64, f64, f64)> {
     let stat = std::fs::read_to_string("/proc/self/stat")?;
-    let fields = stat.rsplit(')').next().unwrap_or_default().split_whitespace();
-    let ticks: f64 = fields.skip(11).take(2).filter_map(|ticks| ticks.parse::<f64>().ok()).sum();
+    let fields = stat
+        .rsplit(')')
+        .next()
+        .unwrap_or_default()
+        .split_whitespace();
+    let ticks: f64 = fields
+        .skip(11)
+        .take(2)
+        .filter_map(|ticks| ticks.parse::<f64>().ok())
+        .sum();
     let io = std::fs::read_to_string("/proc/self/io")?;
     let mb = |name: &str| {
         io.lines()
@@ -441,7 +519,10 @@ fn light(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
     let start = Instant::now();
     let reach = Reach::read(copy)?;
     let (tip, marker) = (reach.tip, reach.marker());
-    println!("tip {tip}; index marker {:?}; written beside the batches: {}", reach.gap, reach.lagging);
+    println!(
+        "tip {tip}; index marker {:?}; written beside the batches: {}",
+        reach.gap, reach.lagging
+    );
     let rows = Rows::open(copy, tip)?;
     let last_loaded = rows.blocks.iter().rposition(|(_, rows)| *rows >= LOADED);
     let last_loaded = last_loaded.ok_or_else(|| eyre!("no loaded block"))? as u64;
@@ -460,8 +541,15 @@ fn light(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
         ranges.push((low, high));
     }
     let always = rows.blocks[tip as usize].1;
-    ensure!((1..=100).contains(&always), "the last block changed {always} accounts");
-    ranges.extend(rows.read(tip, 0, always)?.into_iter().map(|address| (address, address)));
+    ensure!(
+        (1..=100).contains(&always),
+        "the last block changed {always} accounts"
+    );
+    ranges.extend(
+        rows.read(tip, 0, always)?
+            .into_iter()
+            .map(|address| (address, address)),
+    );
 
     // Reading by position gives what the node's own reader gives, on the last loaded block too.
     let files = StaticFileProviderBuilder::read_only(copy.join("static_files"))
@@ -469,7 +557,10 @@ fn light(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
         .wrap_err("static files")?;
     for block in [last_loaded, tip] {
         let own = rows.read(block, 0, rows.blocks[block as usize].1)?;
-        ensure!(own == changed(&files, block)?, "the rows of block {block} are read wrongly");
+        ensure!(
+            own == changed(&files, block)?,
+            "the rows of block {block} are read wrongly"
+        );
     }
 
     let index = rocksdb(copy, true)?;
@@ -482,7 +573,9 @@ fn light(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
         }
     };
     if marker <= must_reach || tip < must_reach || marker > tip + 1 {
-        differ(format!("marker {marker}, block {must_reach} to be reached, tip {tip}"));
+        differ(format!(
+            "marker {marker}, block {must_reach} to be reached, tip {tip}"
+        ));
     }
     for range in &ranges {
         let mut truth: BTreeMap<Address, Blocks> = BTreeMap::new();
@@ -504,7 +597,10 @@ fn light(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
             *shards += 1;
             for block in shard.iter() {
                 if last.is_some_and(|last| last >= block) || block > tip {
-                    differ(format!("{}: entry {block} after {last:?}, tip {tip}", key.key));
+                    differ(format!(
+                        "{}: entry {block} after {last:?}, tip {tip}",
+                        key.key
+                    ));
                 } else {
                     blocks.insert(block);
                 }
@@ -512,7 +608,10 @@ fn light(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
             }
             let highest = key.highest_block_number;
             if highest != u64::MAX && Some(highest) != *last {
-                differ(format!("{}: shard key {highest}, last entry {last:?}", key.key));
+                differ(format!(
+                    "{}: shard key {highest}, last entry {last:?}",
+                    key.key
+                ));
             }
         }
         for address in truth.keys().chain(found.keys()).collect::<BTreeSet<_>>() {
@@ -521,7 +620,11 @@ fn light(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
             let claimed = found.get(address).map_or(&none, |(blocks, ..)| blocks);
             for block in 0..marker.min(tip + 1) {
                 if changed.contains(block) != claimed.contains(block) {
-                    let which = if changed.contains(block) { "not" } else { "only" };
+                    let which = if changed.contains(block) {
+                        "not"
+                    } else {
+                        "only"
+                    };
                     differ(format!("{address}: block {block} is {which} in the index"));
                 }
             }
@@ -532,7 +635,10 @@ fn light(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
             sharded += u64::from(found.get(address).is_some_and(|(.., shards)| *shards > 1));
         }
     }
-    ensure!(accounts >= SAMPLE as u64 && entries > 0, "only {accounts} accounts: no sample");
+    ensure!(
+        accounts >= SAMPLE as u64 && entries > 0,
+        "only {accounts} accounts: no sample"
+    );
     let (cpu, asked, disk) = cost()?;
     println!(
         "sample (seed {seed}): all accounts in {RANGES} address ranges (the first from {}) and \
@@ -554,12 +660,15 @@ fn light(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
 /// Puts one fault into a copy.
 fn spoil(copy: &Path, fault: &str, n: u64) -> Result<()> {
     if fault == "marker" {
-        let db = open_db(copy.join("db"), DatabaseArguments::new(ClientVersion::default()))?;
+        let db = open_db(
+            copy.join("db"),
+            DatabaseArguments::new(ClientVersion::default()),
+        )?;
         let tx = db.tx_mut()?;
         tx.put::<tables::StageCheckpoints>(GAP.to_string(), StageCheckpoint::new(n))?;
         tx.commit()?;
         println!("marker set to {n}");
-        return Ok(())
+        return Ok(());
     }
     let index = rocksdb(copy, false)?;
     // The n-th row.
@@ -574,7 +683,9 @@ fn spoil(copy: &Path, fault: &str, n: u64) -> Result<()> {
             println!("{}: entry {gone} removed", key.key);
         }
         "add" => {
-            let new = (1..).find(|block| !blocks.contains(block)).unwrap_or_default();
+            let new = (1..)
+                .find(|block| !blocks.contains(block))
+                .unwrap_or_default();
             blocks.push(new);
             blocks.sort_unstable();
             println!("{}: entry {new} added", key.key);
@@ -584,7 +695,7 @@ fn spoil(copy: &Path, fault: &str, n: u64) -> Result<()> {
             address[19] ^= 1;
             index.put::<tables::AccountsHistory>(ShardedKey::new(address, u64::MAX), &shard)?;
             println!("{address}: a row added");
-            return Ok(())
+            return Ok(());
         }
         _ => bail!("unknown fault {fault}"),
     }
@@ -595,9 +706,15 @@ fn spoil(copy: &Path, fault: &str, n: u64) -> Result<()> {
 fn run() -> Result<bool> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let [command, copy, rest @ ..] = args.as_slice() else { bail!("see the head of the source") };
+    let [command, copy, rest @ ..] = args.as_slice() else {
+        bail!("see the head of the source")
+    };
     let copy = Path::new(copy);
-    ensure!(copy.join("SCRATCH-COPY").is_file(), "{} is not a scratch copy", copy.display());
+    ensure!(
+        copy.join("SCRATCH-COPY").is_file(),
+        "{} is not a scratch copy",
+        copy.display()
+    );
     match (*command, rest) {
         ("check", [through]) => check(copy, through.parse()?, 20_261_224),
         ("check", [through, "--seed", seed]) => check(copy, through.parse()?, seed.parse()?),

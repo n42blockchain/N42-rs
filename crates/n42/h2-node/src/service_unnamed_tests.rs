@@ -1723,6 +1723,11 @@ async fn a_waiting_block_is_served_by_hash() {
 async fn holding_back(domain: QcDomain, damaged: bool, dir: &std::path::Path) -> (Stage, Block) {
     let stage = Stage::at_view_2(1).await;
     let block = stage.block_on(&stage.base.1, 1, 7);
+    (holding_back_for(stage, &block, domain, damaged, dir), block)
+}
+
+/// `stage` restarted with such a certificate for `block`.
+fn holding_back_for(stage: Stage, block: &Block, domain: QcDomain, damaged: bool, dir: &std::path::Path) -> Stage {
     let mut qc = stage.qc(4, block.0);
     if damaged {
         qc.aggregate_signature = stage.quorum(b"another message");
@@ -1732,7 +1737,7 @@ async fn holding_back(domain: QcDomain, damaged: bool, dir: &std::path::Path) ->
     rig.svc = rig.svc.with_block_journal(crate::block_journal::BlockJournal::open(dir).expect("journal"));
     rig.svc.engine.restore_entry_certificates_with_domains([(EntryCertificate::Qc(qc), domain)]);
     assert_eq!(rig.svc.engine.withheld_entry(), !damaged, "the restore drops one that does not verify");
-    (Stage { rig, schedule, base }, block)
+    Stage { rig, schedule, base }
 }
 
 /// The block of an entry certificate that is held back is named by it,
@@ -1765,6 +1770,38 @@ async fn a_withheld_block_only_the_store_has_is_executed() {
         }
         assert!(stage.rig.svc.imported.contains(&block.0), "{domain:?}");
         assert_eq!(executions(&stage, block.0), 1, "{domain:?}: started by one road");
+    }
+}
+
+/// The block of a withheld certificate may be executed and still not count as
+/// imported (its time is past what this node's clock lets it vote for, and the
+/// execution layer came with a snapshot, so the block is not taken from there).
+/// Two roads then come back to it, the re-check of the certificate and the
+/// open blocks: they share one growing pause, so that it runs at 0, 0.75 and
+/// 2.25 s in the first 4 s and not once more for the second road.
+#[tokio::test]
+async fn a_withheld_block_that_makes_no_progress_is_started_at_one_shared_pause() {
+    for domain in [QcDomain::Vote, QcDomain::Unknown] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let stage = Box::pin(Stage::at_view_2(1)).await;
+        let mut header = unsealed(&stage.schedule, stage.base.0, Some(&stage.base.1), 1, 7);
+        header.timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("now").as_secs() + 3_600;
+        n42_h2_consensus::seal_header(&mut header, &stage.rig.keys[schedule_index(&stage.schedule, 1)]).expect("seal");
+        let rlp = n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None);
+        let block: Block = (header.hash_slow(), header, rlp.into());
+        let mut stage = Box::new(holding_back_for(stage, &block, domain, false, dir.path()));
+        stage.rig.el.set_behaviour(MockBehaviour { lowest_available: block.1.number + 1, ..Default::default() });
+        stage.rig.svc.remember_block(block.0, &block.1);
+        stage.rig.svc.remember_body(block.0, block.2.clone());
+        let end = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < end {
+            within(stage.rig.svc.recheck_withheld_entry()).await;
+            stage.drain().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!stage.rig.svc.imported.contains(&block.0), "{domain:?}");
+        let ran = executions(&stage, block.0);
+        assert!((2..=3).contains(&ran), "{domain:?}: {ran}");
     }
 }
 

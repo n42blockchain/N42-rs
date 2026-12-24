@@ -1162,6 +1162,22 @@ fn a_halted_member_is_refused() {
     whole.sealed.export().expect("without them it is a whole record");
 }
 
+/// The halt that a member took over with its own handover file, whether it can be
+/// read or not: no further file is made before it is over.
+#[test]
+fn a_member_whose_handed_halt_stands_is_refused() {
+    let whole = whole();
+    let halt = super::halt::TakenHalt { file: B256::repeat_byte(1), block: whole.commit.hash, height: 10, qc: None };
+    halt.take(&whole.sealed.dir).expect("written");
+    let named = |err: HandoverError| matches!(&err, HandoverError::NotWhole(why) if why.contains("that halt is not over"));
+    assert!(named(whole.sealed.refused()));
+    std::fs::write(whole.sealed.dir.join(super::halt::HALT_FILE), b"{").expect("written");
+    assert!(named(whole.sealed.refused()));
+    halt.take(&whole.sealed.dir).expect("written");
+    super::halt::end(&whole.sealed.dir).expect("over");
+    whole.sealed.export().expect("over, it is a whole record");
+}
+
 /// Leaves the halt on `block` in the sealed directory, as the running member does.
 fn halted_on(dir: &Path, block: &Block, number: Option<u64>, holder: u64) -> crate::execution_halt::RefusedCommit {
     let refused = crate::execution_halt::RefusedCommit {

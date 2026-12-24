@@ -388,10 +388,11 @@ fn look_in(store: ConsensusStore, member: &Member, follower: bool) -> Result<Loo
     // What the numbers say.
     let marked = mark.as_ref().ok().and_then(Option::as_ref).map_or(0, |mark| mark.floor);
     let held_floor = evidence.as_ref().and_then(|evidence| evidence.floor).unwrap_or(0).max(marked);
+    let request = store.vote_floor_request().ok().flatten().unwrap_or(0);
     let known = store.views_that_can_be_read();
     let signed = evidence.as_ref().filter(|_| whole).map(|evidence| {
         let heard = [&evidence.own_key, &evidence.own_halt].into_iter().flatten().map(|record| record.view).max().unwrap_or(0);
-        evidence.signed.max(heard).max(held_floor)
+        evidence.signed.max(heard).max(held_floor).max(request)
     });
     if signed.is_none() {
         notes.push(match known.iter().max_by_key(|(_, view)| *view) {
@@ -399,7 +400,6 @@ fn look_in(store: ConsensusStore, member: &Member, follower: bool) -> Result<Loo
             None => "signed: no file here names a view, which does not say that the key never signed".to_owned(),
         });
     }
-    let request = store.vote_floor_request().ok().flatten().unwrap_or(0);
     let (floor, needs) = match start {
         Some(FloorStart::Floor(floor) | FloorStart::AbstainForLock(floor)) => (floor, 0),
         Some(FloorStart::AbstainUnder(floor)) => (floor, floor),

@@ -163,6 +163,9 @@ pub fn export_halted(
     if halts.safety {
         return not_whole("the member halted on a safety violation, and the directory holds its evidence".to_owned());
     }
+    if !matches!(super::halt::standing(dir), Ok(None)) {
+        return not_whole("the member is halted by the handover file it was started from, and that halt is not over".to_owned());
+    }
     let mut halted_execution = match (halts.execution, halted_on) {
         (false, None) => None,
         (false, Some(block)) => {

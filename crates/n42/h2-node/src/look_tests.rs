@@ -306,6 +306,19 @@ fn a_view_heard_elsewhere_stays_in_the_highest_signed_one() {
     assert_eq!((looked.restart, looked.signed), (Restart::Yes, Some(140)));
 }
 
+/// A floor that an unfinished start asked for counts beside a halt too: the
+/// highest signed view is not below the floor given.
+#[test]
+fn a_floor_asked_for_counts_in_a_halted_directory() {
+    let dir = new_dir();
+    signed(dir.path(), 100);
+    refused_commit(dir.path());
+    assert_eq!((seen(dir.path()).signed, seen(dir.path()).given), (Some(100), 0));
+    std::fs::write(dir.path().join("vote-floor-request"), b"N42-VOTE-FLOOR-REQUEST 5000\n").expect("written");
+    let looked = seen(dir.path());
+    assert_eq!((looked.restart, looked.signed, looked.given), (Restart::No, Some(5000), 5000), "{:?}", looked.notes);
+}
+
 /// Each halt is seen by any of its files, the gravest one is named, and the notes
 /// name all of them.
 #[test]

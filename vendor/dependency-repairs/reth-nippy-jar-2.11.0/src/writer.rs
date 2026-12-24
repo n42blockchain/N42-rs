@@ -58,7 +58,7 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
     /// It will **always** attempt to heal any inconsistent state when called.
     pub fn new(jar: NippyJar<H>) -> Result<Self, NippyJarError> {
         let (data_file, offsets_file, is_created) =
-            Self::create_or_open_files(jar.data_path(), &jar.offsets_path())?;
+            Self::create_or_open_files(jar.data_path(), &jar.offsets_path(), &jar.config_path())?;
 
         let (jar, data_file, offsets_file) = if is_created {
             // Makes sure we don't have dangling data and offset files when we just created the file
@@ -134,22 +134,27 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
     fn create_or_open_files(
         data: &Path,
         offsets: &Path,
+        config: &Path,
     ) -> Result<(File, File, bool), NippyJarError> {
-        let is_created = !data.exists() || !offsets.exists();
+        let (has_data, has_offsets) = (data.try_exists()?, offsets.try_exists()?);
+        let is_created = !has_data || !has_offsets;
         // First byte of the offset file is the size of one offset in bytes. The last offset should
         // always represent the data file len, which is 0 on creation.
         let mut fresh = [0; 1 + OFFSET_SIZE_BYTES as usize];
         fresh[0] = OFFSET_SIZE_BYTES;
 
-        if !data.exists() && offsets.exists() {
-            // N42: left by a `delete` that ended after the data file. Nothing behind the fresh
-            // start may stay, and it goes before there is a data file for it to be read with.
+        // N42: a `delete` that ended after the data file leaves the offsets and the config. They go
+        // before there is a data file for them to be read with.
+        if !has_data && config.try_exists()? {
+            std::fs::remove_file(config)?;
+        }
+        if !has_data && has_offsets {
             let mut offsets_file = OpenOptions::new().write(true).open(offsets)?;
             offsets_file.write_all(&fresh)?;
             offsets_file.set_len(fresh.len() as u64)?;
         }
 
-        if !data.exists() {
+        if !has_data {
             // File::create is write-only (no reading possible)
             File::create(data)?;
         }
@@ -157,7 +162,7 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
         let mut data_file = OpenOptions::new().read(true).write(true).open(data)?;
         data_file.seek(SeekFrom::End(0))?;
 
-        if !offsets.exists() {
+        if !has_offsets {
             // File::create is write-only (no reading possible)
             File::create(offsets)?;
         }

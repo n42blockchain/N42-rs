@@ -31,15 +31,19 @@ pub(super) fn set_unfinished_file_aside(dir: &Path) -> io::Result<()> {
         }
     }
     let len = |path: &Path| -> io::Result<u64> {
-        Ok(if path.exists() { fs::metadata(path)?.len() } else { 0 })
+        Ok(if path.try_exists()? { fs::metadata(path)?.len() } else { 0 })
     };
-    let finished = |data: &Path| data.with_extension(CONFIG_FILE_EXTENSION).exists();
     for files in segments.values_mut() {
         files.sort_unstable();
-        let Some(((_, data), before)) = files.split_last() else { continue };
+        let Some((_, data)) = files.last() else { continue };
+        let mut unfinished = Vec::new();
+        for (_, data) in files.iter() {
+            if !data.with_extension(CONFIG_FILE_EXTENSION).try_exists()? {
+                unfinished.push(data);
+            }
+        }
         let offsets = data.with_extension("off");
-        if finished(data) ||
-            before.iter().any(|(_, data)| !finished(data)) ||
+        if unfinished != [data] ||
             len(data)? > 0 ||
             len(&offsets)? > FRESH_OFFSETS_LEN ||
             // Made only after the `.conf`: the file was finished once.
@@ -49,9 +53,12 @@ pub(super) fn set_unfinished_file_aside(dir: &Path) -> io::Result<()> {
         }
         warn!(target: "providers::static_file", file = %data.display(), "Setting aside an empty static file without a .conf, left by a kill or a full disk");
         // The data file last: as long as it is there, the next start does this again.
-        for path in [&offsets, data].into_iter().filter(|path| path.exists()) {
+        for path in [&offsets, data] {
+            if !path.try_exists()? {
+                continue
+            }
             let mut aside = format!("{}.aside", path.display());
-            while Path::new(&aside).exists() {
+            while Path::new(&aside).try_exists()? {
                 aside.push('+');
             }
             fs::rename(path, aside)?;

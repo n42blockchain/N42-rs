@@ -38,6 +38,9 @@ impl VoteLogWriter for Records {
     fn record_commit_vote(&self, view: u64, _: &QuorumCertificate) -> ConsensusResult<()> {
         self.note("commit vote", view)
     }
+    fn record_timeout(&self, view: u64, _: &QuorumCertificate) -> ConsensusResult<()> {
+        self.note("timeout", view)
+    }
     fn record_view(&self, view: u64) -> ConsensusResult<()> {
         self.note("view", view)
     }
@@ -77,7 +80,7 @@ async fn member(name: &str, me: usize) -> Member {
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let path = crate::safety_halt::evidence_path(&dir);
     let (mut rig, records) = started(&keys, &set, me, &path).await;
-    rig.svc.committed_head_started = true;
+    (rig.svc.committed_head_started, rig.svc.layer_patient) = (true, false);
     let (hash, header, _) = block(1, ID.genesis_hash);
     let mut other = header.clone();
     other.timestamp += 1;

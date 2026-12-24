@@ -2090,6 +2090,8 @@ async fn a_restart_goes_by_the_rows_where_the_links_do_not_reach_the_commit() {
             }
             rig.svc.committed_head_looked = None;
             rig.svc.fill_committed_head_links().await;
+            // The question goes with the drain.
+            drained(&mut rig).await;
         }
         assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(if later { three.0 } else { commit }), "{later}: later it takes the headers");
         assert_eq!(rig.svc.engine.locked_qc().block_hash, top);
@@ -2485,6 +2487,7 @@ async fn a_start_without_the_last_block_serves_no_other_block_in_its_place() {
 /// with its child: what only the execution layer has executed in between.
 struct Gap {
     rig: Rig,
+    records: Arc<Records>,
     dir: std::path::PathBuf,
     three: (B256, Header),
     between: Vec<(B256, Header)>,
@@ -2502,7 +2505,7 @@ async fn gap(name: &str, gap: u64) -> Gap {
     }
     let top = block_with_qc(4 + gap, parent, 9, Vec::new());
     let child = block_with_qc(5 + gap, top.0, 10, Vec::new());
-    Gap { rig: m.rig, dir: m.dir, three, between, top, child }
+    Gap { rig: m.rig, records: m.records, dir: m.dir, three, between, top, child }
 }
 
 /// The body of `block` is here, and the layer has executed it.
@@ -2529,15 +2532,16 @@ fn propose(rig: &mut Rig, top: B256, child: B256) {
 /// executed them: the vote for its child leaves in the view of the proposal,
 /// whether the commit was known before its block came, before that was executed
 /// or after. Where these blocks are on the layer's chain, one answer is enough
-/// however many they are, and none of their headers is read. Where they are not,
-/// as none is before its commit is carried out, the headers are read by hash
-/// down to the chain.
+/// however many they are, and none of their headers is read, but the one next
+/// below the commit's block while the layer has not executed that. Where they
+/// are not, as none is before its commit is carried out, the headers are read by
+/// hash down to the chain.
 #[tokio::test]
 async fn a_vote_above_a_gap_the_layer_has_executed_leaves_in_the_same_view() {
     for (between, on_chain) in [(1, true), (64, true), (5_000, true), (1, false), (64, false), (5_000, false)] {
         for order in ["before its body", "before its execution", "after it"] {
             let what = format!("{between} blocks between, on the layer's chain {on_chain}, the commit comes {order}");
-            let Gap { mut rig, dir, three, between, top, child } = gap("gap-same-view", between).await;
+            let Gap { mut rig, dir, three, between, top, child, .. } = gap("gap-same-view", between).await;
             hold(&rig, &three.1);
             let executed = |rig: &mut Rig, block: &(B256, Header)| {
                 hold_as(rig, &block.1, on_chain);
@@ -2576,8 +2580,11 @@ async fn a_vote_above_a_gap_the_layer_has_executed_leaves_in_the_same_view() {
             let answers = if on_chain { 1 } else { between.len().div_ceil(512) + 1 };
             assert!(asked <= answers + 1, "{what}: {asked} questions");
             if on_chain {
-                assert!(rig.svc.engine.header_link(&between[0].0).is_none(), "{what}: not by the headers");
-                assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(three.0), "{what}");
+                let read = between.iter().filter(|(hash, _)| rig.svc.engine.header_link(hash).is_some()).count();
+                assert_eq!(read, usize::from(order == "before its execution"), "{what}: not by the headers");
+                // One header may be the whole way down.
+                let placed = if read == between.len() { top.0 } else { three.0 };
+                assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(placed), "{what}");
             }
             assert!(rig.svc.safety_halt().is_none(), "{what}");
             let _ = std::fs::remove_dir_all(&dir);
@@ -2644,7 +2651,7 @@ async fn a_late_answer_of_the_layer_lets_the_vote_go() {
 /// it answers the votes go on.
 #[tokio::test]
 async fn a_silent_layer_holds_the_vote_and_nothing_else() {
-    let Gap { mut rig, dir, top, .. } = asking("silent-layer", Duration::MAX).await;
+    let Gap { mut rig, records, dir, top, .. } = asking("silent-layer", Duration::MAX).await;
     let (from, reads) = (std::time::Instant::now(), rig.el.block_reads());
     // The view timer of this member is a second long.
     let timed_out = async {
@@ -2654,9 +2661,13 @@ async fn a_silent_layer_holds_the_vote_and_nothing_else() {
     };
     within(timed_out).await;
     while rig.svc.engine.current_view() == 10 && from.elapsed() < Duration::from_millis(3_500) {
-        let _ = tokio::time::timeout(Duration::from_millis(200), rig.svc.step()).await.map(|step| step.expect("a step"));
-        assert!(rig.svc.engine.last_voted_view() < 10, "no answer lets nothing go");
+        // Longer than one look of this loop at the layer may last.
+        let _ = tokio::time::timeout(Duration::from_millis(600), rig.svc.step()).await.map(|step| step.expect("a step"));
     }
+    // The watermark of the votes rises with the Timeout: the records tell them apart.
+    let written = records.take();
+    assert!(written.contains(&("timeout", 10)), "{written:?}");
+    assert!(!written.iter().any(|(kind, view)| kind.contains("vote") && *view >= 10), "no answer lets nothing go: {written:?}");
     assert_eq!(rig.svc.engine.current_phase(), n42_h2_consensus::Phase::TimedOut, "the Timeout left");
     let asked = rig.el.block_reads() - reads;
     assert!((1..=6).contains(&asked), "{asked} more reads in {:?}", from.elapsed());
@@ -2720,7 +2731,7 @@ async fn an_answer_counts_only_for_what_was_asked() {
 async fn a_vote_above_a_gap_the_layer_does_not_show_waits_for_the_headers() {
     for (layer, beside) in [("does not answer", false), ("has another", false), ("has another", true)] {
         let what = format!("the layer {layer}, the headers beside {beside}");
-        let Gap { mut rig, dir, three, mut between, mut top, mut child } = gap("gap-waits", 1).await;
+        let Gap { mut rig, dir, three, mut between, mut top, mut child, .. } = gap("gap-waits", 1).await;
         let other = block_with_qc(3, three.1.parent_hash, 8, Vec::new());
         if beside {
             between = vec![block_with_qc(4, other.0, 7, Vec::new())];

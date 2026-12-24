@@ -866,7 +866,7 @@ impl ConsensusEngine {
         }
         if timed_out {
             tracing::info!(target: "n42::cl::timeout", view, "AM42: on entry, this view is already timed out; waiting for its TC");
-            let timeout = self.own_timeout_message(view);
+            let timeout = self.sign_own_timeout(view)?;
             self.emit(EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(timeout)))?;
             return Ok(true);
         }

@@ -117,6 +117,13 @@ impl RoundState {
         self.last_commit_voted_view
     }
 
+    /// Whether `view` is the current view and this node timed out of it. The
+    /// phase changes before the Timeout's record is written, so it also
+    /// covers a view whose record is still outstanding.
+    fn timed_out_in(&self, view: ViewNumber) -> bool {
+        view == self.current_view && self.phase == Phase::TimedOut
+    }
+
     /// Returns `true` if this node has NOT yet voted in the given view.
     /// After returning `true`, the caller MUST call `record_vote(view)` before
     /// actually broadcasting the vote, to prevent double-voting after a crash.
@@ -125,7 +132,13 @@ impl RoundState {
     /// watermark (no Round-1 vote at or below a view this node commit-voted
     /// in). The E7a timeout view needs no comparison of its own:
     /// [`Self::record_timeout`] raises both watermarks to it.
+    ///
+    /// Nor in the current view once it is timed out, whether or not the
+    /// Timeout is recorded yet.
     pub fn may_vote_in(&self, view: ViewNumber) -> bool {
+        if self.timed_out_in(view) {
+            return false;
+        }
         if view > self.last_voted_view && view <= self.last_commit_voted_view {
             tracing::debug!(
                 target: "n42::cl::voting",
@@ -181,7 +194,13 @@ impl RoundState {
     /// so `view > last_commit_voted_view` already refuses every view at or
     /// below a Timeout, and `view >= last_voted_view` is the only new check.
     /// A Round-1 vote in `view` itself still permits the CommitVote in it.
+    ///
+    /// Nor in the current view once it is timed out, as in
+    /// [`Self::may_vote_in`].
     pub fn may_commit_vote_in(&self, view: ViewNumber) -> bool {
+        if self.timed_out_in(view) {
+            return false;
+        }
         if view < self.last_voted_view {
             tracing::debug!(
                 target: "n42::cl::voting",

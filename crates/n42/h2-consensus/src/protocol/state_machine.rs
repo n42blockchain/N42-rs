@@ -9035,3 +9035,7 @@ mod committed_head_tests;
 #[cfg(test)]
 #[path = "state_machine_timeout_copy_tests.rs"]
 mod timeout_copy_tests;
+
+#[cfg(test)]
+#[path = "state_machine_timeout_record_tests.rs"]
+mod timeout_record_tests;

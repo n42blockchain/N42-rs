@@ -26,6 +26,7 @@ members = [
     "crates/n42/fusaka",
     "crates/n42/merkle_db_rs",
     "crates/n42/bmt-core",
+    "crates/n42/disk-room",
     "crates/n42/h2-primitives",
     "crates/n42/h2-wire",
     "crates/n42/h2-consensus",
@@ -252,6 +253,7 @@ n42-qmdb-reth = { path = "crates/n42/qmdb-reth" }
 n42-deferred-reverts = { path = "crates/n42/deferred-reverts" }
 n42-sharded-output = { path = "crates/n42/sharded-output" }
 n42-core-layout = { path = "crates/n42/core-layout" }
+n42-disk-room = { path = "crates/n42/disk-room" }
 n42-env = { path = "crates/n42/env" }
 n42-tx-ingest = { path = "crates/n42/tx-ingest" }
 n42-tx-queue = { path = "crates/n42/tx-queue" }

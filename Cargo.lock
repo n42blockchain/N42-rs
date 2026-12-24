@@ -7227,6 +7227,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "n42-disk-room"
+version = "2.1.5"
+dependencies = [
+ "libc",
+ "serde",
+ "tracing",
+]
+
+[[package]]
 name = "n42-ef-tests"
 version = "2.1.5"
 dependencies = [

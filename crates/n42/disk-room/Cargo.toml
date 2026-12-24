@@ -1,0 +1,17 @@
+[package]
+name = "n42-disk-room"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Free-space guard of a member: how much room its disks have left, and when it has to end"
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+tracing.workspace = true

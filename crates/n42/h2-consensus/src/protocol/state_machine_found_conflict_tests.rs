@@ -953,3 +953,35 @@ fn a_first_commit_is_kept_only_with_its_own_certificate() {
     let kept = e.compared_first_commit().expect("kept");
     assert_eq!((kept.0, kept.1), ((C, 1), own));
 }
+
+/// A later commit whose links lead down to a lock that the execution layer's
+/// chain joined to the first commit is placed, and a block above it is on the
+/// placed chain, with the headers below the lock still missing. Without such a
+/// lock neither is.
+#[test]
+fn a_commit_above_a_lock_joined_by_rows_is_placed() {
+    let (five, six, seven) = (b(0x55), b(0x56), b(0x57));
+    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+        for joined in [true, false] {
+            let mut m = joined_by_rows(1, true);
+            let base = if joined { A4 } else { b(0x54) };
+            assert_eq!(m.e.placed_commit().map(|(hash, ..)| hash), Some(C));
+            for step in order {
+                match step {
+                    0 => m.e.note_header_link(five, 5, base).expect("link"),
+                    1 => m.e.note_header_link(six, 6, five).expect("link"),
+                    _ => {
+                        let qc = m.commit(6, six);
+                        m.e.note_verified_commit(six, qc).expect("a later commit");
+                    }
+                }
+            }
+            m.e.note_header_link(seven, 7, six).expect("link");
+            assert_eq!(m.e.placed_commit().map(|(hash, ..)| hash), Some(if joined { six } else { C }), "{order:?}");
+            assert_eq!(m.e.on_placed_chain(seven), joined, "{order:?}");
+        }
+        let mut m = joined_by_rows(1, true);
+        m.e.note_header_link(five, 5, A4).expect("link");
+        assert!(m.e.on_placed_chain(five), "no commit itself");
+    }
+}

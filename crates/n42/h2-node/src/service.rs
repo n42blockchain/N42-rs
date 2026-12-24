@@ -847,6 +847,12 @@ pub struct H2Service<E> {
     /// Verified commits not carried out yet: their blocks are not shown to
     /// stand on the placed commit ([`Self::hold_commit`]).
     held_commits: Vec<QuorumCertificate>,
+    /// When `Self::placed_held_commit` last looked, and at which of the
+    /// engine's counts of changes.
+    held_looked: Option<(u64, std::time::Instant)>,
+    /// How many commits were given up of too many that wait, and when that
+    /// was last said.
+    held_lost: (u64, Option<std::time::Instant>),
     /// When `Self::return_head_to_placed` last looked.
     head_looked: Option<std::time::Instant>,
     /// The checkpoint names a later commit than the marker: the run before
@@ -2630,6 +2636,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             committed_head_wait_on: n42_h2_consensus::CommittedHead::Unavailable,
             committed_head_marker_written: None,
             held_commits: Vec::new(),
+            held_looked: None,
+            held_lost: (0, None),
             head_looked: None,
             restored_waiting: false,
             committed_head_wait: None,

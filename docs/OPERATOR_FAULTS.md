@@ -450,6 +450,9 @@ Operator:
 
 Nothing else is to be done until the answer to the report is there.
 
+`what this node had moved for the commit it carried out …` names a commit, the marker,
+the head and the height at the halt: send the line with the report.
+
 `a verified commit was waiting for its headers at the halt`: send it too.
 
 `SAFETY HALT: a safety-halt evidence file is present but cannot be read …`: the halt all

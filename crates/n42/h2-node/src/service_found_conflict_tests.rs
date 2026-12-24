@@ -456,12 +456,17 @@ struct Moving {
     then: MockExecutionLayer,
     reads: std::sync::atomic::AtomicUsize,
     after: usize,
+    /// The reads from here on fail.
+    fails: usize,
 }
 
 #[async_trait::async_trait]
 impl ExecutionLayer for Moving {
     async fn block_by_number(&self, number: u64) -> Result<Option<ChainBlock>, ElError> {
         let read = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if read >= self.fails {
+            return Err(ElError::new("no answer"));
+        }
         if read < self.after { self.first.block_by_number(number).await } else { self.then.block_by_number(number).await }
     }
     async fn new_payload(&self, _: alloy_rpc_types_engine::ExecutionData) -> Result<alloy_rpc_types_engine::PayloadStatus, ElError> {
@@ -512,8 +517,21 @@ async fn rows_read_while_the_chain_moves_say_nothing() {
             then: layer(&[&other, &other_top]),
             reads: std::sync::atomic::AtomicUsize::new(0),
             after,
+            fails: usize::MAX,
         });
         assert_eq!(H2Service::<Moving>::el_joins(&el, (low, 1), (top, 2)).await, expected, "after {after} reads");
+    }
+    // A read that fails says nothing either, whichever it is; nor does a
+    // height the layer has no block at.
+    for (fails, gap) in [(0, false), (1, false), (2, false), (3, false), (usize::MAX, true)] {
+        let el = Arc::new(Moving {
+            first: if gap { layer(&[&top_header]) } else { layer(&[&low_header, &top_header]) },
+            then: layer(&[]),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            after: usize::MAX,
+            fails,
+        });
+        assert_eq!(H2Service::<Moving>::el_joins(&el, (low, 1), (top, 2)).await, None, "fails from {fails}, gap {gap}");
     }
 }
 

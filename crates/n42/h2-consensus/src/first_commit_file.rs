@@ -132,8 +132,8 @@ pub fn write(path: &Path, record: &FirstCommitRecord) -> std::io::Result<()> {
 
 /// Moves a file that cannot be read aside, before another is written in its
 /// place: to `first-commit.bin.damaged`, or the first free one of
-/// `first-commit.bin.damaged.1` and on. Returns where it is now.
-pub fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+/// `first-commit.bin.damaged.1` and on. Returns where it is now; none when it is gone already.
+pub fn set_aside(path: &Path) -> std::io::Result<Option<PathBuf>> {
     let dir = path.parent().ok_or_else(|| std::io::Error::other("the file has no directory"))?;
     let names = std::iter::once(format!("{FIRST_COMMIT_FILE}.damaged"))
         .chain((1..1_000).map(|at| format!("{FIRST_COMMIT_FILE}.damaged.{at}")));
@@ -141,9 +141,12 @@ pub fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
         match std::fs::symlink_metadata(&kept) {
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::rename(path, &kept)?;
+                match std::fs::rename(path, &kept) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    moved => moved?,
+                }
                 std::fs::File::open(dir)?.sync_all()?;
-                return Ok(kept);
+                return Ok(Some(kept));
             }
             Err(err) => return Err(err),
         }
@@ -200,6 +203,20 @@ mod tests {
         assert!(read(&path).is_err());
         remove(&path).unwrap();
         assert_eq!(read(&path).unwrap(), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_moved_away_already_is_done() {
+        let dir = std::env::temp_dir().join(format!("n42-first-commit-aside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = first_commit_path(&dir.join(crate::committed_head_marker::MARKER_FILE));
+        assert_eq!(set_aside(&path).unwrap(), None);
+        for name in ["first-commit.bin.damaged", "first-commit.bin.damaged.1"] {
+            std::fs::write(&path, name).unwrap();
+            assert_eq!(set_aside(&path).unwrap(), Some(dir.join(name)));
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), name.as_bytes());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1891,7 +1891,7 @@ async fn waiting(keys: &[BlsSecretKey], set: &ValidatorSet, view: u64, lock: Quo
 }
 
 /// A Round-1 QC of `block` in `view`.
-fn round1_qc(rig: &Rig, set: &ValidatorSet, view: u64, block: B256) -> QuorumCertificate {
+pub(super) fn round1_qc(rig: &Rig, set: &ValidatorSet, view: u64, block: B256) -> QuorumCertificate {
     let message = rig.svc.engine.signing_profile().vote_message(view, block);
     let mut votes = n42_h2_consensus::protocol::quorum::VoteCollector::new(view, block, 4);
     for signer in 0..3u32 {
@@ -2335,6 +2335,13 @@ async fn ch_a_damaged_record_is_kept_when_another_is_written() {
         assert_eq!(std::fs::read(case.dir.join(kept)).expect("kept"), damage);
     }
     assert_eq!(std::fs::read(case.dir.join("first-commit.bin.damaged")).expect("kept"), b"first");
+    // Taken away by the operator before the member writes its own.
+    let mut rig = case.start().await;
+    std::fs::remove_file(&path).expect("taken away");
+    (rig.svc.first_commit_kept, rig.svc.first_commit_damaged) = (None, true);
+    rig.svc.try_keep_first_commit();
+    assert!(first_commit_file::read(&path).expect("readable").is_some());
+    assert!(!case.dir.join("first-commit.bin.damaged.2").exists());
     let _ = std::fs::remove_dir_all(&case.dir);
 }
 

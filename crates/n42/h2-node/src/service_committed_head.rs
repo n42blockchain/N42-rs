@@ -59,6 +59,9 @@ use crate::sync_safety::{Certified, HaltKind, Origin, SyncHalt};
 /// Verified commits held until their headers place them.
 const MAX_HELD_COMMITS: usize = 16;
 
+/// How often commits given up of too many that wait are counted in the log.
+const LOST_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Why a pulled block is not made the execution layer's head.
 pub(super) const NOT_ON_PLACED_CHAIN: &str = "the block is not shown to stand on this node's committed chain";
 
@@ -253,9 +256,6 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let Err(err) = self.engine.note_header_link(block_hash, header.number, header.parent_hash) {
             report_engine_error(&err, "committed-head link", &mut self.fatal);
         }
-        if let Ok(extra) = n42_h2_consensus::HeaderExtra::decode(&header.extra_data) {
-            self.engine.note_pulled_view(block_hash, extra.view);
-        }
         // The anchor is a verified commit itself, above this block: until the
         // pull has reached it, only what extends it or the lock's block goes.
         for commit in [qc.block_hash, block_hash] {
@@ -343,6 +343,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         if !self.engine.committed_head_rule_active() {
             return true;
         }
+        // Shown to stand on the placed commit by now, whether or not it was
+        // when its certificate came.
+        self.engine.place_commit(block_hash, commit_qc);
         if self.check_committed_head_conflict() {
             return false;
         }
@@ -404,8 +407,29 @@ impl<E: ExecutionLayer> H2Service<E> {
             let others = (1..self.held_commits.len()).filter(|at| Some(self.held_commits[*at].view) != highest);
             if let Some(lowest) = others.min_by_key(|at| self.held_commits[*at].view) {
                 let lost = self.held_commits.remove(lowest);
-                error!(target: "n42.h2.node", block = %lost.block_hash, view = lost.view, kept = MAX_HELD_COMMITS,
-                    "too many verified commits wait for their headers; this one is not carried out by itself any more");
+                let first = self.held_lost.1.is_none();
+                self.held_lost.0 += 1;
+                self.held_lost.1.get_or_insert_with(std::time::Instant::now);
+                if first && self.catch_up.is_some() {
+                    warn!(target: "n42.h2.node", block = %lost.block_hash, view = lost.view, kept = MAX_HELD_COMMITS,
+                        "a pull is running and more verified commits wait for their headers than are held; this one is carried out with a later one (further ones are counted once a minute)");
+                } else if first {
+                    error!(target: "n42.h2.node", block = %lost.block_hash, view = lost.view, kept = MAX_HELD_COMMITS,
+                        "too many verified commits wait for their headers; this one is not carried out by itself any more (further ones are counted once a minute)");
+                }
+            }
+        }
+    }
+
+    /// Counts, once a minute, the commits given up since the last line.
+    pub(super) fn say_lost_commits(&mut self, now: std::time::Instant) {
+        if let (count, Some(at)) = self.held_lost
+            && now.saturating_duration_since(at) >= LOST_EVERY
+        {
+            self.held_lost = (0, (count > 0).then_some(now));
+            if count > 0 {
+                warn!(target: "n42.h2.node", count, kept = MAX_HELD_COMMITS, waiting = self.held_commits.len(),
+                    "verified commits that waited for their headers were given up in the last minute; a later one carries them out");
             }
         }
     }
@@ -416,10 +440,16 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.held_commits.is_empty() || self.halt_on_found_conflict() {
             return None;
         }
+        // Only a header or a placed commit changes the answer.
+        let (now, changes) = (std::time::Instant::now(), self.engine.committed_head_changes());
+        if self.held_looked.is_some_and(|(looked, at)| looked == changes && now.saturating_duration_since(at) < LOOK_EVERY) {
+            return None;
+        }
         let engine = &self.engine;
         let (placed, held): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.held_commits).into_iter().partition(|qc| engine.on_placed_chain(qc.block_hash));
         self.held_commits = held;
+        self.held_looked = Some((changes, now));
         let highest = placed.into_iter().max_by_key(|qc| qc.view)?;
         // One carried out meanwhile covers it.
         let number = self.known_height(&highest.block_hash);
@@ -427,9 +457,17 @@ impl<E: ExecutionLayer> H2Service<E> {
         (!covered).then_some(highest)
     }
 
-    /// Names, at a halt, what verified commits that were not carried out had
-    /// moved while their headers were missing.
+    /// Names, at a halt, what stays where it is: the commit carried out and
+    /// what follows it, and what commits that were not carried out had moved
+    /// while their headers were missing.
     pub(super) fn say_held_commits(&mut self) {
+        if let (Some(conflict), Some((placed, height, qc))) = (self.engine.committed_head_conflict(), self.engine.placed_commit()) {
+            let (lock, last) = (self.engine.locked_qc(), self.engine.last_committed_qc());
+            error!(target: "n42.h2.node", %placed, height, view = qc.view, other = %conflict.other.0, other_view = conflict.other_qc.view,
+                marker = ?self.committed_head_marker_written, head = %self.driver.head(), committed_height = ?self.committed_height,
+                lock = %lock.block_hash, lock_view = lock.view, last_commit = %last.block_hash, last_commit_view = last.view,
+                "what this node had moved for the commit it carried out before the other one was found: the marker, the execution layer's head and tags, the height served; none of it is taken back");
+        }
         for held in std::mem::take(&mut self.held_commits) {
             let (lock, last) = (self.engine.locked_qc(), self.engine.last_committed_qc());
             error!(target: "n42.h2.node", block = %held.block_hash, view = held.view,
@@ -474,14 +512,13 @@ impl<E: ExecutionLayer> H2Service<E> {
             return true;
         };
         let beside = self.engine.beside_placed_chain(block_hash);
-        if !beside && (number < at || self.engine.extends_placed_chain(block_hash) || self.engine.on_placed_chain(block_hash)) {
+        if !beside && (number < at || self.engine.on_placed_chain(block_hash)) {
             return true;
         }
         if !beside {
             self.note_el_links(block_hash, at, Some(placed)).await;
         }
-        let joined = !self.check_committed_head_conflict()
-            && (self.engine.extends_placed_chain(block_hash) || self.engine.on_placed_chain(block_hash));
+        let joined = !self.check_committed_head_conflict() && self.engine.on_placed_chain(block_hash);
         if !joined {
             warn!(target: "n42.h2.node", number, %block_hash, %placed, placed_height = at,
                 "a pulled block is not shown to stand on the committed chain; the execution layer's head stays");
@@ -583,9 +620,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         // The one a start could not read is kept for whoever looks into it.
         if self.first_commit_damaged && record.is_some() {
-            let kept = first_commit_file::set_aside(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+            if let Some(kept) = first_commit_file::set_aside(&path).map_err(|err| format!("{}: {err}", path.display()))? {
+                warn!(target: "n42.h2.node", kept = %kept.display(), "the unreadable record of the first commit is moved aside: keep it and report it");
+            }
             self.first_commit_damaged = false;
-            warn!(target: "n42.h2.node", kept = %kept.display(), "the unreadable record of the first commit is moved aside: keep it and report it");
         }
         match &record {
             Some(record) => first_commit_file::write(&path, record),
@@ -728,6 +766,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             self.try_keep_first_commit();
             self.say_unmet_commit();
+            self.say_lost_commits(now);
             self.say_committed_head();
         }
         for _ in 0..64 {

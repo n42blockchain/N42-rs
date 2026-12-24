@@ -1479,20 +1479,9 @@ impl ConsensusEngine {
         !self.committed_head.active || self.committed_head.placed_covers(block)
     }
 
-    /// Whether links lead from `block` down to the placed commit, whatever
-    /// other commit waits for its header.
-    pub fn extends_placed_chain(&self, block: B256) -> bool {
-        self.committed_head.active && self.committed_head.extends_placed(block)
-    }
-
     /// Whether links show `block` on another chain than the placed commit's.
     pub fn beside_placed_chain(&self, block: B256) -> bool {
         self.committed_head.active && self.committed_head.beside_placed(block)
-    }
-
-    /// The view a pulled block was made in, by its hash-checked header.
-    pub const fn note_pulled_view(&mut self, block: B256, view: ViewNumber) {
-        self.committed_head.note_pulled_view(block, view);
     }
 
     /// Takes the commit an earlier run had placed (its marker's), verified by
@@ -1501,6 +1490,20 @@ impl ConsensusEngine {
         if self.committed_head.active {
             self.committed_head.restore_placed(hash, height, qc);
         }
+    }
+
+    /// The commit `hash` with its verified certificate becomes the placed one
+    /// when links show it above that on its chain; on another chain it is the
+    /// conflict ([`Self::committed_head_conflict`]).
+    pub fn place_commit(&mut self, hash: B256, qc: &QuorumCertificate) {
+        if self.committed_head.active {
+            self.committed_head.place(hash, qc);
+        }
+    }
+
+    /// Counts what can change where a commit stands: links and placed commits.
+    pub const fn committed_head_changes(&self) -> u64 {
+        self.committed_head.changes()
     }
 
     /// Two verified commits on different chains, if the rule found them:

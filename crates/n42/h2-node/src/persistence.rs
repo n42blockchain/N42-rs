@@ -910,6 +910,14 @@ impl ConsensusStore {
         }
     }
 
+    /// The locks the checkpoint and the vote record hold, the lower one too,
+    /// which [`Self::load`] leaves out. One may be a commit whose block still
+    /// waited for its place.
+    pub fn recorded_locks(&self) -> Result<Vec<QuorumCertificate>, StoreError> {
+        let checkpoint = self.read_checkpoint()?.map(|checkpoint| checkpoint.locked_qc);
+        Ok(checkpoint.into_iter().chain(self.read_log()?.locked_qc).filter(|lock| lock.view > 0).collect())
+    }
+
     /// The checkpoint file (`consensus-checkpoint.json`), for log lines.
     pub fn checkpoint_path(&self) -> PathBuf {
         self.dir.join(CHECKPOINT_FILE)
@@ -2191,6 +2199,32 @@ mod vote_floor_request_tests {
         store.begin_vote_floor_request(None).expect("the journal holds it");
         assert_eq!(store.floor_start(None, ElHead::GENESIS).expect("start"), FloorStart::Floor(100));
         assert!(!store.vote_floor_request_path().exists());
+    }
+
+    /// The start takes the higher of the two locks on disk; the lower one is
+    /// there to be read too, whichever file holds it.
+    #[test]
+    fn both_recorded_locks_are_read() {
+        let lock = |view: u64| QuorumCertificate { view, block_hash: alloy_primitives::B256::with_last_byte(view as u8), ..QuorumCertificate::genesis() };
+        for (checkpoint_lock, logged) in [(8, 10), (10, 8)] {
+            let dir = Scratch::new("both-locks");
+            let store = ConsensusStore::open(&dir.0).expect("open");
+            assert!(store.recorded_locks().expect("nothing yet").is_empty());
+            store.vote_log().expect("the vote log").record_vote(10, &lock(logged)).expect("recorded");
+            store
+                .save(&ConsensusCheckpoint {
+                    view: 11,
+                    locked_qc: lock(checkpoint_lock),
+                    last_committed_qc: QuorumCertificate::genesis(),
+                    consecutive_timeouts: 0,
+                    last_voted_view: 0,
+                    last_commit_voted_view: 0,
+                })
+                .expect("saved");
+            assert_eq!(store.load().expect("loads").expect("a state").locked_qc.view, 10);
+            let views: Vec<u64> = store.recorded_locks().expect("read").iter().map(|lock| lock.view).collect();
+            assert_eq!(views, [checkpoint_lock, logged]);
+        }
     }
 
     #[test]

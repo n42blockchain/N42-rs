@@ -636,6 +636,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // CP1: whether a consensus journal decides this start (then the
         // snapshot anchor is not read).
         let mut journal_present = false;
+        let mut recorded_locks = Vec::new();
         // The highest view the disk names, for a floor that is collected.
         let mut disk_view = 0;
         let el = EngineApiClient::new(HttpTransport::new(el_url.clone(), jwt, Duration::from_secs(8))?);
@@ -678,6 +679,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let epochs = n42_h2_consensus::EpochManager::new(validator_set.clone());
                 let loaded = store.load()?;
+                // Before the start writes any.
+                recorded_locks = store.recorded_locks()?;
                 // The checkpoint's last committed QC is checked before anything
                 // is written (the vote floor, the journal, the checkpoint): one
                 // that does not verify is corrupt local consensus state, and
@@ -980,7 +983,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 journal_present,
                 stored,
                 start.anchor_present || start.anchor_read_error.is_some(),
-            ));
+            ))
+            .with_recorded_locks(recorded_locks);
         if let Some((qc, headers)) = start.anchor_commit.clone() {
             service = service.with_start_anchor(qc, headers);
         }

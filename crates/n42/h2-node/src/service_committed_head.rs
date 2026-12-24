@@ -208,6 +208,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         self
     }
 
+    /// The locks the store holds ([`crate::persistence::ConsensusStore::recorded_locks`]):
+    /// those that verify as commits are sources of the start.
+    #[must_use]
+    pub fn with_recorded_locks(mut self, locks: Vec<QuorumCertificate>) -> Self {
+        self.recorded_locks = locks;
+        self
+    }
+
     /// Turns the committed-head rule on without the rest of Profile 1's vote
     /// rules. Not a production switch (`h2_validator` enables the rule only
     /// through `with_vote_rules(VoteRules::PROFILE1)`): the multi-node tests
@@ -1366,9 +1374,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         // A lock that is a CommitQC: a commit the vote record holds, though it
         // may never have reached the marker or a checkpoint.
-        let lock = self.engine.locked_qc();
-        if lock.view > 0 && sources.iter().all(|(_, qc)| qc.block_hash != lock.block_hash) && self.engine.verify_commit_qc_strict(lock).is_ok() {
-            sources.push(("vote-record", lock.clone()));
+        // Of several locks and of the entry record too the lower ones: a
+        // PrepareQC is no commit and is left out.
+        let recorded = std::mem::take(&mut self.recorded_locks).into_iter().map(|qc| ("recorded-lock", qc));
+        let entries = self.engine.restored_entry_commits().iter().map(|qc| ("entry-record", qc.clone()));
+        for (what, qc) in std::iter::once(("vote-record", self.engine.locked_qc().clone())).chain(recorded).chain(entries).collect::<Vec<_>>() {
+            if qc.view > 0 && sources.iter().all(|(_, known)| known.block_hash != qc.block_hash) && self.engine.verify_commit_qc_strict(&qc).is_ok() {
+                sources.push((what, qc));
+            }
         }
         let anchor = self.start_anchor.take();
         let no_anchor = anchor.is_none() && !record.anchor_file;

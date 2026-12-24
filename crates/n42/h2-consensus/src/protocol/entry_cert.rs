@@ -68,6 +68,8 @@ pub struct EntryState {
     /// The maximal certificate in the journal (written by this process, or
     /// restored at start).
     journalled: Option<EntryCertificate>,
+    /// The commit QCs of the slots restored at the start, lower ones too.
+    restored_commits: Vec<QuorumCertificate>,
     /// Ruling 52 (e): the views behind this one a valid Timeout arrived for
     /// ([`super::views_behind`]).
     pub(super) views_behind: std::collections::BTreeMap<ViewNumber, super::views_behind::Wish>,
@@ -208,6 +210,14 @@ impl ConsensusEngine {
     ) {
         let mut best = self.entry.journalled.take();
         for (cert, tag) in certs {
+            let qc = match &cert {
+                EntryCertificate::Qc(qc) => Some(qc),
+                EntryCertificate::Tc(tc) => Some(&tc.high_qc),
+                EntryCertificate::Jc(_) => None,
+            };
+            if let Some(qc) = qc.filter(|qc| self.verify_commit_qc_strict(qc).is_ok()) {
+                self.entry.restored_commits.push(qc.clone());
+            }
             match self.verify_restored_entry(&cert, tag) {
                 Ok(domain) => match &cert {
                     EntryCertificate::Qc(qc) => self.record_qc_domain(qc, domain),
@@ -301,6 +311,11 @@ impl ConsensusEngine {
     #[cfg(test)]
     pub(super) fn entry_journal_for_tests(&mut self, cert: EntryCertificate) {
         self.entry.journalled = Some(cert);
+    }
+
+    /// The verified commit QCs the entry record held at the start.
+    pub fn restored_entry_commits(&self) -> &[QuorumCertificate] {
+        &self.entry.restored_commits
     }
 
     /// The maximal journalled certificate.

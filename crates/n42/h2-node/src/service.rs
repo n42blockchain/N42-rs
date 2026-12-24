@@ -863,6 +863,9 @@ pub struct H2Service<E> {
     /// The CP1 anchor this node was seeded from at start: verified and bound
     /// to the snapshot; its QC and headers, a committed-head source.
     start_anchor: Option<(QuorumCertificate, Vec<(B256, Header)>)>,
+    /// The locks on disk at the start, not verified yet
+    /// ([`Self::with_recorded_locks`]).
+    recorded_locks: Vec<QuorumCertificate>,
     /// What the consensus directory held at start.
     start_record: committed_head::StartRecord,
     /// The restored lock's block while it is not held here (see
@@ -2642,6 +2645,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             restored_waiting: false,
             committed_head_wait: None,
             start_anchor: None,
+            recorded_locks: Vec::new(),
             start_record: committed_head::StartRecord::default(),
             restored_lock_block: None,
             sync_head: None,

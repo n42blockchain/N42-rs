@@ -1427,6 +1427,14 @@ fn the_logs_are_a_condition() {
         std::fs::write(&log, text).expect("log");
         assert!(matches!(whole.sealed.refused(), HandoverError::Logs(_)), "{what}");
     }
+    // Beside one that has all that is asked for.
+    std::fs::write(&log, &fresh).expect("log");
+    let packed = whole.sealed.root.path().join("node.log.1.zst");
+    for magic in [&b"\x1f\x8b"[..], b"\x28\xb5\x2f\xfd", b"\xfd7zXZ", b"BZh"] {
+        std::fs::write(&packed, [magic, b"..."].concat()).expect("log");
+        let both = export(&whole.sealed.dir, &whole.sealed.out(), &member(), &[log.clone(), packed.clone()], 0);
+        assert!(matches!(both, Err(HandoverError::Logs(why)) if why.contains("compressed")));
+    }
     // Where the reports alone end nothing the line says so.
     let line = "INFO journal missing, vote floor 88 (W0 63, N0 64 from 3 members); nothing is signed until a commit above it is durable w0=63\n";
     std::fs::write(&log, format!("{fresh}{line}")).expect("log");

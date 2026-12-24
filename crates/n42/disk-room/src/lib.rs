@@ -145,24 +145,39 @@ impl Guard {
     /// looked at ends nothing: a signature waits for its record on the disk, so
     /// it is named, once a minute at most.
     pub fn look(&mut self) -> Option<Room> {
-        if let Some(line) = self.tell() {
-            aside(move || warn!(target: "n42.room", "{line}"));
-        }
-        let (least, failed) = self.look_at_all();
-        let failed = failed.map(|(place, err)| (place.to_owned(), err));
-        if let Some((place, err)) = failed
-            && self.failed_said.is_none_or(|said| said.elapsed() >= SAY_FAILED_EVERY)
-        {
-            self.failed_said = Some(Instant::now());
-            aside(move || error!(target: "n42.room", place = %place.display(), %err, "can't look at how much room the disk has; going on"));
-        }
-        if let Some(room) = least.clone().filter(|room| !room.is_too_little() && room.free_bytes < LITTLE_ROOM) {
+        let (least, lines) = self.look_and_tell();
+        if !lines.is_empty() {
             aside(move || {
-                error!(target: "n42.room", place = %room.place, free_mib = room.free_bytes >> 20, limit_mib = room.limit_bytes >> 20,
-                    "little room is left on the disk; this member ends below the limit");
+                for (is_error, line) in lines {
+                    if is_error {
+                        error!(target: "n42.room", "{line}");
+                    } else {
+                        warn!(target: "n42.room", "{line}");
+                    }
+                }
             });
         }
         least
+    }
+
+    /// One look and all its lines, the errors marked and first: they go to the
+    /// log together, so that none is left out behind another.
+    fn look_and_tell(&mut self) -> (Option<Room>, Vec<(bool, String)>) {
+        let (least, failed) = self.look_at_all();
+        let failed = failed.map(|(place, err)| format!("can't look at how much room the disk of {} has: {err}; going on", place.display()));
+        let mut lines = Vec::new();
+        if let Some(line) = failed
+            && self.failed_said.is_none_or(|said| said.elapsed() >= SAY_FAILED_EVERY)
+        {
+            self.failed_said = Some(Instant::now());
+            let _ = line;
+        }
+        if let Some(room) = least.as_ref().filter(|room| !room.is_too_little() && room.free_bytes < LITTLE_ROOM) {
+            let (free, limit) = (room.free_bytes >> 20, room.limit_bytes >> 20);
+            lines.push((true, format!("little room is left on the disk of {}: {free} MiB free; this member ends below {limit} MiB", room.place)));
+        }
+        lines.extend(self.tell().map(|line| (false, line)));
+        (least, lines)
     }
 
     /// The place with the least room, and the first that can't be looked at.

@@ -180,3 +180,22 @@ fn a_log_that_blocks_holds_no_look() {
     ended.recv_timeout(Duration::from_secs(5)).expect("neither line holds the caller");
     drop(go_on);
 }
+
+#[test]
+fn all_lines_of_one_look_go_together_and_the_failed_look_is_the_first() {
+    let probe = |path: &Path| match path.to_str() {
+        Some("/a") => Err(io::ErrorKind::PermissionDenied.into()),
+        Some("/b") => Ok(3000 * MIB),
+        _ => Ok(0),
+    };
+    let mut guard = Guard::with_probe(1024, places(), probe).only_tell(Some("/log".into()));
+    let (room, lines) = guard.look_and_tell();
+    assert_eq!(room.expect("a reading").place, "/b");
+    let wanted = [(true, "can't look at how much room the disk of /a"), (true, "little room is left on the disk of /b"), (false, "/log")];
+    assert_eq!(lines.len(), wanted.len(), "{lines:?}");
+    for ((is_error, line), (wanted_error, part)) in lines.iter().zip(wanted) {
+        assert!(*is_error == wanted_error && line.contains(part), "{part} in {line}");
+    }
+    let (_, lines) = guard.look_and_tell();
+    assert!(lines.len() == 1 && lines[0].1.contains("/b"), "the others once a minute: {lines:?}");
+}

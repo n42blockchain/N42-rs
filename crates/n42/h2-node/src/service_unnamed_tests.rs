@@ -33,10 +33,10 @@ enum Road {
 const ROADS: [Road; 4] = [Road::Topic, Road::Push, Road::Fetch, Road::Direct];
 
 /// One member of four with block 1 (`base`, view 1) imported.
-struct Stage {
-    rig: Rig,
-    schedule: ProposerSchedule,
-    base: Block,
+pub(super) struct Stage {
+    pub(super) rig: Rig,
+    pub(super) schedule: ProposerSchedule,
+    pub(super) base: Block,
 }
 
 impl Stage {
@@ -71,14 +71,14 @@ impl Stage {
     }
 
     /// At view 2, the base certified.
-    async fn at_view_2(tenure: u64) -> Self {
+    pub(super) async fn at_view_2(tenure: u64) -> Self {
         let mut stage = Self::new(tenure).await;
         stage.certify(1, stage.base.0).await;
         assert_eq!(stage.rig.svc.engine.current_view(), 2);
         stage
     }
 
-    fn block_on(&self, parent: &Header, view: u64, salt: u64) -> Block {
+    pub(super) fn block_on(&self, parent: &Header, view: u64, salt: u64) -> Block {
         let key = &self.rig.keys[schedule_index(&self.schedule, view)];
         sealed(key, &self.schedule, parent.hash_slow(), Some(parent), view, salt)
     }
@@ -101,12 +101,12 @@ impl Stage {
         self.rig.svc.handle_transport_event(event).expect("handled");
     }
 
-    async fn drain(&mut self) {
+    pub(super) async fn drain(&mut self) {
         let mut events = Vec::new();
         within(self.rig.svc.drain_outputs(&mut events)).await.expect("drained");
     }
 
-    async fn deliver(&mut self, block: &Block) {
+    pub(super) async fn deliver(&mut self, block: &Block) {
         self.arrive(Road::Push, block);
         self.drain().await;
     }
@@ -142,7 +142,7 @@ impl Stage {
     }
 
     /// The leader of `view` proposes `block`, justified by (view, block).
-    async fn propose(&mut self, view: u64, block: B256, justify: (u64, B256)) {
+    pub(super) async fn propose(&mut self, view: u64, block: B256, justify: (u64, B256)) {
         let proposer = schedule_index(&self.schedule, view);
         let proposal = self.proposal(view, block, justify, proposer);
         self.message(proposal).await;
@@ -189,7 +189,7 @@ impl Stage {
     }
 
     /// The fleet timed out of `view`, its highest certificate the base's.
-    async fn time_out(&mut self, view: u64, high: (u64, B256)) {
+    pub(super) async fn time_out(&mut self, view: u64, high: (u64, B256)) {
         let tc = H2TimeoutCertificate {
             view,
             aggregate_signature: self.quorum(&timeout_signing_message(ID, view)),
@@ -228,7 +228,7 @@ impl Stage {
     }
 }
 
-fn schedule_index(schedule: &ProposerSchedule, view: u64) -> usize {
+pub(super) fn schedule_index(schedule: &ProposerSchedule, view: u64) -> usize {
     (view / schedule.leader_tenure) as usize % schedule.validators.len()
 }
 

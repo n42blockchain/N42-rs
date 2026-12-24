@@ -5,6 +5,8 @@
 //! after a standstill, and what is said of a proposal ahead of this clock.
 
 use super::checks_tests::tc;
+use super::entry_lock_tests::Recording;
+use super::unnamed_tests::Stage;
 use super::*;
 use alloy_rpc_types_engine::PayloadAttributes;
 use n42_h2_consensus::SlotGrid;
@@ -194,4 +196,90 @@ async fn after_a_restart_a_reserved_view_gets_no_second_block() {
         assert_eq!(builds(&rig), proposals);
         assert_eq!(rig.svc.proposal_slots.remembered(&ID.genesis_hash, 2).is_some(), proposals == 1);
     }
+}
+
+const AHEAD: &str = "the proposal is ahead of this node's clock";
+
+/// A block of `view` on the base, stamped `ahead_s` ahead of this clock.
+fn block_ahead(stage: &Stage, view: u64, ahead_s: u64) -> (B256, Header, alloy_primitives::Bytes) {
+    let mut header = super::unnamed_tests::unsealed(&stage.schedule, stage.base.0, Some(&stage.base.1), view, 0);
+    header.timestamp = now_ms() / 1000 + ahead_s;
+    let leader = super::unnamed_tests::schedule_index(&stage.schedule, view);
+    n42_h2_consensus::seal_header(&mut header, &stage.rig.keys[leader]).expect("seal");
+    let rlp = n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None);
+    (header.hash_slow(), header, rlp.into())
+}
+
+/// The lines of `text` that hold `what`.
+fn said(text: &str, what: &str) -> Vec<String> {
+    text.lines().filter(|line| line.contains(what)).map(str::to_owned).collect()
+}
+
+/// The block's import ends again and again, as at each retry.
+fn retried(stage: &mut Stage, block: B256) {
+    for _ in 0..3 {
+        let action = DriverAction::Consensus(Box::new(ConsensusEvent::BlockImported(block)));
+        stage.rig.svc.apply_driver_action(action, &mut Vec::new()).expect("applied");
+    }
+}
+
+/// A proposal an hour ahead of this clock is named once in its view, in ms and
+/// with what to look at, however often its block is tried; a block nobody
+/// proposed is not; the next view's proposal is named again.
+#[tokio::test]
+async fn a_proposal_ahead_of_the_clock_is_named_once_a_view() {
+    let mut stage = Box::pin(Stage::at_view_2(TENURE)).await;
+    let block = block_ahead(&stage, 2, 3_600);
+    let log = Recording::start();
+    stage.deliver(&block).await;
+    retried(&mut stage, block.0);
+    assert!(said(&log.take(), AHEAD).is_empty(), "no proposal names it");
+
+    let base = (1, stage.base.0);
+    stage.propose(2, block.0, base).await;
+    retried(&mut stage, block.0);
+    let text = log.take();
+    let lines = said(&text, AHEAD);
+    assert_eq!(lines.len(), 1, "{text}");
+    let line = &lines[0];
+    assert!(line.contains(" WARN ") && line.contains("check this host's clock"), "{line}");
+    assert!(line.contains("view=2") && line.contains("bound_ms=2000"), "{line}");
+    let ahead: u64 = line.split("ahead_ms=").nth(1).expect("ms").split(' ').next().expect("ms").parse().expect("ms");
+    assert!((3_570_000..=3_600_000).contains(&ahead), "{ahead}");
+    assert!(said(&text, "block's header refused").is_empty(), "{text}");
+    assert!(stage.rig.svc.engine.last_voted_view() < 2, "no vote");
+
+    stage.time_out(2, base).await;
+    let next = block_ahead(&stage, 3, 3_600);
+    stage.deliver(&next).await;
+    stage.propose(3, next.0, base).await;
+    retried(&mut stage, next.0);
+    assert_eq!(said(&log.take(), AHEAD).len(), 1, "the next view");
+}
+
+/// Within the bound nothing is said, and the vote leaves.
+#[tokio::test]
+async fn a_proposal_within_the_bound_is_not_named() {
+    let mut stage = Box::pin(Stage::at_view_2(TENURE)).await;
+    let block = block_ahead(&stage, 2, 1);
+    let base = (1, stage.base.0);
+    let log = Recording::start();
+    stage.deliver(&block).await;
+    stage.propose(2, block.0, base).await;
+    stage.drain().await;
+    assert!(said(&log.take(), AHEAD).is_empty());
+    assert_eq!(stage.rig.svc.engine.last_voted_view(), 2);
+}
+
+/// A refusal of another kind is said as before.
+#[tokio::test]
+async fn another_refusal_keeps_its_line() {
+    let mut stage = Box::pin(Stage::at_view_2(TENURE)).await;
+    let log = Recording::start();
+    let unknown = B256::repeat_byte(0x44);
+    let refusal = stage.rig.svc.vote_refusal(&unknown).expect("no header held");
+    stage.rig.svc.note_vote_refused(unknown, &refusal, "no vote");
+    let text = log.take();
+    let lines = said(&text, "block's header refused; no vote");
+    assert!(lines.len() == 1 && lines[0].contains(" WARN "), "{text}");
 }

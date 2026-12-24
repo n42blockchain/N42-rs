@@ -408,6 +408,9 @@ pub struct H2Service<E> {
     refusal_logged_views: [Option<u64>; 2],
     /// How many refusal lines were logged at info.
     refusal_logs: u64,
+    /// The last view whose proposal was named as ahead of this node's clock
+    /// ([`Self::note_vote_refused`]).
+    clock_warned_view: Option<u64>,
     /// Runs on the engine right after a leader's build returns, before the
     /// block is looked at: a test moves the QC there.
     #[cfg(test)]
@@ -2179,6 +2182,15 @@ impl ProposalSlots {
     }
 }
 
+/// Why a block gets no vote of this node ([`H2Service::vote_refusal`]).
+#[derive(Debug, PartialEq, Eq)]
+enum VoteRefusal {
+    /// Its time is further ahead of this node's clock than B4 allows.
+    AheadOfClock { ahead_ms: u64, reason: String },
+    /// Any other rule.
+    Other(String),
+}
+
 /// This node's clock in unix milliseconds.
 fn unix_ms() -> u64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -2596,6 +2608,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             broadcast_proposal_view: None,
             item6_rebuilt_view: None,
             refusal_logged_views: [None; 2],
+            clock_warned_view: None,
             refusal_logs: 0,
             #[cfg(test)]
             after_build_hook: None,
@@ -6086,9 +6099,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             // The parent first, as for every import: a block the pull brought
             // in never told the engine, and an unknown parent withholds the
             // vote (audit 2026-10 round 2, R2-R1).
-            if let Some(reason) = self.vote_refusal(block_hash) {
-                self.note_block_refused(*block_hash, &reason);
-                warn!(target: "n42.h2.node", ?block_hash, %reason, "block's header refused; no vote");
+            if let Some(refusal) = self.vote_refusal(block_hash) {
+                self.note_vote_refused(*block_hash, &refusal, "no vote");
                 return Ok(());
             }
             if let Some(header) = self.block_headers.get(block_hash) {
@@ -7263,10 +7275,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                 if let ConsensusEvent::BlockImported(block_hash)
                 | ConsensusEvent::BlockChecked(block_hash)
                 | ConsensusEvent::BlockNotIncludable(block_hash) = event.as_ref()
-                    && let Some(reason) = self.vote_refusal(block_hash)
+                    && let Some(refusal) = self.vote_refusal(block_hash)
                 {
-                    self.note_block_refused(*block_hash, &reason);
-                    warn!(target: "n42.h2.node", ?block_hash, %reason, "block's header refused; no vote");
+                    self.note_vote_refused(*block_hash, &refusal, "no vote");
                     return Ok(());
                 }
                 // The engine's extends rule reads the parent of an imported
@@ -9491,38 +9502,58 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// header rule, the seal, the clock bound of B4 and the commit domain of
     /// the embedded QC (B1, E13). A profile-1 block whose header this node
     /// does not hold is refused: its rules cannot have been checked.
-    fn vote_refusal(&self, block_hash: &B256) -> Option<String> {
+    fn vote_refusal(&self, block_hash: &B256) -> Option<VoteRefusal> {
         // A node halted on a conflicting commit votes on no road
         // (crate::safety_halt); the engine is halted too, this says why.
         if self.safety_halt.is_some() {
-            return Some("safety halt: proof of a conflicting commit".to_owned());
+            return Some(VoteRefusal::Other("safety halt: proof of a conflicting commit".to_owned()));
         }
         if let Some(reason) = self.header_qc_refusal(block_hash) {
-            return Some(reason);
+            return Some(VoteRefusal::Other(reason));
         }
         if !self.header_rules.is_profile1() {
             return None;
         }
         let Some(header) = self.block_headers.get(block_hash) else {
-            return Some("profile 1: the block's header is not held here".to_owned());
+            return Some(VoteRefusal::Other("profile 1: the block's header is not held here".to_owned()));
         };
         if let Some(reason) = self.profile1_import_refusal(header, None) {
-            return Some(reason);
+            return Some(VoteRefusal::Other(reason));
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or_default();
-        if let Err(err) = n42_h2_consensus::check_profile1_vote_time(header.timestamp, now) {
-            return Some(err.to_string());
+        let now_ms = unix_ms();
+        if let Err(err) = n42_h2_consensus::check_profile1_vote_time(header.timestamp, now_ms / 1000) {
+            let ahead_ms = header.timestamp.saturating_mul(1000).saturating_sub(now_ms);
+            return Some(VoteRefusal::AheadOfClock { ahead_ms, reason: err.to_string() });
         }
         match self.header_qc_wire(header) {
-            Err(reason) => Some(reason),
+            Err(reason) => Some(VoteRefusal::Other(reason)),
             Ok(None) => None,
             Ok(Some((_, wire))) => match self.engine.verify_sync_anchor_qc(&wire) {
                 n42_h2_consensus::SyncQcVerdict::Anchor(_) | n42_h2_consensus::SyncQcVerdict::Genesis => None,
-                other => Some(format!("B1: the embedded QC is not a commit-domain QC of its view's set: {other:?}")),
+                other => Some(VoteRefusal::Other(format!(
+                    "B1: the embedded QC is not a commit-domain QC of its view's set: {other:?}"
+                ))),
             },
+        }
+    }
+
+    /// Counts and logs a refusal of [`Self::vote_refusal`]. A block ahead of
+    /// this node's clock is refused again at every retry of its import: it is
+    /// named once a view, and only if it is the block of this view's proposal,
+    /// whose signature and justify hold.
+    fn note_vote_refused(&mut self, block_hash: B256, refusal: &VoteRefusal, so: &str) {
+        let (VoteRefusal::AheadOfClock { reason, .. } | VoteRefusal::Other(reason)) = refusal;
+        self.note_block_refused(block_hash, reason);
+        let VoteRefusal::AheadOfClock { ahead_ms, .. } = refusal else {
+            warn!(target: "n42.h2.node", ?block_hash, %reason, "block's header refused; {so}");
+            return;
+        };
+        debug!(target: "n42.h2.node", ?block_hash, %reason, "block ahead of this node's clock; {so}");
+        let view = self.engine.current_view();
+        if self.engine.standing_proposal_block() == Some(block_hash) && self.clock_warned_view != Some(view) {
+            self.clock_warned_view = Some(view);
+            let bound_ms = n42_h2_consensus::PROFILE1_FUTURE_SLACK_SECS * 1000;
+            warn!(target: "n42.h2.node", view, ?block_hash, ahead_ms, bound_ms, "the proposal is ahead of this node's clock; check this host's clock");
         }
     }
 
@@ -11528,9 +11559,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             // R2-C9): the header releases Round 1, once its QC passes the
             // check every vote of this node passes (R3-C2).
             if self.engine.two_phase_vote_gate() && self.safety_halt.is_none() {
-                if let Some(reason) = self.vote_refusal(&block_hash) {
-                    self.note_block_refused(block_hash, &reason);
-                    warn!(target: "n42.h2.node", ?block_hash, %reason, "block's header refused; no header vote");
+                if let Some(refusal) = self.vote_refusal(&block_hash) {
+                    self.note_vote_refused(block_hash, &refusal, "no header vote");
                 } else if let Err(err) = self.engine.header_known(block_hash, header.parent_hash) {
                     report_engine_error(&err, "header vote", &mut self.fatal);
                 }

@@ -317,6 +317,7 @@ impl Nodes {
         // No knob of this test's own: the chain's profile refuses it.
         let out = Command::new(n42())
             .env_remove("N42_GATE_PORT_BASE")
+            .env_remove("N42_GATE_KEEP")
             .env_remove("N42_BIN")
             .args(["db", "--datadir"])
             .arg(self.home(member).join("el"))

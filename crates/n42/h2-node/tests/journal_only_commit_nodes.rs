@@ -426,11 +426,11 @@ fn a_commit_that_only_the_journals_hold_is_carried_on_after_all_were_killed() {
     let start = nodes.start("-again");
     let mut first = [None; MEMBERS];
     let above = nodes.wait("commits again", "v0-again", 400, |n| {
-        for member in 0..MEMBERS {
+        for (member, first) in first.iter_mut().enumerate() {
             // By its own line: the record's watermark rises with a Timeout too,
             // and a leader's vote goes with its proposal.
-            if first[member].is_none() && n.log(&format!("v{member}-again")).contains("sending vote to leader") {
-                first[member] = Some(start.elapsed());
+            if first.is_none() && n.log(&format!("v{member}-again")).contains("sending vote to leader") {
+                *first = Some(start.elapsed());
             }
         }
         let views: Option<Vec<u64>> = (0..MEMBERS).map(|m| n.record(m).map(|r| r.last_committed_qc.view)).collect();

@@ -3032,6 +3032,23 @@ mod tests {
         }
     }
 
+    /// A head that only a later certificate covers holds no vote itself: the
+    /// block that certificate names is a commit too, and holds them once noted.
+    #[test]
+    fn a_head_known_by_a_covering_certificate_holds_no_vote_itself() {
+        let none = HashMap::new();
+        let mut rule = chain();
+        rule.note_commit(h(0x11), qc(3, h(0x11)));
+        rule.note_link(h(0x15), 5, h(0x14));
+        rule.note_link(h(0x16), 6, h(0x15));
+        rule.note_commit(h(0x15), qc(9, h(0x16)));
+        assert_eq!(rule.head(), CommittedHead::Known { hash: h(0x15), height: 5 });
+        assert_eq!(rule.placed().map(|(hash, ..)| *hash), Some(h(0x11)), "a gap lies below it");
+        assert_eq!(rule.child_verdict(h(0x16), h(0x01), &none, B256::ZERO), ChVerdict::Allow);
+        rule.note_commit(h(0x16), qc(9, h(0x16)));
+        assert_eq!(rule.child_verdict(h(0x16), h(0x01), &none, B256::ZERO), ChVerdict::Wait(PASSED_OVER));
+    }
+
     /// The last placed commit may be one that a certificate only covers. The
     /// execution layer's chain shows a block above a gap on it all the same.
     #[test]

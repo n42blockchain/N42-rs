@@ -1317,6 +1317,11 @@ fn retained_empty_accounts(tree: &QmdbCompatTree) -> u64 {
 /// slot ("created at `block`") in the static files, the history indices in
 /// `RocksDB`, bytecodes once. Chunked commits keep memory flat. `check` sees
 /// each account before it is written.
+///
+/// The dump is the whole state: what the genesis initialisation wrote is
+/// cleared first ([`clear_genesis_state`]), and the tables must hold the
+/// dump's rows and no other at the end ([`check_state_tables`]). The caller
+/// restores the forest a node starts from only after that.
 fn write_state_v2<PF>(
     provider_factory: &PF,
     block: u64,
@@ -1347,6 +1352,7 @@ where
             static_file_provider.delete_segment(segment)?;
         }
     }
+    clear_genesis_state(&provider_rw)?;
     let (mut accounts, mut slots, mut units) = (0u64, 0u64, 0usize);
     {
         let mut account_writer =
@@ -1427,7 +1433,42 @@ where
     history_batch.commit()?;
     DbTx::commit(provider_rw.into_tx())?;
     static_file_provider.finalize()?;
+    check_state_tables(provider_factory.database_provider_rw()?.tx_ref(), accounts, slots)?;
     Ok((accounts, slots))
+}
+
+/// Empties the tables the genesis initialisation wrote the allocation to:
+/// the hashed accounts and storages (a duplicate-sorted table, where a slot's
+/// new value would stand beside its old one) and both history indices. Its
+/// changesets go with their static-file segments; its bytecodes are keyed by
+/// hash and stay.
+fn clear_genesis_state<P>(provider_rw: &P) -> eyre::Result<()>
+where
+    P: DBProvider<Tx: DbTxMut> + RocksDBProviderFactory,
+{
+    let tx = provider_rw.tx_ref();
+    tx.clear::<tables::HashedAccounts>()?;
+    tx.clear::<tables::HashedStorages>()?;
+    let rocksdb = provider_rw.rocksdb_provider();
+    rocksdb.clear::<tables::AccountsHistory>()?;
+    rocksdb.clear::<tables::StoragesHistory>()?;
+    Ok(())
+}
+
+/// The hashed state tables hold `accounts` accounts and `slots` storage rows,
+/// every duplicate counted. The dump's rows are all in them and are distinct,
+/// so with these totals they hold nothing else. The totals are the database's
+/// own row counts, so no table is walked.
+fn check_state_tables<TX: DbTx>(tx: &TX, accounts: u64, slots: u64) -> eyre::Result<()> {
+    let held = (tx.entries::<tables::HashedAccounts>()? as u64, tx.entries::<tables::HashedStorages>()? as u64);
+    if held != (accounts, slots) {
+        bail!(
+            "the state tables hold {} accounts and {} storage rows, the state dump {accounts} accounts and {slots} slots",
+            held.0,
+            held.1
+        );
+    }
+    Ok(())
 }
 
 fn export(args: ExportArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {

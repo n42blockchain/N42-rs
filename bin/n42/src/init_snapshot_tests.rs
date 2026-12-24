@@ -16,6 +16,9 @@ thread_local! {
     /// The QMDB storage mode `init` takes off profile 1 on this test's
     /// thread, instead of `N42_QMDB_ENTRY_FILE` (process-wide).
     pub(super) static FILE_MODE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The genesis accounts beside `0x01` that [`genesis_json`] writes on this
+    /// test's thread, as members of its `alloc`.
+    static GENESIS_ALLOC: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// A unique scratch directory under the system temp dir, removed on drop.
@@ -46,13 +49,14 @@ impl Drop for Scratch {
 
 fn genesis_json(scheme: Option<&str>) -> String {
     let scheme_field = scheme.map(|s| format!(r#", "stateScheme": "{s}""#)).unwrap_or_default();
+    let alloc = GENESIS_ALLOC.with_borrow(Clone::clone);
     format!(
         r#"{{
             "config": {{ "chainId": 1143, "homesteadBlock": 0, "eip150Block": 0, "eip155Block": 0,
                          "eip158Block": 0, "byzantiumBlock": 0, "constantinopleBlock": 0,
                          "petersburgBlock": 0, "istanbulBlock": 0, "berlinBlock": 0, "londonBlock": 0,
                          "terminalTotalDifficulty": 0, "shanghaiTime": 0, "cancunTime": 0{scheme_field} }},
-            "alloc": {{ "0x0000000000000000000000000000000000000001": {{ "balance": "0x64" }} }},
+            "alloc": {{ "0x0000000000000000000000000000000000000001": {{ "balance": "0x64" }}{alloc} }},
             "difficulty": "0x0", "gasLimit": "0x1c9c380", "timestamp": "0x0",
             "extraData": "0x", "nonce": "0x0",
             "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
@@ -2020,4 +2024,88 @@ fn an_append_position_refused_on_the_built_tree_leaves_nothing_to_start_from() {
             assert!(state().initialize(head).is_err(), "file mode {file_mode}: a QMDB a node could start from");
         }
     }
+}
+
+/// What stands in the genesis allocation and no longer at the snapshot's head
+/// is not read after `init`: the account that is gone, the slot that is zero
+/// and the old value of a slot that changed, whichever of the two values
+/// sorts first. Both storage modes.
+#[test]
+fn init_leaves_nothing_of_the_genesis_state_the_head_no_longer_has() {
+    use reth_provider::{AccountReader as _, StateProvider as _};
+    let (alice, bob, gone) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2), Address::repeat_byte(0xC3));
+    let code = [0x60u8, 0x00, 0x60, 0x00];
+    let slot = B256::with_last_byte;
+    // At the head: slot 1 is 11, slot 2 is 22, no slot 3; see `write_snapshot_files_with`.
+    let (one, two, three) = (slot(1), slot(2), slot(3));
+    GENESIS_ALLOC.set(format!(
+        r#", "{bob}": {{ "balance": "0x9", "storage": {{ "{one}": "{}", "{two}": "{}", "{three}": "{}" }} }},
+            "{gone}": {{ "balance": "0x7", "storage": {{ "{one}": "{}" }} }}"#,
+        slot(5),
+        slot(99),
+        slot(8),
+        slot(4),
+    ));
+    for file_mode in [false, true] {
+        FILE_MODE.set(Some(file_mode));
+        let scratch = Scratch::new();
+        let header = write_snapshot_files(&scratch, alice, bob, &code);
+        let dump = format!(
+            "{}{}\n{}\n{}\n",
+            root_line(header.state_root),
+            account_line(alice, 1_000, None, &[]),
+            account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)]),
+            empty_line(EMPTY)
+        );
+        fs::write(scratch.path("state.jsonl"), dump).unwrap();
+        run_init(&scratch).expect("init");
+
+        let args = init_args(&scratch, Some("qmdb"));
+        let Environment { provider_factory, .. } =
+            args.env.init::<N42Node>(AccessRights::RO, reth_tasks::Runtime::test()).unwrap();
+        let state = provider_factory.latest().unwrap();
+        let read = |address: Address, slot: B256| state.storage(address, slot).unwrap().unwrap_or_default().to::<u64>();
+        let slots = (read(bob, one), read(bob, two), read(bob, three), read(gone, one));
+        let accounts = [alice, bob, gone, Address::with_last_byte(1)]
+            .map(|address| state.basic_account(&address).unwrap().map(|account| account.balance.to::<u64>()));
+        assert_eq!((slots, accounts), ((11, 22, 0, 0), [Some(1_000), Some(5), None, None]), "file mode {file_mode}");
+
+        // Nor does a history shard name them, or a table row stand behind the one read.
+        let provider = provider_factory.provider().unwrap();
+        let tx = provider.tx_ref();
+        assert_eq!(tx.entries::<tables::HashedAccounts>().unwrap(), 3, "file mode {file_mode}");
+        assert_eq!(tx.entries::<tables::HashedStorages>().unwrap(), 2, "file mode {file_mode}");
+        let rocksdb = provider_factory.rocksdb_provider();
+        assert!(rocksdb.account_history_shards(gone).unwrap().is_empty(), "file mode {file_mode}");
+        for (address, slot, shards) in [(bob, one, 1), (bob, two, 1), (bob, three, 0), (gone, one, 0)] {
+            assert_eq!(rocksdb.storage_history_shards(address, slot).unwrap().len(), shards, "{address} {slot}");
+        }
+    }
+    FILE_MODE.set(None);
+    GENESIS_ALLOC.set(String::new());
+}
+
+/// The tables themselves are counted against the dump: a slot that is zero at
+/// the head, a second value of a slot that changed and an account that is
+/// gone are each one row too many, and a missing row is one too few.
+#[test]
+fn the_state_tables_hold_the_dumps_rows_and_no_other() {
+    let (alice, bob, gone) = (Address::repeat_byte(0xA1), Address::repeat_byte(0xB2), Address::repeat_byte(0xC3));
+    let scratch = Scratch::new();
+    let factory = open_factory!(scratch);
+    let lines = vec![Ok(account_line(alice, 1_000, None, &[])), Ok(account_line(bob, 5, None, &[(1, 11), (2, 22)]))];
+    assert_eq!(write_state_v2(&factory, 1, lines.into_iter(), |_, _| Ok(())).expect("written"), (2, 2));
+    let slot = |slot: u8, value: u64| StorageEntry { key: keccak256(B256::with_last_byte(slot)), value: U256::from(value) };
+    type Change<'a, TX> = &'a dyn Fn(&TX);
+    let provider_rw = || factory.database_provider_rw().unwrap();
+    fn refused<TX: DbTx>(tx: TX, change: Change<'_, TX>, held: &str) {
+        check_state_tables(&tx, 2, 2).expect("as written");
+        change(&tx);
+        let err = check_state_tables(&tx, 2, 2).unwrap_err().to_string();
+        assert!(err.contains(&format!("the state tables hold {held}, the state dump 2 accounts and 2 slots")), "{err}");
+    }
+    refused(provider_rw().into_tx(), &|tx| tx.put::<tables::HashedStorages>(keccak256(bob), slot(3, 8)).unwrap(), "2 accounts and 3 storage rows");
+    refused(provider_rw().into_tx(), &|tx| tx.put::<tables::HashedStorages>(keccak256(bob), slot(1, 5)).unwrap(), "2 accounts and 3 storage rows");
+    refused(provider_rw().into_tx(), &|tx| tx.put::<tables::HashedAccounts>(keccak256(gone), Account::default()).unwrap(), "3 accounts and 2 storage rows");
+    refused(provider_rw().into_tx(), &|tx| drop(tx.delete::<tables::HashedAccounts>(keccak256(alice), None).unwrap()), "1 accounts and 2 storage rows");
 }

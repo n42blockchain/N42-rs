@@ -359,6 +359,32 @@ fn an_unknown_hash_makes_the_run_unavailable() {
     rig.assert_no_trace_of(run);
 }
 
+/// A code hash this node holds no bytecode for ends the run the same way, and
+/// the run is imported once the bytecode is there.
+#[test]
+fn a_missing_code_makes_the_run_unavailable() {
+    let rig = Rig::new("code");
+    let genesis = rig.genesis.hash();
+    let hash = alloy_primitives::keccak256(STORES_A_BLOCK_HASH);
+    rig.provider.add_account(CONTRACT, ExtendedAccount::new(1, U256::ZERO).with_code_hash(hash));
+    let blocks = chain(genesis, 90, 3, |number| (number == 2).then_some((1, 0)));
+    for _ in 0..2 {
+        let (out, handed) = rig.import(genesis, &blocks);
+        assert_eq!(out.refused, None, "no verdict on the block");
+        let why = out.unavailable.clone().unwrap_or_default();
+        assert!(why.contains("block 2 ") && why.contains(&hash.to_string()), "the block and the code hash are named: {why}");
+        assert_eq!((out.imported, handed.len()), (0, 0));
+        rig.assert_no_trace_of(&blocks);
+    }
+    rig.provider.add_account(
+        CONTRACT,
+        ExtendedAccount::new(1, U256::ZERO).with_bytecode(Bytes::from_static(&STORES_A_BLOCK_HASH)),
+    );
+    let (out, handed) = rig.import(genesis, &blocks);
+    assert_eq!((out.refused, out.unavailable, out.imported), (None, None, 2));
+    assert_eq!(stored(&handed[1]), blocks[0].hash());
+}
+
 /// A run refused at its third block leaves neither a root nor filed fields:
 /// the block-by-block import computes its own. What was filed before the run
 /// is put back.

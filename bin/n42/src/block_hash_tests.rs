@@ -31,11 +31,11 @@ const CONTRACT: Address = Address::repeat_byte(0xc7);
 /// The executing block.
 const NUMBER: u64 = 1_000;
 
-fn signer() -> alloy_signer_local::PrivateKeySigner {
+pub(crate) fn signer() -> alloy_signer_local::PrivateKeySigner {
     alloy_signer_local::PrivateKeySigner::from_bytes(&B256::repeat_byte(0x71)).expect("key")
 }
 
-fn chain() -> Arc<n42_header::N42ChainSpec> {
+pub(crate) fn chain() -> Arc<n42_header::N42ChainSpec> {
     let genesis: alloy_genesis::Genesis = serde_json::from_value(serde_json::json!({
         "config": {
             "chainId": 1143, "homesteadBlock": 0, "eip150Block": 0, "eip155Block": 0, "eip158Block": 0,

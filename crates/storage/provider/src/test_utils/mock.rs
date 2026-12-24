@@ -507,6 +507,12 @@ impl ExtendedAccount {
         self
     }
 
+    /// N42: sets the account's code hash alone; the provider holds no bytecode for it.
+    pub const fn with_code_hash(mut self, code_hash: B256) -> Self {
+        self.account.bytecode_hash = Some(code_hash);
+        self
+    }
+
     /// Add storage to the extended account. If the storage key is already present,
     /// the value is updated.
     pub fn extend_storage(

@@ -5681,6 +5681,8 @@ mod includability_tests {
     std::thread_local! {
         /// Code for the accounts of this thread's builds that have some.
         static CODE_FOR_TEST: std::cell::RefCell<Vec<(Address, Bytes)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// An account of this thread's builds with a code hash the provider holds no bytecode for.
+        static MISSING_CODE_FOR_TEST: std::cell::Cell<Option<(Address, B256)>> = const { std::cell::Cell::new(None) };
     }
 
     fn gas_limit() -> u64 {
@@ -5798,11 +5800,26 @@ mod includability_tests {
         accounts: &[(Address, u64, U256)],
         best: BestTransactionsIter<NoopTransactionPool<Pooled>>,
     ) -> RecoveredBlock<n42_tx_types::Block> {
+        try_build_from_with(spec, consensus_spec, slot_number, mobile_registry_root, accounts, best).expect("the build")
+    }
+
+    /// [`build_from_with`], with the error of a build that fails.
+    fn try_build_from_with(
+        spec: Arc<ChainSpec>,
+        consensus_spec: Arc<ChainSpec>,
+        slot_number: Option<u64>,
+        mobile_registry_root: Option<B256>,
+        accounts: &[(Address, u64, U256)],
+        best: BestTransactionsIter<NoopTransactionPool<Pooled>>,
+    ) -> Result<RecoveredBlock<n42_tx_types::Block>, PayloadBuilderError> {
         let client = MockEthProvider::default().with_chain_spec((*spec).clone());
         for (address, nonce, balance) in accounts {
             let mut account = ExtendedAccount::new(*nonce, *balance);
             if let Some((_, code)) = CODE_FOR_TEST.with(|code| code.borrow().iter().find(|(a, _)| a == address).cloned()) {
                 account = account.with_bytecode(code);
+            }
+            if let Some((_, hash)) = MISSING_CODE_FOR_TEST.with(|missing| missing.get()).filter(|(a, _)| a == address) {
+                account = account.with_code_hash(hash);
             }
             client.add_account(*address, account);
         }
@@ -5866,10 +5883,9 @@ mod includability_tests {
             None,
             None,
             None,
-        )
-        .expect("the build");
+        )?;
         let payload = outcome.into_payload().expect("a payload");
-        payload.recovered_block().clone()
+        Ok(payload.recovered_block().clone())
     }
 
     /// The follower's verdict, recomputed over a built block (the follower's
@@ -6371,6 +6387,35 @@ mod includability_tests {
         };
         let signed = Signed::new_unchecked(inner, Signature::test_signature(), B256::random());
         candidate(address(sender), nonce, TransactionSigned::from(reth_ethereum_primitives::TransactionSigned::from(signed)))
+    }
+
+    /// A transfer to an account whose code this node does not hold: the serial
+    /// builder's attempt fails, naming the code hash, and the parallel one
+    /// never puts the transfer in a block.
+    #[test]
+    fn a_build_does_not_take_a_missing_code_for_none() {
+        let hash = B256::repeat_byte(0xcd);
+        let accounts = vec![(address(11), 0, RICH), (address(12), 0, RICH), (address(900), 1, U256::ZERO)];
+        let txs = vec![call(11, 0, 100_000, address(600), 1, Bytes::new()), call(12, 0, 100_000, address(900), 1, Bytes::new())];
+        let build = |parallel: bool, missing: Option<(Address, B256)>| {
+            MISSING_CODE_FOR_TEST.with(|cell| cell.set(missing));
+            PARALLEL_BUILD_FOR_TEST.with(|on| on.set(Some(parallel)));
+            let listed = Listed { txs: txs.clone().into(), refused: Vec::new() };
+            let built = try_build_from_with(osaka_chain(), osaka_chain(), None, None, &accounts, Box::new(listed));
+            PARALLEL_BUILD_FOR_TEST.with(|on| on.set(None));
+            MISSING_CODE_FOR_TEST.with(|cell| cell.set(None));
+            built
+        };
+        for parallel in [false, true] {
+            let block = build(parallel, None).expect("an account without code");
+            assert_eq!(block.body().transactions.len(), 2, "parallel {parallel}");
+        }
+        let err = build(false, Some((address(900), hash))).expect_err("no code to run");
+        assert!(err.to_string().contains(&hash.to_string()), "the error names the code hash: {err}");
+        match build(true, Some((address(900), hash))) {
+            Err(err) => assert!(err.to_string().contains(&hash.to_string()), "the error names the code hash: {err}"),
+            Ok(block) => assert_eq!(block.senders(), [address(11)], "the transfer is left out"),
+        }
     }
 
     /// Item 3, EIP-7702 on the N42 paths: a block of plain transfers, a

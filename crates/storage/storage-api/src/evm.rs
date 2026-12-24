@@ -2,7 +2,7 @@
 
 use crate::StateProvider;
 use alloc::boxed::Box;
-use alloy_primitives::{Address, BlockNumber, StorageKey, StorageValue, B256};
+use alloy_primitives::{Address, BlockNumber, StorageKey, StorageValue, B256, KECCAK256_EMPTY};
 use core::ops::Deref;
 use reth_primitives_traits::{Account, Bytecode};
 use reth_storage_errors::provider::{ProviderError, ProviderResult};
@@ -49,6 +49,21 @@ impl core::fmt::Display for UnknownBlockHash {
 
 impl core::error::Error for UnknownBlockHash {}
 
+/// N42: an account names a code hash whose bytecode this node does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownCode {
+    /// The code hash asked for.
+    pub code_hash: B256,
+}
+
+impl core::fmt::Display for UnknownCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the bytecode of code hash {} is not known here", self.code_hash)
+    }
+}
+
+impl core::error::Error for UnknownCode {}
+
 /// Type-erased provider for EVM execution.
 pub type EvmStateProviderBox = Box<dyn EvmStateProvider + Send>;
 
@@ -86,8 +101,17 @@ impl<P: StateProvider> EvmStateProvider for EvmStateProviderAdapter<P> {
         }
     }
 
+    /// N42: a code hash without bytecode is an error, never `None`, which the
+    /// database above turns into empty code. Only the hash of empty code and
+    /// the zero hash (no code recorded) have none. An error is internal, so
+    /// no block is judged by it, and the caches above keep nothing for it.
     fn bytecode_by_hash(&self, code_hash: &B256) -> ProviderResult<Option<Bytecode>> {
-        self.0.bytecode_by_hash(code_hash)
+        match self.0.bytecode_by_hash(code_hash)? {
+            None if *code_hash != KECCAK256_EMPTY && !code_hash.is_zero() => {
+                Err(ProviderError::other(UnknownCode { code_hash: *code_hash }))
+            }
+            code => Ok(code),
+        }
     }
 
     fn storage(

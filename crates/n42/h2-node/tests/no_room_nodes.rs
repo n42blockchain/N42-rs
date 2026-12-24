@@ -3,8 +3,9 @@
 
 //! A member whose execution layer's disk gets too full, on a real profile-1
 //! chain: four `n42 node`s and four `h2_validator`s, derived test keys, no load.
-//! The limit of one layer (`--room`) lies 4 GiB below what is free, and then a
-//! file of 6 GiB is reserved. The validator, whose own limit is far away, ends
+//! The limit of one layer (`--room`) lies 32 GiB below what is free, so that
+//! other users of the disk don't reach it, and then a file of 48 GiB is reserved
+//! (no byte of it is written). The validator, whose own limit is far away, ends
 //! first and the layer after it, both with exit code 6 and the reason as their
 //! last line; the other three go on committing.
 //!
@@ -191,8 +192,8 @@ impl Nodes {
 fn a_member_whose_layer_runs_out_of_room_ends_in_good_order() {
     let mut nodes = Nodes::new();
     let free = n42_disk_room::free_bytes(&nodes.dir).expect("the disk");
-    assert!(free > 12 * GIB, "this test needs 12 GiB");
-    let limit_mib = (free - 4 * GIB) >> 20;
+    assert!(free > 100 * GIB, "this test needs 100 GiB free");
+    let limit_mib = (free - 32 * GIB) >> 20;
     for member in 0..MEMBERS {
         nodes.start_el(member, if member == FULL { limit_mib } else { n42_disk_room::DEFAULT_ROOM_MIB });
     }
@@ -202,12 +203,15 @@ fn a_member_whose_layer_runs_out_of_room_ends_in_good_order() {
         nodes.start_validator(member);
     }
     let (v, el) = (format!("v{FULL}"), format!("el{FULL}"));
-    nodes.wait("commits", &v, 180, |n| (n.commits(&v) >= 4).then_some(()));
+    nodes.wait("commits", &v, 180, |n| {
+        assert_eq!(n.ended(&v), None, "somebody else filled the disk\n{}", n.tail(&v));
+        (n.commits(&v) >= 4).then_some(())
+    });
     assert_eq!((nodes.ended(&v), nodes.ended(&el)), (None, None), "there is room");
 
     let ballast = std::fs::File::create(nodes.dir.join("ballast")).expect("ballast");
     // SAFETY: a call on an open descriptor, without pointers.
-    let reserved = unsafe { libc::posix_fallocate(std::os::fd::AsRawFd::as_raw_fd(&ballast), 0, (6 * GIB) as i64) };
+    let reserved = unsafe { libc::posix_fallocate(std::os::fd::AsRawFd::as_raw_fd(&ballast), 0, (48 * GIB) as i64) };
     assert_eq!(reserved, 0, "the space is reserved");
 
     let code = nodes.wait("the validator ends", &v, 40, |n| n.ended(&v));
@@ -215,6 +219,8 @@ fn a_member_whose_layer_runs_out_of_room_ends_in_good_order() {
     assert_eq!(nodes.ended(&el), None, "the layer outlives its validator");
     let code = nodes.wait("the layer ends", &el, 90, |n| n.ended(&el));
     assert_eq!(code, Some(6));
+    drop(ballast);
+    std::fs::remove_file(nodes.dir.join("ballast")).expect("the space is free again");
     for (label, dir) in [(&v, nodes.consensus(FULL)), (&el, nodes.home(FULL).join("el"))] {
         let log = nodes.log(label);
         let last = log.lines().last().expect("a line");

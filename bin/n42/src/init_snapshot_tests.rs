@@ -2017,7 +2017,7 @@ fn an_append_position_refused_on_the_built_tree_leaves_nothing_to_start_from() {
     let code = [0x60u8, 0x00, 0x60, 0x00];
     for file_mode in [false, true] {
         for (manifest, text) in [
-            (ManifestCounts::from([(NEXT_SLOT.to_owned(), 6.into())]), "qmdb_next_slot is 6, the snapshot's append position is 5"),
+            (ManifestCounts::from([(NEXT_SLOT.to_owned(), 6.into())]), "bundle manifest: qmdb_next_slot is 6, the bundle's files have 5"),
             (ManifestCounts::new(), "the snapshot's append position is 5"),
         ] {
             let scratch = Scratch::new();

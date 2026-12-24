@@ -978,10 +978,7 @@ fn check_append_position(manifest: Option<&ManifestCounts>, position: u64) -> ey
     let Some(theirs) = manifest.get(NEXT_SLOT) else {
         bail!("bundle manifest: no {NEXT_SLOT:?}, which every bundle carries; the snapshot's append position is {position}");
     };
-    if theirs.as_u64() != Some(position) {
-        bail!("bundle manifest: {NEXT_SLOT} is {theirs}, the snapshot's append position is {position}");
-    }
-    Ok(())
+    bundle::check_field(NEXT_SLOT, theirs, &position.into())
 }
 
 /// Says the append position of the tree `init` built, and whether anything

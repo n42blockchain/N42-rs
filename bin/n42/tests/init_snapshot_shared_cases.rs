@@ -58,10 +58,10 @@ fn file_next_slot(path: &Path) -> u64 {
 fn the_manifests_append_position_must_be_the_snapshots() {
     type Edit = fn(&mut serde_json::Value);
     let cases: [(&str, Edit, &[&str]); 5] = [
-        ("one too low", |m| m["qmdb_next_slot"] = 41.into(), &["qmdb_next_slot is 41", "position is 42"]),
-        ("one too high", |m| m["qmdb_next_slot"] = 43.into(), &["qmdb_next_slot is 43", "position is 42"]),
-        ("a string", |m| m["qmdb_next_slot"] = "42".into(), &["qmdb_next_slot is \"42\"", "position is 42"]),
-        ("null", |m| m["qmdb_next_slot"] = serde_json::Value::Null, &["qmdb_next_slot is null", "position is 42"]),
+        ("one too low", |m| m["qmdb_next_slot"] = 41.into(), &["qmdb_next_slot is 41", "have 42"]),
+        ("one too high", |m| m["qmdb_next_slot"] = 43.into(), &["qmdb_next_slot is 43", "have 42"]),
+        ("a string", |m| m["qmdb_next_slot"] = "42".into(), &["qmdb_next_slot is \"42\"", "have 42"]),
+        ("null", |m| m["qmdb_next_slot"] = serde_json::Value::Null, &["qmdb_next_slot is null", "have 42"]),
         (
             "missing",
             |m| {

@@ -1288,6 +1288,24 @@ mod tests {
         assert!(s.exhausted(&[(a, 100)]));
     }
 
+    /// One block an answer, from the only peer: asked on after each at once,
+    /// up to its head.
+    #[test]
+    fn answers_of_one_block_are_asked_on_after_up_to_the_peers_head() {
+        let a = peer(1);
+        let mut s = RangeScheduler::with_shape(1, 10, 1);
+        let now = Instant::now();
+        for number in 1..=34 {
+            let asked = s.assign(number, &[(a, 34)], now);
+            assert_eq!(asked.len(), 1, "block {number}");
+            assert_eq!(asked[0].1.start, number);
+            assert_eq!(s.on_reply(a, &asked[0].1, chunks(1), now), ReplyOutcome::Buffered(1));
+            let (_, range, _) = s.pop_ready(number).expect("delivered");
+            assert_eq!(range.start, number);
+        }
+        assert!(s.exhausted(&[(a, 34)]));
+    }
+
     #[test]
     fn an_excluded_peer_is_asked_nothing_more_and_its_ranges_go_to_another() {
         let (forger, honest) = (peer(1), peer(2));

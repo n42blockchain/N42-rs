@@ -168,6 +168,7 @@ async fn only_the_askers_bound_ends_a_reply_after_one_block() {
         let peer = PeerId::random();
         let reply = within(ask(&mut rig, peer, wire, ceiling)).await.expect("served");
         assert_eq!(reply.blocks, 2, "{wire:?}");
+        assert!(wire == Wire::V1 || reply.end == Some(EndReason::RateLimited), "{wire:?}: {:?}", reply.end);
         // Both were counted: the next is refused.
         assert_eq!(rig.svc.admit_range(peer, true).err(), Some(true), "{wire:?}");
         let owed = rig.svc.range_buckets[&peer].lock().expect("bucket").tokens;
@@ -195,6 +196,7 @@ async fn a_second_block_waits_for_room_and_the_first_is_sent_without_it() {
         let asked = Instant::now();
         let reply = within(ask(&mut rig, PeerId::random(), wire, ServeCeiling::Height(4))).await.expect("served");
         assert_eq!(reply.blocks, 1, "{wire:?}");
+        assert!(wire == Wire::V1 || reply.end == Some(EndReason::RateLimited), "{wire:?}: {:?}", reply.end);
         assert!(asked.elapsed() >= RANGE_WAIT, "{wire:?}: waited for");
         drop(reply);
 

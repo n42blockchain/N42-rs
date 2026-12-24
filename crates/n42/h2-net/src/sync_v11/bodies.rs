@@ -243,6 +243,12 @@ pub struct RangeItem {
 ///
 /// Drive it with [`Self::wanted`] / [`Self::offer`] until `wanted` says
 /// `None`, then [`Self::finish`].
+///
+/// A server's limits of its own go through [`Self::stop`]. They do not end a
+/// reply after one block while the server holds a second one that `max_bytes`
+/// admits, unless room for it does not come within a short wait (§5.1). The
+/// reason is BYTE_BUDGET for a byte limit of a reply and RATE_LIMITED for a
+/// rate or for room.
 #[derive(Debug)]
 pub struct RangeV2Builder {
     request: RangeV2Request,
@@ -587,6 +593,13 @@ mod tests {
     /// gov5's vector server: committed head 10, bodies held from 7 (the
     /// node joined by state sync at pivot 6), headers from 6.
     fn serve(chain: &VectorChain, request: RangeV2Request) -> RangeV2Reply {
+        serve_within(chain, request, usize::MAX)
+    }
+
+    /// [`serve`] by a server that sends no more than `own` bytes in a reply
+    /// of more than two blocks.
+    fn serve_within(chain: &VectorChain, request: RangeV2Request, own: usize) -> RangeV2Reply {
+        let (mut blocks, mut bytes) = (0, 0);
         let mut builder = RangeV2Builder::new(request, 10);
         while let Some(number) = builder.wanted() {
             let source = if request.headers_only() { &chain.headers } else { &chain.bodies };
@@ -594,9 +607,16 @@ mod tests {
                 let links = item_links(payload, request.headers_only()).unwrap();
                 RangeItem { payload: payload.clone(), hash: links.hash, parent: links.parent }
             });
+            let len = item.as_ref().map_or(0, |item| item.payload.len());
+            if blocks >= 2 && bytes + len > own {
+                builder.stop(EndReason::ByteBudget);
+                break;
+            }
             if !builder.offer(item) {
                 break;
             }
+            blocks += 1;
+            bytes += len;
         }
         builder.into_reply()
     }
@@ -617,7 +637,9 @@ mod tests {
                     assert_eq!(request.max_bytes, fields["max_bytes"].as_u64().unwrap(), "{name}");
                     assert_eq!(request.flags, fields["flags"].as_u64().unwrap(), "{name}");
                     assert_eq!(frame::framed(&request.encode()), vectors::bytes(&case["request_wire"]), "{name}: request encode");
-                    serve(&chain, request)
+                    // The server of this case has a byte limit of its own.
+                    let own = if name == "own_limit" { chain.bodies[&7].len() + 1 } else { usize::MAX };
+                    serve_within(&chain, request, own)
                 }
                 Err(message) => RangeV2Reply::Refused(CodeError { code: frame::CODE_INVALID_REQUEST, message }),
             };

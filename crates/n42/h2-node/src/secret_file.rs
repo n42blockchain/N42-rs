@@ -247,7 +247,8 @@ mod tests {
     fn bad_content_is_refused_without_echoing_it() {
         let dir = tmpdir("bad");
         let cases = [
-            ("short", "0x1234"),
+            // Never part of the path, which the error names.
+            ("short", "0x12?34"),
             (
                 "long",
                 "0x43a928e4e11e75581a1d58d91f5f8e12fb899c15c27d241ce6724caf308367adff",

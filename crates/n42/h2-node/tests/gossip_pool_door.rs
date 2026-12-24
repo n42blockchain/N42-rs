@@ -13,6 +13,9 @@
 //! cargo test -p n42-h2-node --test gossip_pool_door -- --ignored --nocapture --test-threads 1
 //! ```
 //!
+//! The mixed fleet also needs the `n42` and `h2_validator` of an older build,
+//! in the directory `N42_OLD_BINS`.
+//!
 //! Ports are the kernel's, or count up from `N42_TEST_PORT_BASE`. The nodes
 //! and their directory (under the target directory) go on every exit path;
 //! `N42_GATE_KEEP=1` keeps the directory.
@@ -70,11 +73,40 @@ struct Net {
     peers: Vec<String>,
 }
 
+/// Which binaries a member runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Build {
+    New,
+    Old,
+}
+
+impl Build {
+    fn old_bins() -> PathBuf {
+        std::env::var_os("N42_OLD_BINS").map(PathBuf::from).expect("N42_OLD_BINS: the older build's n42 and h2_validator")
+    }
+
+    fn node(self) -> PathBuf {
+        match self {
+            Self::New => std::env::var_os("N42_BIN").map_or_else(|| profile_dir().join("n42"), PathBuf::from),
+            Self::Old => Self::old_bins().join("n42"),
+        }
+    }
+
+    fn validator(self) -> PathBuf {
+        match self {
+            Self::New => profile_dir().join("examples/h2_validator"),
+            Self::Old => Self::old_bins().join("h2_validator"),
+        }
+    }
+}
+
 /// One execution layer's ports.
 struct Node {
     auth: u16,
     http: u16,
     metrics: u16,
+    /// Clients of the authenticated and of the public port.
+    clients: [HttpTransport; 2],
 }
 
 impl Net {
@@ -104,7 +136,7 @@ impl Net {
     fn spawn(&mut self, label: &str, mut command: Command) {
         let log = std::fs::File::create(self.dir.join(format!("{label}.log"))).expect("log file");
         // Profile 1 refuses a variable it does not know.
-        for own in ["N42_BIN", "N42_GATE_KEEP", "N42_TEST_PORT_BASE"] {
+        for own in ["N42_BIN", "N42_OLD_BINS", "N42_GATE_KEEP", "N42_TEST_PORT_BASE"] {
             command.env_remove(own);
         }
         let child = command
@@ -138,9 +170,14 @@ impl Net {
     }
 
     async fn node(&mut self, label: &str, flags: &[&str]) -> Node {
-        let n42 = std::env::var_os("N42_BIN").map_or_else(|| profile_dir().join("n42"), PathBuf::from);
+        self.node_of(Build::New, label, flags).await
+    }
+
+    async fn node_of(&mut self, build: Build, label: &str, flags: &[&str]) -> Node {
+        let n42 = build.node();
         assert!(n42.exists(), "{} is missing: cargo build -p n42", n42.display());
-        let node = Node { auth: port(), http: port(), metrics: port() };
+        let (auth, http) = (port(), port());
+        let node = Node { auth, http, metrics: port(), clients: [auth, http].map(Node::transport) };
         let mut el = Command::new(n42);
         el.args(["node", "--chain"])
             .arg(&self.genesis)
@@ -161,13 +198,17 @@ impl Net {
 
     /// Validator `index` on `node`, dialing the ones started before it.
     async fn validator(&mut self, index: usize, node: &Node) {
+        self.validator_of(Build::New, index, node).await;
+    }
+
+    async fn validator_of(&mut self, build: Build, index: usize, node: &Node) {
         let keys = read_json(&genesis_dir().join("n42_devnet_validators.json"));
         let key = keys["validators"][index]["bls_secret_key"].as_str().expect("a dev key").to_owned();
         let key_file = self.dir.join(format!("bls-{index}.key"));
         std::fs::write(&key_file, key).expect("key file");
         std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).expect("mode");
         let listen = port();
-        let mut command = Command::new(profile_dir().join("examples/h2_validator"));
+        let mut command = Command::new(build.validator());
         command
             .arg("--chain")
             .arg(&self.genesis)
@@ -215,11 +256,11 @@ impl Node {
     }
 
     async fn rpc(&self, method: &str, params: Vec<Value>) -> Result<Value, TransportError> {
-        Self::transport(self.http).call(method, params).await
+        self.clients[1].call(method, params).await
     }
 
     async fn gossip(&self, raw: &[Bytes]) -> Result<Vec<Option<String>>, TransportError> {
-        let answer = Self::transport(self.auth).call(DOOR, vec![json!(raw)]).await?;
+        let answer = self.clients[0].call(DOOR, vec![json!(raw)]).await?;
         Ok(serde_json::from_value(answer).expect("one answer per transaction"))
     }
 
@@ -394,4 +435,131 @@ async fn off_profile1_the_node_has_no_door_and_no_new_limits() {
     assert!(!net.log("el").contains("pool defaults"), "{}", net.tails());
     // The fallback's door is the one it always was.
     node.rpc("eth_sendRawTransaction", vec![json!(raw)]).await.expect("the public port");
+}
+
+/// Members of two builds: validators 0 to 2 on one execution layer, validator
+/// 3 on another. 200 transactions of one sender wait at the first and 200 of
+/// another at the second while two validators run, too few for a block: what
+/// is in the other pool by then came by gossip. Then the other two start, all
+/// 400 end in blocks, and so do 400 more sent while blocks are built. Returns
+/// how many of the first 200 of each side were in the other pool, by hash.
+async fn mixed(name: &str, [many, layer, one]: [Build; 3], flags: &[&str]) -> [usize; 2] {
+    let mut net = Net::profile1(name);
+    let first = net.node_of(many, "el-a", flags).await;
+    let second = net.node_of(layer, "el-b", flags).await;
+    net.validator_of(many, 0, &first).await;
+    net.validator_of(one, 3, &second).await;
+    let nodes = [&first, &second];
+    let rows: [Vec<Bytes>; 2] =
+        [0, 1].map(|index| (0..400).map(|nonce| transfer(&account(index), 1144, nonce, 10 * GWEI)).collect());
+    let in_mesh = |label: &str| net.log(label).matches("transaction_v2").count() > 0;
+    net.until("the two in one mesh", 60, async || in_mesh("v0") && in_mesh("v3")).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // The first nonce last: the other 199 wait for it, then all are announced.
+    for nonce in (1..200).chain([0]) {
+        for (node, row) in nodes.into_iter().zip(&rows) {
+            node.rpc("eth_sendRawTransaction", vec![json!(row[nonce])]).await.expect("the public port takes it");
+        }
+    }
+    let crossed = async || {
+        let mut count = [0; 2];
+        for (from, count) in count.iter_mut().enumerate() {
+            for raw in &rows[from][..200] {
+                *count += usize::from(nodes[1 - from].transaction(raw).await.is_some());
+            }
+        }
+        count
+    };
+    // Until all are there, or nothing more has come for ten seconds.
+    let (mut pools, mut since) = (crossed().await, Instant::now());
+    while pools != [200, 200] && since.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = crossed().await;
+        if now != pools {
+            (pools, since) = (now, Instant::now());
+        }
+    }
+    assert_eq!([first.height().await, second.height().await], [0, 0], "no block yet");
+
+    for index in [1, 2] {
+        net.validator_of(many, index, &first).await;
+    }
+    let built = async |upto: usize| {
+        for node in nodes {
+            for raw in rows.iter().flat_map(|row| &row[..upto]) {
+                if node.place(raw).await.is_none() {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    net.until("the first 400 in blocks on both", 240, async || built(200).await).await;
+    for nonce in 200..400 {
+        for (node, row) in nodes.into_iter().zip(&rows) {
+            node.rpc("eth_sendRawTransaction", vec![json!(row[nonce])]).await.expect("the public port takes it");
+        }
+    }
+    net.until("all 800 in blocks on both", 120, async || built(400).await).await;
+
+    let mut report = format!(
+        "{name}: validators 0-2 and their layer {many:?}, validator 3 {one:?}, its layer {layer:?}, {}: in the other pool {} of 200 (first to second), {} of 200 (second to first); 800 of 800 in blocks on both\n",
+        if flags.is_empty() { "no flags" } else { "the launcher's flags" }, pools[0], pools[1]
+    );
+    for (label, node) in ["el-a", "el-b"].into_iter().zip(nodes) {
+        let metrics = node.metrics().await;
+        for line in metrics.lines().filter(|line| line.starts_with("reth_n42_txpool_gossip_refused_total{")) {
+            report += &format!("  {label} {line}\n");
+        }
+    }
+    let older: Vec<usize> = (0..4)
+        .filter(|index| net.log(&format!("v{index}")).contains("gossiped transactions go to eth_sendRawTransaction"))
+        .collect();
+    println!("{report}  fell back to the public port: validators {older:?}");
+    pools
+}
+
+const LAUNCHER: [&str; 6] =
+    ["--txpool.pending-max-count", "50000", "--txpool.queued-max-count", "50000", "--txpool.max-account-slots", "64"];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the n42 binaries of this build and, in N42_OLD_BINS, of an older one"]
+async fn members_of_two_builds_lose_no_gossiped_transaction() {
+    use Build::{New, Old};
+    let fleets = [
+        ("old-validator-new-layer", [Old, New, Old]),
+        ("new-validator-old-layer", [Old, Old, New]),
+        ("new-pair-among-old", [Old, New, New]),
+        ("old-pair-among-new", [New, Old, Old]),
+        ("all-new", [New, New, New]),
+        ("all-old", [Old, Old, Old]),
+    ];
+    let crossed = futures::future::join_all(fleets.map(|(name, builds)| mixed(name, builds, &[]))).await;
+    // An operator's own 64 a sender is that operator's: there only the blocks count.
+    let names = fleets.map(|(name, _)| format!("{name}-launcher"));
+    futures::future::join_all(names.iter().zip(fleets).map(|(name, (_, builds))| mixed(name, builds, &LAUNCHER))).await;
+    assert!(crossed.iter().all(|crossed| *crossed == [200, 200]), "{crossed:?}");
+}
+
+/// What a user is told, byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the n42 binary: cargo build -p n42, then --ignored"]
+async fn the_public_port_names_the_cap() {
+    let mut net = Net::profile1("gossip-answer");
+    let node = net.node("el", &[]).await;
+    let raw = transfer(&account(0), 1144, 0, OVER_THE_CAP);
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "eth_sendRawTransaction", "params": [raw]}).to_string();
+    let answer = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{}", node.http))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .expect("an answer");
+    let status = answer.status();
+    let text = answer.text().await.expect("text");
+    println!("{status} {text}");
+    let json: Value = serde_json::from_str(&text).expect("json");
+    assert!(json["error"]["message"].as_str().is_some_and(|told| told.contains("exceeds the configured cap")), "{text}");
 }

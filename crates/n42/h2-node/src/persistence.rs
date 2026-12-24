@@ -1133,10 +1133,16 @@ impl StartPlan {
 impl ConsensusStore {
     /// Opens (creating if needed) a store in `dir`, and takes the directory
     /// for this store and its vote log ([`DirLock`]) before it reads or writes
-    /// anything else in it.
+    /// anything else in it. The directory's own name is on the disk before.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let dir = dir.into();
+        let missing = dir.ancestors().take_while(|at| !at.as_os_str().is_empty() && !at.exists()).count();
         std::fs::create_dir_all(&dir).map_err(io(&dir))?;
+        // Each new directory's name, and the name of this one in any case: a
+        // start that made it may have been cut off here.
+        for at in dir.ancestors().take(missing.max(1)) {
+            sync_parent(at)?;
+        }
         let lock = DirLock::take(&dir).map_err(|error| in_use(&dir, error))?;
         Ok(Self { dir, member: None, lock: Arc::new(lock) })
     }
@@ -2746,7 +2752,8 @@ pub(crate) mod write_cut {
 }
 
 pub(crate) fn sync_parent(path: &Path) -> Result<(), StoreError> {
-    match path.parent() {
+    // The parent of a relative name is the working directory.
+    match path.parent().map(|dir| if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) {
         Some(dir) => File::open(dir).and_then(|dir| dir.sync_all()).map_err(io(dir)),
         None => Ok(()),
     }

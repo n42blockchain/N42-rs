@@ -122,6 +122,24 @@ fn a_new_member_keeps_its_floor_through_restarts() {
     assert_eq!(start(lone.path(), Some(0), GENESIS).expect("a new chain"), FloorStart::Floor(0));
 }
 
+/// The name of a new consensus directory is synced in its parent: a parent that
+/// cannot be opened for it gives no store.
+#[test]
+fn a_store_is_opened_once_its_directory_has_a_durable_name() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = dir();
+    let parent = dir.path().join("a/b");
+    drop(ConsensusStore::open(parent.join("consensus")).expect("two directories above it are new as well"));
+    let mode = |mode| std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).expect("mode");
+    mode(0o300);
+    let opened = ["consensus", "another"].map(|name| ConsensusStore::open(parent.join(name)));
+    mode(0o700);
+    for opened in opened {
+        assert!(matches!(opened, Err(StoreError::Io { path, .. }) if path == parent));
+    }
+    crate::persistence::sync_parent(std::path::Path::new("consensus")).expect("a name in the working directory");
+}
+
 /// A with an execution layer that has blocks: a snapshot, or a directory
 /// lost as a whole.
 #[test]

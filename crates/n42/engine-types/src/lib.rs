@@ -55,6 +55,7 @@ pub mod includability;
 pub mod executed_here;
 pub mod p1_includability;
 pub mod p1_admission;
+pub mod gossip_admission;
 pub mod batch_state;
 pub mod graft_fold;
 pub mod parallel_build;

@@ -16,8 +16,8 @@
 //! transactions on that canonical update ([`evict_on_delegation`]).
 //!
 //! Every way into reth's pool goes through the validator, so this one
-//! wrapper covers `eth_sendRawTransaction` (local RPC and the validator's
-//! forward of the fleet's gossip), devp2p gossip, the binary ingest's pool
+//! wrapper covers `eth_sendRawTransaction`, the validator's forward of the
+//! fleet's gossip ([`crate::gossip_admission`]), devp2p gossip, the binary ingest's pool
 //! door, the reload of the persisted pool at start-up (reth's
 //! `load_and_reinsert_transactions` re-adds every backed-up transaction
 //! through `add_transaction`) and the re-injection after a reorg (reth's

@@ -106,6 +106,9 @@ metrics.workspace = true
 default = []
 
 [dev-dependencies]
+# `gossip_admission`: reth's own validator over a mock state, and the refusal counter.
+reth-provider = { workspace = true, features = ["test-utils"] }
+metrics-util = { workspace = true, features = ["debugging"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
 # `claimed_build`'s tests sign the transactions they check the claim of.

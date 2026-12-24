@@ -629,3 +629,21 @@ fn an_answer_that_does_not_fit_the_batch_says_nothing() {
         assert!(refused_in_answer(&answer, &chunk).is_empty());
     }
 }
+
+/// The forwarder a member runs asks a minute after it found no door.
+#[tokio::test]
+async fn a_missing_door_is_asked_for_again_after_a_minute() {
+    assert_eq!(ASK_AGAIN, Duration::from_secs(60));
+    let rpc = MockRpc::start(|_| json!([])).await;
+    let door = Door::new(|_| Err(not_found()));
+    let (sink, source) = mpsc::channel(4);
+    let task = tokio::spawn(forward_gossiped_transactions(door.clone(), rpc.url.clone(), source, None));
+    for i in 0..3 {
+        sink.send(vec![tx(i)]).await.expect("open");
+        eventually("on the public port", || rpc.bodies().len() == i as usize + 1).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(door.calls().len(), 1, "asked once within the minute");
+    drop(sink);
+    tokio::time::timeout(Duration::from_secs(10), task).await.expect("ends with its source").expect("no panic");
+}

@@ -29,11 +29,12 @@ use n42_h2_consensus::{
     ConsensusEngine, ConsensusEvent, EngineOutput, EpochManager, TimeoutCollector, ValidatorInfo, ValidatorSet,
     VoteCollector, VoteLogWriter, VoteRules,
 };
-use n42_h2_node::persistence::checkpoint_from;
+use n42_h2_node::persistence::{checkpoint_from, StartPlan, StoreMember};
 use n42_h2_node::start_rules::ElHead;
 use n42_h2_node::{ConsensusStore, FileVoteLog, FloorStart, StoreError, VoteFloorRecord};
 use n42_h2_primitives::consensus::{
     ConsensusMessage, Decide, EntryCertificate, H2V4ChainIdentity, PrepareQC, Proposal, QcDomain, QuorumCertificate, TimeoutCertificate,
+    TimeoutMessage,
 };
 use n42_h2_primitives::BlsSecretKey;
 use n42_h2_wire::view_report::{ViewReport, ViewReportCert, CERT_KIND_TC, CERT_KIND_VOTE_QC};
@@ -41,8 +42,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-const LOST_RECORDS: &[u8] = include_bytes!("../testdata/v14-lost-records/lost-records-5.json");
-const LOST_RECORDS_SHA: &str = "554d60718c0b5223a366ac59a58c7024948724d9b8accf5615b358a2421aed25";
+const LOST_RECORDS: &[u8] = include_bytes!("../testdata/v14-lost-records/lost-records-6.json");
+const LOST_RECORDS_SHA: &str = "ef0d6e8bf69637849dc87a03944de839e91d85c18142db64d5a22beecbf5eda4";
 const VIEW_1: &[u8] = include_bytes!("../testdata/v14-lost-records/lost-records-view-1.json");
 const VIEW_1_SHA: &str = "9398e30d15c7e93bcc7f64a3b4a672b27a32e30a690e501ae7d3ffaa23ac9204";
 
@@ -251,8 +252,44 @@ impl Fleet {
         operator_floor: Option<u64>,
         wrap: impl FnOnce(FileVoteLog) -> Arc<dyn VoteLogWriter>,
     ) -> Result<Node, StoreError> {
-        let store = ConsensusStore::open(dir)?;
-        let plan = store.check_start(operator_floor, ElHead::GENESIS)?;
+        self.start_as(dir, member, operator_floor, true, wrap)
+    }
+
+    /// A member that votes above `floor`: what a floor of the operator is off
+    /// profile 1, and what one that a commit has settled leaves behind.
+    fn start_settled(&self, dir: &Path, member: u32, floor: u64) -> Node {
+        self.start_as(dir, member, Some(floor), false, |log| Arc::new(log)).expect("a new chain")
+    }
+
+    fn start_as(
+        &self,
+        dir: &Path,
+        member: u32,
+        operator_floor: Option<u64>,
+        profile1: bool,
+        wrap: impl FnOnce(FileVoteLog) -> Arc<dyn VoteLogWriter>,
+    ) -> Result<Node, StoreError> {
+        let check = |store: &ConsensusStore| store.check_start(operator_floor, ElHead::GENESIS);
+        self.start_by(dir, member, profile1, check, wrap)
+    }
+
+    /// Starts by the plan that `check` makes.
+    fn start_by<E: From<StoreError>>(
+        &self,
+        dir: &Path,
+        member: u32,
+        profile1: bool,
+        check: impl FnOnce(&ConsensusStore) -> Result<StartPlan, E>,
+        wrap: impl FnOnce(FileVoteLog) -> Arc<dyn VoteLogWriter>,
+    ) -> Result<Node, E> {
+        let store = ConsensusStore::open(dir)?.for_member(StoreMember {
+            key: self.keys[member as usize].public_key(),
+            tenure: TENURE,
+            rotate_from: Some(0),
+            epoch_length: EPOCH_LENGTH,
+            profile1,
+        });
+        let plan = check(&store)?;
         let loaded = store.load()?;
         store.begin_start(&plan)?;
         let floor = plan.floor;
@@ -280,10 +317,9 @@ impl Fleet {
         };
         match floor {
             FloorStart::Floor(floor) => engine.set_vote_floor(floor).expect("the floor is on disk already"),
-            FloorStart::Abstain
-            | FloorStart::AbstainAfterLoss(_)
-            | FloorStart::AbstainUnder(_)
-            | FloorStart::AbstainForLock(_) => engine.abstain_without_floor(),
+            FloorStart::Abstain | FloorStart::AbstainAfterLoss(_) => engine.abstain_without_floor(),
+            FloorStart::AbstainUnder(floor) => engine.abstain_under_given_floor(floor).expect("the floor is on disk already"),
+            FloorStart::AbstainForLock(floor) => engine.wait_for_handed_lock(floor).expect("the floor is on disk already"),
             FloorStart::None => {}
         }
         engine.note_disk_view(plan.least_floor());
@@ -347,9 +383,10 @@ impl Fleet {
         timeouts.build_tc_with_profile(&self.set, profile).expect("a TC")
     }
 
-    /// Whether refusing `floor` with `err` is one of the listed 5d cases.
-    fn is_5d(&self, floor: u64, err: &StoreError) -> bool {
-        let listed = REFUSED_BY_5D.contains(&(self.name.as_str(), floor));
+    /// Whether refusing `floor` with `err` is one of the listed 5d cases, or
+    /// one that the vector itself allows in `at`.
+    fn is_5d(&self, floor: u64, at: &Value, err: &StoreError) -> bool {
+        let listed = at["may_be_refused"] == true || REFUSED_BY_5D.contains(&(self.name.as_str(), floor));
         let by_rule = matches!(err, StoreError::FloorAfterLoss { .. });
         if listed && by_rule {
             println!("{}: floor {floor} refused under 5d ({:?})", self.name, self.loss);
@@ -488,7 +525,7 @@ impl Fleet {
                     }
                 }
                 Err(err) => {
-                    if wanted && !self.is_5d(floor, &err) {
+                    if wanted && !self.is_5d(floor, start, &err) {
                         self.note(step, format!("a start with floor {floor} is refused, the vector accepts it: {err}"));
                     }
                 }
@@ -561,7 +598,7 @@ impl Fleet {
         let floor = node.engine.vote_floor().floor().unwrap_or_default();
         // What a restart after this step would find: the file record.
         let record = node.store.as_ref().expect("it keeps a store").vote_floor().expect("the floor record");
-        let on_disk = matches!(record, VoteFloorRecord::NoFloor | VoteFloorRecord::Lost(_));
+        let on_disk = matches!(record, VoteFloorRecord::NoFloor | VoteFloorRecord::Lost(_) | VoteFloorRecord::Given { .. });
         if step["abstains"].as_bool().is_some_and(|wanted| wanted != on_disk) {
             self.note(number, format!("member {member}'s disk abstains: {on_disk} ({record:?}), the vector says {}", step["abstains"]));
         }
@@ -661,7 +698,7 @@ impl Fleet {
                 }
                 // Refused under 5d: the member then starts without a floor,
                 // abstains, and is held to the rest of the vector like that.
-                Err(err) if self.is_5d(floor, &err) => {}
+                Err(err) if self.is_5d(floor, step, &err) => {}
                 Err(err) => self.note(number, format!("the operator's floor {floor} is refused: {err}")),
             }
         } else if step["restarts_with"].is_object() {
@@ -767,8 +804,32 @@ fn a_commit_at_the_floor_does_not() {
 }
 
 #[test]
-fn a_floor_of_the_operator_ends_it_without_a_commit() {
-    replay(LOST_RECORDS, LOST_RECORDS_SHA, "a_floor_of_the_operator_ends_it_without_a_commit", Loss::Deleted);
+fn a_floor_of_the_operator_needs_a_commit_too() {
+    replay(LOST_RECORDS, LOST_RECORDS_SHA, "a_floor_of_the_operator_needs_a_commit_too", Loss::Deleted);
+}
+
+#[test]
+fn the_floor_of_the_reports_is_the_higher_one() {
+    replay(LOST_RECORDS, LOST_RECORDS_SHA, "the_floor_of_the_reports_is_the_higher_one", Loss::Deleted);
+}
+
+#[test]
+fn the_floor_of_the_operator_is_the_higher_one() {
+    replay(LOST_RECORDS, LOST_RECORDS_SHA, "the_floor_of_the_operator_is_the_higher_one", Loss::Deleted);
+}
+
+/// Every vector of the file is replayed above, by name.
+#[test]
+fn no_vector_is_left_out() {
+    let here = include_str!("v14_lost_records.rs");
+    for (file, sha) in [(LOST_RECORDS, LOST_RECORDS_SHA), (VIEW_1, VIEW_1_SHA), (LATE_FLOOR, LATE_FLOOR_SHA)] {
+        for vector in parse(file, sha)["vectors"].as_array().expect("vectors") {
+            let name = vector["name"].as_str().expect("a name");
+            // The pull is the service's: its test reads the vector there.
+            let elsewhere = name == "a_child_without_a_view_lifts_no_bound";
+            assert!(elsewhere || here.contains(&format!("\"{name}\"")), "{name}");
+        }
+    }
 }
 
 #[test]
@@ -843,8 +904,8 @@ fn an_emptied_vote_log_is_a_lost_record_too() {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
-const LATE_FLOOR: &[u8] = include_bytes!("../testdata/v14-lost-records/lost-records-late-floor-4.json");
-const LATE_FLOOR_SHA: &str = "46337f7175d2dd0a80080010d942a4e22e182b2812d4343de6a393879c4f35b4";
+const LATE_FLOOR: &[u8] = include_bytes!("../testdata/v14-lost-records/lost-records-late-floor-5.json");
+const LATE_FLOOR_SHA: &str = "e83ef9926ff40c60166e66545857803f07b2add8d94beea51de87c045551e9ba";
 
 /// The road a late floor takes: from the operator, which here is a restart,
 /// or from a completed round of view reports in the running member.
@@ -976,9 +1037,12 @@ fn a_late_floor_covers_what_the_member_shows() {
                     fleet.start_on(&dir, 1, None).expect("goes on abstaining")
                 });
             }
-            // A collected floor ends no abstention by itself.
-            let abstains = !taken || road == Road::Collected;
-            assert_eq!(node.engine.vote_floor().is_abstaining(), abstains, "{what}");
+            // Neither floor ends the abstention by itself.
+            assert!(node.engine.vote_floor().is_abstaining(), "{what}");
+            assert_ne!(floor["abstains"].as_bool(), Some(false), "{what}");
+            if taken && road == Road::Operator {
+                assert!(node.engine.vote_floor().floor().is_some_and(|given| given >= at.max(17)), "{what}");
+            }
             for restarted in [false, true] {
                 if restarted {
                     drop(node);
@@ -1002,42 +1066,91 @@ fn a_late_floor_covers_what_the_member_shows() {
                 assert!(node.engine.take_collected_floor(at).expect("a floor") >= 16, "{what}");
             }
             if before == Before::Tc {
-                // The file bounds the votes of both rounds together. The exact
-                // numbers here: B is certified in view 16 and is the lock of
-                // the running member, so C, which stands on view 8, gets no
-                // vote; its own certificate of view 24 is higher than the lock
-                // and gets a commit vote. A member restarted without that lock
-                // gives both. One that abstains gives none.
-                let bound = floor[if taken { "votes_in_view_24_if_taken" } else { "votes_in_view_24_if_refused" }].as_u64();
-                let bound = bound.expect("a count") as usize;
                 let copy = fleet.scratch.0.join("restarted");
                 copy_dir(&dir, &copy);
                 let mut restarted = fleet.start_on(&copy, 1, None).expect("a restart");
-                for (node, votes) in [(&mut node, (0, 1)), (&mut restarted, (1, 1))] {
-                    let wanted = if abstains { (0, 0) } else { votes };
+                for (node, course) in [(&mut node, "running"), (&mut restarted, "restarted")] {
+                    let bound = &floor["votes_in_view_24"][course];
+                    let bound = [&bound["first_round"], &bound["second_round"]].map(|votes| votes.as_u64().expect("a count") as usize);
                     if node.engine.current_view() < 24 {
                         node.engine.adopt_embedded_tc(&fleet.tc(16)).expect("TC(16)");
                     }
                     assert_eq!(node.engine.current_view(), 24, "{what}");
                     let votes = both_rounds(&fleet, node, 24, "C", fleet.prepare_qc(8, P));
-                    assert_eq!(votes, wanted, "{what}, lock {}", node.engine.locked_qc().view);
-                    assert!(votes.0 + votes.1 <= bound, "{what}");
-                }
-                if !abstains {
-                    assert!(node.engine.may_propose_in(25), "{what}: the floor ends at 24 or below");
+                    assert_eq!([votes.0, votes.1], bound, "{what}, {course}");
                 }
             }
         }
     }
 }
 
+/// The fifth vector as it is written: the higher floor comes with a restart,
+/// to a member with a complete record.
+#[test]
+fn a_higher_floor_at_a_restart_leaves_the_later_views() {
+    let vector = late_floor_vector("a_higher_floor_stops_what_is_on_its_way");
+    for floor in vector["steps"].as_array().expect("steps").last().expect("a step")["floors"].as_array().expect("floors") {
+        let at = floor["operator_floor"].as_u64().expect("a floor");
+        for view in [16, 24] {
+            let fleet = Fleet::new(&format!("higher-at-restart-{at}-{view}"), Loss::Deleted);
+            let dir = fleet.dir(1);
+            let mut node = fleet.start_on(&dir, 1, Some(0)).expect("a new chain");
+            node.engine.adopt_embedded_tc(&fleet.tc(9)).expect("TC(9)");
+            assert!(fleet.offer(&mut node, 16, "B").0, "votes B");
+            drop(node);
+            let mut node = fleet.start_on(&dir, 1, Some(at)).expect("not refused");
+            assert_eq!(Some(node.engine.vote_floor().is_abstaining()), floor["abstains"].as_bool());
+            let name = if view == 16 { "B" } else { "C" };
+            if view == 24 {
+                node.engine.adopt_embedded_tc(&fleet.tc(16)).expect("TC(16)");
+            }
+            let votes = both_rounds(&fleet, &mut node, view, name, fleet.prepare_qc(8, P));
+            let wanted = &floor[format!("votes_in_view_{view}")];
+            assert_eq!([votes.0 as u64, votes.1 as u64], [&wanted["first_round"], &wanted["second_round"]].map(|n| n.as_u64().expect("a count")), "floor {at}, view {view}");
+        }
+    }
+}
+
+/// The seventh vector: a member that does not abstain keeps the lock of
+/// view 16 when it runs on into view 24.
+#[test]
+fn a_running_member_with_a_lock_keeps_it() {
+    let vector = late_floor_vector("a_running_member_with_a_lock_keeps_it");
+    for (number, case) in vector["steps"].as_array().expect("steps").last().expect("a step")["cases"].as_array().expect("cases").iter().enumerate() {
+        let fleet = Fleet::new(&format!("keeps-lock-{number}"), Loss::Deleted);
+        let mut node = fleet.start_on(&fleet.dir(1), 1, Some(0)).expect("a new chain");
+        assert!(!node.engine.vote_floor().is_abstaining());
+        node.take_block("P");
+        node.engine.adopt_embedded_tc(&fleet.tc(9)).expect("TC(9)");
+        if case["votes_for_B"] == true {
+            assert!(fleet.offer(&mut node, 16, "B").0, "case {number}: votes B");
+        }
+        if case["has_block_B"] == true {
+            node.take_block("B");
+        }
+        let prepared = PrepareQC { view: 16, block_hash: block("B"), qc: fleet.prepare_qc(16, block("B")) };
+        node.engine.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(prepared))).expect("PrepareQC(16)");
+        node.take_block("C");
+        node.engine.adopt_embedded_tc(&fleet.tc(16)).expect("TC(16)");
+        assert_eq!((node.engine.current_view(), node.engine.locked_qc().view), (24, 16), "case {number}");
+        let votes = both_rounds(&fleet, &mut node, 24, "C", fleet.prepare_qc(8, P));
+        let wanted = &case["votes_in_view_24"];
+        assert_eq!(Some(votes.0 as u64), wanted["first_round"].as_u64(), "case {number}");
+        assert!(wanted["second_round_one_of"].as_array().expect("counts").contains(&Value::from(votes.1)), "case {number}: {votes:?}");
+        assert_eq!(Some(node.engine.locked_qc().view), case["lock_at_the_end"].as_u64(), "case {number}");
+    }
+}
+
+fn late_floor_vector(name: &str) -> Value {
+    let file = parse(LATE_FLOOR, LATE_FLOOR_SHA);
+    file["vectors"].as_array().expect("vectors").iter().find(|v| v["name"] == name).expect("the vector").clone()
+}
+
 /// A floor that rises while a vote, a commit vote or an own block is on its
 /// way stops it.
 #[test]
 fn a_higher_floor_stops_what_is_on_its_way() {
-    let file = parse(LATE_FLOOR, LATE_FLOOR_SHA);
-    let vector = file["vectors"].as_array().expect("vectors").iter().find(|v| v["name"] == "a_higher_floor_stops_what_is_on_its_way");
-    let steps = vector.expect("the vector")["steps"].as_array().expect("steps").clone();
+    let steps = late_floor_vector("a_higher_floor_stops_what_is_on_its_way")["steps"].as_array().expect("steps").clone();
     for floor in steps.last().expect("a step")["floors"].as_array().expect("floors") {
         let at = floor["operator_floor"].as_u64().expect("a floor");
         for round in [1, 2] {
@@ -1071,7 +1184,7 @@ fn a_higher_floor_stops_what_is_on_its_way() {
             for event in [ConsensusEvent::BlockImported(b), ConsensusEvent::BlockDurable(b)] {
                 let _ = node.engine.process_event(event);
             }
-            assert_eq!(floor["votes_in_view_16"].as_u64(), Some(0));
+            assert_eq!(floor["votes_in_view_16"]["first_round"].as_u64(), Some(0));
             assert_eq!(votes_in(&mut node, 16), (0, 0), "floor {at}, round {round}");
         }
         // The leader of view 16, its view reserved and its block not sealed.
@@ -1211,7 +1324,7 @@ fn a_commit_without_its_blocks_does_not_end_it_and_the_blocks_do() {
 fn a_commit_above_an_older_floor_ends_no_abstention() {
     let fleet = Fleet::new("older-floor", Loss::Deleted);
     let dir = fleet.dir(1);
-    drop(fleet.start_on(&dir, 1, Some(2)).expect("a new chain"));
+    drop(fleet.start_settled(&dir, 1, 2));
     let older = std::fs::read(dir.join("vote-floor.bin")).expect("the older floor");
     std::fs::remove_dir_all(&dir).expect("lost");
     drop(fleet.start_on(&dir, 1, None).expect("abstains"));
@@ -1232,7 +1345,7 @@ fn a_commit_above_an_older_floor_ends_no_abstention() {
 fn an_older_mark_before_any_collection_ends_no_abstention() {
     let fleet = Fleet::new("older-mark-early", Loss::Deleted);
     let (dir, mark) = (fleet.dir(1), fleet.dir(1).join("vote-abstain.bin"));
-    let mut node = fleet.start_on(&dir, 1, Some(12)).expect("a new chain");
+    let mut node = fleet.start_settled(&dir, 1, 12);
     assert!(fleet.offer(&mut node, 16, "A").0, "votes A in view 16");
     drop(node);
     let older = std::fs::read(&mark).expect("the settled mark");
@@ -1278,9 +1391,9 @@ fn the_floor_file_alone_keeps_the_abstention_of_a_collected_floor() {
         let what = format!("an older mark {older}, a lost record {lost}");
         let fleet = Fleet::new(&format!("mark-{older}-{lost}"), Loss::Deleted);
         let (dir, mark) = (fleet.dir(1), fleet.dir(1).join("vote-abstain.bin"));
-        drop(fleet.start_on(&dir, 1, Some(2)).expect("a new chain"));
+        drop(fleet.start_settled(&dir, 1, 2));
         let settled = std::fs::read(&mark).expect("the settled mark");
-        assert_eq!(two_state_reader(&dir), Ok(Some(2)));
+        assert_eq!(two_state_reader(&dir), Err(()), "{what}: settled together with its lock");
         if lost {
             std::fs::remove_file(dir.join("vote-log.bin")).expect("lost");
         } else {
@@ -1503,7 +1616,7 @@ fn a_member_with_a_lost_record_signs_nothing() {
     for lost in [LostRecord::CheckpointLeft, LostRecord::FloorLeft, LostRecord::EmptyLog] {
         let fleet = Fleet::new(&format!("signs-nothing-{lost:?}"), Loss::Deleted);
         let (dir, new) = (fleet.dir(1), fleet.dir(2));
-        let mut node = fleet.start_on(&dir, 1, Some(2)).expect("a new chain");
+        let mut node = fleet.start_settled(&dir, 1, 2);
         assert!(fleet.offer(&mut node, 16, "A").0, "{lost:?}: a vote before the loss");
         let checkpoint = checkpoint_from(&node.engine);
         assert_eq!(checkpoint.last_voted_view, 16);
@@ -1527,5 +1640,190 @@ fn a_member_with_a_lost_record_signs_nothing() {
         let record = node.store.as_ref().expect("a store").vote_floor().expect("the record");
         assert!(matches!(record, VoteFloorRecord::Lost(_)), "{lost:?}: {record:?}");
         assert_eq!(what_it_signs(&fleet, &mut node), (0, false, 0, vec![]), "{lost:?}");
+    }
+}
+
+/// A record of view 16 with a lock of that view, and a restart with a floor of
+/// 33, with `--consensus.first-start-head` left in the command and without it:
+/// up to the floor no vote but Timeouts, above it votes under the own lock.
+#[test]
+fn a_floor_beside_the_left_in_flag_binds_and_the_lock_stays() {
+    use n42_h2_node::first_start::{FirstStart, FirstStartHead, FirstStartPlan};
+    for flag in [true, false] {
+        for on_the_lock in [true, false] {
+            let fleet = Fleet::new(&format!("left-in-flag-{flag}-{on_the_lock}"), Loss::Deleted);
+            let dir = fleet.dir(1);
+            let mut node = fleet.start_on(&dir, 1, Some(0)).expect("a new chain");
+            node.take_block("P");
+            node.engine.adopt_embedded_tc(&fleet.tc(9)).expect("TC(9)");
+            assert_eq!(both_rounds(&fleet, &mut node, 16, "A", fleet.prepare_qc(8, P)), (1, 1));
+            assert_eq!(node.engine.locked_qc().view, 16);
+            drop(node);
+
+            let profile = fleet.blank(1).engine.signing_profile();
+            let start = FirstStart {
+                head: FirstStartHead { number: 1, hash: P },
+                floor: Some(33),
+                el_head: (0, B256::ZERO),
+                el: ElHead::GENESIS,
+                set: &fleet.set,
+                profile,
+            };
+            let mut node = if flag {
+                let check = |store: &ConsensusStore| {
+                    let first = store.check_first_start(&start)?;
+                    assert!(matches!(first, FirstStartPlan::Ignored(_)));
+                    Ok::<_, n42_h2_node::first_start::FirstStartError>(first.plan().clone())
+                };
+                fleet.start_by(&dir, 1, true, check, |log| Arc::new(log)).expect("starts")
+            } else {
+                fleet.start_on(&dir, 1, Some(33)).expect("starts")
+            };
+            assert!(!node.engine.vote_floor().is_abstaining());
+            assert_eq!((node.engine.current_view(), node.engine.locked_qc().view), (16, 16));
+            assert_eq!(timeouts_in(&mut node), [16], "flag {flag}");
+            node.take_block("P");
+            node.take_block("A");
+            node.engine.adopt_embedded_tc(&fleet.tc(16)).expect("TC(16)");
+            assert_eq!(both_rounds(&fleet, &mut node, 24, "C", fleet.prepare_qc(16, block("A"))), (0, 0), "flag {flag}");
+            assert_eq!(timeouts_in(&mut node), [24], "flag {flag}");
+            node.engine.adopt_embedded_tc(&fleet.tc(40)).expect("TC(40)");
+            assert_eq!(node.engine.current_view(), 48);
+            let lock = node.engine.locked_qc().clone();
+            let justify = if on_the_lock { lock } else { fleet.prepare_qc(8, P) };
+            let first = both_rounds(&fleet, &mut node, 48, "B", justify).0;
+            assert_eq!(first, usize::from(on_the_lock), "flag {flag}, on the lock {on_the_lock}");
+        }
+    }
+}
+
+/// `reporters` answer member 1 in one round: the floor if it is complete.
+fn collected_by_member_1(fleet: &mut Fleet, reporters: &mut [&mut Node]) -> Option<u64> {
+    let asker = fleet.blank(1).engine;
+    let nonce = fleet.next_nonce();
+    let mut collector = asker.w0_collector();
+    collector.start_round(nonce);
+    let mut floor = None;
+    for reporter in reporters {
+        let Some(body) = reporter.engine.view_report(nonce) else { continue };
+        let report = asker.check_view_report(&body, nonce).expect("an honest report counts");
+        floor = asker.count_view_report(&mut collector, nonce, &report).or(floor);
+    }
+    floor.map(|outcome| outcome.floor)
+}
+
+/// Member 1 joins view 44 on two Timeouts, of 48 and of 44, signs a Timeout
+/// there and loses its record. The others signed in 41 at least, so what they
+/// report covers it.
+#[test]
+fn a_collected_floor_covers_a_view_that_was_joined() {
+    let mut fleet = Fleet::new("joined", Loss::Deleted);
+    let mut lost = fleet.start_on(&fleet.dir(1), 1, Some(0)).expect("a new chain");
+    let qc = fleet.prepare_qc(40, block("A"));
+    lost.engine.adopt_verified_qc_and_enter(&qc, Some(QcDomain::Vote)).expect("the QC");
+    assert_eq!(lost.engine.current_view(), 41);
+    let profile = lost.engine.signing_profile();
+    for (sender, view) in [(0u32, 48), (2, 44)] {
+        let signature = profile.sign(&fleet.keys[sender as usize], &profile.timeout_message(view));
+        let timeout = TimeoutMessage { view, high_qc: fleet.prepare_qc(8, P), sender, signature };
+        lost.engine.process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(timeout))).expect("a Timeout");
+    }
+    assert_eq!(lost.engine.current_view(), 44, "the lower of the two");
+    if lost.engine.last_voted_view() < 44 {
+        assert_eq!(timeouts_in(&mut lost), [44]);
+    }
+    assert_eq!(lost.engine.last_voted_view(), 44);
+
+    let mut others: Vec<Node> = [0, 2, 3].map(|member| fleet.start_on(&fleet.dir(member), member, Some(0)).expect("a new chain")).into();
+    for other in &mut others {
+        other.engine.adopt_verified_qc_and_enter(&qc, Some(QcDomain::Vote)).expect("the QC");
+        assert_eq!(timeouts_in(other), [41]);
+    }
+    let mut others: Vec<&mut Node> = others.iter_mut().collect();
+    let floor = collected_by_member_1(&mut fleet, &mut others).expect("three reports");
+    assert_eq!(floor, 48, "above view 44");
+}
+
+/// A member with a floor sends no view report until a certificate leads it to
+/// that floor, running and restarted.
+#[test]
+fn a_member_with_a_floor_reports_nothing_below_it() {
+    let mut fleet = Fleet::new("reports-from-its-floor", Loss::Deleted);
+    let dir = fleet.dir(2);
+    for restarted in [false, true] {
+        let mut node = if restarted { fleet.start_on(&dir, 2, None).expect("starts") } else { fleet.start_settled(&dir, 2, 32) };
+        assert!(!node.engine.vote_floor().is_abstaining());
+        node.engine.adopt_embedded_tc(&fleet.tc(16)).expect("TC(16)");
+        assert_eq!(node.engine.current_view(), 24);
+        let nonce = fleet.next_nonce();
+        assert!(node.engine.view_report(nonce).is_none(), "restarted {restarted}: view 24 is below its floor");
+    }
+    let mut node = fleet.start_on(&dir, 2, None).expect("starts");
+    node.engine.adopt_embedded_tc(&fleet.tc(24)).expect("TC(24)");
+    assert_eq!(node.engine.current_view(), 32);
+    let nonce = fleet.next_nonce();
+    assert!(node.engine.view_report(nonce).is_some(), "its certificate enters the floor");
+}
+
+/// All members start new with the floor 1000: until a certificate leads there
+/// nobody reports, and a member that loses its record collects no low floor.
+#[test]
+fn members_that_start_new_with_a_floor_report_nothing_below_it() {
+    let mut fleet = Fleet::new("all-new", Loss::Deleted);
+    let mut others: Vec<Node> = [0, 2, 3].map(|member| fleet.start_settled(&fleet.dir(member), member, 1000)).into();
+    let mut others: Vec<&mut Node> = others.iter_mut().collect();
+    assert_eq!(collected_by_member_1(&mut fleet, &mut others), None, "in view 1");
+    for other in &mut others {
+        other.engine.adopt_embedded_tc(&fleet.tc(9)).expect("TC(9)");
+    }
+    assert_eq!(collected_by_member_1(&mut fleet, &mut others), None, "in view 16");
+    for other in &mut others {
+        other.engine.adopt_embedded_tc(&fleet.tc(1000)).expect("TC(1000)");
+    }
+    assert!(collected_by_member_1(&mut fleet, &mut others).expect("three reports") > 1000);
+}
+
+/// The floor that `docs/OPERATOR_FAULTS.md` has the operator work out: N is the
+/// highest single value of all members read, so with 10, 10, 10, 10 and 20 it is
+/// 28, not the 18 that the view of four of them gives. The member signs again
+/// only above it.
+#[test]
+fn a_floor_worked_out_by_the_recipe_covers_the_last_view() {
+    let equal: ([u64; 5], u64) = ([10; 5], 18);
+    let unequal = ([10, 10, 10, 10, 20], 28);
+    let cases = [
+        (equal, 12, false), (equal, 16, false), (equal, 18, false), (equal, 19, true),
+        (unequal, 19, false), (unequal, 24, false), (unequal, 28, false), (unequal, 29, true),
+    ];
+    for ((shown, least), view, ends) in cases {
+        let highest = shown.into_iter().max().expect("five others");
+        let fleet = Fleet::new(&format!("recipe-{highest}-{view}"), Loss::Deleted);
+        let floor = fleet.blank(1).engine.view_after_tc(highest).max(highest + TENURE);
+        assert_eq!(floor, least);
+        let mut node = fleet.start_on(&fleet.dir(1), 1, Some(floor)).expect("a new directory");
+        node.take_block("P");
+        node.take_block("C");
+        node.engine.process_event(decide(&fleet, view, "C")).expect("the Decide");
+        node.save_as_the_node();
+        assert_eq!(!node.engine.vote_floor().is_abstaining(), ends, "a commit in view {view}");
+        assert!(node.engine.vote_floor().floor().is_some_and(|floor| floor >= least));
+    }
+}
+
+/// A commit above the floor ends the abstention, and does not where this start
+/// may not end it.
+#[test]
+fn a_held_abstention_has_no_end() {
+    for held in [false, true] {
+        let fleet = Fleet::new(&format!("held-{held}"), Loss::Deleted);
+        let mut node = fleet.start_on(&fleet.dir(1), 1, Some(18)).expect("a new directory");
+        if held {
+            node.engine.hold_abstention();
+        }
+        node.take_block("P");
+        node.take_block("C");
+        node.engine.process_event(decide(&fleet, 19, "C")).expect("the Decide");
+        node.save_as_the_node();
+        assert_eq!(node.engine.vote_floor().is_abstaining(), held);
     }
 }

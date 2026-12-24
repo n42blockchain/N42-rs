@@ -1,14 +1,14 @@
 {
- "schema": "n42-v14-lost-records-5",
- "replaces": "n42-v14-lost-records-4",
+ "schema": "n42-v14-lost-records-6",
+ "replaces": "n42-v14-lost-records-5",
  "changes": [
-  "Against -3: the steps in which an abstaining member is offered a Timeout to sign have 'signs': null.",
-  "The signers of the later timeout certificates follow from that.",
-  "New: the last six vectors, on the end of an abstention.",
-  "Since -4: a later round with a higher floor, a restart before the end, and a missing parent."
+  "A floor above 0 from the operator does not end an abstention by itself.",
+  "The seventh vector is now a_floor_of_the_operator_needs_a_commit_too.",
+  "In the first vector member 0 goes on abstaining with the floor from its operator. The later certificates and reports follow from that.",
+  "New: the last two vectors, on two floors of which the higher one counts."
  ],
  "rule": "S = max(highest view of a vote, second vote, Timeout or released block of its own, vote floor), taken anew at every answer. E = the highest enter() of the verified certificates held. A member with E < S sends no report. An abstaining member sends no report.",
- "rule_for_the_end": "A collected floor ends an abstention once the member holds durably a CommitQC of a view above the floor, with the block and all blocks before it. That QC, or a later one, is then its lock. A floor from the operator ends it at once. A restart before the end begins anew. 'collected_floor' gives the result of a round of reports; 'abstains' is what holds after the step.",
+ "rule_for_the_end": "A floor above 0, collected or from the operator, ends an abstention once the member holds durably a CommitQC of a view above the floor, with the block and all blocks before it. That QC, or a later one, is then its lock. A floor from the operator needs no reports and stays given over a restart. Floor 0 from the operator ends it at the start. A restart before the end begins anew. 'collected_floor' gives the result of a round of reports; 'abstains' is what holds after the step.",
  "setup": {
   "members": 4,
   "f": 1,
@@ -23,12 +23,12 @@
    "D": "of view 33, on C",
    "E": "of view 41, on D"
   },
-  "note": "TC(9) is signed by 0, 1 and 2 and carries PrepareQC(8). TC(16) is signed by 0, 2 and 3. Each step says which member holds what. An operator floor is VAT(L) + 1 for a view L."
+  "note": "TC(9) is signed by 0, 1 and 2 and carries PrepareQC(8). Each step says which member holds what. An operator floor is VAT(L) + 1 for a view L."
  },
  "vectors": [
   {
    "name": "wiped_member_with_a_floor_is_silent",
-   "what": "Member 0 has a floor from its operator and no certificate yet that enters the floor or a later view. Expected: its report is absent until it holds one.",
+   "what": "Member 0 has a floor from its operator and abstains until it holds a commit above it. Expected: no report and no Timeout from it.",
    "steps": [
     {
      "member": 0,
@@ -70,7 +70,8 @@
     },
     {
      "member": 0,
-     "operator_floor": 17
+     "operator_floor": 17,
+     "abstains": true
     },
     {
      "member": 1,
@@ -108,7 +109,7 @@
     },
     {
      "member": 0,
-     "signs": "Timeout",
+     "signs": null,
      "view": 16
     },
     {
@@ -128,20 +129,9 @@
      "view": 16
     },
     {
-     "member": 0,
-     "receives": "TC",
-     "view": 16,
-     "enters": 24
-    },
-    {
      "asks": 1,
      "answers": {
-      "0": {
-       "v_m": 24,
-       "cert": "TC",
-       "view": 16,
-       "enter": 24
-      },
+      "0": null,
       "2": {
        "v_m": 1,
        "cert": "genesis QC",
@@ -154,8 +144,8 @@
        "enter": 16
       }
      },
-     "counted": 3,
-     "floor": 32
+     "counted": 2,
+     "floor": null
     },
     {
      "member": 1,
@@ -271,7 +261,8 @@
     },
     {
      "member": 1,
-     "operator_floor": 25
+     "operator_floor": 25,
+     "abstains": true
     },
     {
      "member": 1,
@@ -378,7 +369,8 @@
     },
     {
      "member": 1,
-     "operator_floor": 17
+     "operator_floor": 17,
+     "abstains": true
     },
     {
      "member": 1,
@@ -474,8 +466,8 @@
    ]
   },
   {
-   "name": "a_floor_of_the_operator_ends_it_without_a_commit",
-   "what": "A floor from the operator and no commit above it. Expected: the end, and no vote in a view up to the floor.",
+   "name": "a_floor_of_the_operator_needs_a_commit_too",
+   "what": "A floor from the operator, a commit in the view of the floor, a restart without the floor, and a commit above it. Expected: the end comes with the last one and its blocks.",
    "steps": [
     {
      "member": 1,
@@ -498,22 +490,79 @@
     },
     {
      "member": 1,
-     "operator_floor": 25,
+     "operator_floor": 33,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "signs": null,
+     "view": 9
+    },
+    {
+     "member": 1,
+     "has_block": "P"
+    },
+    {
+     "member": 1,
+     "has_block": "C"
+    },
+    {
+     "member": 1,
+     "has_block": "D"
+    },
+    {
+     "member": 1,
+     "receives": "CommitQC",
+     "block": "D",
+     "view": 33,
+     "enters": 34,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "signs": null,
+     "view": 34
+    },
+    {
+     "member": 1,
+     "restarts": true,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "receives": "CommitQC",
+     "block": "E",
+     "view": 41,
+     "enters": 42,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "P",
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "C",
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "D",
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "E",
      "abstains": false,
-     "lock_at_least": 8,
-     "floor_at_least": 25
+     "lock_at_least": 41,
+     "floor_at_least": 33
     },
     {
      "member": 1,
      "signs": "Timeout",
-     "view": 9,
-     "high_qc_view": 8
-    },
-    {
-     "member": 1,
-     "offered": "B",
-     "view": 16,
-     "votes": false
+     "view": 42,
+     "high_qc_view": 41
     }
    ]
   },
@@ -691,6 +740,127 @@
      "abstains": false,
      "lock_at_least": 33,
      "floor_at_least": 32
+    }
+   ]
+  },
+  {
+   "name": "the_floor_of_the_reports_is_the_higher_one",
+   "what": "A floor from the operator, a higher one from the reports, a commit in the view of the higher one, and a commit above it. Expected: the end comes with the last one.",
+   "steps": [
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "operator_floor": 17,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "collected_floor": 32,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "P",
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "C",
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "receives": "CommitQC",
+     "block": "C",
+     "view": 32,
+     "enters": 33,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "signs": null,
+     "view": 33
+    },
+    {
+     "member": 1,
+     "has_block": "D",
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "receives": "CommitQC",
+     "block": "D",
+     "view": 33,
+     "enters": 34,
+     "abstains": false,
+     "lock_at_least": 33,
+     "floor_at_least": 32
+    }
+   ]
+  },
+  {
+   "name": "the_floor_of_the_operator_is_the_higher_one",
+   "what": "The same with the higher floor from the operator. Expected: the end comes with the commit above that one.",
+   "steps": [
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "operator_floor": 33,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "collected_floor": 32,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "P",
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "C",
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "has_block": "D",
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "receives": "CommitQC",
+     "block": "D",
+     "view": 33,
+     "enters": 34,
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "signs": null,
+     "view": 34
+    },
+    {
+     "member": 1,
+     "has_block": "E",
+     "abstains": true
+    },
+    {
+     "member": 1,
+     "receives": "CommitQC",
+     "block": "E",
+     "view": 41,
+     "enters": 42,
+     "abstains": false,
+     "lock_at_least": 41,
+     "floor_at_least": 33
     }
    ]
   }

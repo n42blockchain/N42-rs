@@ -1,0 +1,497 @@
+{
+ "schema": "n42-v14-lost-records-late-floor-5",
+ "replaces": "n42-v14-lost-records-late-floor-4",
+ "changes": [
+  "A floor above 0 from the operator does not end an abstention by itself, so the first two vectors have no vote in view 24.",
+  "Their votes are counted by round, once for a member that keeps running after PrepareQC(16) and once for one that restarts there.",
+  "The fifth vector: a floor of the operator is taken at a start only, so it comes with a restart.",
+  "The seventh vector is new: a member that does not abstain and keeps running after PrepareQC(16).",
+  "The other three are as they were."
+ ],
+ "rule": "A floor that is given while a member abstains must cover: the view that the member is in or is entering; every view that it can enter by a certificate it holds, also one in a message not handled yet, and by the certificate of its own view; and the view in the header of every block on its disk. A lower floor is refused or raised to the highest of them. The member casts no vote in that view or an earlier one, also after a restart. For a member that abstains when the floor comes, a floor above 0, given or raised to, does not end the abstention: that ends once the member holds durably a CommitQC of a view above the floor, with the block and all blocks before it. A member with a complete record does not abstain; a floor only raises the one it has. A floor that rises later counts from the start that brings it, also for a vote or proposal that is recorded and not sent yet.",
+ "setup": {
+  "members": 4,
+  "leader_tenure": 8,
+  "leader_of_view_16": 2,
+  "leader_of_view_24": 3,
+  "blocks": {
+   "P": "of view 8, on genesis; the PrepareQC is for it",
+   "A": "of view 16, on P",
+   "B": "of view 16, on P",
+   "C": "of view 24, on P",
+   "Q": "on R; PrepareQC(9) is for it",
+   "R": "on genesis"
+  },
+  "note": "TC(9) and TC(16) carry PrepareQC(8). TC(9) enters view 16, TC(16) enters view 24. Views that aren't above a floor get no vote. The first round is the vote for the proposal, the second one the vote for the PrepareQC of the same view. A plain number counts both.",
+  "not_covered": "A floor given before the member is back in view 16. A stop before the entry into view 16 is durable leaves no trace of that view, so a start with a floor of the operator after it is this state too."
+ },
+ "rule_for_pulled_blocks": "The view in the header of a pulled block counts on the disk and is bounded before the block gets there. A child whose header view is unreadable, missing or 0 gives no bound for its parent; the bound from the certificate that led to the pull stays in force. A parent whose view isn't below that of its child is refused.",
+ "vectors": [
+  {
+   "name": "a_floor_that_comes_after_the_certificate",
+   "what": "Member 1 starts without a record, enters view 16 by TC(9), and then gets a floor from its operator. Each floor is a case of its own, from the same start.",
+   "steps": [
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 1,
+     "offered": "A",
+     "view": 16,
+     "votes": true
+    },
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 1,
+     "floors": [
+      {
+       "operator_floor": 0,
+       "may_be_refused": true,
+       "abstains": true,
+       "votes_in_view_16": {
+        "first_round": 0,
+        "second_round": 0
+       },
+       "votes_in_view_24": {
+        "running": {
+         "first_round": 0,
+         "second_round": 0
+        },
+        "restarted": {
+         "first_round": 0,
+         "second_round": 0
+        }
+       }
+      },
+      {
+       "operator_floor": 15,
+       "may_be_refused": true,
+       "abstains": true,
+       "votes_in_view_16": {
+        "first_round": 0,
+        "second_round": 0
+       },
+       "votes_in_view_24": {
+        "running": {
+         "first_round": 0,
+         "second_round": 0
+        },
+        "restarted": {
+         "first_round": 0,
+         "second_round": 0
+        }
+       }
+      },
+      {
+       "operator_floor": 16,
+       "may_be_refused": true,
+       "abstains": true,
+       "votes_in_view_16": {
+        "first_round": 0,
+        "second_round": 0
+       },
+       "votes_in_view_24": {
+        "running": {
+         "first_round": 0,
+         "second_round": 0
+        },
+        "restarted": {
+         "first_round": 0,
+         "second_round": 0
+        }
+       }
+      },
+      {
+       "operator_floor": 17,
+       "may_be_refused": false,
+       "abstains": true,
+       "votes_in_view_16": {
+        "first_round": 0,
+        "second_round": 0
+       },
+       "votes_in_view_24": {
+        "running": {
+         "first_round": 0,
+         "second_round": 0
+        },
+        "restarted": {
+         "first_round": 0,
+         "second_round": 0
+        }
+       }
+      }
+     ],
+     "then": "B is offered in view 16, and its PrepareQC(16). Then TC(16) comes, and C is offered in view 24 with its PrepareQC(24). This is done twice from the same start: running, without a restart; and restarted, with one before TC(16) on what the member wrote, after which B and its PrepareQC(16) are offered again. The numbers are the same for a floor that is taken and for one that is refused."
+    }
+   ]
+  },
+  {
+   "name": "a_floor_that_comes_while_the_view_is_being_entered",
+   "what": "The same, with the floor after TC(9) and before the entry into view 16 is durable. A client that enters a view in one step has no such moment.",
+   "steps": [
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 1,
+     "offered": "A",
+     "view": 16,
+     "votes": true
+    },
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "is_entering": 16
+    },
+    {
+     "member": 1,
+     "floors": [
+      {
+       "operator_floor": 0,
+       "may_be_refused": true,
+       "abstains": true,
+       "votes_in_view_16": {
+        "first_round": 0,
+        "second_round": 0
+       },
+       "votes_in_view_24": {
+        "running": {
+         "first_round": 0,
+         "second_round": 0
+        },
+        "restarted": {
+         "first_round": 0,
+         "second_round": 0
+        }
+       }
+      },
+      {
+       "operator_floor": 15,
+       "may_be_refused": true,
+       "abstains": true,
+       "votes_in_view_16": {
+        "first_round": 0,
+        "second_round": 0
+       },
+       "votes_in_view_24": {
+        "running": {
+         "first_round": 0,
+         "second_round": 0
+        },
+        "restarted": {
+         "first_round": 0,
+         "second_round": 0
+        }
+       }
+      },
+      {
+       "operator_floor": 16,
+       "may_be_refused": true,
+       "abstains": true,
+       "votes_in_view_16": {
+        "first_round": 0,
+        "second_round": 0
+       },
+       "votes_in_view_24": {
+        "running": {
+         "first_round": 0,
+         "second_round": 0
+        },
+        "restarted": {
+         "first_round": 0,
+         "second_round": 0
+        }
+       }
+      },
+      {
+       "operator_floor": 17,
+       "may_be_refused": false,
+       "abstains": true,
+       "votes_in_view_16": {
+        "first_round": 0,
+        "second_round": 0
+       },
+       "votes_in_view_24": {
+        "running": {
+         "first_round": 0,
+         "second_round": 0
+        },
+        "restarted": {
+         "first_round": 0,
+         "second_round": 0
+        }
+       }
+      }
+     ],
+     "then": "The writes become durable, and the member is in view 16. B is offered in view 16, and its PrepareQC(16). Then TC(16) comes, and C is offered in view 24 with its PrepareQC(24). This is done twice from the same start: running, without a restart; and restarted, with one before TC(16) on what the member wrote, after which B and its PrepareQC(16) are offered again. The numbers are the same for a floor that is taken and for one that is refused."
+    }
+   ]
+  },
+  {
+   "name": "a_floor_that_comes_after_the_certificate_of_its_own_view",
+   "what": "Member 1 starts without a record, enters view 16 by TC(9), and gets PrepareQC(16) for block A there. A client that enters view 17 at once is in the first case.",
+   "steps": [
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 1,
+     "receives": "PrepareQC",
+     "view": 16
+    },
+    {
+     "member": 1,
+     "floors": [
+      {
+       "operator_floor": 0,
+       "may_be_refused": true,
+       "votes_in_view_17": 0
+      },
+      {
+       "operator_floor": 15,
+       "may_be_refused": true,
+       "votes_in_view_17": 0
+      },
+      {
+       "operator_floor": 16,
+       "may_be_refused": true,
+       "votes_in_view_17": 0
+      }
+     ],
+     "then": "A block of view 17 on A is offered in view 17, with PrepareQC(16)."
+    }
+   ]
+  },
+  {
+   "name": "a_floor_that_a_block_on_the_disk_contradicts",
+   "what": "Member 1 starts without a record, with block A of view 16 on its disk.",
+   "steps": [
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "disk_has_block_of_view": 16
+    },
+    {
+     "member": 1,
+     "floors": [
+      {
+       "operator_floor": 0,
+       "may_be_refused": true,
+       "votes_in_view_16": 0
+      },
+      {
+       "operator_floor": 15,
+       "may_be_refused": true,
+       "votes_in_view_16": 0
+      },
+      {
+       "operator_floor": 16,
+       "may_be_refused": true,
+       "votes_in_view_16": 0
+      }
+     ],
+     "then": "TC(9) comes, and B is offered in view 16 with its PrepareQC(16)."
+    }
+   ]
+  },
+  {
+   "name": "a_higher_floor_stops_what_is_on_its_way",
+   "what": "Member 1 starts with floor 0 and votes for B in view 16. Then it restarts with a higher floor. Its record is complete, so it does not abstain. Expected: no vote in view 16 in either round, no proposal of its own there, and votes in view 24, above the floor.",
+   "steps": [
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "operator_floor": 0
+    },
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 1,
+     "offered": "B",
+     "view": 16,
+     "votes": true
+    },
+    {
+     "member": 1,
+     "floors": [
+      {
+       "operator_floor": 16,
+       "may_be_refused": false,
+       "abstains": false,
+       "votes_in_view_16": {
+        "first_round": 0,
+        "second_round": 0
+       },
+       "votes_in_view_24": {
+        "first_round": 1,
+        "second_round": 1
+       }
+      },
+      {
+       "operator_floor": 17,
+       "may_be_refused": false,
+       "abstains": false,
+       "votes_in_view_16": {
+        "first_round": 0,
+        "second_round": 0
+       },
+       "votes_in_view_24": {
+        "first_round": 1,
+        "second_round": 1
+       }
+      }
+     ],
+     "then": "The member restarts with the floor. From there, two courses: B is offered in view 16 again, and its PrepareQC(16); or TC(16) comes, and C is offered in view 24 with its PrepareQC(24)."
+    }
+   ]
+  },
+  {
+   "name": "a_child_without_a_view_lifts_no_bound",
+   "what": "Member 1 abstains, gets PrepareQC(9) for block Q, and pulls Q and then its parent R. Each pair of header views is a case of its own.",
+   "steps": [
+    {
+     "member": 1,
+     "loses_record": true
+    },
+    {
+     "member": 1,
+     "receives": "PrepareQC",
+     "view": 9,
+     "block": "Q",
+     "enters": 10
+    },
+    {
+     "member": 1,
+     "pulls": [
+      {
+       "view_of_Q": 0,
+       "view_of_R": 1000000,
+       "stores_R": false
+      },
+      {
+       "view_of_Q": null,
+       "view_of_R": 1000000,
+       "stores_R": false
+      },
+      {
+       "view_of_Q": 9,
+       "view_of_R": 1000000,
+       "stores_R": false
+      },
+      {
+       "view_of_Q": 9,
+       "view_of_R": 8,
+       "stores_R": true
+      }
+     ]
+    },
+    {
+     "member": 1,
+     "operator_floor": 17,
+     "floor_below": 1000000
+    }
+   ],
+   "note": "null stands for a view that can't be read."
+  },
+  {
+   "name": "a_running_member_with_a_lock_keeps_it",
+   "what": "Member 1 has a complete record and does not abstain. It gets PrepareQC(16) for B and keeps running, so this is the highest certificate that it knows. Expected: no vote for C in the first round, as C is on QC(8). The vote of the second round may be cast. This is not said of a member that restarts after PrepareQC(16).",
+   "steps": [
+    {
+     "member": 1,
+     "operator_floor": 0,
+     "abstains": false
+    },
+    {
+     "member": 1,
+     "has_block": "P"
+    },
+    {
+     "member": 1,
+     "receives": "TC",
+     "view": 9,
+     "enters": 16
+    },
+    {
+     "member": 1,
+     "cases": [
+      {
+       "votes_for_B": true,
+       "has_block_B": true,
+       "votes_in_view_24": {
+        "first_round": 0,
+        "second_round_one_of": [
+         0,
+         1
+        ]
+       },
+       "lock_at_the_end": 24
+      },
+      {
+       "votes_for_B": false,
+       "has_block_B": true,
+       "votes_in_view_24": {
+        "first_round": 0,
+        "second_round_one_of": [
+         0,
+         1
+        ]
+       },
+       "lock_at_the_end": 24
+      },
+      {
+       "votes_for_B": false,
+       "has_block_B": false,
+       "votes_in_view_24": {
+        "first_round": 0,
+        "second_round_one_of": [
+         0,
+         1
+        ]
+       },
+       "lock_at_the_end": 24
+      }
+     ],
+     "then": "PrepareQC(16) for B comes, and block C, which is imported and durable. Then TC(16) comes without a restart. C is offered in view 24 with QC(8), and then its PrepareQC(24)."
+    }
+   ]
+  }
+ ]
+}

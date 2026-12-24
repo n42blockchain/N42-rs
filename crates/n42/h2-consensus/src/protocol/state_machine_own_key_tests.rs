@@ -732,3 +732,59 @@ fn a_new_view_counts_above_the_view_entered() {
     e.note_shown(&new_view(&e, &sks, 21), None);
     assert_eq!((log.state(), e.vote_floor()), (Some((OwnKeyState::Waits, 21)), &VoteFloor::Given(32)));
 }
+
+/// A member that waited when it stopped waits for the same view after its next
+/// start, also where the floor of that start is lower, and none given at all.
+#[test]
+fn the_view_waited_for_is_kept_over_a_restart() {
+    let me = follower_of(&[1]);
+    let waits = OwnKeyRecord { state: OwnKeyState::Waits, view: 40, counted: true, messages: Vec::new() };
+    for floor in [VoteFloor::Given(32), VoteFloor::Handed(32), VoteFloor::Collected(32)] {
+        let (mut e, ..) = watching(me);
+        e.watch_own_key(Some(waits.clone()), None);
+        *e.round_state.vote_floor_mut() = floor;
+        assert_eq!((e.collected_floor(), e.waits_for_handed_lock()), (Some(40), false), "{floor:?}");
+    }
+}
+
+/// A message that was counted stays so when the member hears a further one that
+/// does not count by itself.
+#[test]
+fn one_that_counted_counts_on() {
+    let me = follower_of(&[1]);
+    let (mut e, sks, _rx, log) = watching(me);
+    e.watch_own_key(Some(OwnKeyRecord { state: OwnKeyState::Waits, view: 22, counted: true, messages: Vec::new() }), None);
+    *e.round_state.vote_floor_mut() = VoteFloor::Collected(22);
+    e.note_shown(&vote_of(&e, &sks, me, 25, B256::repeat_byte(0xB0)), None);
+    assert_eq!((log.state(), counted(&log)), (Some((OwnKeyState::Waits, 25)), Some(true)));
+}
+
+/// The commit on record counts for what an old message is, also where the member
+/// is in no view above it.
+#[test]
+fn a_message_up_to_the_last_commit_is_an_old_one() {
+    let me = follower_of(&[1]);
+    let (mut e, sks, _rx, log) = watching(me);
+    e.set_vote_floor(3).expect("in force");
+    e.round_state.commit(QuorumCertificate { view: 50, ..QuorumCertificate::genesis() });
+    assert!(e.current_view() < 50);
+    e.note_shown(&vote_of(&e, &sks, me, 50, B256::repeat_byte(0xB0)), None);
+    assert_eq!((log.state(), e.vote_floor()), (None, &VoteFloor::At(3)));
+    e.note_shown(&vote_of(&e, &sks, me, 51, B256::repeat_byte(0xB0)), None);
+    assert_eq!(log.state(), Some((OwnKeyState::Waits, 51)));
+}
+
+/// Until the lock's block ends the wait the views of a handover file have no
+/// upper end: a halted member hears every one above the file.
+#[test]
+fn before_the_end_the_views_of_the_file_are_open() {
+    let me = follower_of(&[1]);
+    let (mut e, sks, _rx, log) = watching(me);
+    e.note_handed_range(HandedRange { signed_up_to: 20, up_to: None });
+    e.abstain_without_floor();
+    e.listen_while_halted(Some(40));
+    e.note_shown(&vote_of(&e, &sks, me, 20, B256::repeat_byte(0xB0)), None);
+    assert_eq!(log.state(), None);
+    e.note_shown(&vote_of(&e, &sks, me, 30, B256::repeat_byte(0xB0)), None);
+    assert_eq!((log.state(), counted(&log)), (Some((OwnKeyState::Waits, 40)), Some(true)));
+}

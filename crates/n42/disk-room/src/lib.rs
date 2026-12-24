@@ -14,7 +14,7 @@ use std::io::{self, Write as _};
 use std::mem::ManuallyDrop;
 use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _, io::FromRawFd as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tracing::error;
@@ -54,14 +54,11 @@ impl Room {
         self.free_bytes < self.limit_bytes
     }
 
-    /// The last line of a program that ends, or doesn't start, for it.
+    /// The last line of a program that ends, or doesn't start, for it: the
+    /// same words in all clients.
     pub fn last_line(&self) -> String {
-        format!(
-            "ends before the disk is full: {} MiB are free on the disk of {}, the limit is {} MiB (--room); nothing more is signed, and it is not started again until there is room",
-            self.free_bytes >> 20,
-            self.place,
-            self.limit_bytes >> 20,
-        )
+        let (free, limit) = (self.free_bytes >> 20, self.limit_bytes >> 20);
+        format!("STOPPED: disk space: {} has {free} MiB free, limit {limit} MiB; make room and start again, nothing else", self.place)
     }
 }
 
@@ -101,7 +98,7 @@ impl Guard {
         let (least, failed) = self.look_at_all();
         if let Some((place, err)) = failed {
             return Err(format!(
-                "can't look at the disk of {}: {err}; nothing was signed, and it is not started again until that works (--room 0 turns this off)",
+                "STOPPED: disk space: {} can't be looked at: {err}; make that work and start again, nothing else (--room 0 turns this off)",
                 place.display()
             ));
         }
@@ -179,9 +176,20 @@ pub fn say_last(line: &str) {
 /// The file in the data directory with the reason of the last such stop.
 pub const REASON_FILE: &str = "stop_reason.txt";
 
-/// Writes the reason.
+/// Writes `line` and the time to [`REASON_FILE`] in `dir`, down to the disk.
+/// For a reader only: no start asks for it. Where it can't be written the
+/// stop goes on, and says so.
 pub fn write_reason(dir: &Path, line: &str) {
-    let _ = (dir, line);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs());
+    let write = || {
+        let mut file = std::fs::File::create(dir.join(REASON_FILE))?;
+        file.write_all(format!("{line}\nat {now} (unix seconds)\n").as_bytes())?;
+        file.sync_all()?;
+        std::fs::File::open(dir)?.sync_all()
+    };
+    if let Err(err) = write() {
+        say_last(&format!("{REASON_FILE} can't be written in {}: {err}", dir.display()));
+    }
 }
 
 /// Ends the process with `line` as its last one. Nothing runs at the exit: an

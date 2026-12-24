@@ -100,6 +100,9 @@ pub struct MockBehaviour {
     /// answer (`N42_TAKE_COMPACT=1`) does: the driver never caches its
     /// payload.
     pub elide_builds: bool,
+    /// A built block carries the timestamp of its attributes, as a real
+    /// layer's does; off, the mock's own.
+    pub stamp_attributes: bool,
     /// The check-only answer (`N42_CHECK_BEFORE_SLOT`): `None` is an
     /// execution layer that does not serve the request; `Some(None)` vouches
     /// for the block asked about; `Some(Some(other))` answers CHECKED naming
@@ -149,6 +152,7 @@ impl Default for MockBehaviour {
             forkchoice_gate: None,
             body_gate: None,
             elide_builds: false,
+            stamp_attributes: false,
             check_only: None,
             new_payload_delay: None,
             new_payload_gate: None,
@@ -178,6 +182,8 @@ struct MockState {
     /// The head the last build was asked to extend, so the block built for it
     /// says so: the driver refuses a build on another parent.
     next_parent: B256,
+    /// The timestamp the last build was asked for.
+    next_timestamp: u64,
     /// The runs `import_range` took, by length.
     range_imports: Vec<usize>,
     /// When each block was last answered VALID by an execution.
@@ -355,10 +361,15 @@ impl MockExecutionLayer {
 
     /// [`Self::built_block`] extending `parent`.
     pub fn built_block_on(number: u64, parent: B256) -> BuiltBlock {
+        Self::built_block_at(number, parent, 1_700_000_000 + number)
+    }
+
+    /// [`Self::built_block_on`] with this timestamp.
+    pub fn built_block_at(number: u64, parent: B256, timestamp: u64) -> BuiltBlock {
         let header = alloy_consensus::Header {
             number,
             parent_hash: parent,
-            timestamp: 1_700_000_000 + number,
+            timestamp,
             gas_limit: 30_000_000,
             base_fee_per_gas: Some(7),
             transactions_root: alloy_consensus::EMPTY_ROOT_HASH,
@@ -633,7 +644,7 @@ impl ExecutionLayer for MockExecutionLayer {
     async fn fork_choice_updated_with_attrs(
         &self,
         state: ForkchoiceState,
-        _attrs: PayloadAttributes,
+        attrs: PayloadAttributes,
     ) -> Result<ForkchoiceUpdated, ElError> {
         self.record(ElCall::ForkchoiceUpdatedWithAttrs(state));
         let genesis = self.behaviour.lock().expect("mock behaviour lock").syncing_above;
@@ -642,7 +653,11 @@ impl ExecutionLayer for MockExecutionLayer {
         {
             return Ok(ForkchoiceUpdated::from_status(PayloadStatusEnum::Syncing));
         }
-        self.state.lock().expect("mock state lock").next_parent = state.head_block_hash;
+        {
+            let mut held = self.state.lock().expect("mock state lock");
+            held.next_parent = state.head_block_hash;
+            held.next_timestamp = attrs.timestamp;
+        }
         let start = self.behaviour.lock().expect("mock behaviour lock").start_builds;
         Ok(ForkchoiceUpdated {
             payload_status: PayloadStatus {
@@ -740,7 +755,7 @@ impl ExecutionLayer for MockExecutionLayer {
             permit.forget();
         }
         self.record(ElCall::ResolvePayload(id));
-        let (number, parent) = {
+        let (number, parent, timestamp) = {
             // One past the highest block this mock has built or accepted, so
             // a fleet of mocks numbers one chain rather than one per builder.
             let mut state = self.state.lock().expect("mock state lock");
@@ -750,9 +765,14 @@ impl ExecutionLayer for MockExecutionLayer {
             // real execution layer's does; otherwise the running count.
             let parent = state.next_parent;
             let number = state.by_hash.get(&parent).map_or(state.next_block, |block| block.header.number + 1);
-            (number, parent)
+            (number, parent, state.next_timestamp)
         };
-        let mut built = Self::built_block_on(number, parent);
+        let stamped = self.behaviour.lock().expect("mock behaviour lock").stamp_attributes;
+        let mut built = if stamped {
+            Self::built_block_at(number, parent, timestamp)
+        } else {
+            Self::built_block_on(number, parent)
+        };
         built.elided = self.behaviour.lock().expect("mock behaviour lock").elide_builds;
         if let Ok(block) = built.execution_data.clone().into_block_raw() {
             let block = n42_h2_consensus::header_engine::block_with_payload_root(block, &built.execution_data.payload);

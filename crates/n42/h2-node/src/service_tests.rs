@@ -1344,6 +1344,9 @@ mod own_key_tests;
 #[path = "service_vote_floor_tests.rs"]
 mod vote_floor_tests;
 
+#[path = "service_clock_tests.rs"]
+mod clock_tests;
+
 // ---------------------------------------------------------------------------
 // Blocks taken without their transactions (N42_TAKE_COMPACT)
 // ---------------------------------------------------------------------------

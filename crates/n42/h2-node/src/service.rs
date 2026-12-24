@@ -2104,6 +2104,10 @@ pub struct ProposalContext {
     pub slot_start_ms: Option<u64>,
 }
 
+/// How far a remembered slot's start may lie behind this node's clock before
+/// the slot is chosen again.
+const SLOT_KEPT_MS: u64 = 60_000;
+
 /// The slot chosen per (parent, view) (A17 / AM27), shared with the chain
 /// sealer. Kept as the slot's start in unix milliseconds (`AM27a`).
 #[derive(Debug, Clone, Default)]
@@ -2134,10 +2138,7 @@ impl ProposalSlots {
         if let Some(start) = slots.get(&(head, view)) {
             return Some(*start);
         }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or_default();
+        let now_ms = unix_ms();
         let mut parent_slot = grid.parent_slot(parent_time);
         if grid.interval_secs().is_none()
             && let Some(grandparent) = head_parent
@@ -2158,11 +2159,30 @@ impl ProposalSlots {
         Some(start)
     }
 
+    /// Forgets the slot remembered for (`head`, `view`) if it started more
+    /// than [`SLOT_KEPT_MS`] ago, so that the next ask chooses one of now.
+    fn forget_old(&self, head: B256, view: u64) {
+        let now_ms = unix_ms();
+        let mut slots = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let std::collections::hash_map::Entry::Occupied(slot) = slots.entry((head, view))
+            && now_ms.saturating_sub(*slot.get()) > SLOT_KEPT_MS
+        {
+            info!(target: "n42.h2.node", view, parent = ?head, age_ms = now_ms.saturating_sub(*slot.get()), "the slot remembered for this view is old; choosing it again");
+            slot.remove();
+        }
+    }
+
     /// The slot start (unix ms) remembered for (`head`, `view`), if one was
     /// chosen.
     pub fn remembered(&self, head: &B256, view: u64) -> Option<u64> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&(*head, view)).copied()
     }
+}
+
+/// This node's clock in unix milliseconds.
+fn unix_ms() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map(|d| d.as_millis() as u64).unwrap_or_default()
 }
 
 /// The `Instant` at which the unix millisecond `target_ms` falls on this
@@ -6312,6 +6332,16 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
+    /// Forgets an old slot of (`parent`, `view`), as long as no vote or
+    /// proposal of `view` is on record: from the reservation on
+    /// (`ConsensusEngine::reserve_proposal`) the view's slot stays, whatever
+    /// its age.
+    fn forget_old_slot(&self, parent: B256, view: u64) {
+        if self.engine.may_propose_in(view) {
+            self.proposal_slots.forget_old(parent, view);
+        }
+    }
+
     /// `on_seal`: `parent` is a block this node built and sealed a moment ago,
     /// so the build may start on the builder's own post-state (`N42_BUILD_ON_SEAL`).
     /// A block imported from a peer -- the parent at a tenure change -- has no
@@ -6375,6 +6405,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         }
         let head_timestamp = self.block_timestamps.get(&parent).copied().or(Some(header.timestamp));
+        self.forget_old_slot(parent, next);
         let slot_start_ms = self.proposal_slots.slot_start_ms(
             self.header_rules.slot_grid,
             parent,
@@ -6801,6 +6832,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // retried on every subsequent event in the same view, which would pin
         // the loop against a broken execution layer.
         let head_timestamp = head_stamp(self.block_timestamps.get(&head).copied(), head_header.as_ref());
+        self.forget_old_slot(head, view);
         let slot_start_ms = self.proposal_slots.slot_start_ms(
             self.header_rules.slot_grid,
             head,

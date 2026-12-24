@@ -92,7 +92,11 @@ genesis). `config.hotstuff.devFaucetAddress` MUST be non-zero. From block 1 ever
 **A9. Unchanged accounts.** From block 1, an account in a block's execution with **no change at all** (nonce,
 balance, code hash and storage all equal to their pre-block values) is not written to QMDB. An account with
 any change, **including a storage-only change**, gets its account op written as well as its storage ops. No
-field gates this.
+field gates this. An account also counts as written if D5 writes or deletes one of its slots in the block:
+its leaf is then written once more, also with the same bytes, unless D4 deletes the account. A slot whose
+value is the same before and after the block (D5) writes neither the slot nor the account. Shared vector:
+`cp1_next_block_vector_v3.json`, block P+1: 12 operations, 3 of them such repeats (the contracts of EIP-2935
+and EIP-4788 and one whose slot a transaction changes).
 
 **A10. Deferred execution.** Always on, depth `k = config.hotstuff.deferredExecutionDepth`, a mandatory
 per-chain constant that MUST be 1 (any other value refuses the genesis). Header N carries `stateRoot`,

@@ -32,7 +32,9 @@
 //!   leader counts its own votes without sending them, so its proposal may be
 //!   all that shows them.
 //!
-//! What another member alone claims shows nothing.
+//! What another member alone claims shows nothing. When a message that had
+//! arrived is lost before it was looked at, the collected floor is given up and
+//! collected anew ([`ConsensusEngine::drop_collected_floor`]).
 //!
 //! More than f abstaining or stopped nodes neither commit nor collect: the
 //! chain stands still until operators give a floor.
@@ -126,6 +128,16 @@ impl ConsensusEngine {
             VoteFloor::Collected(floor) => Some((*floor).max(self.entry.own_voted_view)),
             _ => None,
         }
+    }
+
+    /// Something that had arrived was lost before it was looked at: a collected
+    /// floor may miss what it showed. It is given up, not below it the next
+    /// one, and what was shown stays. Returns whether there was one.
+    pub fn drop_collected_floor(&mut self) -> bool {
+        let VoteFloor::Collected(floor) = *self.vote_floor() else { return false };
+        self.note_shown_view(floor);
+        *self.round_state.vote_floor_mut() = VoteFloor::Abstaining;
+        true
     }
 
     /// Notes the views a message shows whose signature and certificates hold,

@@ -104,6 +104,34 @@ async fn the_floor_covers_messages_that_wait_for_a_budget() {
     assert_eq!(end_of(&mut rig).await, VoteFloor::At(43));
 }
 
+/// A configured member in debt is served one check at a time, so its gossip
+/// waits beside what it sent itself. All of it has arrived.
+#[tokio::test]
+async fn the_floor_covers_what_waits_of_a_configured_member_in_debt() {
+    for highest_by_gossip in [true, false] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let mut rig = ready(dir.path()).await;
+        let member_rate = Rate { burst: 1.0, per_sec: 0.001 };
+        rig.svc.checks = Checks::with_limits(Limits { member: member_rate, late_at_once: 1, ..Default::default() });
+        let peer = member(&mut rig);
+        rig.svc.checks.queue.configure([peer]);
+        let forged = timeout(&rig, 1, 2, 35, genesis_qc());
+        super::checks_tests::arrives(&mut rig, peer, forged).await;
+        assert!(rig.svc.checks.queue.state_of(&peer).1 < 1.0, "in debt");
+        let (gossiped, own) = if highest_by_gossip { (44, 41) } else { (41, 44) };
+        let under_way = timeout(&rig, 1, 1, 35, genesis_qc());
+        super::checks_tests::by_gossip(&mut rig, peer, under_way);
+        for view in [36, gossiped] {
+            let passed_on = beside_a_tc(&rig, 2, view);
+            super::checks_tests::by_gossip(&mut rig, peer, passed_on);
+        }
+        let sent = beside_a_tc(&rig, 3, own);
+        rig.svc.message_arrived(peer, Road::Direct, sent);
+        assert_eq!(rig.svc.checks.queue.state_of(&peer).0, 3, "they wait");
+        assert_eq!(end_of(&mut rig).await, VoteFloor::At(44), "highest by gossip {highest_by_gossip}");
+    }
+}
+
 /// And for the certificate in the header of a block that waits, be it for its
 /// name: it may move the view and the lock when the block is taken up. One that
 /// does not verify raises nothing, whatever view it claims.
@@ -315,4 +343,274 @@ async fn the_floor_covers_the_view_a_tc_enters_at_tenure_8() {
     message.high_tc = Some(tc(&rig, 40));
     rig.svc.message_arrived(peer, Road::Direct, late);
     assert_eq!(end_of(&mut rig).await, VoteFloor::At(48));
+}
+
+/// One check at a time and none runs: what arrives waits where it was put.
+fn hold_checks(rig: &mut Rig) -> usize {
+    std::mem::replace(&mut rig.svc.checks.at_once, 0)
+}
+
+/// A message of a peer within its budget is lost in its check. The floor
+/// collected before is given up, and the commit that was above it ends nothing;
+/// a new round does, with a commit above its floor. The views shown stay.
+#[tokio::test]
+async fn a_message_lost_unchecked_starts_a_new_round() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let peer = member(&mut rig);
+    let shown = beside_a_tc(&rig, 1, 41);
+    super::checks_tests::arrives(&mut rig, peer, shown).await;
+    rig.svc.checks.break_next = true;
+    let lost = beside_a_tc(&rig, 2, 47);
+    rig.svc.message_arrived(peer, Road::Direct, lost);
+    steps_for(&mut rig, Duration::from_millis(1_500), ended).await;
+    assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Abstaining, "the commit of view 33 ends nothing now");
+    assert!(rig.svc.view_reports.is_collecting());
+    assert!(rig.svc.checks.under_way.is_empty() && rig.svc.checks.before_mark() == 0);
+    assert_eq!(rig.svc.engine.take_collected_floor(10).expect("a floor"), 41);
+    let (a, _, _) = block(1, ID.genesis_hash);
+    let (b, header, body) = block(2, a);
+    rig.svc.remember_block(b, &header);
+    rig.svc.remember_body(b, body);
+    rig.svc.remember_imported(b);
+    commit_in(&mut rig, 42, b);
+    assert_eq!(end_of(&mut rig).await, VoteFloor::At(43));
+}
+
+/// One peer fills its own places again and again, so its messages are lost
+/// unchecked. That is its own doing: no new round, the end comes, and another
+/// member's message beside it counts.
+#[tokio::test]
+async fn a_peer_that_fills_its_own_places_does_not_hold_the_end_up() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let rate = Rate { burst: 2.0, per_sec: 1.0 };
+    rig.svc.checks = Checks::with_limits(Limits { queue: 4, member: rate, stranger: rate, ..Default::default() });
+    let (floods, other) = (member(&mut rig), member(&mut rig));
+    let late = beside_a_tc(&rig, 2, 41);
+    let (mut sent, mut refused) = (0, false);
+    let began = std::time::Instant::now();
+    while !ended(&rig) {
+        for _ in 0..20 {
+            let next = timeout(&rig, 1, 3, 35 + sent % 60, qc(&rig, 1 + sent / 60, B256::ZERO));
+            rig.svc.message_arrived(floods, Road::Direct, next);
+            sent += 1;
+        }
+        refused |= rig.svc.checks.queue.state_of(&floods).0 == 8;
+        if sent == 20 {
+            rig.svc.message_arrived(other, Road::Direct, late.clone());
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(200), rig.svc.step()).await;
+        assert!(began.elapsed() < Duration::from_secs(10), "still abstaining");
+    }
+    assert!(refused, "its queue was never full");
+    assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::At(41));
+    assert!(!rig.svc.view_reports.is_collecting());
+}
+
+/// A peer connects, leaves true messages and goes before they are checked, be
+/// it a stranger or a member, near or in the lane for far views: they count. A
+/// request among them has nobody left to answer.
+#[tokio::test]
+async fn the_floor_covers_what_a_peer_left_that_is_gone() {
+    for (is_member, far) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let mut rig = ready(dir.path()).await;
+        let peer = if is_member { member(&mut rig) } else { PeerId::random() };
+        let view = if far { 300 } else { 41 };
+        let slots = hold_checks(&mut rig);
+        if far {
+            // The first takes the signer's turn, the second waits in the lane.
+            let first = timeout(&rig, 1, 1, 200, genesis_qc());
+            rig.svc.message_arrived(peer, Road::Direct, first);
+        }
+        let left = beside_a_tc(&rig, 1, view);
+        rig.svc.message_arrived(peer, Road::Direct, left);
+        assert_eq!(rig.svc.checks.far.waiting(), usize::from(far));
+        rig.svc.handle_transport_event(TransportEvent::PeerDisconnected(peer)).expect("gone");
+        rig.svc.checks.at_once = slots;
+        assert_eq!(end_of(&mut rig).await, VoteFloor::At(view), "member {is_member}, far {far}");
+    }
+}
+
+/// A stranger connects, leaves messages and goes, without end. It finds its
+/// old places and budget again, so what waits of it stays bounded, and the end
+/// comes.
+#[tokio::test]
+async fn a_peer_that_comes_and_goes_does_not_hold_the_end_up() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let rate = Rate { burst: 2.0, per_sec: 1.0 };
+    rig.svc.checks = Checks::with_limits(Limits { queue: 4, member: rate, stranger: rate, strangers_queue: 16, ..Default::default() });
+    let peer = PeerId::random();
+    let mut sent = 0;
+    let began = std::time::Instant::now();
+    while !ended(&rig) {
+        for _ in 0..10 {
+            rig.svc.handle_transport_event(TransportEvent::PeerConnected(peer)).expect("here");
+            for far in [0, 400] {
+                let next = timeout(&rig, 1, 3, 35 + far + sent % 60, qc(&rig, 1 + sent / 60, B256::ZERO));
+                rig.svc.message_arrived(peer, Road::Direct, next);
+            }
+            sent += 1;
+            rig.svc.handle_transport_event(TransportEvent::PeerDisconnected(peer)).expect("gone");
+            assert!(rig.svc.checks.queue.state_of(&peer).0 <= 8, "its places are its own over a reconnect");
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(200), rig.svc.step()).await;
+        assert!(began.elapsed() < Duration::from_secs(10), "still abstaining");
+    }
+    assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::At(34));
+    assert!(!rig.svc.view_reports.is_collecting());
+}
+
+/// More copies of the same bytes than one check takes along come from one
+/// peer. The copy of another with a TC beside it is looked at all the same.
+#[tokio::test]
+async fn copies_of_one_peer_take_no_place_of_anothers() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let (copies, other) = (member(&mut rig), member(&mut rig));
+    let plain = timeout(&rig, 1, 1, 41, genesis_qc());
+    for _ in 0..70 {
+        rig.svc.message_arrived(copies, Road::Direct, plain.clone());
+    }
+    let late = beside_a_tc(&rig, 1, 41);
+    rig.svc.message_arrived(other, Road::Direct, late);
+    assert_eq!(rig.svc.checks.under_way.len(), 1, "one check for all of them");
+    assert_eq!(end_of(&mut rig).await, VoteFloor::At(41));
+}
+
+/// A copy waited for the check of the same bytes, and its connection has no
+/// budget left. The TC beside it is looked at before the end all the same.
+#[tokio::test]
+async fn a_copy_that_waited_for_a_check_needs_no_budget_of_its_own() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let rate = Rate { burst: 1.0, per_sec: 0.001 };
+    rig.svc.checks = Checks::with_limits(Limits { stranger: rate, ..Default::default() });
+    let (first, copy) = (member(&mut rig), PeerId::random());
+    let forged = timeout(&rig, 2, 3, 35, genesis_qc());
+    super::checks_tests::arrives(&mut rig, copy, forged).await;
+    let slots = hold_checks(&mut rig);
+    let plain = timeout(&rig, 1, 1, 41, genesis_qc());
+    rig.svc.message_arrived(first, Road::Direct, plain);
+    let late = beside_a_tc(&rig, 1, 41);
+    rig.svc.message_arrived(copy, Road::Direct, late);
+    assert_eq!(rig.svc.checks.queue.state_of(&copy).0, 1, "it waits for a budget");
+    rig.svc.checks.at_once = slots;
+    assert_eq!(end_of(&mut rig).await, VoteFloor::At(41));
+}
+
+/// A leader signed three blocks in one view. The third is looked at too: the
+/// certificate in it is one more that has arrived.
+#[tokio::test]
+async fn the_floor_covers_a_third_block_of_one_leader() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let peer = member(&mut rig);
+    for (block, justify) in [(0x61, 0), (0x62, 0), (0x63, 43)] {
+        let justify = if justify == 0 { genesis_qc() } else { qc(&rig, justify, B256::repeat_byte(0x71)) };
+        let mut envelope = proposal(&rig, 45, justify, None);
+        let H2Message::Proposal(message) = &mut envelope.message else { unreachable!("a Proposal") };
+        message.block_hash = B256::repeat_byte(block);
+        message.proposer = 1;
+        let signed = n42_h2_wire::h2_v4::proposal_signing_message(ID, 45, message.block_hash, B256::ZERO);
+        message.signature = rig.keys[1].sign_h2_v4(&signed);
+        super::checks_tests::arrives(&mut rig, peer, envelope).await;
+    }
+    assert_eq!(rig.svc.engine.least_vote_floor(), 44);
+}
+
+/// The second copy of a proposal has the same signature and a justify below the
+/// lock, and beside them a prepare certificate the first did not have.
+#[tokio::test]
+async fn the_floor_covers_a_certificate_only_a_second_copy_has() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let peer = member(&mut rig);
+    let first = proposal(&rig, 45, genesis_qc(), None);
+    super::checks_tests::arrives(&mut rig, peer, first).await;
+    assert_eq!(rig.svc.engine.least_vote_floor(), 34);
+    let second = proposal(&rig, 45, genesis_qc(), Some(qc(&rig, 43, B256::repeat_byte(0x71))));
+    super::checks_tests::arrives(&mut rig, peer, second).await;
+    assert_eq!(rig.svc.engine.least_vote_floor(), 44);
+}
+
+/// A peer with full places brings another member's message by gossip first, so
+/// no other copy of it comes. A new round begins, and the peer is out for a
+/// while: it starts no round after round.
+#[tokio::test]
+async fn a_gossiped_message_lost_in_full_places_starts_a_new_round() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let (keys, set) = super::view_report_tests::shared_keys();
+    let mut other = super::node_in(&keys, &set, 1, None).await;
+    super::view_report_tests::connect(&mut other, &mut rig).await;
+    let peer = *other.svc.transport.local_peer_id();
+    rig.svc.view_certs.add_member(peer);
+    rig.svc.checks = Checks::with_limits(Limits { queue: 2, ..Default::default() });
+    let slots = hold_checks(&mut rig);
+    for view in 35..39 {
+        let own = timeout(&rig, 1, 1, view, genesis_qc());
+        rig.svc.message_arrived(peer, Road::Direct, own);
+    }
+    assert_eq!(rig.svc.checks.queue.state_of(&peer).0, 4, "its places are full");
+    let more = timeout(&rig, 1, 1, 39, genesis_qc());
+    rig.svc.message_arrived(peer, Road::Direct, more);
+    assert!(!rig.svc.view_reports.is_collecting(), "of a stream only its sender's own is lost");
+    let late = beside_a_tc(&rig, 2, 47);
+    super::checks_tests::by_gossip(&mut rig, peer, late);
+    assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Abstaining);
+    assert!(rig.svc.view_reports.is_collecting());
+    rig.svc.checks.at_once = slots;
+    steps_for(&mut rig, Duration::from_secs(5), |rig| rig.svc.transport.connected_peer_ids().is_empty()).await;
+    assert!(rig.svc.transport.connected_peer_ids().is_empty(), "the connection ended");
+    assert!(!ended(&rig));
+}
+
+/// In the lane for far views a claimed view decides which message waits. The
+/// one that has to go is looked at too: one of a lower view, and one of the
+/// same view with a higher certificate.
+#[tokio::test]
+async fn the_floor_covers_what_a_far_claim_pushes_out() {
+    for same_view in [false, true] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let mut rig = ready(dir.path()).await;
+        let peer = member(&mut rig);
+        let slots = hold_checks(&mut rig);
+        // The first takes the signer's turn, the claim waits in the lane.
+        for view in [200, 900] {
+            let claim = timeout(&rig, 1, 2, view, genesis_qc());
+            rig.svc.message_arrived(peer, Road::Direct, claim);
+        }
+        assert_eq!(rig.svc.checks.far.waiting(), 1);
+        let late = timeout(&rig, 1, 1, if same_view { 900 } else { 400 }, qc(&rig, 299, B256::repeat_byte(0x71)));
+        rig.svc.message_arrived(peer, Road::Direct, late);
+        rig.svc.checks.at_once = slots;
+        assert_eq!(end_of(&mut rig).await, VoteFloor::At(300), "same view {same_view}");
+    }
+}
+
+/// A round that is given up bounds the next one from below, also over a
+/// restart in between: without its highest reporter that one would end lower.
+#[tokio::test]
+async fn a_later_round_does_not_end_below_an_earlier_one() {
+    use crate::persistence::ConsensusStore;
+    for restart in [false, true] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut rig, _) = super::view_report_tests::on_a_store(dir.path()).await;
+        assert_eq!(rig.svc.engine.take_collected_floor(11).expect("a floor"), 11);
+        rig.svc.collect_floor_anew();
+        assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Abstaining);
+        if restart {
+            drop(rig);
+            let store = ConsensusStore::open(dir.path()).expect("open");
+            let plan = store.check_start(None, crate::start_rules::ElHead::GENESIS).expect("starts");
+            let least = plan.least_floor();
+            drop(store);
+            (rig, _) = super::view_report_tests::on_a_store(dir.path()).await;
+            rig.svc.engine.note_disk_view(least);
+        }
+        assert_eq!(rig.svc.engine.take_collected_floor(10).expect("a floor"), 11, "restart {restart}");
+    }
 }

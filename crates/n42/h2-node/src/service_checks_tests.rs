@@ -1312,7 +1312,7 @@ fn with_qc(rig: &Rig, kind: H2MessageKind, high: H2QuorumCertificate) -> H2V4Env
 
 const WITH_A_QC: [H2MessageKind; 3] = [H2MessageKind::Timeout, H2MessageKind::NewView, H2MessageKind::Proposal];
 
-fn by_gossip(rig: &mut Rig, peer: PeerId, envelope: H2V4Envelope) {
+pub(super) fn by_gossip(rig: &mut Rig, peer: PeerId, envelope: H2V4Envelope) {
     let delivery = n42_h2_net::GossipDelivery::for_tests(peer);
     rig.svc.message_arrived(peer, Road::Gossip(delivery), envelope);
 }

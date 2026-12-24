@@ -112,6 +112,18 @@ impl<E: ExecutionLayer> H2Service<E> {
         Ok(moved)
     }
 
+    /// A message that had arrived was lost unchecked, by no fault of the
+    /// connection that brought it: what it showed no later look finds. This
+    /// member abstains on and collects a new floor, which needs a commit above
+    /// it again.
+    pub(super) fn collect_floor_anew(&mut self) {
+        if self.engine.drop_collected_floor() || self.view_reports.is_collecting() {
+            warn!(target: "n42.h2.node", "a message was lost unchecked: the vote floor is collected anew");
+            self.view_reports.collect(&self.engine);
+            self.floor_mark = None;
+        }
+    }
+
     /// Handles what the transport holds, until nothing came for a moment, so
     /// that what is still in a connection's task comes too. A peer may never
     /// stop sending: all that had arrived is taken too once the transport was

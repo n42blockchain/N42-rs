@@ -466,15 +466,15 @@ impl<T> CheckQueue<T> {
     }
 
     /// `peer` is gone, and the caller ends its pause at the transport.
-    /// A stranger's waiting messages go with it; a member's
+    /// A stranger's waiting messages go with it, unless `keep`; a member's
     /// stay, they may be the only copy. The budget stays until it is full
     /// again, or a reconnect would buy a new one.
     /// Returns what goes, in order.
-    pub(crate) fn disconnected(&mut self, peer: &PeerId, now: Instant) -> Vec<T> {
+    pub(crate) fn disconnected(&mut self, peer: &PeerId, keep: bool, now: Instant) -> Vec<T> {
         let mut dropped = Vec::new();
         if let Some(connection) = self.connections.get_mut(peer) {
             connection.paused = false;
-            if !connection.member {
+            if !connection.member && !keep {
                 dropped = std::mem::take(&mut connection.queue).into();
                 self.strangers_waiting -= dropped.len();
                 self.turn.retain(|waiting| waiting != peer);
@@ -628,7 +628,7 @@ mod tests {
         assert_eq!(queue.push(stranger, false, false, 7, now), Taken::Queued);
         assert_eq!(queue.take_paused(), [stranger]);
         assert_eq!(queue.push(stranger, false, false, 8, now), Taken::Disconnect(8));
-        assert_eq!(queue.disconnected(&stranger, now).len(), 8);
+        assert_eq!(queue.disconnected(&stranger, false, now).len(), 8);
         assert_eq!((queue.pop(now), queue.strangers_waiting), (None, 0), "its messages went with it");
 
         for n in 0..7 {
@@ -692,13 +692,13 @@ mod tests {
             queue.push(member, true, false, n, now);
         }
         assert_eq!(work_off(&mut queue, now, |_| false).len(), 4);
-        queue.disconnected(&member, now);
+        queue.disconnected(&member, false, now);
         queue.push(member, true, false, 6, now);
         assert_eq!(queue.pop(now), None);
         // Once the budget is full and nothing waits, the entry goes.
         let later = now + Duration::from_secs(10);
         assert_eq!(work_off(&mut queue, later, |_| true).len(), 3);
-        queue.disconnected(&member, later);
+        queue.disconnected(&member, false, later);
         assert!(queue.connections.is_empty());
     }
 

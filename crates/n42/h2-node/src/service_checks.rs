@@ -60,7 +60,8 @@ const MAX_SETTLED: usize = 32;
 /// Copies that may wait for the check of the same bytes under way.
 const MAX_JOINED: usize = 64;
 
-/// How long a stranger whose failed checks used up its budget is refused.
+/// How long a peer is refused: a stranger whose failed checks used up its
+/// budget, or one that lost a message ([`H2Service::lose_message`]).
 const REFUSED_FOR: Duration = Duration::from_secs(60);
 
 /// One core is left to the loop.
@@ -122,6 +123,8 @@ pub(super) struct Checked {
     high_tc: Option<(TimeoutCertificate, bool)>,
     /// No signature was looked at.
     free: bool,
+    /// The check ended without a verdict: nothing is known of the message.
+    broken: bool,
 }
 
 /// The time between two lines of [`H2Service::report_checks`].
@@ -158,6 +161,9 @@ pub(super) struct Checks {
     /// The epochs before the last mark, until all of them is settled.
     before: Vec<Weak<()>>,
     pub(super) totals: Totals,
+    /// The next check breaks off.
+    #[cfg(test)]
+    pub(super) break_next: bool,
 }
 
 impl Checks {
@@ -180,6 +186,8 @@ impl Checks {
             epoch: Arc::default(),
             before: Vec::new(),
             totals: Totals::default(),
+            #[cfg(test)]
+            break_next: false,
         }
     }
 
@@ -279,13 +287,17 @@ impl<E: ExecutionLayer> H2Service<E> {
             Some(true) if arrived.high_tc.is_none() => return self.take_known_message(arrived),
             Some(true) => {}
             None => {
-                if self.checks.ledger.is_third_block(&arrived.subject, &arrived.block) {
+                // A floor covers the certificates of these too: what is new
+                // in one is looked at, whoever signed two others.
+                let abstaining = self.engine.vote_floor().is_abstaining();
+                if !abstaining && self.checks.ledger.is_third_block(&arrived.subject, &arrived.block) {
                     return self.refuse_message(arrived, GossipCheck::Unjudged);
                 }
                 let lock = self.engine.locked_qc().view;
                 let justify = justify_of(&arrived.envelope.message);
                 let to_send = !arrived.far && matches!(&arrived.road, Road::Gossip(delivery) if delivery.is_open());
-                if self.checks.ledger.is_older_copy(&arrived.subject, &arrived.block, arrived.rank, &justify, lock, to_send) {
+                let brings_more = arrived.high_tc.is_some() || arrived.subject.kind == H2MessageKind::Proposal;
+                if !(abstaining && brings_more) && self.checks.ledger.is_older_copy(&arrived.subject, &arrived.block, arrived.rank, &justify, lock, to_send) {
                     return self.take_older_copy(arrived);
                 }
             }
@@ -298,7 +310,13 @@ impl<E: ExecutionLayer> H2Service<E> {
         if arrived.far {
             let (peer, subject) = (arrived.peer, arrived.subject);
             if let Some(dropped) = self.checks.far.put(peer, subject, arrived) {
-                self.refuse_message(dropped, GossipCheck::Unjudged);
+                // The view that ranks them is only claimed: the certificate in
+                // the one that has to go may be the higher.
+                if self.engine.vote_floor().is_abstaining() {
+                    self.queue_message(dropped);
+                } else {
+                    self.refuse_message(dropped, GossipCheck::Unjudged);
+                }
             }
             return;
         }
@@ -321,7 +339,20 @@ impl<E: ExecutionLayer> H2Service<E> {
                 dropped
             }
         };
-        self.refuse_message(dropped, GossipCheck::Unjudged);
+        self.lose_message(dropped);
+    }
+
+    /// A message for which its connection's own places are full. By gossip it
+    /// may be another member's, and its bytes are noted as seen, so nobody
+    /// else's copy comes: while this member abstains the floor is collected
+    /// anew then. The connection ends for a while, so that one peer does not
+    /// start round after round.
+    fn lose_message(&mut self, arrived: Arrived) {
+        if matches!(arrived.road, Road::Gossip(_)) && self.engine.vote_floor().is_abstaining() {
+            self.transport.refuse_for(arrived.peer, REFUSED_FOR);
+            self.collect_floor_anew();
+        }
+        self.refuse_message(arrived, GossipCheck::Unjudged);
     }
 
     fn disconnect_stranger(&mut self, peer: PeerId) {
@@ -386,13 +417,16 @@ impl<E: ExecutionLayer> H2Service<E> {
         // The same bytes are being checked: this copy goes by their verdict.
         // Only a check under way is waited for, never a queue: that is how
         // long another connection's budget lets it be.
+        // The TC beside it is its own: under a floor to come nobody's copies
+        // take the places of another connection's.
+        let abstaining = self.engine.vote_floor().is_abstaining();
         if let Some(joined) = self.checks.under_way.get_mut(&arrived.id) {
-            if joined.len() < MAX_JOINED {
+            if joined.iter().filter(|copy| !abstaining || copy.peer == peer).count() < MAX_JOINED {
                 joined.push(arrived);
                 self.checks.queue.checked(&peer, true);
             } else {
                 self.checks.queue.checked(&peer, true);
-                self.refuse_message(arrived, GossipCheck::Unjudged);
+                self.lose_message(arrived);
             }
             return;
         }
@@ -420,17 +454,27 @@ impl<E: ExecutionLayer> H2Service<E> {
         let back = self.checks.back.0.clone();
         if refused.is_some() || (check.is_none() && tc_check.is_none()) {
             let verdict = refused.or_else(|| (known.is_none()).then_some(MessageVerdict::Holds));
-            let _ = back.send(Checked { arrived, message, verdict, whole, high_tc: None, free: true });
+            let _ = back.send(Checked { arrived, message, verdict, whole, high_tc: None, free: true, broken: false });
             return;
         }
+        #[cfg(test)]
+        let breaks = std::mem::take(&mut self.checks.break_next);
         tokio::task::spawn_blocking(move || {
-            let verdict = check.map(|check| check.verify());
-            let used = verdict.is_none_or(|verdict| verdict == MessageVerdict::Holds);
-            let high_tc = high_tc
-                .zip(tc_check.filter(|_| used))
-                .map(|(tc, check)| (tc, check.verify() == MessageVerdict::Holds));
+            // One that breaks off says so, or its message would count as settled.
+            let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(test)]
+                assert!(!breaks, "a check that breaks off");
+                let verdict = check.map(|check| check.verify());
+                let used = verdict.is_none_or(|verdict| verdict == MessageVerdict::Holds);
+                let high_tc = high_tc
+                    .zip(tc_check.filter(|_| used))
+                    .map(|(tc, check)| (tc, check.verify() == MessageVerdict::Holds));
+                (verdict, high_tc)
+            }));
+            let broken = checked.is_err();
+            let (verdict, high_tc) = checked.unwrap_or_default();
             // A closed channel (shutdown) just ends it.
-            let _ = back.send(Checked { arrived, message, verdict, whole, high_tc, free: false });
+            let _ = back.send(Checked { arrived, message, verdict, whole, high_tc, free: false, broken });
         });
     }
 
@@ -443,8 +487,18 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     pub(super) fn settle_check(&mut self, checked: Checked) {
-        let Checked { arrived, message, verdict, whole, high_tc, free } = checked;
+        let Checked { arrived, message, verdict, whole, high_tc, free, broken } = checked;
         let (peer, id, subject) = (arrived.peer, arrived.id, arrived.subject);
+        if broken {
+            error!(target: "n42.h2.node", %peer, ?subject, "the check of a consensus message broke off; the message is lost");
+            self.checks.queue.checked(&peer, true);
+            self.give_back(arrived);
+            for copy in self.checks.under_way.remove(&id).unwrap_or_default() {
+                self.give_back(copy);
+            }
+            self.collect_floor_anew();
+            return self.start_checks();
+        }
         let holds = verdict.is_none_or(|verdict| verdict == MessageVerdict::Holds);
         // A false or malformed TC beside a true message: the message counts,
         // these bytes are not sent on. The next copy without it is.
@@ -472,6 +526,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.checks.queue.checked(&peer, free || !costs);
         if holds {
             let high_tc = high_tc.and_then(|(tc, holds)| holds.then_some(tc));
+            // Whatever the engine makes of it: a floor covers what it shows.
+            if whole {
+                self.engine.note_shown(&message, high_tc.as_ref());
+            }
             self.take_message(arrived, message, high_tc, clean, whole.then_some(verdict.is_some()));
         } else {
             debug!(target: "n42.h2.node", %peer, ?subject, ?verdict, "a consensus message failed its check");
@@ -573,10 +631,6 @@ impl<E: ExecutionLayer> H2Service<E> {
         let now = Instant::now();
         let window = crate::consensus_msgs::rate_limit_window(self.engine.pacemaker().timeout_duration(0));
         self.consensus_msgs.set_delivered_ttl(window);
-        // Whatever the engine makes of it: a floor covers what it shows.
-        if whole {
-            self.engine.note_shown(&message, high_tc.as_ref());
-        }
         // The Timeout of another member, of a view that is not over.
         let repeats = subject.kind == H2MessageKind::Timeout
             && whole
@@ -704,8 +758,12 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// that one is lost: its messages are read after both.
     pub(super) fn forget_checks_of(&mut self, peer: &PeerId) {
         self.transport.resume(*peer);
-        let far = self.checks.far.forget(peer);
-        for arrived in self.checks.queue.disconnected(peer, Instant::now()).into_iter().chain(far) {
+        // While this member abstains what waits stays and is checked, for a
+        // floor has to cover it. It keeps the places and the budget of its
+        // peer, or those all strangers share, so nothing is won by coming back.
+        let keep = self.engine.vote_floor().is_abstaining();
+        let far = if keep { Vec::new() } else { self.checks.far.forget(peer) };
+        for arrived in self.checks.queue.disconnected(peer, keep, Instant::now()).into_iter().chain(far) {
             self.give_back(arrived);
         }
     }

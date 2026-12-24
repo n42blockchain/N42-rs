@@ -389,7 +389,7 @@ pub(super) async fn with_a_collected_floor(dir: &std::path::Path) -> (Rig, Arc<s
     (rig, saves)
 }
 
-async fn on_a_store(dir: &std::path::Path) -> (Rig, Arc<std::sync::atomic::AtomicUsize>) {
+pub(super) async fn on_a_store(dir: &std::path::Path) -> (Rig, Arc<std::sync::atomic::AtomicUsize>) {
     use crate::persistence::{checkpoint_from, ConsensusStore};
     let (keys, set) = shared_keys();
     let store = ConsensusStore::open(dir).expect("open");

@@ -165,25 +165,39 @@ async fn a_restart_after_the_commit_halts_in_the_journal_replay() {
 }
 
 /// The replay refuses an own block the checkpoint does not show committed; a
-/// source of the committed head read after it does.
+/// source of the committed head read after it, a recorded lock, does. The marker
+/// and a bundle's anchor are known to the replay itself.
 #[tokio::test]
 async fn a_commit_found_after_the_journal_replay_halts_before_a_signature() {
-    let dir = std::env::temp_dir().join(format!("n42-refused-own-journal-late-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let (mut rig, view) = restarted(invalid("state root mismatch")).await;
-    let (block, rlp) = block_of_view(view, &[], &[]);
-    let mut journal = crate::block_journal::BlockJournal::open(&dir).expect("journal");
-    journal.append(1, block, ID.genesis_hash, &rlp).expect("append");
-    let qc = commit_qc_for(&rig, &[1, 2, 3], view, block);
-    rig.svc = rig.svc.with_vote_rules(VoteRules::PROFILE1).with_block_journal(journal).with_start_anchor(qc, Vec::new());
-    assert_eq!(within(rig.svc.restore_block_journal()).await.expect("restore"), 0);
-    assert!(rig.svc.engine.own_block_refused(&block));
-    assert_eq!(rig.svc.voting_halted(), None, "not known as committed");
-    within(rig.svc.start_committed_head()).await;
-    settle(&mut rig).await;
-    assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"));
-    assert!(!signs_a_timeout(&mut rig).await);
-    let _ = std::fs::remove_dir_all(&dir);
+    use n42_h2_consensus::committed_head_marker::{self, Marker};
+    for source in ["lock", "marker", "anchor"] {
+        let dir = std::env::temp_dir().join(format!("n42-refused-own-journal-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut rig, view) = restarted(invalid("state root mismatch")).await;
+        let (block, rlp) = block_of_view(view, &[], &[]);
+        let mut journal = crate::block_journal::BlockJournal::open(&dir).expect("journal");
+        journal.append(1, block, ID.genesis_hash, &rlp).expect("append");
+        let qc = commit_qc_for(&rig, &[1, 2, 3], view, block);
+        rig.svc = rig.svc.with_vote_rules(VoteRules::PROFILE1).with_block_journal(journal);
+        rig.svc = if source == "lock" {
+            rig.svc.with_recorded_locks(vec![qc])
+        } else if source == "anchor" {
+            rig.svc.with_start_anchor(qc, Vec::new())
+        } else {
+            let file = committed_head_marker::marker_path(&dir);
+            let qc = n42_h2_wire::h2_wire::encode_h2_qc(&wire_bridge::qc_to_wire(&qc).expect("wire")).expect("encodes");
+            committed_head_marker::write(&file, &Marker { hash: block, height: Some(1), qc }).expect("the marker");
+            rig.svc.with_committed_head_file(file)
+        };
+        assert_eq!(within(rig.svc.restore_block_journal()).await.expect("restore"), 0);
+        assert!(rig.svc.engine.own_block_refused(&block));
+        assert_eq!(rig.svc.voting_halted(), (source != "lock").then_some("commit_invalid"), "{source}");
+        within(rig.svc.start_committed_head()).await;
+        settle(&mut rig).await;
+        assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"), "{source}");
+        assert!(!signs_a_timeout(&mut rig).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// What must not halt: no verdict, another member's block, a forged body

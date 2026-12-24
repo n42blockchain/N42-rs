@@ -10341,6 +10341,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         // block is taken as committed by it.
         self.restore_placed_commit().await;
         let committed_block = self.carried_commit().map_or(B256::ZERO, |qc| qc.block_hash);
+        // A first start from a bundle has committed nothing itself: the
+        // bundle's `CommitQC`, verified, names the block after its pivot.
+        let committed_block = match &self.start_anchor {
+            Some((qc, _)) if self.engine.last_committed_qc().view == 0 => qc.block_hash,
+            _ => committed_block,
+        };
         let committed_chain = journal_committed_chain(&entries, committed_block);
         let mut imported = 0;
         let mut restored = Vec::new();

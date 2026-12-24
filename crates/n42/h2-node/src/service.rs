@@ -801,6 +801,10 @@ pub struct H2Service<E> {
     safety_halt_logged: Option<std::time::Instant>,
     /// When the line of a halt on messages of the own key was last written.
     own_key_halt_logged: Option<std::time::Instant>,
+    /// The halt on a committed block that the execution layer refused, and how
+    /// it is written.
+    execution_halt: Option<execution_halt::Halted>,
+    execution_halt_persist: execution_halt::Persist,
     /// AM35: the block journal a profile-1 commit vote waits on
     /// ([`crate::block_journal`]); `None` for a node without a datadir.
     block_journal: Option<crate::block_journal::BlockJournal>,
@@ -2672,6 +2676,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             halt_persist_retry: HALT_PERSIST_RETRY,
             safety_halt_logged: None,
             own_key_halt_logged: None,
+            execution_halt: None,
+            execution_halt_persist: crate::execution_halt::persist,
             block_journal: None,
             durability_pending: Vec::new(),
             durability_retry: None,
@@ -2934,6 +2940,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.persist_halt();
             self.apply_safety_halt(halt);
         }
+        self.read_execution_halt();
         self
     }
 
@@ -3028,6 +3035,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.halt_unpersisted.as_ref().is_some_and(|pending| std::time::Instant::now() >= pending.next_try) {
             self.persist_halt();
         }
+        self.retry_execution_halt_persist();
     }
 
     /// Writes what of the halt is not on disk yet: the record first, then the
@@ -3488,14 +3496,14 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// called an own block INVALID that a quorum committed, whichever of the
     /// two came first, unless a new execution accepted the block before the
     /// commit ([`Self::settle_own_valids`]). An INVALID alone does not halt,
-    /// nor does `Syncing`. The halt lasts until a restart, a later VALID
-    /// included. The node keeps importing and following, so an operator can
-    /// see where it diverged.
+    /// nor does `Syncing`. A later VALID does not end the halt, nor does a
+    /// restart: it is kept on the disk ([`crate::execution_halt`]). The node
+    /// keeps importing and following, so an operator can see where it diverged.
     ///
     /// Nothing is signed after the halt -- no vote, commit vote, Timeout,
     /// `NewView`, progress vote, proposal or view report.
     fn halt_on_commit_refusal(&mut self) {
-        if !self.halt_on_commit_invalid || self.engine.voting_halted().is_some() {
+        if !self.halt_on_commit_invalid || self.execution_halt.is_some() || self.safety_halt.is_some() {
             return;
         }
         let refused = self.committed_own_refusals().next().map(|refused| (refused.block_hash, refused.reason.clone()));
@@ -3510,7 +3518,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                  also if a later execution says VALID. Operator: keep everything as it is and report the block \
                  (docs/OPERATOR_FAULTS.md, section 2); N42_HALT_ON_COMMIT_INVALID=0 disables the halt"
             );
-            self.halt_commit_invalid();
+            let number = self.block_numbers.get(&block).copied();
+            self.halt_commit_invalid(block, number, reason, true);
             return;
         }
         let Some(refusal) = self.driver.first_commit_refusal().cloned() else { return };
@@ -3524,13 +3533,21 @@ impl<E: ExecutionLayer> H2Service<E> {
              consensus. This node stops voting and proposing and keeps following. Operator: do what \
              docs/OPERATOR_FAULTS.md, section 2, says for this node; N42_HALT_ON_COMMIT_INVALID=0 disables the halt"
         );
-        self.halt_commit_invalid();
+        self.halt_commit_invalid(refusal.block_hash, number, refusal.validation_error, false);
     }
 
-    fn halt_commit_invalid(&mut self) {
-        self.engine.halt_voting("commit_invalid");
-        self.driver.discard_prepared();
-        metrics::gauge!(METRIC_VOTING_HALTED, "reason" => "commit_invalid").set(1.0);
+    fn halt_commit_invalid(&mut self, block: B256, number: Option<u64>, reason: String, own_block: bool) {
+        let commit = self.engine.last_committed_qc();
+        let refused = crate::execution_halt::RefusedCommit {
+            holder: self.halt_holder(),
+            block,
+            number,
+            reason,
+            own_block,
+            commit_qc: (commit.view > 0 && commit.block_hash == block).then(|| commit.clone()),
+            halted_at_ms: crate::safety_halt::now_ms(),
+        };
+        self.enter_execution_halt(refused);
     }
 
     /// Exports the vote-log failure count, applies the commit-refusal halt,
@@ -3549,6 +3566,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.log_safety_halt();
         }
         self.log_own_key_halt();
+        self.log_execution_halt();
         // However the engine came to halt -- the batch vote paths drop its
         // `Fatal` for a vote log that keeps failing, at debug -- the halt is
         // reported here, once: the gauge, and for the vote log the same
@@ -4199,6 +4217,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         // What the last drain left can go, one import a drain.
         let blocks_left = !self.ready_bodies.is_empty();
         self.name_bodies_to_keep();
+        // An unpersisted halt's next write: retried at the top of the step.
+        let halt_retry_at = self.halt_unpersisted.as_ref().map(|pending| pending.next_try);
+        let halt_retry_at = halt_retry_at.into_iter().chain(self.execution_halt_retry_at()).min().map(tokio::time::Instant::from_std);
         let outbound = self.outbound_transactions.as_mut();
         let mobile_outbound = self.mobile_outbound.as_mut();
         let body_rx = self.body_rx.as_mut();
@@ -4219,8 +4240,6 @@ impl<E: ExecutionLayer> H2Service<E> {
             .next_round_at()
             .map_or_else(tokio::time::Instant::now, tokio::time::Instant::from_std);
         let checks_at = self.checks.wake_at(std::time::Instant::now()).map(tokio::time::Instant::from_std);
-        // An unpersisted halt's next write: retried at the top of the step.
-        let halt_retry_at = self.halt_unpersisted.as_ref().map(|pending| tokio::time::Instant::from_std(pending.next_try));
 
         tokio::select! {
             () = tokio::time::sleep_until(halt_retry_at.unwrap_or_else(tokio::time::Instant::now)), if halt_retry_at.is_some() => {
@@ -10072,9 +10091,14 @@ impl<E: ExecutionLayer> H2Service<E> {
     pub fn write_lock_at_stop(&mut self) -> Result<(), String> {
         if self.check_committed_head_conflict() {
             self.persist_halt();
+            self.persist_execution_halt();
             return if self.halt_unpersisted.is_some() { Err("the safety halt's evidence is not on the disk".to_owned()) } else { Ok(()) };
         }
-        self.engine.write_lock().map_err(|error| error.to_string())
+        let written = self.engine.write_lock().map_err(|error| error.to_string());
+        if !self.persist_execution_halt() {
+            return Err("the execution halt is not on the disk".to_owned());
+        }
+        written
     }
 
     /// Writes the checkpoint, when the node keeps one. It ends no abstention:
@@ -12672,6 +12696,9 @@ use committed_head::NOT_ON_PLACED_CHAIN;
 
 #[path = "service_entry_lock.rs"]
 mod entry_lock;
+
+#[path = "service_execution_halt.rs"]
+mod execution_halt;
 
 #[path = "service_handover.rs"]
 mod handover;

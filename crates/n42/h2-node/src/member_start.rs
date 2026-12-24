@@ -464,6 +464,13 @@ mod tests {
     }
 
     #[test]
+    fn a_member_with_the_record_of_a_refused_commit_runs_halted() {
+        for halt in ["execution-halt.json", "execution-halt.json.tmp", "refused-commit.json", "refused-commit.json.tmp"] {
+            runs_halted(halt);
+        }
+    }
+
+    #[test]
     fn a_member_halted_on_its_own_key_runs_halted() {
         for halt in ["own-key-halt.json", "a second signer", "two signatures"] {
             runs_halted(halt);

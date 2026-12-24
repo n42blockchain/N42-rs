@@ -888,7 +888,7 @@ async fn blocks_no_vote_waits_for_leave_the_retry_list() {
 
     rig.svc.durability_wait(a, "test");
     assert!(rig.svc.durability_wake(now).is_some());
-    rig.svc.halt_commit_invalid();
+    rig.svc.halt_commit_invalid(a, None, "refused".to_owned(), true);
     assert!(rig.svc.voting_halted().is_some());
     assert_eq!(rig.svc.durability_wake(now), None, "no vote follows a halt");
     assert!(rig.svc.durability_pending.is_empty());

@@ -710,11 +710,15 @@ fn a_floor_that_binds_beside_a_record_is_named() {
 }
 
 /// The files a halt leaves, each alone.
-const HALT_FILES: [&str; 4] = [
+const HALT_FILES: [&str; 8] = [
     "safety-halt.json",
     "safety-halt.json.tmp",
     "fork-evidence.json",
     "fork-evidence.json.tmp",
+    "execution-halt.json",
+    "execution-halt.json.tmp",
+    "refused-commit.json",
+    "refused-commit.json.tmp",
 ];
 
 /// A halt refuses every start of a member that has a floor to take, with one in
@@ -732,11 +736,11 @@ fn a_halt_in_the_directory_refuses_a_start_that_takes_a_floor() {
             std::fs::write(dir.path().join(file), b"").expect("a halt");
             for operator in [0, 9] {
                 let err = refused(dir.path(), operator, GENESIS);
-                assert!(matches!(err, StoreError::HaltStands { .. }), "{file}, signed {signed}: {err}");
+                assert!(matches!(err, StoreError::HaltStands { .. } | StoreError::ExecutionHaltStands { .. }), "{file}, signed {signed}: {err}");
             }
             let before = files(dir.path());
             let err = start(dir.path(), None, GENESIS).expect_err("refused");
-            assert!(matches!(err, StoreError::HaltStands { .. }), "{file}, signed {signed}: {err}");
+            assert!(matches!(err, StoreError::HaltStands { .. } | StoreError::ExecutionHaltStands { .. }), "{file}, signed {signed}: {err}");
             assert_eq!(files(dir.path()), before, "nothing was written");
             ConsensusStore::open(dir.path()).expect("open").observer_start().expect("it signs nothing");
             std::fs::remove_file(dir.path().join(file)).expect("removed");

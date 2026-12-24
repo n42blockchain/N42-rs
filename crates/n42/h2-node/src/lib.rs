@@ -24,6 +24,7 @@ pub mod consensus_msgs;
 pub mod cp1_anchor;
 pub mod direct_votes;
 pub mod equivocations;
+pub mod execution_halt;
 pub mod handover;
 mod lost_publish;
 pub mod member_start;

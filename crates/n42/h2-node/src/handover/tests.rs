@@ -1105,7 +1105,7 @@ fn a_reader_takes_the_records_as_they_are() {
     handover.verify(&member()).expect("verified");
 }
 
-/// What a safety halt can leave in a directory: either file
+/// What a safety halt or an execution halt can leave in a directory: either file
 /// alone, both, and a begun write of either; each also cut and with a mode that
 /// nobody may read.
 fn halts() -> Vec<(Vec<&'static str>, &'static [u8], u32)> {
@@ -1116,6 +1116,11 @@ fn halts() -> Vec<(Vec<&'static str>, &'static [u8], u32)> {
         vec!["safety-halt.json", "fork-evidence.json"],
         vec!["safety-halt.json.tmp"],
         vec!["fork-evidence.json.tmp"],
+        vec!["execution-halt.json"],
+        vec!["refused-commit.json"],
+        vec!["refused-commit.json", "execution-halt.json"],
+        vec!["execution-halt.json.tmp"],
+        vec!["refused-commit.json.tmp"],
     ] {
         for (bytes, mode) in [(&b"{}"[..], 0o600), (b"", 0o600), (b"{ a", 0o600), (b"{}", 0o000)] {
             out.push((files.clone(), bytes, mode));

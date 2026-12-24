@@ -258,11 +258,13 @@ async fn a_halted_member_sends_no_view_report() {
         } else {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(crate::safety_halt::record_path(&path));
+            let _ = std::fs::remove_file(crate::execution_halt::halt_path(dir.path()));
+            let _ = std::fs::remove_file(crate::execution_halt::record_path(dir.path()));
             super::halt_tests::committed_rig().await.0
         };
         server.svc = server.svc.with_safety_halt_file(path.clone()).with_view_reports(true, false).with_view_certs(true);
         if matches!(case, Case::Invalid | Case::InvalidThenConflict) {
-            server.svc.halt_commit_invalid();
+            server.svc.halt_commit_invalid(B256::repeat_byte(0x33), Some(1), "refused".to_owned(), false);
         }
         if matches!(case, Case::Conflict | Case::InvalidThenConflict) {
             super::halt_tests::conflicted(&mut server).await;

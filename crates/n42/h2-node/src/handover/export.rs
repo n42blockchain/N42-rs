@@ -129,6 +129,13 @@ pub fn export(dir: &Path, out: &Path, member: &Member, logs: &[PathBuf], now: u6
     if halts.safety {
         return not_whole("the member halted on a safety violation, and the directory holds its evidence".to_owned());
     }
+    if halts.execution {
+        return not_whole(format!(
+            "the member halted on a committed block that its execution layer refused, and the directory holds the record of it ({}, {})",
+            crate::execution_halt::HALT_FILE,
+            crate::execution_halt::RECORD_FILE
+        ));
+    }
     if halts.own_key {
         return not_whole("the member halted on messages of its own key from elsewhere".to_owned());
     }

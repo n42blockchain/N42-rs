@@ -769,6 +769,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         n42_h2_node::settlement_start::StartRetry::default(),
                     )
                     .await?;
+                    let holder = n42_h2_node::safety_halt::Holder {
+                        chain_id: identity.chain_id,
+                        genesis_hash: identity.genesis_hash,
+                        validator: hex::encode(secret_key.public_key().to_bytes()),
+                    };
+                    settle_execution_halt(store, &holder, &el).await?;
                     let how = match (&handover_file, &handover_sealed, operator_vote_floor, first_start_head) {
                         (Some(file), Some(sealed), Some(floor), _) => {
                             StartAs::Handover { member: &handover_member, file, sealed, floor, replacement: handover_qc.as_deref() }
@@ -1622,6 +1628,37 @@ fn block_attributes(
         // Named by the caller from the mobile-verification registry.
         mobile_registry_root: None,
     })
+}
+
+/// Settles a halt on a refused commit before the start is decided
+/// (`n42_h2_node::execution_halt`), and says how it stands.
+async fn settle_execution_halt<E: n42_h2_execution::ExecutionLayer>(
+    store: &n42_h2_node::ConsensusStore,
+    holder: &n42_h2_node::safety_halt::Holder,
+    el: &E,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use n42_h2_node::execution_halt::{SettleError, Settled, HALT_FILE, LINE_HALTED};
+    match store.settle_execution_halt(holder, el).await {
+        // What stands is said with the start itself.
+        Ok(Settled::None | Settled::Stands) => {}
+        Ok(Settled::HaltedAgain(why)) => {
+            tracing::error!(target: "n42.h2.node", %why, "{LINE_HALTED} {HALT_FILE} was moved and is written again");
+            eprintln!("ERROR        : {LINE_HALTED} {HALT_FILE} was moved and is written again: {why}");
+        }
+        Ok(Settled::Agrees(kept)) => {
+            tracing::warn!(target: "n42.h2.node", kept = %kept.display(), "the execution layer has the block it refused before: the execution halt is over");
+            println!("execution    : the halt is over, the execution layer has the block it refused before; the record is kept at {}", kept.display());
+        }
+        Err(err) => {
+            tracing::error!(target: "n42.h2.node", %err, "refusing to start; nothing was signed");
+            if matches!(err, SettleError::Store(n42_h2_node::persistence::StoreError::HaltNotRead { .. })) {
+                end_on_fault(n42_h2_node::service::SAFETY_HALT_NOT_READ, &err.to_string());
+            }
+            eprintln!("FATAL {err}");
+            return Err(err.into());
+        }
+    }
+    Ok(())
 }
 
 /// The node's libp2p identity: `--node-key` if given, else `<datadir>/network-key`

@@ -538,6 +538,18 @@ pub enum StoreError {
         /// The error of the read.
         error: String,
     },
+    /// The halt on a committed block that the execution layer refuses is there.
+    #[error(
+        "{dir} holds the record of a committed block that this member's execution layer refused ({}, {}). Only a start without a \
+         handover file and without --consensus.first-start-head goes on, halted: it signs nothing, follows the chain and serves its \
+         peers. Keep the directory as it is and report it (docs/OPERATOR_FAULTS.md, section 2)",
+        crate::execution_halt::HALT_FILE,
+        crate::execution_halt::RECORD_FILE
+    )]
+    ExecutionHaltStands {
+        /// The store's directory.
+        dir: PathBuf,
+    },
     /// The record of a safety halt is there, or a begun write of it.
     #[error(
         "{dir} holds the record of a safety halt ({}, or a file of it beside that one). Only a start without a handover file and \
@@ -900,14 +912,21 @@ pub struct StartPlan {
 pub(crate) struct StandingHalts {
     /// Two commits on different chains ([`crate::safety_halt`]).
     pub(crate) safety: bool,
+    /// A committed block that the execution layer refused
+    /// ([`crate::execution_halt`]).
+    pub(crate) execution: bool,
     /// Messages of the member's key from elsewhere.
     pub(crate) own_key: bool,
 }
 
 impl StandingHalts {
-    /// Why a start that takes a floor is refused for the first.
+    /// Why a start that takes a floor is refused for one of the first two.
     fn refusal(self, dir: &Path) -> Option<StoreError> {
-        self.safety.then(|| StoreError::HaltStands { dir: dir.to_owned() })
+        let dir = || dir.to_owned();
+        if self.safety {
+            return Some(StoreError::HaltStands { dir: dir() });
+        }
+        self.execution.then(|| StoreError::ExecutionHaltStands { dir: dir() })
     }
 }
 
@@ -917,6 +936,9 @@ struct Halt {
     text: String,
     /// It is a safety halt; the service reads its record itself.
     safety: bool,
+    /// The execution layer refused a committed block; the service reads that
+    /// record itself, too.
+    execution: bool,
     /// The halt on messages of the own key.
     own_key: Option<OwnKeyRecord>,
 }
@@ -1061,6 +1083,8 @@ impl StartPlan {
         engine.abstain_without_floor();
         if halt.safety {
             engine.halt_voting("commit_conflict");
+        } else if halt.execution {
+            engine.halt_voting(crate::execution_halt::REASON);
         }
         true
     }
@@ -1115,12 +1139,14 @@ impl ConsensusStore {
         }
         Ok(StandingHalts {
             safety: crate::safety_halt::stands(&safety),
+            execution: crate::execution_halt::stands(&self.dir),
             own_key: read_own_halt(self.dir.join(OWN_KEY_HALT_FILE))?.is_some()
                 || read_own_key(self.dir.join(OWN_KEY_FILE))?.is_some_and(|record| record.state.is_halt()),
         })
     }
 
-    /// Refuses a directory that shows a safety halt of its member. A halt on messages of the own key is refused by the start table,
+    /// Refuses a directory that shows a safety halt or an execution halt of its
+    /// member. A halt on messages of the own key is refused by the start table,
     /// which names the view.
     pub(crate) fn check_no_halt(&self) -> Result<(), StoreError> {
         self.standing_halts()?.refusal(&self.dir).map_or(Ok(()), Err)
@@ -1491,7 +1517,7 @@ impl ConsensusStore {
             return self.check_start(operator, el);
         };
         let floor = by_the_record(&evidence, None, el, self.profile1())?;
-        let halt = Some(Halt { text, safety: halts.safety, own_key });
+        let halt = Some(Halt { text, safety: halts.safety, execution: halts.execution, own_key });
         Ok(StartPlan { floor, evidence, el, left_out: None, handover: None, halt, operator, held: false })
     }
 

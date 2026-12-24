@@ -259,6 +259,8 @@ fn a_halt_refuses_the_start_of_a_member_that_has_begun() {
         ("safety-halt.json.tmp", "a safety halt"),
         ("fork-evidence.json", "a safety halt"),
         ("fork-evidence.json.tmp", "a safety halt"),
+        ("execution-halt.json", "execution layer refused"),
+        ("refused-commit.json", "execution layer refused"),
     ] {
         let dir = imported(&bundle);
         let plan = store(dir.path()).check_first_start(&bundle.start(20)).expect("taken");

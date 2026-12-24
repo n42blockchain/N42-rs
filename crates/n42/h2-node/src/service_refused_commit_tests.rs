@@ -43,9 +43,11 @@ fn block_of_view(view: u64, named: &[Bytes], txs: &[Bytes]) -> (B256, Bytes) {
     (header.hash_slow(), Bytes::from(rlp))
 }
 
-/// A freshly started member, and a view it led before the restart.
+/// A freshly started member, the same one each time, and a view it led before the
+/// restart.
 async fn restarted(behaviour: MockBehaviour) -> (Rig, u64) {
-    let mut rig = node(4, 0, None).await;
+    let keys: Vec<_> = (0..4u8).map(|i| BlsSecretKey::key_gen(&[0x60 + i; 32]).expect("a key")).collect();
+    let mut rig = node_in(&keys, &set_of(&keys), 0, None).await;
     rig.svc = rig.svc.with_header_profile(HeaderProfile::Gov5H2);
     rig.svc.engine.set_vote_rules(VoteRules::PROFILE1);
     rig.svc.remember_imported(ID.genesis_hash);
@@ -223,4 +225,104 @@ async fn a_restart_does_not_halt_without_an_invalid_on_the_own_block() {
         assert_eq!(rig.svc.voting_halted(), None, "{case}");
         assert!(signs_a_timeout(&mut rig).await, "{case}: still a voter");
     }
+}
+
+/// A member that halts on a refused commit, with its files in `dir`.
+async fn halts_in(dir: &std::path::Path, persist: Option<execution_halt::Persist>) -> (Rig, B256) {
+    let (mut rig, view) = restarted(invalid("state root mismatch")).await;
+    rig.svc = rig.svc.with_safety_halt_file(crate::safety_halt::evidence_path(dir));
+    if let Some(persist) = persist {
+        rig.svc = rig.svc.with_execution_halt_persist_for_tests(persist).with_halt_persist_retry_for_tests(Duration::from_millis(1));
+    }
+    assert!(!rig.svc.execution_halted());
+    let (block, rlp) = block_of_view(view, &[], &[]);
+    decided(&mut rig, view, block).await;
+    body_arrives(&mut rig, &rlp);
+    settle(&mut rig).await;
+    assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"));
+    assert!(rig.svc.execution_halted() && rig.svc.safety_halt().is_none() && !rig.svc.driver.is_halted());
+    (rig, block)
+}
+
+/// The halt is on the disk with its block and certificate, and a member that
+/// starts with any of its files signs nothing, also with the halt turned off.
+#[tokio::test]
+async fn the_halt_on_a_refused_commit_outlives_a_restart() {
+    use crate::execution_halt::{refused, HALT_FILE, RECORD_FILE};
+    let dir = tempfile::tempdir().expect("a dir");
+    let (mut rig, block) = halts_in(dir.path(), None).await;
+    let found = refused(dir.path(), &rig.svc.halt_holder()).expect("on the disk");
+    assert_eq!((found.block, found.number, found.own_block), (block, Some(1), true));
+    assert_eq!(found.commit_qc.map(|qc| qc.block_hash), Some(block));
+    assert!(!signs_a_timeout(&mut rig).await);
+    assert!(!dir.path().join("safety-halt.json").exists() && !dir.path().join("fork-evidence.json").exists());
+    drop(rig);
+
+    for left in [&[HALT_FILE, RECORD_FILE][..], &[HALT_FILE], &[RECORD_FILE]] {
+        for on in [true, false] {
+            let copy = tempfile::tempdir().expect("a dir");
+            for file in left {
+                std::fs::copy(dir.path().join(file), copy.path().join(file)).expect("copied");
+            }
+            let (mut rig, _) = restarted(MockBehaviour::default()).await;
+            rig.svc.halt_on_commit_invalid = on;
+            rig.svc = rig.svc.with_safety_halt_file(crate::safety_halt::evidence_path(copy.path()));
+            assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"), "{left:?}, on {on}");
+            assert!(!signs_a_timeout(&mut rig).await, "{left:?}, on {on}");
+            assert!(!rig.svc.driver.is_halted(), "it follows on");
+        }
+    }
+}
+
+/// Files that cannot be read halt the member all the same, and the log says so.
+#[tokio::test]
+async fn an_unread_halt_on_a_refused_commit_is_named_in_the_log() {
+    for unread in [false, true] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let file = crate::execution_halt::halt_path(dir.path());
+        if unread {
+            // The read of a directory fails.
+            std::fs::create_dir(&file).expect("in its place");
+        } else {
+            std::fs::write(&file, b"{").expect("cut");
+        }
+        let (mut rig, _) = restarted(MockBehaviour::default()).await;
+        let log = super::entry_lock_tests::Recording::start();
+        rig.svc = rig.svc.with_safety_halt_file(crate::safety_halt::evidence_path(dir.path()));
+        assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"), "unread {unread}");
+        assert!(log.take().contains("the files of the halt cannot be read"), "unread {unread}");
+    }
+}
+
+/// The disk refuses the halt: the member is halted all the same, tries again,
+/// and says at a stop that it is not written.
+#[tokio::test]
+async fn a_halt_on_a_refused_commit_that_cannot_be_written_is_tried_again() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let (mut rig, _) = halts_in(dir.path(), Some(|_, _| Err(std::io::Error::other("the disk")))).await;
+    assert!(!crate::execution_halt::stands(dir.path()));
+    assert!(rig.svc.execution_halt_retry_at().is_some());
+    assert!(rig.svc.write_lock_at_stop().is_err());
+    assert!(!signs_a_timeout(&mut rig).await);
+    rig.svc = rig.svc.with_execution_halt_persist_for_tests(crate::execution_halt::persist);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    rig.svc.retry_halt_persist();
+    assert!(crate::execution_halt::stands(dir.path()) && rig.svc.execution_halt_retry_at().is_none());
+    rig.svc.write_lock_at_stop().expect("written");
+}
+
+/// Voting that stopped for another reason keeps that reason, and the refused
+/// commit is recorded beside it.
+#[tokio::test]
+async fn a_refused_commit_is_recorded_beside_another_halt() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let (mut rig, view) = restarted(invalid("state root mismatch")).await;
+    rig.svc = rig.svc.with_safety_halt_file(crate::safety_halt::evidence_path(dir.path()));
+    rig.svc.engine.halt_voting("own_key");
+    let (block, rlp) = block_of_view(view, &[], &[]);
+    decided(&mut rig, view, block).await;
+    body_arrives(&mut rig, &rlp);
+    settle(&mut rig).await;
+    assert_eq!(rig.svc.voting_halted(), Some("own_key"));
+    assert!(crate::execution_halt::stands(dir.path()));
 }

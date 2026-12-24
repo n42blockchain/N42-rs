@@ -105,3 +105,14 @@ fn a_full_disk_of_the_debug_log_is_told_and_nothing_else() {
     let mut guard = Guard::with_probe(1024, places(), |_| Ok(9000 * MIB)).only_tell(Some("/log".into()));
     assert_eq!(guard.tell(), None, "there is room");
 }
+
+#[test]
+fn an_output_is_named_by_the_path_of_its_file() {
+    use std::os::fd::AsRawFd as _;
+    let path = std::env::temp_dir().join(format!("n42-output-{}", std::process::id()));
+    let file = std::fs::File::create(&path).expect("a file");
+    let found = file_behind(file.as_raw_fd()).expect("a regular file");
+    std::fs::remove_file(&path).expect("gone");
+    assert_eq!(found.file_name(), path.file_name());
+    assert_eq!(file_behind(std::fs::File::open("/dev/null").expect("a device").as_raw_fd()), None);
+}

@@ -84,8 +84,7 @@ impl Guard {
     /// The guard for `--room`; none for 0, which turns it off. The standard
     /// output and error are looked at too where they are files.
     pub fn new(room_mib: u64, places: impl IntoIterator<Item = PathBuf>) -> Option<Self> {
-        let outputs = ["/proc/self/fd/1", "/proc/self/fd/2"].map(PathBuf::from);
-        let outputs = outputs.into_iter().filter(|path| std::fs::metadata(path).is_ok_and(|file| file.is_file()));
+        let outputs = [1, 2].into_iter().filter_map(file_behind);
         (room_mib > 0).then(|| Self::with_probe(room_mib, places.into_iter().chain(outputs).collect(), free_bytes))
     }
 
@@ -174,6 +173,12 @@ impl Guard {
         }
         (least, failed)
     }
+}
+
+/// The path of the file that the open descriptor `fd` writes to, if it is one.
+fn file_behind(fd: i32) -> Option<PathBuf> {
+    let link = PathBuf::from(format!("/proc/self/fd/{fd}"));
+    std::fs::metadata(&link).is_ok_and(|file| file.is_file()).then_some(link)
 }
 
 /// The bytes free for this user on the disk of `path`, or of the nearest

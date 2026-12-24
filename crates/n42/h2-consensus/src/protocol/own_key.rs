@@ -35,6 +35,23 @@
 //! yet its earlier life is all it can hear of: such a message raises the least
 //! floor, on the disk too, and is not counted.
 //!
+//! A handover file names how far the key had signed when its member left the old
+//! directory ([`HandedRange`]). Its floor is higher, and in the views between the
+//! two this directory casts no vote and seals no block. So for a member that was
+//! started with one a message counts from above the named view on, not from above
+//! the floor. While it waits, that message turns the wait for the handed lock's
+//! block into one for a commit above the floor and the message. After the return a
+//! proposal, a vote or a commit vote from between the two is no old message: it is
+//! judged like one above everything on record, and the commit then has to be above
+//! that. A Timeout or a NewView may be this member's own there, since no floor bars
+//! them: a Timeout counts above the highest view signed in, a NewView above the view
+//! entered. Of an own NewView only the view entered is on record, so the last view
+//! up to it that this member leads is taken for one it signed in. This ends with the
+//! first message that is counted ([`OwnKeyRecord::counted`], in the same write): the
+//! commit that the member then waits for brings a lock above the floor, so what
+//! comes from between the two later on is old, and the floor counts like any other.
+//! What the record names already is no new message.
+//!
 //! A member that is halted for another reason and only follows signs nothing. What
 //! was on record when it halted is what a message has to be above then: the views
 //! it follows through since show no signature of its own. The first one above
@@ -126,7 +143,8 @@ impl OwnKeyState {
 pub struct OwnKeyRecord {
     /// What the member does.
     pub state: OwnKeyState,
-    /// The highest view heard that the vote record did not hold.
+    /// The highest view heard that the vote record did not hold, or what was on
+    /// record where that is higher: the commit has to be above it.
     pub view: ViewNumber,
     /// One of the messages was counted, or a halt was: after the member has come
     /// back the next message halts it.
@@ -145,6 +163,22 @@ pub struct BarredFloor {
     pub given: bool,
 }
 
+/// What the start with a handover file was given: views in which this key signs
+/// no vote and no proposal here, and signed nothing before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandedRange {
+    /// The highest view that the old directory names, one only entered included.
+    pub signed_up_to: ViewNumber,
+    /// The vote floor of the start.
+    pub floor: ViewNumber,
+}
+
+impl HandedRange {
+    const fn holds(&self, view: ViewNumber) -> bool {
+        self.signed_up_to < view && view <= self.floor
+    }
+}
+
 /// The engine's part.
 #[derive(Debug, Default)]
 pub(super) struct OwnKey {
@@ -155,6 +189,8 @@ pub(super) struct OwnKey {
     unwritten: bool,
     /// A floor that is barred: what counts is still what is above it.
     barred_floor: Option<BarredFloor>,
+    /// The views of the start with a handover file, over every later start.
+    handed: Option<HandedRange>,
     /// What was on record when a member that signed was halted, or `None`.
     halted_from: Option<ViewNumber>,
     /// What this process signed, by view and kind.
@@ -175,6 +211,23 @@ pub(super) struct OwnKey {
 impl OwnKey {
     fn has_halted(&self) -> bool {
         self.record.as_ref().is_some_and(|record| record.state.is_halt())
+    }
+
+    /// The views of the start with a handover file, until a message was counted.
+    fn handed(&self) -> Option<HandedRange> {
+        self.handed.filter(|_| !self.record.as_ref().is_some_and(|record| record.counted))
+    }
+
+    /// Whether the record names this message already.
+    fn names(&self, kind: OwnKind, view: ViewNumber, block_hash: Option<B256>) -> bool {
+        let same = |heard: &OwnMessage| (heard.kind, heard.view, heard.block_hash) == (kind, view, block_hash);
+        self.record.as_ref().is_some_and(|record| record.messages.iter().any(same))
+    }
+
+    /// The highest view that a member waiting under `floor`, given or handed,
+    /// hears nothing new in.
+    fn covered_by(&self, floor: ViewNumber) -> ViewNumber {
+        self.handed().map_or(floor, |handed| handed.signed_up_to)
     }
 }
 
@@ -213,6 +266,12 @@ impl ConsensusEngine {
         (own.watched, own.record, own.barred_floor) = (true, record, barred_floor);
     }
 
+    /// Tells this node which views the start with a handover file left without a
+    /// signature. Beside [`Self::watch_own_key`], at every start of the directory.
+    pub const fn note_handed_range(&mut self, handed: HandedRange) {
+        self.entry.own_key.handed = Some(handed);
+    }
+
     /// Goes on looking at messages of its own key while this member is halted and
     /// only follows. A message then has to be above `base`, or above what is on
     /// record now where none is given and the member signed until now; one that
@@ -236,6 +295,13 @@ impl ConsensusEngine {
     /// The highest view on record, one that was only entered included.
     fn entered_on_record(&self) -> ViewNumber {
         self.signed_on_record().max(self.current_view()).max(self.journalled_enter()).max(self.last_committed_qc().view)
+    }
+
+    /// The last view up to `view` that this member leads, 0 for none in one round
+    /// of leaders.
+    fn led_up_to(&self, view: ViewNumber) -> ViewNumber {
+        let round = self.leader_tenure.saturating_mul(self.validator_set_for_view(view).len() as u64);
+        (view.saturating_sub(round)..=view).rev().find(|view| self.is_leader_for_view(*view)).unwrap_or(0)
     }
 
     /// The record of the own key's messages from elsewhere.
@@ -318,6 +384,7 @@ impl ConsensusEngine {
         {
             return;
         }
+        let handed = self.entry.own_key.handed().filter(|handed| handed.holds(view));
         if let Some(block) = block_hash
             && let Some(signed) = self.entry.own_key.signed.get(&(view, kind)).copied()
         {
@@ -327,8 +394,11 @@ impl ConsensusEngine {
                 let here = OwnMessage { kind, view, block_hash: Some(signed), message: None };
                 let heard = self.heard(message, kind, view, block_hash);
                 self.halt_own_key(OwnKeyState::DoubleSigned, vec![here, heard]);
+                return;
             }
-            return;
+            if handed.is_none() {
+                return;
+            }
         }
         if self.entry.own_key.has_halted() {
             return;
@@ -343,15 +413,30 @@ impl ConsensusEngine {
             _ if halted_from.is_some() => (false, true, signed_in.max(halted_from.unwrap_or(0))),
             VoteFloor::Off => (true, true, entered),
             VoteFloor::At(floor) => (true, true, entered.max(floor)),
-            VoteFloor::Given(floor) | VoteFloor::Handed(floor) => (false, true, signed_in.max(floor)),
+            VoteFloor::Given(floor) | VoteFloor::Handed(floor) => (false, true, signed_in.max(own.covered_by(floor))),
             VoteFloor::Collected(floor) => (false, false, signed_in.max(floor)),
             VoteFloor::Abstaining => match own.barred_floor {
-                Some(barred) => (false, barred.given, signed_in.max(barred.floor)),
+                Some(barred) if barred.given => (false, true, signed_in.max(own.covered_by(barred.floor))),
+                Some(barred) => (false, false, signed_in.max(barred.floor)),
                 // Its earlier life is what such a member hears of.
                 None => return self.raise_least_floor(view),
             },
         };
-        if view <= on_record {
+        // Between the views of a handover file nothing was signed before, and here
+        // only what no floor bars.
+        let own_here = match kind {
+            OwnKind::Proposal | OwnKind::Vote | OwnKind::CommitVote => false,
+            OwnKind::Timeout => {
+                let signed = self.round_state.last_voted_view().max(self.round_state.last_commit_voted_view());
+                view <= signed || (handed.is_some() && view <= self.led_up_to(entered))
+            }
+            OwnKind::NewView => view <= entered,
+        };
+        let between = handed.is_some()
+            && !own_here
+            && (signs || halted_from.is_some())
+            && !own.names(kind, view, block_hash);
+        if view <= on_record && !between {
             if signs && block_hash.is_some() && !std::mem::replace(&mut self.entry.own_key.said_old, true) {
                 tracing::warn!(target: "n42::cl::own_key", view, ?kind, on_record,
                     "an old message of this key, of a view that nothing is kept of here; named once");
@@ -368,13 +453,14 @@ impl ConsensusEngine {
                  looked. Look for a second process or a copied directory");
             return self.halt_own_key(OwnKeyState::SecondSigner, vec![heard]);
         }
-        self.say_waiting(signs, counts, kind, view, on_record);
-        self.wait_above(heard, counts);
+        let above = view.max(if between { on_record } else { 0 });
+        self.say_waiting(signs, counts, kind, view, above);
+        self.wait_above(heard, above, counts);
     }
 
     /// Names a message that the member waits for now. One that waits already
     /// says it at a bounded rate.
-    fn say_waiting(&mut self, signs: bool, counts: bool, kind: OwnKind, view: ViewNumber, on_record: ViewNumber) {
+    fn say_waiting(&mut self, signs: bool, counts: bool, kind: OwnKind, view: ViewNumber, above: ViewNumber) {
         let own = &mut self.entry.own_key;
         if !signs && own.said_waiting.is_some_and(|at| at.elapsed() < SAY_EVERY) {
             return;
@@ -385,19 +471,18 @@ impl ConsensusEngine {
             own.lines += 1;
         }
         if counts {
-            tracing::error!(target: "n42::cl::own_key", view, ?kind, on_record,
-                "this key has signed elsewhere; look for a second process or a copied directory. Nothing is signed until a commit above view {view} \
+            tracing::error!(target: "n42::cl::own_key", view, ?kind,
+                "this key has signed elsewhere; look for a second process or a copied directory. Nothing is signed until a commit above view {above} \
                  is durable here");
         } else {
-            tracing::warn!(target: "n42::cl::own_key", view, ?kind, on_record,
-                "a message of this key from above the collected vote floor: nothing is signed until a commit above view {view} is durable here");
+            tracing::warn!(target: "n42::cl::own_key", view, ?kind,
+                "a message of this key from above the collected vote floor: nothing is signed until a commit above view {above} is durable here");
         }
     }
 
-    /// Nothing is signed until a commit above the view of `heard`. In force in
-    /// memory at once, and on the disk before any end.
-    fn wait_above(&mut self, heard: OwnMessage, counts: bool) {
-        let view = heard.view;
+    /// Nothing is signed until a commit above `view`, because of `heard`. In force
+    /// in memory at once, and on the disk before any end.
+    fn wait_above(&mut self, heard: OwnMessage, view: ViewNumber, counts: bool) {
         self.note_shown_view(view);
         self.entry.own_voted_view = self.entry.own_voted_view.max(view);
         let raised = self.vote_floor().floor().map_or(view, |floor| floor.max(view));

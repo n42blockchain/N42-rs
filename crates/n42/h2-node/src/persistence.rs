@@ -111,7 +111,7 @@ use std::sync::Arc;
 use alloy_primitives::B256;
 use n42_h2_consensus::dir_lock::DirLock;
 use n42_h2_consensus::{
-    committed_head_marker, first_commit_file, BarredFloor, ConsensusError, ConsensusResult, OwnKeyRecord, OwnKeyState, VoteLogWriter,
+    committed_head_marker, first_commit_file, BarredFloor, ConsensusError, ConsensusResult, HandedRange, OwnKeyRecord, OwnKeyState, VoteLogWriter,
 };
 use n42_h2_primitives::bls::BlsPublicKey;
 use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, QuorumCertificate};
@@ -216,8 +216,8 @@ pub(crate) const HANDED_OVER_FILE: &str = "handed-over";
 /// Names the handover file that a start in this directory took, from before
 /// anything of it is taken over.
 pub(crate) const HANDOVER_START_FILE: &str = "handover-start.bin";
-const HANDOVER_START_MAGIC: &[u8; 8] = b"N42HSTR2";
-const HANDOVER_START_LEN: usize = 8 + 1 + 32 + 32 + 8 + 4;
+const HANDOVER_START_MAGIC: &[u8; 8] = b"N42HSTR3";
+const HANDOVER_START_LEN: usize = 8 + 1 + 32 + 32 + 8 + 8 + 4;
 
 /// What the member does about messages of its key that its record did not hold
 /// ([`OwnKeyRecord`] as JSON).
@@ -339,8 +339,17 @@ pub(crate) struct HandoverMark {
     pub(crate) token: B256,
     /// The floor of the command, the highest one so far.
     pub(crate) floor: u64,
+    /// The highest view that the file names (`signed_up_to`).
+    pub(crate) signed_up_to: u64,
     /// How far the start has come.
     pub(crate) step: HandoverStep,
+}
+
+impl HandoverMark {
+    /// The views that the start leaves without a signature.
+    pub(crate) const fn range(&self) -> HandedRange {
+        HandedRange { signed_up_to: self.signed_up_to, floor: self.floor }
+    }
 }
 
 fn read_handover_mark(dir: &Path) -> Result<Option<HandoverMark>, StoreError> {
@@ -352,14 +361,14 @@ fn read_handover_mark(dir: &Path) -> Result<Option<HandoverMark>, StoreError> {
     };
     let whole = raw.len() == HANDOVER_START_LEN
         && raw[..8] == *HANDOVER_START_MAGIC
-        && raw[81..] == crc32(&raw[..81]).to_le_bytes();
+        && raw[89..] == crc32(&raw[..89]).to_le_bytes();
     let step = whole.then(|| HandoverStep::from_byte(raw[8])).flatten();
     let Some(step) = step else {
         return Err(io(&path)(std::io::Error::other("it does not name the handover file that this directory was started with")));
     };
-    let mut floor = [0u8; 8];
-    floor.copy_from_slice(&raw[73..81]);
-    Ok(Some(HandoverMark { file: B256::from_slice(&raw[9..41]), token: B256::from_slice(&raw[41..73]), floor: u64::from_le_bytes(floor), step }))
+    let view = |at: usize| u64::from_le_bytes(std::array::from_fn(|byte| raw[at + byte]));
+    let (file, token) = (B256::from_slice(&raw[9..41]), B256::from_slice(&raw[41..73]));
+    Ok(Some(HandoverMark { file, token, floor: view(73), signed_up_to: view(81), step }))
 }
 
 pub(crate) fn write_handover_mark(dir: &Path, mark: HandoverMark) -> Result<(), StoreError> {
@@ -368,6 +377,7 @@ pub(crate) fn write_handover_mark(dir: &Path, mark: HandoverMark) -> Result<(), 
     buf.extend_from_slice(mark.file.as_slice());
     buf.extend_from_slice(mark.token.as_slice());
     buf.extend_from_slice(&mark.floor.to_le_bytes());
+    buf.extend_from_slice(&mark.signed_up_to.to_le_bytes());
     let crc = crc32(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
     replace_durably(&dir.join(HANDOVER_START_FILE), &buf)
@@ -897,6 +907,8 @@ pub(crate) struct HandoverUse {
     pub(crate) token: B256,
     /// The floor of the command.
     pub(crate) floor: u64,
+    /// The highest view that the file names.
+    pub(crate) signed_up_to: u64,
     /// The execution halt of the member that gave the file.
     pub(crate) halt: Option<crate::handover::halt::TakenHalt>,
 }
@@ -1059,12 +1071,15 @@ impl StartPlan {
     /// elsewhere.
     pub fn own_key_warning(&self) -> Option<String> {
         let view = self.evidence.heard_elsewhere().filter(|_| !self.is_halted())?;
+        // It may be one from below what was on record then.
+        let messages = self.evidence.own_key.iter().flat_map(|record| &record.messages);
+        let heard = messages.map(|message| message.view).max().unwrap_or(view);
         let given = self.operator.map_or_else(String::new, |floor| {
             format!(". --consensus.vote-floor {floor} does nothing here: remove the flag")
         });
         Some(format!(
-            "this key has signed elsewhere, in view {view} at least; look for a second process or a copied directory. Nothing is signed \
-             until a commit above that view is durable here{given}"
+            "this key has signed elsewhere, in view {heard} at least; look for a second process or a copied directory. Nothing is signed \
+             until a commit above view {view} is durable here{given}"
         ))
     }
 
@@ -1075,7 +1090,16 @@ impl StartPlan {
             VoteFloorRecord::Given { floor, barred: true } => Some(BarredFloor { floor, given: true }),
             _ => None,
         };
+        self.listen(engine, barred);
+    }
+
+    /// The same with `barred`, and with the views of the handover file that this
+    /// directory was started with.
+    fn listen(&self, engine: &mut n42_h2_consensus::ConsensusEngine, barred: Option<BarredFloor>) {
         engine.watch_own_key(self.evidence.own_key.clone(), barred);
+        if let Some(handed) = self.evidence.handed {
+            engine.note_handed_range(handed);
+        }
     }
 
     /// What to tell the operator of a member that starts halted.
@@ -1118,7 +1142,7 @@ impl StartPlan {
             VoteFloorRecord::Collected { floor, .. } => Some(BarredFloor { floor, given: false }),
             _ => None,
         };
-        engine.watch_own_key(self.evidence.own_key.clone(), barred);
+        self.listen(engine, barred);
         if !self.floor.abstains() {
             engine.listen_while_halted(Some(self.evidence.least_floor(ElHead::GENESIS)));
         }
@@ -1293,13 +1317,13 @@ impl ConsensusStore {
     }
 
     /// Notes here that this directory takes the handover file, before anything
-    /// else but the halt that came with it: file, token and the floor of the
-    /// command. A higher floor goes to the disk first, a lower one never.
+    /// else but the halt that came with it: file, token, the highest view that the
+    /// file names and the floor of the command. A higher floor goes to the disk first, a lower one never.
     fn begin_handover(&self, take: &HandoverUse) -> Result<(), StoreError> {
-        let HandoverUse { file, token, floor, .. } = *take;
+        let HandoverUse { file, token, floor, signed_up_to, .. } = *take;
         let here = self.handover_mark()?;
-        let begun = here.unwrap_or(HandoverMark { file, token, floor, step: HandoverStep::Begun });
-        if (begun.file, begun.token) != (file, token) || floor < begun.floor {
+        let begun = here.unwrap_or(HandoverMark { file, token, floor, signed_up_to, step: HandoverStep::Begun });
+        if (begun.file, begun.token, begun.signed_up_to) != (file, token, signed_up_to) || floor < begun.floor {
             return Err(io(&self.dir)(std::io::Error::other("this directory took another handover file, or this one with a higher floor")));
         }
         let mark = HandoverMark { floor, ..begun };
@@ -1519,6 +1543,7 @@ impl ConsensusStore {
             unreadable,
             stale,
             taken,
+            handed: self.handover_mark()?.map(|mark| mark.range()),
             own_key,
             own_halt,
             signed: vote.max(commit),

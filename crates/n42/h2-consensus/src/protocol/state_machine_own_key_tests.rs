@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 
 use super::profile1_tests::{engine, follower_of, key, outputs, propose, timeout, Keys};
 use super::*;
-use crate::protocol::own_key::{OwnKeyRecord, OwnKeyState, OwnKind};
+use crate::protocol::own_key::{HandedRange, OwnKeyRecord, OwnKeyState, OwnKind, OwnMessage};
 use crate::protocol::vote_floor::VoteFloor;
 use crate::{ValidatorInfo, VoteRules};
 use alloy_primitives::Address;
-use n42_h2_primitives::consensus::{CommitVote, TimeoutMessage, Vote};
+use n42_h2_primitives::consensus::{CommitVote, NewView, TimeoutCertificate, TimeoutMessage, Vote};
 
 /// A vote log that keeps the last record, and fails when told to.
 #[derive(Debug, Default)]
@@ -420,4 +420,295 @@ fn a_waiting_member_says_it_once_a_minute() {
         assert_eq!((log.state(), e.own_key_lines()), (Some((OwnKeyState::Waits, 32)), 1));
         assert_eq!(log.kept.lock().expect("kept").as_ref().map(|record| record.counted), Some(given));
     }
+}
+
+/// S and F of the handover file in the tests below.
+const HANDED: HandedRange = HandedRange { signed_up_to: 20, floor: 32 };
+
+fn counted(log: &OwnLog) -> Option<bool> {
+    log.kept.lock().expect("kept").as_ref().map(|record| record.counted)
+}
+
+/// While a member waits that a handover file started, a message counts above the
+/// highest view the file names, and raises the floor only when it is above that.
+/// The handed lock ends nothing then. In each wait, a held and a barred one too.
+#[test]
+fn a_message_above_the_views_of_a_handover_file_counts_in_the_wait() {
+    use crate::protocol::own_key::BarredFloor;
+    let me = follower_of(&[1]);
+    for wait in ["handed", "given", "held", "barred"] {
+        for (view, floor) in [(21, 32), (32, 32), (33, 33)] {
+            let (mut e, sks, _rx, log) = watching(me);
+            e.note_handed_range(HANDED);
+            *e.round_state.vote_floor_mut() = match wait {
+                "handed" => VoteFloor::Handed(32),
+                "barred" => VoteFloor::Abstaining,
+                _ => VoteFloor::Given(32),
+            };
+            e.entry.held = wait == "held";
+            if wait == "barred" {
+                e.note_barred_floor(BarredFloor { floor: 32, given: true });
+            }
+            let old = [
+                vote_of(&e, &sks, me, 20, B256::repeat_byte(0xB0)),
+                timeout_of(&e, &sks, me, 20, QuorumCertificate::genesis()),
+                vote_of(&e, &sks, me, 3, B256::repeat_byte(0xB0)),
+            ];
+            for message in old {
+                e.note_shown(&message, None);
+            }
+            assert_eq!((log.state(), e.waits_for_handed_lock()), (None, wait == "handed"), "{wait}");
+            e.note_shown(&timeout_of(&e, &sks, me, view, QuorumCertificate::genesis()), None);
+            assert_eq!((log.state(), counted(&log)), (Some((OwnKeyState::Waits, view)), Some(true)), "{wait}: {view}");
+            assert!(!e.waits_for_handed_lock(), "{wait}: {view}");
+            if wait == "barred" {
+                assert_eq!(e.vote_floor(), &VoteFloor::Abstaining);
+            } else {
+                assert_eq!((e.vote_floor(), e.collected_floor()), (&VoteFloor::Given(floor), Some(floor)), "{wait}: {view}");
+            }
+            // A further one counts above the floor only, raises the view and halts nothing.
+            for low in [21, 32] {
+                e.note_shown(&vote_of(&e, &sks, me, low, B256::repeat_byte(0xB1)), None);
+                assert_eq!(log.state(), Some((OwnKeyState::Waits, view)), "{wait}: {view}");
+            }
+            e.note_shown(&vote_of(&e, &sks, me, 40, B256::repeat_byte(0xB1)), None);
+            assert_eq!(log.state(), Some((OwnKeyState::Waits, 40)), "{wait}: {view}");
+        }
+    }
+}
+
+/// Without a handover file a message at or below a given floor shows nothing,
+/// and under a collected one it does not either.
+#[test]
+fn other_floors_cover_what_is_below_them() {
+    let me = follower_of(&[1]);
+    for (floor, handed) in [(VoteFloor::Given(32), false), (VoteFloor::Handed(32), false), (VoteFloor::Collected(32), true)] {
+        let (mut e, sks, _rx, log) = watching(me);
+        if handed {
+            e.note_handed_range(HANDED);
+        }
+        *e.round_state.vote_floor_mut() = floor;
+        e.note_shown(&vote_of(&e, &sks, me, 32, B256::repeat_byte(0xB0)), None);
+        assert_eq!((log.state(), e.vote_floor()), (None, &floor));
+    }
+}
+
+/// Member `me` after the return from a start with a handover file, in view 30.
+fn returned(me: u32) -> Rig {
+    let (mut e, sks, mut rx, log) = watching(me);
+    e.note_handed_range(HANDED);
+    e.set_vote_floor(32).expect("in force");
+    for sender in (0..4).filter(|sender| *sender != me) {
+        let _ = e.process_event(timeout(&e, &sks, 29, sender, QuorumCertificate::genesis()));
+    }
+    assert_eq!(e.current_view(), 30);
+    let _ = sent(&mut rx);
+    (e, sks, rx, log)
+}
+
+/// After the return a vote from between the views of the file and its floor is
+/// no old one: the member waits again, for a commit above everything on record.
+/// From then on that record alone decides: the same message, and another one from
+/// between the two, change nothing during the wait and after it. One above
+/// everything on record halts after it.
+#[test]
+fn a_vote_between_the_file_and_its_floor_counts_after_the_return() {
+    let me = follower_of(&[1]);
+    let (block, other) = (B256::repeat_byte(0xB0), B256::repeat_byte(0xB1));
+    for kind in [OwnKind::Proposal, OwnKind::Vote, OwnKind::CommitVote] {
+        for (view, entered, base) in [(21, 30, 32), (32, 30, 32), (32, 50, 50)] {
+            let (mut e, sks, _rx, log) = returned(me);
+            if entered > 30 {
+                for sender in (0..4).filter(|sender| *sender != me) {
+                    let _ = e.process_event(timeout(&e, &sks, entered - 1, sender, QuorumCertificate::genesis()));
+                }
+                assert_eq!(e.current_view(), entered);
+            }
+            let message = |e: &ConsensusEngine, view, block| match (kind, vote_of(e, &sks, me, view, block)) {
+                (OwnKind::Proposal, _) => {
+                    let mut proposal = super::profile1_tests::proposal(e, &sks, view, block, QuorumCertificate::genesis());
+                    proposal.proposer = me;
+                    ConsensusMessage::Proposal(proposal)
+                }
+                (OwnKind::CommitVote, ConsensusMessage::Vote(Vote { view, block_hash, voter, signature })) => {
+                    ConsensusMessage::CommitVote(CommitVote { view, block_hash, voter, signature })
+                }
+                (_, vote) => vote,
+            };
+            // What the file names is old.
+            e.note_shown(&message(&e, 20, block), None);
+            assert_eq!((log.state(), e.vote_floor()), (None, &VoteFloor::At(32)));
+            // Also where this process kept the same block for that view.
+            e.note_own_signature(kind, view, block);
+            for _ in 0..2 {
+                e.note_shown(&message(&e, view, block), None);
+                assert_eq!((log.state(), counted(&log)), (Some((OwnKeyState::Waits, base)), Some(true)), "{kind:?} {view}");
+                assert_eq!((e.vote_floor(), e.collected_floor()), (&VoteFloor::Given(base), Some(base)), "{kind:?} {view}");
+            }
+            let first = log.kept.lock().expect("kept").clone().expect("a record").messages;
+            assert_eq!(first.iter().map(|heard| (heard.kind, heard.view)).collect::<Vec<_>>(), [(kind, view)]);
+            // Another one in the wait raises nothing.
+            e.note_shown(&message(&e, 24, other), None);
+            assert_eq!(log.state(), Some((OwnKeyState::Waits, base)));
+
+            e.own_key_came_back().expect("written");
+            *e.round_state.vote_floor_mut() = VoteFloor::At(base + 1);
+            e.note_shown(&message(&e, view, block), None);
+            e.note_shown(&message(&e, 25, other), None);
+            e.note_shown(&message(&e, 32, block), None);
+            let on_record = base.max(entered).max(base + 1);
+            e.note_shown(&message(&e, on_record, block), None);
+            assert_eq!((log.state(), e.vote_floor()), (Some((OwnKeyState::CameBack, base)), &VoteFloor::At(base + 1)), "{kind:?} {view}");
+            e.note_shown(&message(&e, on_record + 1, other), None);
+            let halted = (Some((OwnKeyState::SecondSigner, on_record + 1)), &VoteFloor::Abstaining);
+            assert_eq!((log.state(), e.vote_floor()), halted, "{kind:?} {view}");
+        }
+    }
+}
+
+/// After one that was counted in the wait nothing from between the file and its
+/// floor counts, and one above the floor halts after the return.
+#[test]
+fn one_counted_in_the_wait_ends_the_views_of_the_file() {
+    let me = follower_of(&[1]);
+    let (mut e, sks, _rx, log) = watching(me);
+    e.note_handed_range(HANDED);
+    *e.round_state.vote_floor_mut() = VoteFloor::Handed(32);
+    e.note_shown(&vote_of(&e, &sks, me, 21, B256::repeat_byte(0xB0)), None);
+    e.own_key_came_back().expect("written");
+    *e.round_state.vote_floor_mut() = VoteFloor::At(33);
+    for view in [21, 22, 32, 33] {
+        e.note_shown(&vote_of(&e, &sks, me, view, B256::repeat_byte(0xB0)), None);
+        assert_eq!((log.state(), e.vote_floor()), (Some((OwnKeyState::CameBack, 21)), &VoteFloor::At(33)), "{view}");
+    }
+    e.note_shown(&vote_of(&e, &sks, me, 34, B256::repeat_byte(0xB0)), None);
+    assert_eq!((log.state(), e.vote_floor()), (Some((OwnKeyState::SecondSigner, 34)), &VoteFloor::Abstaining));
+}
+
+/// A message that was heard under a collected floor is on record and not counted:
+/// it is no new one, and another one from between the file and its floor counts.
+#[test]
+fn one_that_was_not_counted_leaves_the_views_of_the_file() {
+    let me = follower_of(&[1]);
+    let (mut e, sks, _rx, log) = watching(me);
+    let block = B256::repeat_byte(0xB0);
+    let named = OwnMessage { kind: OwnKind::Vote, view: 25, block_hash: Some(block), message: None };
+    e.watch_own_key(Some(OwnKeyRecord { state: OwnKeyState::CameBack, view: 25, counted: false, messages: vec![named] }), None);
+    e.note_handed_range(HANDED);
+    e.set_vote_floor(32).expect("in force");
+    e.note_shown(&vote_of(&e, &sks, me, 25, block), None);
+    assert_eq!((log.state(), e.vote_floor()), (None, &VoteFloor::At(32)));
+    e.note_shown(&vote_of(&e, &sks, me, 24, block), None);
+    assert_eq!((log.state(), counted(&log)), (Some((OwnKeyState::Waits, 32)), Some(true)));
+}
+
+/// No floor bars a Timeout or a NewView: after the return a member signs them at
+/// and below its floor as well, and they show nothing when they come back. One of
+/// a later view than it has signed in, or entered, does.
+#[test]
+fn own_timeouts_below_the_floor_show_nothing() {
+    let mut kinds = std::collections::BTreeSet::new();
+    for me in 0..4 {
+        let (mut e, sks, mut rx, log) = returned(me);
+        for view in 30..32 {
+            e.on_timeout().expect("the timer");
+            for sender in (0..4).filter(|sender| *sender != me) {
+                let _ = e.process_event(timeout(&e, &sks, view, sender, QuorumCertificate::genesis()));
+            }
+            for message in sent(&mut rx) {
+                kinds.insert(format!("{message:?}").split('(').next().expect("a name").to_owned());
+                e.note_shown(&message, None);
+                assert_eq!((log.state(), e.vote_floor()), (None, &VoteFloor::At(32)), "{message:?}");
+            }
+        }
+        assert_eq!(e.current_view(), 32);
+        // Entered: signed in by its leader alone, whose NewView it is.
+        e.note_shown(&timeout_of(&e, &sks, me, 32, QuorumCertificate::genesis()), None);
+        let leads = e.leader_index_for_view(32) == me;
+        assert_eq!(log.state(), (!leads).then_some((OwnKeyState::Waits, 32)), "{me}");
+    }
+    assert_eq!(kinds.into_iter().collect::<Vec<_>>(), ["NewView", "Timeout"]);
+}
+
+/// A member that is halted for another reason hears such a message as well: the
+/// first one is counted and leaves a wait. After a counted one only what is above
+/// its record counts, and halts.
+#[test]
+fn a_halted_member_hears_a_message_between_the_file_and_its_floor() {
+    let me = follower_of(&[1]);
+    for before in [false, true] {
+        for started_halted in [false, true] {
+            let (mut e, sks, _rx, log) = watching(me);
+            let block = B256::repeat_byte(0xB0);
+            if before {
+                let record = OwnKeyRecord { state: OwnKeyState::CameBack, view: 21, counted: true, messages: Vec::new() };
+                e.watch_own_key(Some(record), None);
+            }
+            e.note_handed_range(HANDED);
+            if started_halted {
+                e.abstain_without_floor();
+                e.listen_while_halted(Some(40));
+            } else {
+                e.set_vote_floor(40).expect("in force");
+                e.listen_while_halted(None);
+            }
+            e.note_shown(&vote_of(&e, &sks, me, 20, block), None);
+            assert_eq!(log.state(), None);
+            for view in [30, 31, 40] {
+                e.note_shown(&vote_of(&e, &sks, me, view, block), None);
+                let heard = if before { (None, None) } else { (Some((OwnKeyState::Waits, 40)), Some(true)) };
+                assert_eq!((log.state(), counted(&log)), heard, "{started_halted}: {view}");
+            }
+            e.note_shown(&vote_of(&e, &sks, me, 41, block), None);
+            let state = if before { OwnKeyState::SecondSigner } else { OwnKeyState::Waits };
+            assert_eq!(log.state(), Some((state, 41)), "{started_halted}: above its record");
+            assert!(e.vote_floor().is_abstaining());
+        }
+    }
+}
+
+/// In the wait after the return a message above everything waited for raises the
+/// view, one that is not changes nothing, and none halts. After that wait the
+/// first one above the record does.
+#[test]
+fn the_wait_after_the_return_halts_nothing() {
+    let me = follower_of(&[1]);
+    let (mut e, sks, _rx, log) = returned(me);
+    let block = B256::repeat_byte(0xB0);
+    for (view, highest) in [(32, 32), (25, 32), (35, 35), (33, 35)] {
+        e.note_shown(&vote_of(&e, &sks, me, view, block), None);
+        assert_eq!((log.state(), e.vote_floor()), (Some((OwnKeyState::Waits, highest)), &VoteFloor::Given(highest)), "{view}");
+    }
+    e.own_key_came_back().expect("written");
+    *e.round_state.vote_floor_mut() = VoteFloor::At(37);
+    e.note_shown(&vote_of(&e, &sks, me, 37, block), None);
+    assert_eq!(log.state(), Some((OwnKeyState::CameBack, 35)));
+    e.note_shown(&vote_of(&e, &sks, me, 38, block), None);
+    assert_eq!(log.state(), Some((OwnKeyState::SecondSigner, 38)));
+}
+
+/// A NewView from between the file and its floor counts above the view that the
+/// member has entered after the return, and in the wait above the file.
+#[test]
+fn a_new_view_counts_above_the_view_entered() {
+    let me = follower_of(&[1]);
+    let new_view = |e: &ConsensusEngine, sks: &Keys, view: u64| {
+        let signature = e.signing_profile.sign(&sks[me as usize], &e.signing_profile.new_view_message(view));
+        let QuorumCertificate { aggregate_signature, signers, .. } = QuorumCertificate::genesis();
+        let timeout_cert = TimeoutCertificate { view: view - 1, aggregate_signature, signers, high_qc: QuorumCertificate::genesis() };
+        ConsensusMessage::NewView(NewView { view, timeout_cert, leader: me, signature })
+    };
+    let (mut e, sks, _rx, log) = returned(me);
+    e.note_shown(&new_view(&e, &sks, 30), None);
+    assert_eq!((log.state(), e.vote_floor()), (None, &VoteFloor::At(32)));
+    e.note_shown(&new_view(&e, &sks, 31), None);
+    assert_eq!((log.state(), counted(&log)), (Some((OwnKeyState::Waits, 32)), Some(true)));
+
+    let (mut e, sks, _rx, log) = watching(me);
+    e.note_handed_range(HANDED);
+    *e.round_state.vote_floor_mut() = VoteFloor::Handed(32);
+    e.note_shown(&new_view(&e, &sks, 20), None);
+    assert_eq!(log.state(), None);
+    e.note_shown(&new_view(&e, &sks, 21), None);
+    assert_eq!((log.state(), e.vote_floor()), (Some((OwnKeyState::Waits, 21)), &VoteFloor::Given(32)));
 }

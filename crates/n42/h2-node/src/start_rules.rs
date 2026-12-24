@@ -70,7 +70,7 @@
 use std::path::PathBuf;
 
 use alloy_primitives::B256;
-use n42_h2_consensus::{OwnKeyRecord, OwnKeyState};
+use n42_h2_consensus::{HandedRange, OwnKeyRecord, OwnKeyState};
 
 use crate::persistence::{FloorStart, StoreError, VoteFloorRecord};
 
@@ -134,6 +134,8 @@ pub struct StartEvidence {
     /// What shows that the key has signed, although no view is named: a start
     /// with a handover file, begun or finished.
     pub taken: Option<&'static str>,
+    /// The views that the start with a handover file left without a signature.
+    pub handed: Option<HandedRange>,
     /// What was heard of this member's key that its record did not hold.
     pub own_key: Option<OwnKeyRecord>,
     /// The halt on such messages, while its file is there.

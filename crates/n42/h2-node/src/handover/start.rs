@@ -10,7 +10,9 @@
 //! 0. `handover-halt.json`, where the member that gave the file has halted on a
 //!    committed block ([`super::halt`]): no abstention ends before it is over;
 //! 1. `handover-start.bin`: the SHA-256 of the file, a token drawn for this
-//!    directory and the floor of the command; "begun". Then the floor, as a
+//!    directory, the floor of the command and the highest view that the file
+//!    names, which stays there for good: no vote and no proposal of this key is
+//!    from between the two; "begun". Then the floor, as a
 //!    given one: the member abstains under it
 //!    ([`ConsensusStore::begin_start`] writes 1 to 3);
 //! 2. `handover-used` in the SEALED directory, with file and token. From here on
@@ -47,7 +49,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use alloy_primitives::{Bytes, B256};
-use n42_h2_consensus::OwnKeyState;
+use n42_h2_consensus::{HandedRange, OwnKeyState};
 use n42_h2_primitives::consensus::{QcDomain, QuorumCertificate};
 
 use super::halt::TakenHalt;
@@ -251,11 +253,13 @@ impl ConsensusStore {
             // is taken as any given one is raised.
             plan.floor = by_the_record(&plan.evidence, Some(floor), el, true)?;
         }
+        plan.evidence.handed = Some(HandedRange { signed_up_to: verified.signed_up_to, floor });
         plan.handover = Some(HandoverUse {
             sealed,
             file: handover.sha256,
             token: mark.map_or_else(|| B256::from(rand::random::<[u8; 32]>()), |mark| mark.token),
             floor,
+            signed_up_to: verified.signed_up_to,
             halt: verified.halted_execution.as_ref().map(|halted| TakenHalt::of(handover.sha256, halted)),
         });
         plan.floor = match plan.floor {

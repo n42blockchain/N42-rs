@@ -393,7 +393,7 @@ fn the_steps_of_a_handover_are_told() {
     for (step, handover, reason) in steps {
         let dir = new_dir();
         store(dir.path()).floor_start(Some(70), GENESIS).expect("given");
-        let mark = HandoverMark { file: B256::repeat_byte(1), token: B256::repeat_byte(2), floor: 80, step };
+        let mark = HandoverMark { file: B256::repeat_byte(1), token: B256::repeat_byte(2), floor: 80, signed_up_to: 70, step };
         write_handover_mark(dir.path(), mark).expect("written");
         let looked = seen(dir.path());
         assert_eq!((looked.handover, looked.restart, looked.reason), (handover, Restart::Waits, reason), "{step:?}");

@@ -483,8 +483,11 @@ What a start cannot tell:
 
 **`this key has signed elsewhere; look for a second process or a copied directory`**: a
 message of this member's own key came from a view that its record does not hold (for a new
-member: a view above its floor). Look for the other signer first. The member signs
-nothing, over restarts too, until a commit above that view is durable here. No new floor is
+member: a view above its floor; for one started with a handover file: a view above
+`signed_up_to` of that file, also a vote or a proposal from between that view and F that is
+heard later on; after the first such message F counts as for any new member). Look for the other signer first. The member signs nothing, over restarts too,
+until a commit above that view, above its floor, and above what it had on record when it
+signed already, is durable here: the line names the view. No new floor is
 needed, and a floor or a handover file still in the command does nothing (a warning). One case
 differs: a start with a handover file that is not finished goes on with the same file and an F
 above that view (below, "A move with a handover file").
@@ -675,8 +678,9 @@ the block.
 **One file, one new directory.** The file goes only into a new, empty directory, or into
 what a bundle import left and nobody has started. Any other one is refused with nothing
 written. The start writes, each step durable before the next: a random token, the file's
-SHA-256 and F into the new directory (`handover-start.bin`), and that the member waits under
-F; a note with the token into the old one (`handover-used`); into the new one that the note
+SHA-256, its `signed_up_to` and F into the new directory (`handover-start.bin`, which stays
+there for good; a start beside one that cannot be read is refused), and that the member waits
+under F; a note with the token into the old one (`handover-used`); into the new one that the note
 is there; and only then blocks and lock. From the note on there is no further export, and no
 other directory takes the file; neither does one made anew at the same path.
 

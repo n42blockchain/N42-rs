@@ -565,7 +565,7 @@ fn a_waiting_member_without_its_mark_takes_no_file() {
     let moved = Move::new();
     drop(moved.start(F));
     let mark = moved.new.join("handover-start.bin");
-    std::fs::write(&mark, b"N42HSTR2").expect("cut");
+    std::fs::write(&mark, b"N42HSTR3").expect("cut");
     assert!(moved.refused(F).contains("does not name the handover file"));
     std::fs::remove_file(&mark).expect("gone");
     assert!(moved.refused(F).contains("nothing here names the file"));
@@ -628,6 +628,7 @@ fn a_file_is_taken_by_one_directory() {
         file: Handover::read(&moved.file).expect("read").sha256,
         token: B256::repeat_byte(7),
         floor: F,
+        signed_up_to: 565,
         step: HandoverStep::Begun,
     };
     crate::persistence::write_handover_mark(&moved.new, mark).expect("written");
@@ -1045,3 +1046,6 @@ fn a_file_above_the_view_waited_for_is_not_left_out() {
         }
     }
 }
+
+#[path = "start_range_tests.rs"]
+mod start_range_tests;

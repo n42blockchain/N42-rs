@@ -36,8 +36,8 @@
 //! [`ConsensusEngine::take_handed_lock`]). Nothing it was locked on is missing
 //! then, so it needs no commit above the floor: the abstention ends once the
 //! block of the lock in force, that one or a higher one, is durable here with
-//! its ancestors. Only a message of its key above the floor, which the file did
-//! not name, asks for a commit above that view after all
+//! its ancestors. Only a message of its key above every view that the file names
+//! asks for a commit after all, above the floor and above that message
 //! ([`super::own_key`]).
 //!
 //! Before the end every message that had arrived is handled, and the floor

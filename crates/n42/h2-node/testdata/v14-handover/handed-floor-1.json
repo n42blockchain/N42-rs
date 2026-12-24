@@ -1,0 +1,1345 @@
+{
+ "schema": "n42-v14-handed-floor-1",
+ "adds_to": [
+  "n42-v14-start-commands-3",
+  "n42-v14-own-messages-1",
+  "n42-v14-own-messages-2"
+ ],
+ "inputs": {
+  "signed_up_to": 565,
+  "lock_view": 563,
+  "floor": 580,
+  "members": 4,
+  "member_index": 2
+ },
+ "rules": [
+  "A member starts in a new directory with a handover file and a floor above signed_up_to, the highest view that the file names. The new directory keeps signed_up_to with its first write, also after the wait has ended. A start in a directory that names the file without it is refused.",
+  "While the member waits, a verified message of its own key above signed_up_to is counted, and only a commit above the floor and above the message ends the wait. The block of the handed lock ends nothing then.",
+  "Between the first write and the note in the old directory nothing ends the wait. A message is on record all the same.",
+  "After the return a verified proposal, vote or commit vote of its own key above signed_up_to and not above the floor makes the member wait again for a commit above its base. A Timeout does so only above the highest view that the new directory has signed in, and a NewView only above the view that it has entered: no floor bars these two.",
+  "signed_up_to counts until the first counted message, which is on disk in the same write as that it was counted. From then on the floor and the base decide alone: a message not above the base is nothing, and one above it halts the member after its return."
+ ],
+ "reading": {
+  "start": {
+   "waits": "the start is done and the lock's block is not durable",
+   "begun": "the start was stopped before the note in the old directory",
+   "signs": "the wait has ended by the lock's block and the member has entered no view above the floor"
+  },
+  "events": {
+   "own_message": "a verified message of the member's key from outside, for one block per view",
+   "commit_durable": "a verified commit of that view, its block durable with every ancestor",
+   "lock_block_durable": "the block of the handed lock is durable with every ancestor",
+   "enters_and_signs_a_timeout_in": "the member enters this view by a certificate and signs its Timeout there",
+   "enters_by_a_tc_and_signs_a_new_view_in": "the member enters this view by a TC of the view before it, as its leader, and signs its NewView",
+   "a_start_beside_a_record_without_signed_up_to": "the member is stopped, its record names the handover file and no readable signed_up_to, and it is started again, with the file or without",
+   "the_same_start_again": "the same command, to its end: a commit that is durable already may end the wait"
+  },
+  "then": {
+   "by_the_lock": "the lock's block ends the wait",
+   "commit_above": "the commit that ends the wait is above this view; the_same_start_again has to come before it where the start is begun",
+   "counted": "a message of the key is counted"
+  },
+  "leaders": "The member of index view mod members leads a view. Every proposal and new_view here is of a view that the member leads.",
+  "base_after_a_commit": "A commit lets the member enter the next view. Whether that view is in the base is left to the client (n42-v14-own-messages-2), so no case has a message in it.",
+  "timeouts": "A Timeout is measured against the views signed in by a Timeout, a vote or a NewView. One of a view in which the member signed only its NewView counts for nothing.",
+  "restarts": "Each case holds as it stands and with a restart after every event."
+ },
+ "cases": [
+  {
+   "name": "a_message_at_the_highest_view_of_the_file",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 565
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": true,
+      "commit_above": null,
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "lock_block_durable": true
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_message_one_above_it",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 566
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "lock_block_durable": true
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 580
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_message_at_the_floor",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 580
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "lock_block_durable": true
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 580
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_message_above_the_floor",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 581
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 581,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "lock_block_durable": true
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 581,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 581,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 582
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_further_message_raises_the_view",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 566
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 583
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 583,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 580
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 583,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 583
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 583,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 584
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_message_between_begun_and_the_note",
+   "start": "begun",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 566
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "lock_block_durable": true
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": "the_same_start_again",
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "the_first_message_after_the_return",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 580
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 580
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "the_first_message_after_the_return_one_above_the_file",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 566
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 580
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_vote_and_a_commit_vote_of_one_view",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 580
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "commit_vote",
+       "view": 580
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 580
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_vote_and_a_commit_vote_of_one_view_after_the_return",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 566
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "commit_vote",
+       "view": 566
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_vote_between_the_two_after_a_counted_message",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 566
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 567
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 580
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_vote_between_the_two_after_a_counted_message_above_the_floor",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 581
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 581,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 582
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 580
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_vote_above_the_base_after_a_counted_message",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 566
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 600
+      }
+     },
+     "then": {
+      "state": "halted",
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 601
+     },
+     "then": {
+      "state": "halted",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_vote_above_the_base_after_a_message_that_was_counted_after_the_return",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 580
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 600
+      }
+     },
+     "then": {
+      "state": "halted",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "an_own_timeout_that_comes_back",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "enters_and_signs_a_timeout_in": 567
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "timeout",
+       "view": 567
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_timeout_above_the_highest_view_signed_in",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "enters_and_signs_a_timeout_in": 567
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "timeout",
+       "view": 568
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "an_own_new_view_that_comes_back",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "enters_by_a_tc_and_signs_a_new_view_in": 570
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "new_view",
+       "view": 570
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_new_view_above_the_view_entered",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "enters_by_a_tc_and_signs_a_new_view_in": 570
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "new_view",
+       "view": 574
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "lock_block_durable": true
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 580
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_new_view_in_the_wait",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "new_view",
+       "view": 566
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "lock_block_durable": true
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_vote_above_the_wait_after_the_return",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 580
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 583
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 583,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 583
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 583,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 584
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 600
+      }
+     },
+     "then": {
+      "state": "halted",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_vote_not_above_the_wait_after_the_return",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 580
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 575
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "the_base_covers_the_commit_that_ended_the_wait",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 566
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 581
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 583
+      }
+     },
+     "then": {
+      "state": "halted",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_timeout_at_the_highest_view_of_the_file_with_nothing_signed_here",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "timeout",
+       "view": 565
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_timeout_one_above_the_file_with_nothing_signed_here",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "timeout",
+       "view": 566
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_timeout_below_the_highest_view_signed_in",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "enters_and_signs_a_timeout_in": 567
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "timeout",
+       "view": 566
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_start_without_signed_up_to_in_the_wait",
+   "start": "waits",
+   "steps": [
+    {
+     "event": "a_start_beside_a_record_without_signed_up_to",
+     "then": {
+      "state": "refused"
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_start_without_signed_up_to_after_the_return",
+   "start": "signs",
+   "steps": [
+    {
+     "event": "a_start_beside_a_record_without_signed_up_to",
+     "then": {
+      "state": "refused"
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_timeout_in_the_wait",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "timeout",
+       "view": 566
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "lock_block_durable": true
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_message_at_the_highest_view_of_the_file_after_the_return",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 565
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    },
+    {
+     "event": {
+      "own_message": {
+       "kind": "vote",
+       "view": 564
+      }
+     },
+     "then": {
+      "state": "signs",
+      "counted": false
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_commit_vote_one_above_the_file",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "commit_vote",
+       "view": 566
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_commit_vote_after_the_return",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "commit_vote",
+       "view": 580
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_proposal_one_above_the_file",
+   "start": "waits",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "proposal",
+       "view": 566
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  },
+  {
+   "name": "a_proposal_after_the_return",
+   "start": "signs",
+   "steps": [
+    {
+     "event": {
+      "own_message": {
+       "kind": "proposal",
+       "view": 578
+      }
+     },
+     "then": {
+      "state": "waits",
+      "by_the_lock": false,
+      "commit_above": 580,
+      "counted": true
+     }
+    },
+    {
+     "event": {
+      "commit_durable": 581
+     },
+     "then": {
+      "state": "signs",
+      "counted": true
+     }
+    }
+   ]
+  }
+ ]
+}

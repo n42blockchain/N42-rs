@@ -16,6 +16,10 @@ const FRESH_OFFSETS_LEN: u64 = 9;
 /// if it has no `.conf` and no row; the next block makes it anew. Any other
 /// file without a `.conf` stays, and loading it is refused as before.
 ///
+/// Files over blocks without a row are empty too. For change sets the `.csoff`
+/// still tells of the blocks, and the file stays; for the other segments the
+/// start goes on and `check_consistency` asks for the unwind.
+///
 /// Only for the process that holds the write lock of `dir`: to a reader such a
 /// file may be the one the node is just making.
 pub(super) fn set_unfinished_file_aside(dir: &Path) -> io::Result<()> {
@@ -26,6 +30,9 @@ pub(super) fn set_unfinished_file_aside(dir: &Path) -> io::Result<()> {
             segments.entry(segment).or_default().push((range.start(), dir.join(name)));
         }
     }
+    let len = |path: &Path| -> io::Result<u64> {
+        Ok(if path.exists() { fs::metadata(path)?.len() } else { 0 })
+    };
     let finished = |data: &Path| data.with_extension(CONFIG_FILE_EXTENSION).exists();
     for files in segments.values_mut() {
         files.sort_unstable();
@@ -33,8 +40,10 @@ pub(super) fn set_unfinished_file_aside(dir: &Path) -> io::Result<()> {
         let offsets = data.with_extension("off");
         if finished(data) ||
             before.iter().any(|(_, data)| !finished(data)) ||
-            fs::metadata(data)?.len() > 0 ||
-            (offsets.exists() && fs::metadata(&offsets)?.len() > FRESH_OFFSETS_LEN)
+            len(data)? > 0 ||
+            len(&offsets)? > FRESH_OFFSETS_LEN ||
+            // Made only after the `.conf`: the file was finished once.
+            len(&data.with_extension("csoff"))? > 0
         {
             continue
         }

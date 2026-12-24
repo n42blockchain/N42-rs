@@ -196,6 +196,32 @@ fn any_other_file_without_its_conf_is_refused() {
 }
 
 #[test]
+fn a_change_set_file_with_block_offsets_is_refused() {
+    for segment in [ACCOUNTS, STORAGES] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = open(dir.path()).unwrap();
+        // Blocks without a change: no row, only the `.csoff` tells of them.
+        for block in 0..13 {
+            let mut writer = p.get_writer(block, segment).unwrap();
+            match segment {
+                ACCOUNTS => writer.append_account_changeset(vec![], block).unwrap(),
+                _ => writer.append_storage_changeset(vec![], block).unwrap(),
+            }
+            writer.commit().unwrap();
+        }
+        drop(p);
+        let name = dir.path().join(format!("static_file_{}_10_19", segment.as_str()));
+        assert_eq!(std::fs::metadata(&name).unwrap().len(), 0);
+        std::fs::remove_file(name.with_extension("conf")).unwrap();
+        assert_refused(dir.path());
+
+        // An empty `.csoff` tells of nothing.
+        std::fs::write(name.with_extension("csoff"), b"").unwrap();
+        assert_eq!(open(dir.path()).unwrap().get_highest_static_file_block(segment), Some(9));
+    }
+}
+
+#[test]
 fn a_read_only_open_moves_nothing() {
     let dir = tempfile::tempdir().unwrap();
     write(&open(dir.path()).unwrap(), 0, 9);

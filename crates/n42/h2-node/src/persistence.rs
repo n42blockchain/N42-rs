@@ -240,7 +240,7 @@ fn read_own_key(path: PathBuf) -> Result<Option<OwnKeyRecord>, StoreError> {
 fn read_own_halt(path: PathBuf) -> Result<Option<OwnKeyRecord>, StoreError> {
     match read_own_key(path) {
         Err(StoreError::CorruptOwnKey { .. }) => {
-            Ok(Some(OwnKeyRecord { state: OwnKeyState::SecondSigner, view: 0, counted: true, messages: Vec::new() }))
+            Ok(Some(OwnKeyRecord { state: OwnKeyState::SecondSigner, view: 0, counted: true, messages: Vec::new(), floor_lost: false }))
         }
         read => read,
     }
@@ -1100,12 +1100,29 @@ impl StartPlan {
         // It may be one from below what was on record then.
         let messages = self.evidence.own_key.iter().flat_map(|record| &record.messages);
         let heard = messages.map(|message| message.view).max().unwrap_or(view);
-        let given = self.operator.map_or_else(String::new, |floor| {
+        let not_taken = || self.operator.map_or_else(String::new, |floor| {
             format!(". --consensus.vote-floor {floor} does nothing here: remove the flag")
         });
+        let collected = self.evidence.takes_a_floor_beside_the_view();
+        let until = match self.floor {
+            FloorStart::Abstain if collected => format!(
+                "Nothing is signed until this member has a vote floor above view {view} and a commit above that floor is durable here: an \
+                 operator's (--consensus.vote-floor, at least {}) or, in a test fleet, one from a start with --consensus.floor-from-reports",
+                self.least_floor().max(view.saturating_add(1))
+            ),
+            FloorStart::Abstain | FloorStart::AbstainAfterLoss(_) => format!(
+                "Nothing is signed in this directory any more, whatever commit is durable here, except in a test fleet after a start with \
+                 --consensus.floor-from-reports. The way out: a new import into a new directory with an operator's floor above view {view} \
+                 (docs/OPERATOR_FAULTS.md, section 10){}",
+                not_taken()
+            ),
+            FloorStart::AbstainUnder(floor) if collected => {
+                format!("Nothing is signed until a commit above view {floor}, the vote floor given, is durable here")
+            }
+            _ => format!("Nothing is signed until a commit above view {view} is durable here{}", not_taken()),
+        };
         Some(format!(
-            "this key has signed elsewhere, in view {heard} at least; look for a second process or a copied directory. Nothing is signed \
-             until a commit above view {view} is durable here{given}"
+            "this key has signed elsewhere, in view {heard} at least; look for a second process or a copied directory. {until}"
         ))
     }
 

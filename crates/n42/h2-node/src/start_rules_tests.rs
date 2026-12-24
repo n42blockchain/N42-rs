@@ -890,3 +890,54 @@ fn a_log_of_zero_bytes_is_refused_and_names_the_way_out() {
         assert_eq!(files(dir.path()), before);
     }
 }
+
+/// Beside a collected floor and a view that the key was heard in: an operator's
+/// floor above both is taken and stays, one that is not is refused, and what the
+/// start says fits. A barred floor takes none, and no way out is named there but a
+/// new directory.
+#[test]
+fn an_operator_s_floor_is_taken_beside_a_collected_one_and_a_view_that_was_heard() {
+    use super::given_tests::store;
+    use n42_h2_consensus::{OwnKeyRecord, OwnKeyState};
+    let heard = |dir: &Path, view, floor_lost| {
+        let record = OwnKeyRecord { state: OwnKeyState::Waits, view, counted: false, messages: Vec::new(), floor_lost };
+        store(dir).vote_log().expect("log").record_own_key(&record).expect("written");
+    };
+    let says = |plan: &crate::persistence::StartPlan| plan.own_key_warning().expect("a warning");
+    for view in [10, 90] {
+        let dir = dir();
+        store(dir.path()).floor_start(None, GENESIS).expect("abstains");
+        store(dir.path()).vote_log().expect("log").record_collected_floor(24).expect("collected");
+        heard(dir.path(), view, false);
+        let least = 24.max(view + 1);
+        let plan = store(dir.path()).check_start_rules(None, GENESIS).expect("starts");
+        assert_eq!(plan.floor, FloorStart::Abstain);
+        assert!(says(&plan).contains(&format!("--consensus.vote-floor, at least {}", plan.least_floor().max(view + 1))), "{}", says(&plan));
+        assert!(!says(&plan).contains("does nothing here"));
+        let err = store(dir.path()).floor_start(Some(least - 1), GENESIS).expect_err("too low");
+        assert!(matches!(err, StoreError::FloorTooLow { .. }), "{err}");
+        let plan = store(dir.path()).check_start_rules(Some(least + 4), GENESIS).expect("starts");
+        assert_eq!(plan.floor, FloorStart::AbstainUnder(least + 4), "heard in {view}");
+        assert!(says(&plan).contains(&format!("a commit above view {}", least + 4)) && !says(&plan).contains("remove the flag"), "{}", says(&plan));
+        store(dir.path()).begin_start(&plan).expect("begun");
+        for again in [None, Some(least + 4)] {
+            assert_eq!(store(dir.path()).floor_start(again, GENESIS).expect("goes on"), FloorStart::AbstainUnder(least + 4));
+        }
+    }
+    for barred in [true, false] {
+        let dir = dir();
+        store(dir.path()).floor_start(barred.then_some(9), GENESIS).expect("starts");
+        if barred {
+            store(dir.path()).vote_log().expect("log").record_floor_barred().expect("barred");
+        } else {
+            store(dir.path()).vote_log().expect("log").record_collected_floor(24).expect("collected");
+        }
+        heard(dir.path(), 30, !barred);
+        for operator in [None, Some(50)] {
+            let plan = store(dir.path()).check_start_rules(operator, GENESIS).expect("starts");
+            assert_eq!(plan.floor, FloorStart::Abstain);
+            let said = says(&plan);
+            assert!(said.contains("a new import into a new directory") && !said.contains("until a commit"), "{said}");
+        }
+    }
+}

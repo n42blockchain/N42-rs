@@ -166,6 +166,10 @@ pub struct OwnKeyRecord {
     /// The messages. For two of one view and kind the first is the one signed
     /// here.
     pub messages: Vec<OwnMessage>,
+    /// While the member waited beside a collected floor a message was lost
+    /// unchecked: no operator's floor ends this wait, only one that is collected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub floor_lost: bool,
 }
 
 /// A floor that a lost message has barred.
@@ -344,6 +348,14 @@ impl ConsensusEngine {
         self.entry.own_key.unwritten || self.entry.own_key.has_halted()
     }
 
+    /// Whether a floor is barred and no operator's one takes its place here: one
+    /// that was given, or a collected one beside a message that is waited for.
+    pub fn takes_no_floor_here(&self) -> bool {
+        let own = &self.entry.own_key;
+        let lost = own.record.as_ref().is_some_and(|record| record.state == OwnKeyState::Waits && record.floor_lost);
+        matches!(self.vote_floor(), VoteFloor::Abstaining) && (lost || own.barred_floor.is_some_and(|barred| barred.given))
+    }
+
     #[cfg(test)]
     pub(super) const fn own_messages_seen(&self) -> usize {
         self.entry.own_key.seen
@@ -354,8 +366,16 @@ impl ConsensusEngine {
         self.entry.own_key.lines
     }
 
-    pub(super) const fn note_barred_floor(&mut self, barred: BarredFloor) {
-        self.entry.own_key.barred_floor = Some(barred);
+    /// Notes it, beside a message of the own key that is waited for on the disk
+    /// too.
+    pub(super) fn note_barred_floor(&mut self, barred: BarredFloor) {
+        let own = &mut self.entry.own_key;
+        own.barred_floor = Some(barred);
+        if let Some(record) = own.record.as_mut().filter(|record| record.state == OwnKeyState::Waits && !barred.given && !record.floor_lost) {
+            record.floor_lost = true;
+            own.unwritten = true;
+            self.record_own_key();
+        }
     }
 
     /// An abstention ended with `floor`: that is the upper end of the views of a
@@ -708,10 +728,11 @@ impl ConsensusEngine {
         let before = own.record.take();
         let view = before.as_ref().map_or(view, |record| record.view.max(view));
         let counted = counts || before.as_ref().is_some_and(|record| record.counted);
+        let floor_lost = own.barred_floor.is_some_and(|barred| !barred.given) || before.as_ref().is_some_and(|record| record.floor_lost);
         let mut messages = before.map(|record| record.messages).unwrap_or_default();
         messages.extend(heard);
         messages.drain(..messages.len().saturating_sub(KEPT_MESSAGES));
-        own.record = Some(OwnKeyRecord { state, view, counted, messages });
+        own.record = Some(OwnKeyRecord { state, view, counted, messages, floor_lost });
         own.unwritten = true;
         self.record_own_key();
     }
@@ -743,7 +764,7 @@ impl ConsensusEngine {
         }
         let own = &mut self.entry.own_key;
         let Some(record) = own.record.as_ref() else { return Ok(()) };
-        let back = OwnKeyRecord { state: OwnKeyState::CameBack, ..record.clone() };
+        let back = OwnKeyRecord { state: OwnKeyState::CameBack, floor_lost: false, ..record.clone() };
         self.vote_log.record_own_key(&back)?;
         own.record = Some(back);
         Ok(())

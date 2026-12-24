@@ -175,6 +175,12 @@ impl StartEvidence {
         self.own_key.as_ref().filter(|heard| heard.state == OwnKeyState::Waits).map(|heard| heard.view)
     }
 
+    /// Whether an operator's floor is taken beside that view: beside a collected
+    /// one, unless a message was lost unchecked since.
+    pub fn takes_a_floor_beside_the_view(&self) -> bool {
+        self.record == VoteFloorRecord::NoFloor && self.own_key.as_ref().is_some_and(|heard| !heard.floor_lost)
+    }
+
     /// The halt on messages of this member's key: by the record, or by the halt
     /// file, which is one whatever it says.
     pub fn own_key_halt(&self) -> Option<OwnKeyRecord> {
@@ -183,7 +189,7 @@ impl StartEvidence {
         }
         let halt = self.own_halt.as_ref()?;
         let state = if halt.state == OwnKeyState::DoubleSigned { halt.state } else { OwnKeyState::SecondSigner };
-        Some(OwnKeyRecord { state, view: self.heard_up_to(halt.view), counted: true, messages: halt.messages.clone() })
+        Some(OwnKeyRecord { state, view: self.heard_up_to(halt.view), counted: true, messages: halt.messages.clone(), floor_lost: false })
     }
 
     /// `view`, or the highest one heard of this member's key if that is above it.
@@ -239,7 +245,12 @@ pub fn decide(
     let Some(view) = evidence.heard_elsewhere() else { return by_the_record(evidence, operator, el, profile1) };
     // The view takes the place of the floor: none is asked for, and one in the
     // command does nothing.
-    let start = by_the_record(evidence, None, el, profile1)?;
+    let mut start = by_the_record(evidence, None, el, profile1)?;
+    // But a collected floor (the evidence has it beside "no floor") is only the least value for the next one, and no
+    // commit ends a wait by it: there an operator's floor is taken, above the view.
+    if operator.is_some() && start == FloorStart::Abstain && evidence.takes_a_floor_beside_the_view() {
+        start = by_the_record(evidence, operator, el, profile1)?;
+    }
     Ok(match start {
         FloorStart::None => FloorStart::AbstainUnder(view),
         FloorStart::Floor(floor) | FloorStart::AbstainUnder(floor) | FloorStart::AbstainForLock(floor) => {

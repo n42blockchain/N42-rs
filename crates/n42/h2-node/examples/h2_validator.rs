@@ -943,6 +943,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             n42_h2_node::FloorStart::AbstainAfterLoss(_) if profile1 && !floor_from_reports => {
                 println!("vote record  : LOST: abstaining, nothing is signed and no vote floor is collected: this directory does not come back. The way out: a new import into a new directory with --consensus.vote-floor (docs/OPERATOR_FAULTS.md, section 10). The old process has to be stopped for good and no copy of it may run");
             }
+            n42_h2_node::FloorStart::Abstain if profile1 && !floor_from_reports && engine.takes_no_floor_here() => {
+                println!("vote floor   : barred, abstaining, nothing is signed and no vote floor is collected: this directory does not come back. The way out: a new import into a new directory with --consensus.vote-floor (docs/OPERATOR_FAULTS.md, section 10)");
+            }
             n42_h2_node::FloorStart::Abstain if profile1 && !floor_from_reports => {
                 println!("vote floor   : none, abstaining, nothing is signed and no vote floor is collected: it needs an operator's --consensus.vote-floor (how to work it out: --help, and docs/OPERATOR_FAULTS.md, section 10)");
             }

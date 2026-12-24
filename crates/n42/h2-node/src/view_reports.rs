@@ -175,6 +175,11 @@ impl ViewReports {
             return false;
         }
         self.say_at = Some(now + SAY_EVERY);
+        if engine.takes_no_floor_here() {
+            warn!(target: "n42.h2.node",
+                "this member signs nothing and collects no vote floor: its floor is barred, and nothing ends that in this directory. The way out: a new import into a new directory with an operator's floor (docs/OPERATOR_FAULTS.md, section 10)");
+            return true;
+        }
         warn!(target: "n42.h2.node",
             "this member signs nothing and collects no vote floor: it needs an operator's floor (--consensus.vote-floor; where its vote record is lost: a new import into a new directory with it; docs/OPERATOR_FAULTS.md, section 10)");
         true

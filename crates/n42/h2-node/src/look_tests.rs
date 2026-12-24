@@ -85,7 +85,7 @@ fn empty_log(dir: &Path) {
 }
 
 fn own_key(dir: &Path, name: &str, state: OwnKeyState, view: u64) {
-    let record = OwnKeyRecord { state, view, counted: true, messages: Vec::new() };
+    let record = OwnKeyRecord { state, view, counted: true, messages: Vec::new(), floor_lost: false };
     std::fs::write(dir.join(name), serde_json::to_vec(&record).expect("json")).expect("written");
 }
 

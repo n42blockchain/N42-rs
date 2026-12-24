@@ -181,7 +181,7 @@ fn a_new_key_that_only_followed_is_no_loss() {
             store(dir).save(&held).expect("save");
         }),
         ("a message of the key", |dir| {
-            let record = OwnKeyRecord { state: OwnKeyState::CameBack, view: 3, counted: false, messages: Vec::new() };
+            let record = OwnKeyRecord { state: OwnKeyState::CameBack, view: 3, counted: false, messages: Vec::new(), floor_lost: false };
             std::fs::write(dir.join("own-key.json"), serde_json::to_vec(&record).expect("json")).expect("written");
         }),
         ("a log cut", |dir| std::fs::write(dir.join(LOG), b"").expect("cut")),
@@ -340,7 +340,7 @@ fn a_barred_floor_stays_barred_once_the_key_was_heard_elsewhere() {
     start(dir.path(), Some(9)).expect("given");
     let log = store(dir.path()).vote_log().expect("log");
     log.record_floor_barred().expect("barred");
-    let heard = OwnKeyRecord { state: OwnKeyState::Waits, view: 30, counted: true, messages: Vec::new() };
+    let heard = OwnKeyRecord { state: OwnKeyState::Waits, view: 30, counted: true, messages: Vec::new(), floor_lost: false };
     log.record_own_key(&heard).expect("written");
     drop(log);
     assert_eq!(store(dir.path()).vote_floor().expect("record"), VoteFloorRecord::Given { floor: 30, barred: true });
@@ -399,7 +399,7 @@ pub(crate) const ROADS: [Road; 14] = [
     }, None, 3, FloorStart::Abstain),
     ("a message of the key, waiting", |dir| {
         signed(dir, 100);
-        let record = OwnKeyRecord { state: OwnKeyState::Waits, view: 140, counted: true, messages: Vec::new() };
+        let record = OwnKeyRecord { state: OwnKeyState::Waits, view: 140, counted: true, messages: Vec::new(), floor_lost: false };
         std::fs::write(dir.join("own-key.json"), serde_json::to_vec(&record).expect("json")).expect("written");
     }, None, 5, FloorStart::AbstainUnder(140)),
 ];

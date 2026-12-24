@@ -1486,7 +1486,7 @@ async fn a_view_that_is_waited_for_is_no_floor_beside_a_lost_record() {
         drop(rig);
         votes_once(dir.path());
         if waited {
-            let record = OwnKeyRecord { state: OwnKeyState::Waits, view: HEARD, counted: true, messages: Vec::new() };
+            let record = OwnKeyRecord { state: OwnKeyState::Waits, view: HEARD, counted: true, messages: Vec::new(), floor_lost: false };
             let store = crate::persistence::ConsensusStore::open(dir.path()).expect("open");
             store.vote_log().expect("log").record_own_key(&record).expect("written");
         }

@@ -768,7 +768,7 @@ fn the_file_goes_into_an_empty_directory_only() {
     });
     refused("a request", &|moved| std::fs::write(moved.new.join("vote-floor-request"), format!("N42-VOTE-FLOOR-REQUEST {F}\n")).expect("written"));
     refused("a message of the key", &|moved| {
-        let record = OwnKeyRecord { state: OwnKeyState::CameBack, view: 3, counted: false, messages: Vec::new() };
+        let record = OwnKeyRecord { state: OwnKeyState::CameBack, view: 3, counted: false, messages: Vec::new(), floor_lost: false };
         std::fs::write(moved.new.join("own-key.json"), serde_json::to_vec(&record).expect("json")).expect("written");
     });
 
@@ -799,7 +799,7 @@ fn an_unreadable_file_is_to_be_taken_out_of_the_command() {
 
 fn key_heard_in(moved: &Move, view: u64) {
     use n42_h2_consensus::{OwnKeyRecord, OwnKeyState};
-    let record = OwnKeyRecord { state: OwnKeyState::Waits, view, counted: true, messages: Vec::new() };
+    let record = OwnKeyRecord { state: OwnKeyState::Waits, view, counted: true, messages: Vec::new(), floor_lost: false };
     moved.store().vote_log().expect("log").record_own_key(&record).expect("written");
 }
 
@@ -1017,7 +1017,7 @@ fn the_file_is_left_out_once_the_key_was_heard_elsewhere() {
     let moved = Move::new();
     drop(moved.start(F));
     let heard = |state, view| {
-        let record = OwnKeyRecord { state, view, counted: true, messages: Vec::new() };
+        let record = OwnKeyRecord { state, view, counted: true, messages: Vec::new(), floor_lost: false };
         moved.store().vote_log().expect("log").record_own_key(&record).expect("written");
     };
     heard(OwnKeyState::Waits, 700);
@@ -1046,7 +1046,7 @@ fn a_file_above_the_view_waited_for_is_not_left_out() {
         let moved = Move::new();
         let log = moved.store().vote_log().expect("log");
         log.record_vote(100, &QuorumCertificate::genesis()).expect("a vote");
-        log.record_own_key(&OwnKeyRecord { state: OwnKeyState::Waits, view, counted: true, messages: Vec::new() }).expect("written");
+        log.record_own_key(&OwnKeyRecord { state: OwnKeyState::Waits, view, counted: true, messages: Vec::new(), floor_lost: false }).expect("written");
         drop(log);
         if left_out {
             assert!(matches!(moved.plan(F).expect("starts"), HandoverStartPlan::LeftOut { .. }));

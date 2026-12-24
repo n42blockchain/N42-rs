@@ -620,7 +620,7 @@ fn one_that_was_not_counted_leaves_the_views_of_the_file() {
     let (mut e, sks, _rx, log) = watching(me);
     let block = B256::repeat_byte(0xB0);
     let named = OwnMessage { kind: OwnKind::Vote, view: 25, block_hash: Some(block), message: None };
-    e.watch_own_key(Some(OwnKeyRecord { state: OwnKeyState::CameBack, view: 25, counted: false, messages: vec![named] }), None);
+    e.watch_own_key(Some(OwnKeyRecord { state: OwnKeyState::CameBack, view: 25, counted: false, messages: vec![named], floor_lost: false }), None);
     e.note_handed_range(HANDED);
     e.set_vote_floor(32).expect("in force");
     e.note_shown(&vote_of(&e, &sks, me, 25, block), None);
@@ -668,7 +668,7 @@ fn a_halted_member_hears_a_message_between_the_file_and_its_floor() {
             let (mut e, sks, _rx, log) = watching(me);
             let block = B256::repeat_byte(0xB0);
             if before {
-                let record = OwnKeyRecord { state: OwnKeyState::CameBack, view: 21, counted: true, messages: Vec::new() };
+                let record = OwnKeyRecord { state: OwnKeyState::CameBack, view: 21, counted: true, messages: Vec::new(), floor_lost: false };
                 e.watch_own_key(Some(record), None);
             }
             e.note_handed_range(HANDED);
@@ -740,7 +740,7 @@ fn a_new_view_counts_above_the_view_entered() {
 #[test]
 fn the_view_waited_for_is_kept_over_a_restart() {
     let me = follower_of(&[1]);
-    let waits = OwnKeyRecord { state: OwnKeyState::Waits, view: 40, counted: true, messages: Vec::new() };
+    let waits = OwnKeyRecord { state: OwnKeyState::Waits, view: 40, counted: true, messages: Vec::new(), floor_lost: false };
     for floor in [VoteFloor::Given(32), VoteFloor::Handed(32), VoteFloor::Collected(32)] {
         let (mut e, ..) = watching(me);
         e.watch_own_key(Some(waits.clone()), None);
@@ -755,7 +755,7 @@ fn the_view_waited_for_is_kept_over_a_restart() {
 fn one_that_counted_counts_on() {
     let me = follower_of(&[1]);
     let (mut e, sks, _rx, log) = watching(me);
-    e.watch_own_key(Some(OwnKeyRecord { state: OwnKeyState::Waits, view: 22, counted: true, messages: Vec::new() }), None);
+    e.watch_own_key(Some(OwnKeyRecord { state: OwnKeyState::Waits, view: 22, counted: true, messages: Vec::new(), floor_lost: false }), None);
     *e.round_state.vote_floor_mut() = VoteFloor::Collected(22);
     e.note_shown(&vote_of(&e, &sks, me, 25, B256::repeat_byte(0xB0)), None);
     assert_eq!((log.state(), counted(&log)), (Some((OwnKeyState::Waits, 25)), Some(true)));
@@ -799,7 +799,7 @@ fn a_run_that_signs_nothing_more_keeps_what_was_on_record() {
     let me = follower_of(&[1]);
     let block = B256::repeat_byte(0xB0);
     let (mut e, sks, _rx, log) = watching(me);
-    e.watch_own_key(Some(OwnKeyRecord { state: OwnKeyState::CameBack, view: 21, counted: true, messages: Vec::new() }), None);
+    e.watch_own_key(Some(OwnKeyRecord { state: OwnKeyState::CameBack, view: 21, counted: true, messages: Vec::new(), floor_lost: false }), None);
     e.set_vote_floor(32).expect("in force");
     e.sign_nothing_in_this_run();
     assert!(e.vote_floor().is_abstaining());
@@ -820,5 +820,32 @@ fn a_run_that_signs_nothing_more_keeps_what_was_on_record() {
         assert_eq!(log.state(), None, "held {held}: its own");
         e.note_shown(&vote_of(&e, &sks, me, view + 1, block), None);
         assert_eq!((log.state(), counted(&log)), (Some((OwnKeyState::Waits, view + 1)), Some(true)), "held {held}");
+    }
+}
+
+/// A message lost beside a collected floor is on the disk where the member waits
+/// above one of its key, whichever came first, until it has come back.
+#[test]
+fn a_loss_beside_a_collected_floor_is_kept_while_the_key_was_heard() {
+    let me = follower_of(&[1]);
+    for loss_first in [false, true] {
+        let (mut e, sks, _rx, log) = watching(me);
+        e.abstain_without_floor();
+        *e.round_state.vote_floor_mut() = VoteFloor::Collected(24);
+        let vote = vote_of(&e, &sks, me, 40, B256::repeat_byte(0xB0));
+        let lost = |log: &OwnLog| log.kept.lock().expect("kept").as_ref().map(|record| record.floor_lost);
+        if !loss_first {
+            e.note_shown(&vote, None);
+            assert_eq!((lost(&log), e.takes_no_floor_here()), (Some(false), false));
+        }
+        assert!(e.drop_collected_floor());
+        if loss_first {
+            assert_eq!((lost(&log), e.takes_no_floor_here()), (None, false));
+            e.note_shown(&vote, None);
+        }
+        assert_eq!((log.state(), lost(&log)), (Some((OwnKeyState::Waits, 40)), Some(true)), "{loss_first}");
+        assert!(e.takes_no_floor_here());
+        e.own_key_came_back().expect("written");
+        assert_eq!((log.state(), lost(&log)), (Some((OwnKeyState::CameBack, 40)), Some(false)));
     }
 }

@@ -277,7 +277,7 @@ fn the_flag_is_ignored_beside_a_message_of_the_own_key() {
     let dir = imported(&bundle);
     let plan = store(dir.path()).check_first_start(&bundle.start(20)).expect("taken");
     store(dir.path()).begin_start(plan.plan()).expect("written");
-    let heard = OwnKeyRecord { state: OwnKeyState::Waits, view: 40, counted: true, messages: Vec::new() };
+    let heard = OwnKeyRecord { state: OwnKeyState::Waits, view: 40, counted: true, messages: Vec::new(), floor_lost: false };
     store(dir.path()).vote_log().expect("log").record_own_key(&heard).expect("written");
     for file in ["vote-log.bin", "vote-floor.bin", "vote-abstain.bin"] {
         std::fs::remove_file(dir.path().join(file)).expect("deleted");
@@ -518,7 +518,7 @@ fn a_floor_above_the_record_binds_beside_the_ignored_flag() {
 fn the_flag_does_not_count_once_the_key_was_heard_elsewhere() {
     use n42_h2_consensus::{OwnKeyRecord, OwnKeyState, LINE_OWN_KEY_HALT};
     let bundle = bundle();
-    let record = |state, view| OwnKeyRecord { state, view, counted: true, messages: Vec::new() };
+    let record = |state, view| OwnKeyRecord { state, view, counted: true, messages: Vec::new(), floor_lost: false };
     let dir = imported(&bundle);
     let plan = store(dir.path()).check_first_start(&bundle.start(20)).expect("taken");
     store(dir.path()).begin_start(plan.plan()).expect("written");

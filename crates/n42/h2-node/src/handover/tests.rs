@@ -1364,17 +1364,17 @@ fn a_member_whose_key_was_heard_elsewhere_is_refused() {
         (OwnKeyState::Waits, true, "this record does not hold it"),
         (OwnKeyState::DoubleSigned, true, "halted on messages of its own key"),
     ] {
-        write("own-key.json", &OwnKeyRecord { state, view: 3, counted, messages: Vec::new() });
+        write("own-key.json", &OwnKeyRecord { state, view: 3, counted, messages: Vec::new(), floor_lost: false });
         let err = whole.sealed.refused();
         assert!(matches!(&err, HandoverError::NotWhole(why) if why.contains(says)), "{state:?}, {counted}: {err}");
     }
     std::fs::remove_file(whole.sealed.dir.join("own-key.json")).expect("removed");
-    write("own-key-halt.json", &OwnKeyRecord { state: OwnKeyState::SecondSigner, view: 3, counted: true, messages: Vec::new() });
+    write("own-key-halt.json", &OwnKeyRecord { state: OwnKeyState::SecondSigner, view: 3, counted: true, messages: Vec::new(), floor_lost: false });
     let err = whole.sealed.refused();
     assert!(matches!(&err, HandoverError::NotWhole(why) if why.contains("halted on messages of its own key")), "{err}");
     std::fs::remove_file(whole.sealed.dir.join("own-key-halt.json")).expect("removed");
     // Heard under a collected floor alone: nothing was counted.
-    write("own-key.json", &OwnKeyRecord { state: OwnKeyState::CameBack, view: 3, counted: false, messages: Vec::new() });
+    write("own-key.json", &OwnKeyRecord { state: OwnKeyState::CameBack, view: 3, counted: false, messages: Vec::new(), floor_lost: false });
     whole.sealed.export().expect("the floor since covers it");
 }
 

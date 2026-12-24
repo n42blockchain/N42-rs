@@ -296,7 +296,7 @@ async fn two_signatures_of_one_view_are_never_freed() {
     drop(signing(dir.path()).await);
     let named = |hash: u8, message| OwnMessage { kind: OwnKind::Vote, view: 7, block_hash: Some(B256::repeat_byte(hash)), message };
     let messages = vec![named(1, None), named(2, Some(alloy_primitives::Bytes::from_static(b"x")))];
-    let record = OwnKeyRecord { state: OwnKeyState::DoubleSigned, view: 7, counted: true, messages };
+    let record = OwnKeyRecord { state: OwnKeyState::DoubleSigned, view: 7, counted: true, messages, floor_lost: false };
     let log = ConsensusStore::open(dir.path()).expect("open").vote_log().expect("log");
     log.record_own_key(&OwnKeyRecord { state: OwnKeyState::SecondSigner, ..record.clone() }).expect("written");
     log.record_own_key(&record).expect("written");
@@ -318,7 +318,7 @@ async fn a_halt_that_is_cut_off_is_finished_by_the_next_start() {
         signing(dir.path()).await.svc.engine.on_timeout().expect("a signature of its own");
         let log = ConsensusStore::open(dir.path()).expect("open").vote_log().expect("log");
         write_cut::after(Some(writes));
-        let record = OwnKeyRecord { state: OwnKeyState::SecondSigner, view: 50, counted: true, messages: Vec::new() };
+        let record = OwnKeyRecord { state: OwnKeyState::SecondSigner, view: 50, counted: true, messages: Vec::new(), floor_lost: false };
         log.record_own_key(&record).expect_err("cut off");
         write_cut::after(None);
         drop(log);
@@ -787,6 +787,8 @@ async fn a_check_that_breaks_off_beside_the_own_key_ends_the_signing() {
             rig.svc.checks.break_next = true;
             certificate_comes(&mut rig, brings, signers, 50, true).await;
             assert_eq!(rig.svc.checks.unread.is_some(), named, "signs {signs}");
+            rig.svc = rig.svc.with_view_reports(true, true, false);
+            assert!(!rig.svc.view_reports.needs_an_operator(&rig.svc.engine), "no floor helps here");
             assert_eq!(ended(&rig), signs && !named, "signs {signs}, named {named}");
             assert_eq!(on_disk(dir.path()).0, before, "the next start begins the check anew");
         }

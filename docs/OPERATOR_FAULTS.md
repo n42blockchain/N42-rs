@@ -336,8 +336,8 @@ says that a member collects a floor, it means a start with it. **Without it:**
   `--consensus.vote-floor`, on the coordinator's written word; the floor by "Working out the
   floor" below.
 - A member that had collected a floor, and is started again without the flag before a commit
-  ended its wait, waits for an operator's floor too. That one is not below the collected one;
-  a commit above the collected one ends nothing.
+  ended its wait, waits for an operator's floor too. That one is not below the collected one,
+  and above every view in which its key was heard; a commit above the collected one ends nothing.
 - A message that names this member's own key, lost unchecked under a floor that was given:
   nothing lifts the wait in this directory. The way out is the same, with a floor above every view that the old directory
   names. Read the old directory, and never start or copy it. If it cannot be read: stop and
@@ -517,7 +517,10 @@ member: a view above its floor; for one started with a handover file: a view abo
 heard later on; after the first such message F counts as for any new member). Look for the other signer first. The member signs nothing, over restarts too,
 until a commit above that view, above its floor, and above what it had on record when it
 signed already, is durable here: the line names the view. No new floor is
-needed, and a floor or a handover file still in the command does nothing (a warning). One case
+needed, and a floor or a handover file still in the command does nothing (a warning). Beside a
+COLLECTED floor an operator's one is needed and taken, unless a message was lost unchecked since;
+then, and beside a BARRED one, nothing ends the wait in this directory without
+`--consensus.floor-from-reports`: the line at the start says which. One more case
 differs: a start with a handover file that is not finished goes on with the same file and an F
 above that view (below, "A move with a handover file").
 `own-key.json` in the consensus directory holds the messages: keep it. After that commit

@@ -406,7 +406,7 @@ mod tests {
     }
 
     fn own_halt(state: OwnKeyState) -> OwnKeyRecord {
-        OwnKeyRecord { state, view: 30, counted: true, messages: Vec::new() }
+        OwnKeyRecord { state, view: 30, counted: true, messages: Vec::new(), floor_lost: false }
     }
 
     /// A plain start of a member whose directory shows `halt` and nothing else

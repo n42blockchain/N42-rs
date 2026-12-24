@@ -152,6 +152,7 @@ async fn a_lost_message_of_the_own_key_bars_a_given_floor() {
         assert_eq!(rig.svc.engine.vote_floor(), &floor, "{limits:?}");
         assert_eq!(given(dir.path()), VoteFloorRecord::Given { floor: 32, barred: gossip }, "{limits:?}");
         assert_eq!(rig.svc.view_reports.is_collecting(), gossip);
+        assert_eq!(rig.svc.engine.takes_no_floor_here(), gossip, "and what is said to the operator goes by it");
         assert!(!rig.svc.checks.own.holds_paused(&peer), "no pause outlasts the wait, and another road has none");
         assert!(rig.svc.checks.own.is_empty() || !gossip);
     }

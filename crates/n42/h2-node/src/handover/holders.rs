@@ -1,0 +1,140 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Whether a process uses a directory: by its open files and its
+//! arguments, never by a port. Files are compared by device and inode, so a
+//! link, a rename or another mount namespace hides nothing.
+
+use std::collections::HashSet;
+use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+
+use n42_h2_consensus::dir_lock::DirLock;
+
+use super::{io, HandoverError};
+
+/// What a look at the processes showed, when none uses the directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unused {
+    /// Processes of other users whose open files could not be read; their
+    /// arguments name nothing of the directory.
+    pub not_inspected: usize,
+}
+
+type FileId = (u64, u64);
+
+/// Refuses when a process has `dir`, or anything in it, open, works in it, or
+/// names it in an argument (a member that is starting has nothing open yet).
+/// This process and its parents may name it; they may not hold it open, but for
+/// `held`, this process's own hold on it.
+pub fn check_unused(dir: &Path, held: Option<&DirLock>) -> Result<Unused, HandoverError> {
+    // SAFETY: geteuid only reads the caller's credentials and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let owner = std::fs::metadata(dir).map_err(io(dir))?.uid();
+    if me != 0 && me != owner {
+        return Err(HandoverError::NotOwner { dir: dir.to_owned(), owner });
+    }
+    let mut ids = HashSet::new();
+    collect(dir, &mut ids)?;
+
+    let proc = Path::new("/proc");
+    let pids: Vec<u32> = std::fs::read_dir(proc)
+        .map_err(io(proc))?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    let own = own_line();
+    if !pids.contains(&std::process::id()) {
+        let source = std::io::Error::other("this process is not in it: the processes cannot be seen");
+        return Err(HandoverError::Io { path: proc.to_owned(), source });
+    }
+    let held: Vec<String> = held.into_iter().flat_map(DirLock::descriptors).map(|fd| fd.to_string()).collect();
+    let mut holders = Vec::new();
+    let mut not_inspected = 0;
+    for pid in pids {
+        let home = proc.join(pid.to_string());
+        let mut found = Vec::new();
+        match std::fs::read_dir(home.join("fd")) {
+            Ok(files) => {
+                let mine = |name: &std::ffi::OsStr| pid == std::process::id() && held.iter().any(|fd| name == fd.as_str());
+                let open = files.flatten().filter(|file| !mine(&file.file_name()) && is_one_of(&file.path(), &ids)).count();
+                if open > 0 {
+                    found.push(format!("{open} open files"));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => not_inspected += 1,
+            // It has ended.
+            Err(_) => continue,
+        }
+        if is_one_of(&home.join("cwd"), &ids) {
+            found.push("works in it".to_owned());
+        }
+        if !own.contains(&pid) && names(&home, &ids) {
+            found.push("names it in an argument".to_owned());
+        }
+        if !found.is_empty() {
+            let name = std::fs::read_to_string(home.join("comm")).unwrap_or_default();
+            holders.push(format!("pid {pid} ({}): {}", name.trim(), found.join(", ")));
+        }
+    }
+    if holders.is_empty() {
+        Ok(Unused { not_inspected })
+    } else {
+        Err(HandoverError::InUse { dir: dir.to_owned(), holders: holders.join("; ") })
+    }
+}
+
+/// `dir` and everything below it. Only names and inodes are read, no file is
+/// opened: a secret key may lie here.
+fn collect(dir: &Path, ids: &mut HashSet<FileId>) -> Result<(), HandoverError> {
+    let meta = std::fs::metadata(dir).map_err(io(dir))?;
+    ids.insert((meta.dev(), meta.ino()));
+    for entry in std::fs::read_dir(dir).map_err(io(dir))? {
+        let entry = entry.map_err(io(dir))?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(io(&path))?;
+        if kind.is_dir() {
+            collect(&path, ids)?;
+        } else if let Ok(meta) = std::fs::metadata(&path) {
+            // Through a link, too; one that leads nowhere is held by nobody.
+            // Another directory or a device behind a link says nothing.
+            if meta.is_file() {
+                ids.insert((meta.dev(), meta.ino()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_one_of(path: &Path, ids: &HashSet<FileId>) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| ids.contains(&(meta.dev(), meta.ino())))
+}
+
+/// Whether an argument of the process, or the part after its `=`, is a path to
+/// one of `ids`, as that process sees it.
+fn names(home: &Path, ids: &HashSet<FileId>) -> bool {
+    let Ok(line) = std::fs::read(home.join("cmdline")) else { return false };
+    line.split(|byte| *byte == 0).filter(|arg| !arg.is_empty() && arg.len() <= 4096).any(|arg| {
+        let value = arg.iter().position(|byte| *byte == b'=').map(|at| &arg[at + 1..]);
+        [Some(arg), value].into_iter().flatten().filter(|text| !text.is_empty()).any(|text| {
+            let path = PathBuf::from(std::ffi::OsString::from_vec(text.to_vec()));
+            match path.strip_prefix("/") {
+                Ok(below) => is_one_of(&home.join("root").join(below), ids) || is_one_of(&path, ids),
+                Err(_) => is_one_of(&home.join("cwd").join(&path), ids),
+            }
+        })
+    })
+}
+
+/// This process and its parents.
+fn own_line() -> HashSet<u32> {
+    let mut line = HashSet::new();
+    let mut pid = std::process::id();
+    while pid > 1 && line.insert(pid) {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        // The name in parentheses may hold spaces: count from its end.
+        let parent = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(1)?.parse().ok());
+        pid = parent.unwrap_or(0);
+    }
+    line
+}

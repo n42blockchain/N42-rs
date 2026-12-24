@@ -47,6 +47,8 @@ rayon.workspace = true
 # through n42-h2-primitives); no new crate.
 libc.workspace = true
 zeroize = "1"
+# handover: the file's checksums.
+sha2.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
@@ -60,7 +62,6 @@ secp256k1 = { package = "secp256k1", version = "0.30", default-features = false,
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "test-util"] }
 futures.workspace = true
 hex.workspace = true
-sha2.workspace = true
 libp2p = { workspace = true, default-features = false, features = ["secp256k1"] }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 alloy-rlp.workspace = true

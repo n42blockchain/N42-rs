@@ -163,6 +163,33 @@ fn watch_for_a_stop() -> std::io::Result<tokio::sync::mpsc::UnboundedReceiver<i3
     Ok(seen)
 }
 
+/// Ends the process for lack of room, with the reason as its last line. Like
+/// [`end_by`] it runs nothing at the exit.
+fn end_for_room(room: &n42_disk_room::Room) -> ! {
+    n42_disk_room::say_last(&room.last_line("h2_validator"));
+    // SAFETY: a plain call without pointers.
+    unsafe { libc::_exit(n42_disk_room::NO_ROOM_EXIT_CODE) }
+}
+
+/// Hands on that a disk of this validator or of its execution layer has too
+/// little room (`--room`), and ends the process [`STOP_LIMIT`] later at the latest.
+fn watch_the_room(
+    guard: Option<n42_disk_room::Guard>,
+    el_url: url::Url,
+    jwt: JwtSecret,
+) -> Result<tokio::sync::mpsc::UnboundedReceiver<n42_disk_room::Room>, Box<dyn std::error::Error>> {
+    let (found, seen) = tokio::sync::mpsc::unbounded_channel();
+    if let Some(guard) = guard {
+        let layer = HttpTransport::new(el_url, jwt, STOP_LIMIT)?;
+        n42_h2_node::room::watch(guard, Some(layer), move |room| {
+            let _ = found.send(room.clone());
+            std::thread::sleep(STOP_LIMIT);
+            end_for_room(&room)
+        })?;
+    }
+    Ok(seen)
+}
+
 // The validator's whole service future is built on the main thread once; its
 // ~570 KB frame lives for the process and the main thread's stack holds it.
 #[allow(clippy::large_stack_frames)]
@@ -244,6 +271,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bls_key: Option<String> = None;
     let mut bls_key_file: Option<String> = None;
     let mut el_url: Option<String> = None;
+    let mut room_mib = n42_disk_room::DEFAULT_ROOM_MIB;
     let mut el_rpc: Option<String> = None;
     let mut el_ingest: Option<String> = None;
     let mut jwt_path: Option<String> = None;
@@ -294,6 +322,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--index" => index = Some(args.next().ok_or("--index needs a value")?.parse()?),
             "--bls-key" => bls_key = Some(args.next().ok_or("--bls-key needs a value")?),
             "--bls-key-file" => bls_key_file = Some(args.next().ok_or("--bls-key-file needs a path")?),
+            "--room" => room_mib = args.next().ok_or("--room needs a number of MiB")?.parse()?,
             "--el" => el_url = Some(args.next().ok_or("--el needs a URL")?),
             "--el-rpc" => el_rpc = Some(args.next().ok_or("--el-rpc needs a URL")?),
             "--el-ingest" => el_ingest = Some(args.next().ok_or("--el-ingest needs an address")?),
@@ -621,6 +650,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let el_url: url::Url = el_url.ok_or("--el is required")?.parse()?;
     let jwt = JwtSecret::from_file(Path::new(&jwt_path.ok_or("--jwt is required")?))?;
+
+    // Too little room on a disk refuses the start before a store is opened.
+    let room_guard = n42_disk_room::Guard::new(room_mib, datadir.iter().map(Into::into));
+    if let Some(Err(line)) = room_guard.as_ref().map(|guard| guard.check_start("h2_validator")) {
+        n42_disk_room::say_last(&line);
+        std::process::exit(n42_disk_room::NO_ROOM_EXIT_CODE);
+    }
 
     // Before anything is written in the datadir or a port is taken: one
     // validator to a consensus directory. The store and its vote log hold it.
@@ -1436,11 +1472,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let mut stop = watch_for_a_stop()?;
+        let mut no_room = watch_the_room(room_guard, el_url.clone(), jwt)?;
         println!("running…\n");
         loop {
             let stepped = tokio::select! {
                 biased;
                 Some(signal) = stop.recv() => Err(signal),
+                Some(room) = no_room.recv() => {
+                    if let Err(err) = service.write_lock_at_stop() {
+                        n42_disk_room::say_last(&format!("stopping     : not everything is on the disk: {err}"));
+                    }
+                    end_for_room(&room)
+                }
                 stepped = service.step() => Ok(stepped),
             };
             let stepped = match stepped {
@@ -1734,6 +1777,8 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             the command line); not together with --bls-key-file; refused on profile 1
   --el <url>                Engine API auth endpoint (reth --authrpc.port, 8551)
   --jwt <path>              the execution layer's JWT secret file
+  --room <MiB>              end in good order, exit code 6, once the disk of the datadir, of a log this
+                            program writes, or of the execution layer has less free (default 1024; 0 = off)
   --peer <multiaddr>        fleet member to dial (repeatable); consensus members only:
                             with --p2p.allowlist, followers, relays and observers go
                             under --allow-peer, never --peer

@@ -11,7 +11,8 @@
 
 use std::ffi::CString;
 use std::io::{self, Write as _};
-use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _};
+use std::mem::ManuallyDrop;
+use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _, io::FromRawFd as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -165,13 +166,21 @@ pub fn free_bytes(path: &Path) -> io::Result<u64> {
 }
 
 /// Writes `line` to the standard output and error, once where both are one
-/// file. No failure stops it: the disk of either may be full.
+/// file. No failure stops it, for the disk of either may be full, and no lock:
+/// another thread may hold it for good.
 pub fn say_last(line: &str) {
     let file = |fd: &str| std::fs::metadata(fd).ok().map(|file| (file.dev(), file.ino()));
     if file("/proc/self/fd/1") != file("/proc/self/fd/2") {
-        let _ = writeln!(io::stdout(), "{line}");
+        write_to(1, line);
     }
-    let _ = writeln!(io::stderr(), "{line}");
+    write_to(2, line);
+}
+
+fn write_to(fd: i32, line: &str) {
+    // SAFETY: the file is never dropped, so the descriptor stays open; writing
+    // to one that is closed is an error and nothing else.
+    let mut file = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    let _ = file.write_all(format!("{line}\n").as_bytes());
 }
 
 #[cfg(test)]

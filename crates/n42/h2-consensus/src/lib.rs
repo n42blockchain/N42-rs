@@ -21,6 +21,7 @@
 
 pub mod commit_qc_chain;
 pub mod committed_head_marker;
+pub mod dir_lock;
 pub mod error;
 pub mod h2_finality;
 pub mod header_profile;

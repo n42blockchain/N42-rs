@@ -275,11 +275,16 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     // The bundle's `commit-qc.bin` exactly as `bundle_anchor` checked it:
     // what the validator's copy is written from.
     let mut checked_commit_qc = None;
+    let _consensus_lock;
     let mut manifest_counts = None;
     let (anchor, ancestors) = match &args.bundle {
         Some(dir) => {
             let (anchor, ancestors, commit_qc, counts) = bundle_anchor(&chain, dir, &header)?;
             if let Some(consensus) = &args.consensus_datadir {
+                // Not beside a validator that runs on it.
+                fs::create_dir_all(consensus).wrap_err("consensus datadir")?;
+                _consensus_lock = n42_h2_consensus::dir_lock::DirLock::take(consensus)
+                    .wrap_err_with(|| format!("consensus datadir {}: cannot take it, is its validator running?", consensus.display()))?;
                 check_existing_committed_head_marker(&commit_qc, consensus)?;
             }
             checked_commit_qc = Some(commit_qc);

@@ -357,6 +357,14 @@ left there.
 abstains): the abstention goes on until a commit above the new floor. Nothing is to
 be done; report it with the line before it if it comes again and again.
 
+A validator takes its consensus directory for itself (`consensus.lock` in it) and holds it
+until the process ends, a kill included. A second one on the same directory exits with 1 and
+the line `… in use by process <pid>…`, and changes nothing. Leave the file where it is; it is
+no part of the journal. An older version takes no lock: an old and a new version beside each
+other on one directory are NOT refused, nor is a start after somebody deleted the lock file.
+So check the running processes and the open files of the directory before every start, as
+before.
+
 What a start cannot tell:
 
 - Every older `vote-log.bin`. Never put back a copy of it, not even one of a moment

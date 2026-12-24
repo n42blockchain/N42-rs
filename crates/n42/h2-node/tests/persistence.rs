@@ -67,6 +67,7 @@ fn a_checkpoint_survives_a_restart() {
     let saved = checkpoint(42, 41);
     store.save(&saved).expect("save");
 
+    drop(store);
     // A second process opening the same directory.
     let reopened = ConsensusStore::open(&dir.0).expect("reopen");
     assert_eq!(reopened.load().expect("load"), Some(saved));
@@ -88,6 +89,7 @@ fn a_vote_logged_after_the_last_checkpoint_still_binds_the_restarted_node() {
     log.record_vote(11, &QuorumCertificate::genesis()).expect("record");
     log.record_commit_vote(11, &QuorumCertificate::genesis()).expect("record");
 
+    drop((store, log));
     let recovered = ConsensusStore::open(&dir.0)
         .expect("reopen")
         .load()
@@ -147,6 +149,7 @@ fn a_corrupt_vote_log_stops_the_node_rather_than_guessing() {
     bytes[0] ^= 0xFF; // a flipped bit in the recorded view
     std::fs::write(&path, &bytes).expect("write");
 
+    drop(store);
     match ConsensusStore::open(&dir.0).expect("open").vote_log() {
         Err(StoreError::CorruptVoteLog { .. }) => {}
         other => panic!("expected the node to refuse to start, got {other:?}"),
@@ -209,6 +212,7 @@ fn a_lock_logged_after_the_last_checkpoint_survives_a_stale_checkpoint() {
     log.record_vote(11, &lock_at(10)).expect("record");
     log.record_commit_vote(11, &lock_at(11)).expect("record");
 
+    drop((store, log));
     let recovered = ConsensusStore::open(&dir.0).expect("reopen").load().expect("load").expect("a checkpoint");
     assert_eq!(recovered.locked_qc, lock_at(11));
     assert_eq!(recovered.last_voted_view, 11);
@@ -231,6 +235,7 @@ fn the_logged_lock_never_goes_backwards() {
     assert_eq!(recovered.locked_qc, lock_at(9));
 
     // And the lock survives a reopen of the log.
+    drop((store, log));
     let reopened = ConsensusStore::open(&dir.0).expect("reopen").vote_log().expect("log");
     assert_eq!(reopened.read_record().expect("read").locked_qc, Some(lock_at(8)));
 }
@@ -246,6 +251,7 @@ fn a_corrupt_lock_in_the_vote_log_stops_the_node() {
     bytes[24] ^= 0xFF; // inside the QC
     std::fs::write(&path, &bytes).expect("write");
 
+    drop(store);
     match ConsensusStore::open(&dir.0).expect("open").vote_log() {
         Err(StoreError::CorruptVoteLog { .. }) => {}
         other => panic!("expected the node to refuse to start, got {other:?}"),
@@ -259,6 +265,7 @@ fn a_vote_log_without_a_checkpoint_still_binds() {
     let store = ConsensusStore::open(&dir.0).expect("open");
     store.vote_log().expect("log").record_vote(6, &lock_at(5)).expect("record");
 
+    drop(store);
     let recovered = ConsensusStore::open(&dir.0).expect("reopen").load().expect("load").expect("bound by the log");
     assert_eq!(recovered.last_voted_view, 6);
     assert_eq!(recovered.locked_qc, lock_at(5));
@@ -322,7 +329,7 @@ fn no_journal_and_no_floor_abstains_and_a_restart_still_does() {
     assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::NoFloor);
     // A Timeout recorded as both watermarks (E7a), then a crash.
     log.record_vote(4, &QuorumCertificate::genesis()).expect("timeout");
-    drop(log);
+    drop((store, log));
 
     let store = ConsensusStore::open(&dir.0).expect("reopen");
     let loaded = store.load().expect("load");
@@ -349,7 +356,7 @@ fn an_operator_floor_is_persisted_and_survives_a_restart() {
     assert_eq!(store.load().expect("load"), None);
     assert_eq!(store.floor_start(Some(7), ElHead::GENESIS).expect("start"), FloorStart::Floor(7));
     assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Set(7), "persisted before anything is signed");
-    drop(log);
+    drop((store, log));
 
     let store = ConsensusStore::open(&dir.0).expect("reopen");
     let loaded = store.load().expect("load");
@@ -361,7 +368,7 @@ fn an_operator_floor_is_persisted_and_survives_a_restart() {
     log.record_commit_vote(9, &QuorumCertificate::genesis()).expect("commit vote");
     log.record_vote_floor(3).expect("a lower floor is not written");
     store.save(&checkpoint(9, 9)).expect("save");
-    drop(log);
+    drop((store, log));
     let store = ConsensusStore::open(&dir.0).expect("reopen");
     let loaded = store.load().expect("load").expect("a journal");
     assert_eq!(loaded.last_voted_view, 9);
@@ -381,9 +388,10 @@ fn an_operator_floor_is_persisted_and_survives_a_restart() {
 fn the_operator_floor_is_taken_directly_and_never_lowers_a_journal_floor() {
     let dir = TempDir::new("am43-operator");
     let store = ConsensusStore::open(&dir.0).expect("open");
-    let _log = store.vote_log().expect("log");
+    let log = store.vote_log().expect("log");
     assert_eq!(store.floor_start(Some(40), ElHead::GENESIS).expect("start"), FloorStart::Floor(40));
     assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Set(40), "persisted at once");
+    drop((store, log));
 
     let store = ConsensusStore::open(&dir.0).expect("reopen");
     assert_eq!(store.floor_start(Some(10), ElHead::GENESIS).expect("start"), FloorStart::Floor(40), "not lowered");
@@ -394,6 +402,7 @@ fn the_operator_floor_is_taken_directly_and_never_lowers_a_journal_floor() {
     let dir = TempDir::new("am43-journal");
     let store = ConsensusStore::open(&dir.0).expect("open");
     store.vote_log().expect("log").record_vote(6, &QuorumCertificate::genesis()).expect("vote");
+    drop(store);
     let store = ConsensusStore::open(&dir.0).expect("reopen");
     let loaded = store.load().expect("load");
     assert!(loaded.is_some());
@@ -475,8 +484,9 @@ fn a_partial_journal_is_refused() {
     // without a checkpoint.
     let dir = TempDir::new("am43-ok-empty");
     let store = ConsensusStore::open(&dir.0).expect("open");
-    let _log = store.vote_log().expect("log");
+    let log = store.vote_log().expect("log");
     store.save(&checkpoint(12, 0)).expect("save");
+    drop((store, log));
     let reopened = ConsensusStore::open(&dir.0).expect("reopen").load().expect("accepted");
     assert_eq!(reopened.map(|c| c.view), Some(12));
 }
@@ -496,7 +506,7 @@ fn the_view_entered_survives_a_restart() {
     log.record_view(10).expect("entered view 10");
     log.record_view(12).expect("entered view 12 by a TC");
     log.record_view(11).expect("a lower view lowers nothing");
-    drop(log);
+    drop((store, log));
 
     let reopened = ConsensusStore::open(&dir.0).expect("reopen");
     let recovered = reopened.load().expect("load").expect("recovered");
@@ -505,6 +515,7 @@ fn the_view_entered_survives_a_restart() {
     assert_eq!(recovered.locked_qc, lock_at(8), "the lock kept");
     // A later vote rewrites the record and keeps the view.
     reopened.vote_log().expect("log").record_vote(12, &lock_at(11)).expect("a vote");
+    drop(reopened);
     let again = ConsensusStore::open(&dir.0).expect("reopen").load().expect("load").expect("recovered");
     assert_eq!((again.view, again.last_voted_view, again.locked_qc), (12, 12, lock_at(11)));
 }
@@ -516,6 +527,7 @@ fn a_view_record_round_trips_and_an_older_record_reads_without_it() {
     let dir = TempDir::new("view-roundtrip");
     let store = ConsensusStore::open(&dir.0).expect("open");
     store.vote_log().expect("log").record_view(7).expect("entered view 7");
+    drop(store);
     let record = ConsensusStore::open(&dir.0).expect("reopen").vote_log().expect("log").read_record().expect("read");
     assert_eq!(record.current_view, 7);
     assert_eq!((record.last_vote_view, record.last_commit_vote_view), (0, 0));
@@ -607,4 +619,47 @@ fn a_checkpoint_without_its_directory_sync_is_an_error() {
     mode(0o700);
     assert!(matches!(saved, Err(StoreError::Io { .. })), "{saved:?}");
     store.save(&checkpoint(12, 0)).expect("again");
+}
+
+// ---- one store to a directory ----
+
+/// The directory stays taken for as long as its store or its vote log lives,
+/// whichever goes first, and a refused open changes nothing in it.
+#[test]
+fn a_directory_is_taken_until_its_store_and_its_vote_log_are_gone() {
+    let dir = TempDir::new("taken");
+    let files = || {
+        let mut all: Vec<_> = std::fs::read_dir(&dir.0)
+            .expect("read")
+            .map(|entry| entry.expect("an entry").path())
+            .map(|path| (path.clone(), std::fs::read(&path).expect("bytes")))
+            .collect();
+        all.sort();
+        all
+    };
+    let refused = |what: &str| {
+        let before = files();
+        match ConsensusStore::open(&dir.0) {
+            Err(StoreError::InUse { dir: named, holder }) => {
+                assert_eq!((named, holder), (dir.0.clone(), format!("process {}", std::process::id())), "{what}");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+        assert_eq!(files(), before, "{what}: unchanged");
+    };
+    let store = ConsensusStore::open(&dir.0).expect("open");
+    refused("the store lives");
+    let log = store.vote_log().expect("log");
+    drop(store);
+    refused("its vote log lives");
+    drop(log);
+
+    // The file that stays is no journal: this member never ran.
+    assert!(dir.0.join("consensus.lock").exists());
+    std::fs::remove_file(dir.0.join("vote-log.bin")).expect("rm");
+    let store = ConsensusStore::open(&dir.0).expect("free again");
+    assert!(store.load().expect("no part of a journal").is_none());
+    let log = store.vote_log().expect("log");
+    drop(log);
+    refused("the store outlives its vote log");
 }

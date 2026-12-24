@@ -32,14 +32,15 @@ fn start(dir: &Path, operator: Option<u64>, el: ElHead) -> Result<FloorStart, St
     ConsensusStore::open(dir).expect("open").floor_start(operator, el)
 }
 
-/// Every file below `dir` with its bytes.
+/// Every file below `dir` with its bytes, but for `consensus.lock`: opening the
+/// directory makes it, it says nothing of what the member did.
 fn files(dir: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
     let mut out = BTreeMap::new();
     for entry in std::fs::read_dir(dir).expect("read") {
         let path = entry.expect("an entry").path();
         if path.is_dir() {
             out.extend(files(&path));
-        } else {
+        } else if path != dir.join("consensus.lock") {
             out.insert(path.clone(), std::fs::read(&path).expect("bytes"));
         }
     }
@@ -169,7 +170,9 @@ fn a_lost_vote_record_takes_no_operator_floor() {
             let store = ConsensusStore::open(dir.path()).expect("open");
             store.vote_log().expect("log").record_collected_floor(3).expect("floor");
             assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Lost(3.max(held)), "{name} {loss}");
+            drop(store);
             assert_eq!(start(dir.path(), None, GENESIS).expect("abstains"), FloorStart::AbstainAfterLoss(3.max(held)), "{name} {loss}");
+            let store = ConsensusStore::open(dir.path()).expect("open");
             // What ends it: the floor in both files.
             store.vote_log().expect("log").record_vote_floor(3).expect("floor");
             assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Set(3.max(held)), "{name} {loss}");
@@ -220,6 +223,7 @@ fn a_floor_after_an_abstention_is_above_every_view_here() {
 
     let log = ConsensusStore::open(dir.path()).expect("open").vote_log().expect("log");
     log.record_timeout(4, &QuorumCertificate::genesis()).expect("a Timeout");
+    drop(log);
     for floor in [0, 4] {
         assert!(matches!(refused(dir.path(), floor, GENESIS), StoreError::FloorTooLow { view: 4, .. }));
     }
@@ -448,7 +452,9 @@ fn a_leftover_request_does_not_block_the_abstention_after_a_loss() {
     refused(dir.path(), 40, GENESIS);
     let store = ConsensusStore::open(dir.path()).expect("open");
     assert_eq!(store.vote_floor_request().expect("request"), Some(30));
+    drop(store);
     assert_eq!(start(dir.path(), None, GENESIS).expect("abstains"), FloorStart::AbstainAfterLoss(0));
+    let store = ConsensusStore::open(dir.path()).expect("open");
     assert_eq!(store.vote_floor_request().expect("request"), None);
 }
 
@@ -462,6 +468,7 @@ fn an_older_directory_is_named_and_not_refused() {
     marker(dir.path());
     let store = ConsensusStore::open(dir.path()).expect("open");
     let evidence = store.start_evidence().expect("evidence");
+    drop(store);
     assert_eq!((evidence.behind(head(9, 8)), evidence.behind(GENESIS)), (None, None));
     let warning = evidence.behind(head(90, 60)).expect("older");
     assert!(warning.contains("committed height 7") && warning.contains("block 90 of view 60"), "{warning}");
@@ -495,6 +502,7 @@ fn an_observer_start_does_not_hide_an_older_vote_log() {
     assert!(plan.evidence.stale.is_some(), "named in the start's lines");
     store.begin_start(&plan).expect("written");
     store.vote_log().expect("log").record_view(11).expect("the observer enters view 11");
+    drop(store);
 
     assert!(matches!(member_store(dir.path()).floor_start(Some(1_000), GENESIS), Err(StoreError::FloorAfterLoss { .. })));
     assert_eq!(member_store(dir.path()).floor_start(None, GENESIS).expect("abstains"), FloorStart::AbstainAfterLoss(0));
@@ -551,6 +559,7 @@ fn an_operator_floor_cut_off_anywhere_ends_no_abstention_early() {
         if cut && cuts > 0 {
             assert_eq!(store.vote_floor_request().expect("request"), Some(9), "cut after {cuts}");
         }
+        drop(store);
         assert_eq!(start(dir.path(), Some(9), GENESIS).expect("again"), FloorStart::Floor(9), "cut after {cuts}");
         assert_eq!(start(dir.path(), None, GENESIS).expect("kept"), FloorStart::Floor(9), "cut after {cuts}");
         if !cut {

@@ -1765,11 +1765,12 @@ fn a_bundle_init_refuses_to_overwrite_a_marker_that_is_not_an_ancestor_of_its_an
     let named = n42_h2_wire::h2_wire::decode_h2_qc(&qc).unwrap().block_hash;
     let top = descending.iter().find(|h| h.hash_slow() == named).map(|h| h.number).expect("anchor height");
     let parent = descending.iter().find(|h| h.number + 1 == top).expect("the anchor's parent");
-    let run = |name: &str, existing: Marker| {
+    let run = |name: &str, existing: Marker, taken: bool| {
         let consensus = scratch.path(&format!("consensus-{name}"));
         let path = committed_head_marker::marker_path(&consensus);
         fs::create_dir_all(&consensus).unwrap();
         committed_head_marker::write(&path, &existing).unwrap();
+        let _validator = taken.then(|| n42_h2_consensus::dir_lock::DirLock::take(&consensus).unwrap());
         let args = InitArgs::parse_from([
             "init".to_owned(),
             "--chain".to_owned(),
@@ -1788,13 +1789,19 @@ fn a_bundle_init_refuses_to_overwrite_a_marker_that_is_not_an_ancestor_of_its_an
     };
     for (name, hash, height) in [("higher", B256::repeat_byte(0x77), Some(top + 5)), ("other-chain", B256::repeat_byte(0x78), Some(top - 1))] {
         let existing = Marker { hash, height, qc: vec![1, 2, 3] };
-        let (result, kept, consensus) = run(name, existing.clone());
+        let (result, kept, consensus) = run(name, existing.clone(), false);
         let err = result.expect_err("refused").to_string();
         assert!(err.contains("refusing to overwrite"), "{name}: {err}");
         assert_eq!(kept, existing, "{name}: the marker is untouched");
         assert!(!consensus.join(CONSENSUS_ANCHOR_FILE).exists(), "{name}: nothing written");
     }
-    let (result, written, _) = run("ancestor", Marker { hash: parent.hash_slow(), height: Some(parent.number), qc: vec![1] });
+    let ancestor = Marker { hash: parent.hash_slow(), height: Some(parent.number), qc: vec![1] };
+    let (result, kept, consensus) = run("taken", ancestor.clone(), true);
+    let err = result.expect_err("a validator runs on it").to_string();
+    assert!(err.contains("is its validator running?"), "{err}");
+    assert_eq!(kept, ancestor, "the marker is untouched");
+    assert!(!consensus.join(CONSENSUS_ANCHOR_FILE).exists(), "nothing written");
+    let (result, written, _) = run("ancestor", ancestor, false);
     result.expect("an ancestor's marker is replaced");
     assert_eq!((written.hash, written.height, written.qc), (named, Some(top), qc));
 }

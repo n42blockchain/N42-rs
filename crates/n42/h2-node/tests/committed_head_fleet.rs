@@ -115,11 +115,10 @@ async fn member(
     engine.enable_h2_v4_signing(identity);
     let mut driver = ExecutionDriver::new(el, head);
     driver.set_last_committed(head);
-    let writer = ConsensusStore::open(dir).expect("store");
     let service = H2Service::new(transport, engine, driver, output_rx, VALIDATORS)
         .with_committed_head_rule_for_tests()
         .with_committed_head_file(marker(dir))
-        .with_checkpoint(move |engine| writer.save(&n42_h2_node::persistence::checkpoint_from(engine)).map_err(|e| e.to_string()))
+        .with_checkpoint(move |engine| store.save(&n42_h2_node::persistence::checkpoint_from(engine)).map_err(|e| e.to_string()))
         .with_payload_attributes(attributes);
     assert!(service.engine().committed_head_rule_active());
     (service, addr)

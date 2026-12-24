@@ -200,7 +200,7 @@ async fn build_node_with_store(
     peer: Option<libp2p::Multiaddr>,
     propose: bool,
     gov5_profile: bool,
-    store: Option<(&std::path::Path, Arc<TapLog>)>,
+    store: Option<(Arc<n42_h2_node::persistence::ConsensusStore>, Arc<TapLog>)>,
     journal_less: bool,
 ) -> (Node, libp2p::Multiaddr) {
     build_node_prepared(index, key, validator_set, identity, peer, propose, gov5_profile, store, journal_less, &|_| {}).await
@@ -217,7 +217,7 @@ async fn build_node_prepared(
     peer: Option<libp2p::Multiaddr>,
     propose: bool,
     gov5_profile: bool,
-    store: Option<(&std::path::Path, Arc<TapLog>)>,
+    store: Option<(Arc<n42_h2_node::persistence::ConsensusStore>, Arc<TapLog>)>,
     journal_less: bool,
     prepare: &dyn Fn(&mut ConsensusEngine),
 ) -> (Node, libp2p::Multiaddr) {
@@ -251,7 +251,7 @@ async fn build_node_prepared(
     let (output_tx, output_rx) = mpsc::channel::<EngineOutput>(256);
     let seal_key = key.clone();
     let recovered = match &store {
-        Some((dir, _)) => n42_h2_node::persistence::ConsensusStore::open(dir).expect("store").load().expect("a readable store"),
+        Some((store, _)) => store.load().expect("a readable store"),
         None => None,
     };
     // Short enough that a stuck view recovers inside the test's budget, long
@@ -305,8 +305,8 @@ async fn build_node_prepared(
     if gov5_profile {
         service = service.with_gov5_h2_profile(seal_key);
     }
-    if let Some((dir, _)) = &store {
-        let writer = n42_h2_node::persistence::ConsensusStore::open(dir).expect("store");
+    if let Some((writer, _)) = store {
+        let journal_dir = writer.checkpoint_path().with_file_name("block-journal");
         service = service.with_checkpoint(move |engine| {
             writer
                 .save(&n42_h2_node::persistence::checkpoint_from(engine))
@@ -315,7 +315,7 @@ async fn build_node_prepared(
         if journal_less {
             // A collected floor is settled only on a commit that is proven
             // durable here with its ancestors.
-            let journal = n42_h2_node::block_journal::BlockJournal::open(dir.join("block-journal")).expect("journal");
+            let journal = n42_h2_node::block_journal::BlockJournal::open(journal_dir).expect("journal");
             service = service.with_block_journal(journal);
         }
     }
@@ -650,9 +650,9 @@ async fn a_member_restarted_from_its_store_rejoins_and_never_revotes_a_logged_vi
     let mut stores = Vec::new();
     for (index, key) in keys.iter().cloned().enumerate() {
         let dir = root.join(format!("node{index}"));
-        let store = ConsensusStore::open(&dir).expect("store");
+        let store = Arc::new(ConsensusStore::open(&dir).expect("store"));
         let tap = tap_for(&store);
-        let (node, addr) = build_node_with_store(index, key, &validator_set, identity, first_addr.clone(), true, false, Some((&dir, tap)), false).await;
+        let (node, addr) = build_node_with_store(index, key, &validator_set, identity, first_addr.clone(), true, false, Some((store.clone(), tap)), false).await;
         if first_addr.is_none() {
             first_addr = Some(addr);
         }
@@ -680,7 +680,7 @@ async fn a_member_restarted_from_its_store_rejoins_and_never_revotes_a_logged_vi
     let persisted = stores[3].load().expect("load").expect("member 3 persisted state before stopping");
     assert!(persisted.last_voted_view >= 1, "member 3 had voted before the restart");
     let tap = tap_for(&stores[3]);
-    let (node, _) = build_node_with_store(3, keys[3].clone(), &validator_set, identity, first_addr, true, false, Some((&root.join("node3"), tap.clone())), false).await;
+    let (node, _) = build_node_with_store(3, keys[3].clone(), &validator_set, identity, first_addr, true, false, Some((stores[3].clone(), tap.clone())), false).await;
     assert!(node.service.engine().last_voted_view() >= persisted.last_voted_view, "the engine starts at or above the persisted vote watermark");
     assert!(node.service.engine().locked_qc().view >= persisted.locked_qc.view, "the engine keeps the persisted lock");
     handles.push(spawn_node(3, node, tx.clone()));
@@ -734,10 +734,10 @@ async fn a_member_whose_journal_was_wiped_takes_w0_plus_two_from_signed_view_rep
     let mut addrs = Vec::new();
     for (index, key) in keys.iter().cloned().enumerate() {
         let dir = root.join(format!("node{index}"));
-        let store = ConsensusStore::open(&dir).expect("store");
+        let store = Arc::new(ConsensusStore::open(&dir).expect("store"));
         let tap = tap_for(&store);
         let (node, addr) =
-            build_node_with_store(index, key, &validator_set, identity, first_addr.clone(), true, false, Some((&dir, tap)), false)
+            build_node_with_store(index, key, &validator_set, identity, first_addr.clone(), true, false, Some((store.clone(), tap)), false)
                 .await;
         if first_addr.is_none() {
             first_addr = Some(addr.clone());
@@ -766,11 +766,11 @@ async fn a_member_whose_journal_was_wiped_takes_w0_plus_two_from_signed_view_rep
     let _ = victim.await;
     let dir3 = root.join("node3");
     std::fs::remove_dir_all(&dir3).expect("wipe member 3's consensus datadir");
-    let store3 = ConsensusStore::open(&dir3).expect("a fresh store");
+    let store3 = Arc::new(ConsensusStore::open(&dir3).expect("a fresh store"));
     assert!(store3.load().expect("load").is_none(), "no journal");
     let tap = tap_for(&store3);
     let (node, _) =
-        build_node_with_store(3, keys[3].clone(), &validator_set, identity, first_addr, true, false, Some((&dir3, tap.clone())), true)
+        build_node_with_store(3, keys[3].clone(), &validator_set, identity, first_addr, true, false, Some((store3.clone(), tap.clone())), true)
             .await;
     // A fleet is a static full mesh: the rejoining member asks every member
     // it is connected to, so it dials the other two as well.
@@ -864,12 +864,12 @@ async fn a_fleet_started_from_one_bundle_with_nobody_ahead_commits_above_its_flo
     let mut first_addr = None;
     for (index, key) in keys.iter().cloned().enumerate() {
         let dir = root.join(format!("node{index}"));
-        let store = ConsensusStore::open(&dir).expect("store");
+        let store = Arc::new(ConsensusStore::open(&dir).expect("store"));
         assert!(store.load().expect("load").is_none(), "a fresh journal");
         let tap = Arc::new(TapLog { inner: store.vote_log().expect("vote log"), r1_views: Default::default() });
         taps.push(tap.clone());
         let (node, addr) = build_node_prepared(
-            index, key, &validator_set, identity, first_addr.clone(), true, false, Some((&dir, tap)), false, &prepare,
+            index, key, &validator_set, identity, first_addr.clone(), true, false, Some((store.clone(), tap)), false, &prepare,
         )
         .await;
         assert_eq!(node.service.engine().current_view(), V + 1, "member {index} starts at the anchor's view + 1");

@@ -401,6 +401,7 @@ fn crash_after_the_slot_flip() {
     let certs = store.entry_certificates().expect("certs");
     let views: Vec<(&str, u64)> = certs.iter().map(|c| (c.kind_name(), c.view())).collect();
     assert_eq!(views, vec![("TC", 6), ("TC", 5)], "A holds the newest, B the previous");
+    drop(store);
     let r = restart(&dir.0).expect("a journal");
     assert_eq!(r.e_s(), (7, 6));
 }
@@ -594,6 +595,7 @@ fn v13_pin_starts_on_a_v14_journal_and_a_reupgrade_is_a_first_upgrade() {
     let (a, b, _) = slots(&dir.0);
     flip_byte(&dir.0, a + 20);
     flip_byte(&dir.0, b + 20);
+    drop(r);
     r = restart(&dir.0).expect("starts");
     assert_eq!(r.e_s(), (1, 7));
     assert!(r.engine.view_report_certificate().is_none());
@@ -775,12 +777,13 @@ fn a_newer_checkpoint_overrides_a_stale_journalled_count() {
         checkpoint.view = view;
         checkpoint.consecutive_timeouts = 0;
         store.save(&checkpoint).expect("checkpoint");
-        let loaded = ConsensusStore::open(&dir.0).expect("open").load().expect("load").expect("a journal");
+        let loaded = store.load().expect("load").expect("a journal");
         assert_eq!(loaded.consecutive_timeouts, 0, "checkpoint at view {view} >= entry 9");
     }
     checkpoint.view = 8;
     checkpoint.consecutive_timeouts = 1;
     store.save(&checkpoint).expect("checkpoint");
+    drop((store, log));
     let loaded = ConsensusStore::open(&dir.0).expect("open").load().expect("load").expect("a journal");
     assert_eq!((loaded.view, loaded.consecutive_timeouts), (9, 3), "an older checkpoint: the entry's count");
 }

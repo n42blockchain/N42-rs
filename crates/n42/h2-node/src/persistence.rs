@@ -103,7 +103,9 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use n42_h2_consensus::dir_lock::DirLock;
 use n42_h2_consensus::{committed_head_marker, ConsensusError, ConsensusResult, VoteLogWriter};
 use n42_h2_primitives::bls::BlsPublicKey;
 use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, QuorumCertificate};
@@ -242,6 +244,14 @@ pub enum StoreError {
         path: PathBuf,
         /// The underlying error.
         source: std::io::Error,
+    },
+    /// Another store holds the directory: a validator runs on it.
+    #[error("consensus directory {dir} is in use by {holder}; refusing to start a second validator on it, nothing was written")]
+    InUse {
+        /// The store's directory.
+        dir: PathBuf,
+        /// Who holds it, as far as it is known.
+        holder: String,
     },
     /// The vote log is corrupt. The node must not start: continuing means
     /// guessing which views were already signed, and a wrong guess is
@@ -385,6 +395,9 @@ fn io(path: &Path) -> impl Fn(std::io::Error) -> StoreError + '_ {
 pub struct ConsensusStore {
     dir: PathBuf,
     member: Option<StoreMember>,
+    /// Held by the store and by its vote log: the directory stays taken for
+    /// as long as anything can sign by it or write to it.
+    lock: Arc<DirLock>,
 }
 
 /// What a start needs to know about the member and its chain to judge a vote
@@ -510,11 +523,17 @@ impl StartPlan {
 }
 
 impl ConsensusStore {
-    /// Opens (creating if needed) a store in `dir`.
+    /// Opens (creating if needed) a store in `dir`, and takes the directory
+    /// for this store and its vote log ([`DirLock`]) before it reads or writes
+    /// anything else in it.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir).map_err(io(&dir))?;
-        Ok(Self { dir, member: None })
+        let lock = DirLock::take(&dir).map_err(|error| match error.kind() {
+            std::io::ErrorKind::WouldBlock => StoreError::InUse { dir: dir.clone(), holder: error.to_string() },
+            _ => io(&dir)(error),
+        })?;
+        Ok(Self { dir, member: None, lock: Arc::new(lock) })
     }
 
     /// Tells the store whose directory it is. Without it a start does not look
@@ -859,7 +878,9 @@ impl ConsensusStore {
                 reason: "a checkpoint or a vote floor without its vote log",
             });
         }
-        FileVoteLog::open(path)
+        let mut log = FileVoteLog::open(path)?;
+        log.lock = Some(Arc::clone(&self.lock));
+        Ok(log)
     }
 
     /// The vote log's record, read without creating the file.
@@ -1152,6 +1173,8 @@ pub struct FileVoteLog {
     last: std::sync::Mutex<VoteRecord>,
     /// Set once the encoded record has been seen to exceed one sector.
     warned_size: std::sync::atomic::AtomicBool,
+    /// The store's hold on the directory; none for a log opened by its path.
+    lock: Option<Arc<DirLock>>,
 }
 
 impl FileVoteLog {
@@ -1172,6 +1195,7 @@ impl FileVoteLog {
             file: std::sync::Mutex::new(file),
             last: std::sync::Mutex::new(VoteRecord::EMPTY),
             warned_size: std::sync::atomic::AtomicBool::new(false),
+            lock: None,
         };
         let seen = log.read_record()?;
         *log.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = seen;
@@ -2117,6 +2141,7 @@ mod vote_floor_request_tests {
             assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::Set(operator));
             assert!(!store.vote_floor_request_path().exists(), "{name}: removed after the journal write");
             // A later plain restart keeps the floor and is not refused.
+            drop(store);
             let store = ConsensusStore::open(&dir.0).expect("reopen");
             store.begin_vote_floor_request(None).expect("plain restart");
             assert_eq!(store.floor_start(None, ElHead::GENESIS).expect("start"), FloorStart::Floor(operator));
@@ -2147,6 +2172,7 @@ mod vote_floor_request_tests {
         // Killed between the journal write and the removal.
         write_vote_floor(&dir.0.join(VOTE_FLOOR_FILE), VoteFloorRecord::Set(100)).expect("floor");
         write_vote_floor_request(&store.vote_floor_request_path(), 100).expect("request");
+        drop(store);
         let store = ConsensusStore::open(&dir.0).expect("reopen");
         store.begin_vote_floor_request(None).expect("the journal holds it");
         assert_eq!(store.floor_start(None, ElHead::GENESIS).expect("start"), FloorStart::Floor(100));
@@ -2161,11 +2187,13 @@ mod vote_floor_request_tests {
         assert_eq!(store.floor_start(None, ElHead::GENESIS).expect("abstain"), FloorStart::Abstain);
         assert_eq!(store.vote_floor().expect("floor"), VoteFloorRecord::NoFloor);
         // A floored start on the abstaining journal is recorded, even at 0.
+        drop(store);
         let store = ConsensusStore::open(&dir.0).expect("reopen");
         store.begin_vote_floor_request(Some(0)).expect("request 0");
         assert_eq!(store.vote_floor_request().expect("request"), Some(0));
         // Killed here: the journal still says "no floor", which does not
         // cover the request, so a plain restart is refused.
+        drop(store);
         let store = ConsensusStore::open(&dir.0).expect("reopen");
         let err = refused(&store, None);
         assert!(matches!(err, StoreError::VoteFloorRequestRefused { requested: 0, given: None, journal: None, .. }), "{err}");

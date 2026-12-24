@@ -449,7 +449,12 @@ pub(super) fn commit_in(rig: &mut Rig, view: u64, b: B256) {
 }
 
 pub(super) fn on_disk(dir: &std::path::Path) -> (crate::persistence::VoteFloorRecord, Option<u64>) {
-    let store = crate::persistence::ConsensusStore::open(dir).expect("open");
+    // A copy: the node under test holds the directory itself.
+    let copy = tempfile::tempdir().expect("a dir");
+    for file in std::fs::read_dir(dir).expect("read").map(|entry| entry.expect("an entry").path()).filter(|path| path.is_file()) {
+        std::fs::copy(&file, copy.path().join(file.file_name().expect("a name"))).expect("copy");
+    }
+    let store = crate::persistence::ConsensusStore::open(copy.path()).expect("open");
     let committed = store.load().expect("load").map(|held| held.last_committed_qc.view);
     (store.vote_floor().expect("the record"), committed.filter(|view| *view > 0))
 }

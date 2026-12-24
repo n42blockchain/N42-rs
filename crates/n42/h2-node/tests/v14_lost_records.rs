@@ -507,7 +507,7 @@ impl Fleet {
         log.record_vote(view("voted"), &lock).expect("the vote");
         log.record_view(view("view")).expect("the view");
         self.signed.entry((member, view("voted"))).or_default().insert("vote P".to_owned());
-        drop(log);
+        drop((log, store));
         let node = self.start_on(&self.dir(member), member, None).expect("an intact record starts");
         assert_eq!(node.engine.current_view(), view("view"));
         self.nodes.insert(member, node);
@@ -1162,8 +1162,7 @@ fn a_collected_floor_needs_a_commit_above_it_before_any_vote() {
     // The commit, and its checkpoint without the mark.
     node.engine.process_event(decide(&fleet, view, "C")).expect("the Decide");
     begins_anew("before the checkpoint", view + 1);
-    let store = ConsensusStore::open(&dir).expect("open");
-    store.save(&checkpoint_from(&node.engine)).expect("the checkpoint");
+    node.store.as_ref().expect("a store").save(&checkpoint_from(&node.engine)).expect("the checkpoint");
     begins_anew("between the checkpoint and the mark", view + 1);
     assert_eq!(node.engine.collected_floor_secured(), Some(30));
 

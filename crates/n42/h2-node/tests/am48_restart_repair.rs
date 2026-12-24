@@ -530,9 +530,10 @@ fn a_view_entered_by_vat_alone_is_made_up_for_once() {
         let (engine, _) = restart(&dir.0, &keys, &set);
         let mut engine = engine.expect("starts");
         assert_eq!((engine.current_view(), engine.locked_qc().view), (12, 0), "start {start}");
-        assert_eq!(ConsensusStore::open(&dir.0).expect("open").load().expect("load").expect("a record").view, 12, "start {start}: on disk");
         // The member leads view 12: its own vote there is recorded once.
         assert_eq!(engine.reserve_proposal().expect("written"), signs, "start {start}");
+        drop(engine);
+        assert_eq!(ConsensusStore::open(&dir.0).expect("open").load().expect("load").expect("a record").view, 12, "start {start}: on disk");
         if start == 1 {
             whole("the view entered, its block not here");
             let header = alloy_consensus::Header {

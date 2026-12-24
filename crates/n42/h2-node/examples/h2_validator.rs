@@ -547,6 +547,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let el_url: url::Url = el_url.ok_or("--el is required")?.parse()?;
     let jwt = JwtSecret::from_file(Path::new(&jwt_path.ok_or("--jwt is required")?))?;
 
+    // Before anything is written in the datadir or a port is taken: one
+    // validator to a consensus directory. Held until the process ends.
+    let store = datadir.as_ref().map(ConsensusStore::open).transpose().map_err(|err| err.to_string())?;
+
     // The libp2p identity has to outlive the process. A fleet is wired with
     // static multiaddrs that name a peer id, so a node that draws a fresh key
     // at every start comes back after a restart as a stranger: its peers' dial
@@ -611,7 +615,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let (output_tx, output_rx) = tokio::sync::mpsc::channel::<EngineOutput>(256);
-        let store = datadir.as_ref().map(ConsensusStore::open).transpose()?.map(|store| {
+        let store = store.map(|store| {
             store.for_member(n42_h2_node::persistence::StoreMember {
                 key: secret_key.public_key(),
                 tenure: leader_tenure,

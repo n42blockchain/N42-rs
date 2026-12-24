@@ -799,6 +799,8 @@ pub struct H2Service<E> {
     halt_persist_retry: Duration,
     /// When the halt's `error!` line was last written.
     safety_halt_logged: Option<std::time::Instant>,
+    /// When the line of a halt on messages of the own key was last written.
+    own_key_halt_logged: Option<std::time::Instant>,
     /// AM35: the block journal a profile-1 commit vote waits on
     /// ([`crate::block_journal`]); `None` for a node without a datadir.
     block_journal: Option<crate::block_journal::BlockJournal>,
@@ -2667,6 +2669,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             halt_unpersisted: None,
             halt_persist_retry: HALT_PERSIST_RETRY,
             safety_halt_logged: None,
+            own_key_halt_logged: None,
             block_journal: None,
             durability_pending: Vec::new(),
             durability_retry: None,
@@ -3107,6 +3110,18 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.log_safety_halt();
     }
 
+    /// Once a minute while the member is halted on messages of its own key.
+    fn log_own_key_halt(&mut self) {
+        let Some(record) = self.engine.own_key_record().filter(|record| record.state.is_halt()) else { return };
+        if self.own_key_halt_logged.is_some_and(|at| at.elapsed() < crate::safety_halt::HALT_LOG_EVERY) {
+            return;
+        }
+        self.own_key_halt_logged = Some(std::time::Instant::now());
+        error!(target: "n42.h2.node", view = record.view, state = ?record.state,
+            "{}: this member signs nothing. Keep everything as it is and report it (docs/OPERATOR_FAULTS.md, section 10)",
+            n42_h2_consensus::LINE_OWN_KEY_HALT);
+    }
+
     /// The halt's `error!` line: both blocks, their heights and their QCs'
     /// views, and what the operator does.
     fn log_safety_halt(&mut self) {
@@ -3475,10 +3490,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// see where it diverged.
     ///
     /// Nothing is signed after the halt -- no vote, commit vote, Timeout,
-    /// `NewView`, progress vote or proposal -- with one exception, kept on
-    /// purpose: the V14-1 view report. It states the certificates this node
-    /// holds and says nothing about execution, and a member that lost its
-    /// journal needs 2f + 1 of them from others, which at n = 4 is everyone.
+    /// `NewView`, progress vote, proposal or view report.
     fn halt_on_commit_refusal(&mut self) {
         if !self.halt_on_commit_invalid || self.engine.voting_halted().is_some() {
             return;
@@ -3492,9 +3504,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                 validation_error = %reason,
                 "a quorum committed a block of this node's own that its execution layer calls INVALID: execution \
                  diverges from consensus. This node stops voting and proposing and keeps following; the halt stays, \
-                 also if a later execution says VALID. Operator: restart this node once, the start executes the block \
-                 again. If it halts on this block again, do not keep restarting it: report the block and resync the \
-                 node with a fresh execution layer (docs/OPERATOR_FAULTS.md); N42_HALT_ON_COMMIT_INVALID=0 disables the halt"
+                 also if a later execution says VALID. Operator: keep everything as it is and report the block \
+                 (docs/OPERATOR_FAULTS.md, section 2); N42_HALT_ON_COMMIT_INVALID=0 disables the halt"
             );
             self.halt_commit_invalid();
             return;
@@ -3507,8 +3518,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             number = ?number,
             validation_error = %refusal.validation_error,
             "the execution layer refused the forkchoice that commits a block: execution diverges from \
-             consensus. This node stops voting and proposing and keeps following. Operator: resync it \
-             with a fresh execution layer (docs/OPERATOR_FAULTS.md); N42_HALT_ON_COMMIT_INVALID=0 disables the halt"
+             consensus. This node stops voting and proposing and keeps following. Operator: do what \
+             docs/OPERATOR_FAULTS.md, section 2, says for this node; N42_HALT_ON_COMMIT_INVALID=0 disables the halt"
         );
         self.halt_commit_invalid();
     }
@@ -3534,6 +3545,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         {
             self.log_safety_halt();
         }
+        self.log_own_key_halt();
         // However the engine came to halt -- the batch vote paths drop its
         // `Fatal` for a vote log that keeps failing, at debug -- the halt is
         // reported here, once: the gauge, and for the vote log the same

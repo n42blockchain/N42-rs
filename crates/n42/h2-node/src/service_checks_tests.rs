@@ -523,6 +523,9 @@ async fn a_repeated_timeout_reaches_a_member_behind_another() {
     let (keys, set) = keys(4);
     let mut a = node_in(&keys, &set, 0, None).await;
     let mut b = node_in(&keys, &set, 1, Some(a.addr.clone())).await;
+    // Nothing is passed on in the half timeout before the own repeat, and no
+    // step of b's looks again after it: the test must not come to that time.
+    *b.svc.engine.pacemaker_mut() = n42_h2_consensus::Pacemaker::new(600_000, 600_000);
     pump_all(&mut [&mut a, &mut b], |rigs| rigs.iter().all(|rig| rig.svc.transport.mesh_size() > 0)).await;
     let own = timeout(&a, 0, 0, 1, genesis_qc());
     a.svc.transport.publish(&own).expect("published");
@@ -659,8 +662,8 @@ async fn a_configured_member_in_debt_is_heard_at_once() {
     let a_id = *a.svc.transport.local_peer_id();
     assert!(b.svc.transport.fleet_peer_ids().contains(&a_id), "configured by its address");
     pump_all(&mut [&mut a, &mut b], |rigs| rigs.iter().all(|rig| rig.svc.transport.mesh_size() > 0)).await;
-    // A slow refill: the debt does not hang on how fast this machine checks.
-    b.svc.checks = Checks::with_limits(Limits { member: Rate { burst: 64.0, per_sec: 1.0 }, ..Default::default() });
+    // Next to no refill: the debt does not hang on how fast this machine checks.
+    b.svc.checks = Checks::with_limits(Limits { member: Rate { burst: 64.0, per_sec: 0.001 }, ..Default::default() });
     b.svc.checks.queue.configure([a_id]);
     for n in 0..100 {
         let forged = timeout(&a, 1 + n % 3, 0, 1 + u64::from(n / 3), genesis_qc());
@@ -668,9 +671,8 @@ async fn a_configured_member_in_debt_is_heard_at_once() {
     }
     assert!(b.svc.checks.queue.state_of(&a_id).1 < 1.0, "in debt");
     assert!(b.svc.checks.totals.charged > 60, "and charged");
-    let at = std::time::Instant::now();
-    assert!(is_heard(&mut a, &mut b, Duration::from_secs(8)).await);
-    assert!(at.elapsed() < Duration::from_millis(500), "it waited {:?}", at.elapsed());
+    assert!(is_heard(&mut a, &mut b, Duration::from_secs(25)).await);
+    assert!(b.svc.checks.queue.state_of(&a_id).1 < 1.0, "heard in debt, not after it");
 }
 
 /// Over gossip: a forged Timeout does not make this node leave the member's

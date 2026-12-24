@@ -338,8 +338,8 @@ says that a member collects a floor, it means a start with it. **Without it:**
 - A member that had collected a floor, and is started again without the flag before a commit
   ended its wait, waits for an operator's floor too. That one is not below the collected one;
   a commit above the collected one ends nothing.
-- A message lost unchecked under a floor that was given: nothing lifts the wait in this
-  directory. The way out is the same, with a floor above every view that the old directory
+- A message that names this member's own key, lost unchecked under a floor that was given:
+  nothing lifts the wait in this directory. The way out is the same, with a floor above every view that the old directory
   names. Read the old directory, and never start or copy it. If it cannot be read: stop and
   report.
 
@@ -462,7 +462,9 @@ left there.
 `a message was lost unchecked: the vote floor is collected anew` (while the member
 abstains): the abstention goes on until a commit above the new floor. With a collected
 floor nothing is to be done; report it with the line before it if it comes again and again.
-A floor that was GIVEN, or came with a handover file, is barred by it, on the disk too:
+A floor that was GIVEN, or came with a handover file, stands when a message of another
+member is lost. It is barred, on the disk too, by a message that names this member's own key,
+is above the floor and is lost before the key's signature in it was looked at:
 - While a quorum of others commits, a member started with `--consensus.floor-from-reports`
   collects reports and comes back by itself.
 - Where so many members moved together that the others make no quorum, nobody commits or
@@ -522,6 +524,20 @@ above that view (below, "A move with a handover file").
 the member signs again. It stays in this directory from then on: an export from it is refused,
 because a new directory would not know of this case and would count the next one as the first;
 it moves to another host only as a member whose record is lost.
+
+A certificate that verifies and lists this member's key counts in the same way as a message of
+the key, with the same lines and the same way back: the floor was too low, or there is another
+signer.
+
+`messages that name this member's key were dropped unchecked` (a warning, once a minute, with
+the count for each peer): peers bring them faster than they are looked at. Report the peers. If
+the floor is barred by it, the line about the lost message is there as well.
+`a peer brings messages that name this member's key faster than they are looked at; its gossip is
+paused` needs nothing: the peer is heard again once they are worked off.
+
+`a message that names this member's key could not be looked at: nothing is signed by this
+process. Start it again, …` (an error, once a minute): the check itself broke off, which says
+nothing of the message. Report the line and start the member again with the same command.
 
 A member that waits above a collected floor says `a message of this key from above the
 collected vote floor` (a warning) instead: it can be from the time before its record was lost.

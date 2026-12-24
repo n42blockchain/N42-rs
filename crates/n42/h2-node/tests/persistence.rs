@@ -331,6 +331,11 @@ fn a_pre_lock_vote_log_is_still_read() {
     assert_eq!(log.read().expect("read"), (7, 6));
 }
 
+/// Where the record in a vote log ends: behind its checksum, before the view.
+fn record_end(log: &[u8]) -> usize {
+    24 + u32::from_le_bytes(log[16..20].try_into().expect("4 bytes")) as usize
+}
+
 /// CRC-32 (IEEE), the same as the log's.
 fn crc32fast_free(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
@@ -351,7 +356,8 @@ fn a_512_signer_lock_fits_one_sector() {
     let mut qc = lock_at(3);
     qc.signers.resize(512, true);
     store.vote_log().expect("log").record_vote(3, &qc).expect("record");
-    let len = std::fs::metadata(dir.0.join("vote-log.bin")).expect("meta").len();
+    let log = std::fs::read(dir.0.join("vote-log.bin")).expect("read");
+    let len = log.iter().rposition(|byte| *byte != 0).expect("a record") + 1;
     eprintln!("record bytes: {len}");
     assert!(len <= 4096, "{len}");
 }
@@ -503,7 +509,7 @@ fn a_partial_journal_is_refused() {
         voted(dir);
         let path = dir.join("vote-log.bin");
         let bytes = std::fs::read(&path).expect("read");
-        std::fs::write(&path, &bytes[..bytes.len() / 2]).expect("cut");
+        std::fs::write(&path, &bytes[..record_end(&bytes) / 2]).expect("cut");
     });
     // A floor file whose vote log is gone.
     refused("am43-floor-no-log", &|dir| {
@@ -581,12 +587,12 @@ fn a_view_record_round_trips_and_an_older_record_reads_without_it() {
     // record wrote. It reads, with view 0; a torn extension reads the same.
     let path = dir.0.join("vote-log.bin");
     let bytes = std::fs::read(&path).expect("read");
-    let base = bytes.len() - 20;
+    let base = record_end(&bytes);
     std::fs::write(&path, &bytes[..base]).expect("write");
     let old = ConsensusStore::open(&dir.0).expect("reopen").vote_log().expect("log").read_record().expect("read");
     assert_eq!(old.current_view, 0);
     let mut torn = bytes;
-    *torn.last_mut().expect("a byte") ^= 0xFF;
+    torn[base + 19] ^= 0xFF;
     std::fs::write(&path, &torn).expect("write");
     let torn = ConsensusStore::open(&dir.0).expect("reopen").vote_log().expect("log").read_record().expect("not corruption");
     assert_eq!(torn.current_view, 0);

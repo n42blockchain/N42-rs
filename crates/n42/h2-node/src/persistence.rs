@@ -61,6 +61,9 @@
 //!
 //! * a new vote log is created holding the empty record, so 0 bytes beside
 //!   any other file is a log that was cut, not one that was never used;
+//! * the first record replaces it with a file of the full size, written whole
+//!   (`VOTE_LOG_LEN`); from then on the log is written in place and its size
+//!   stays;
 //! * vote log lost, another file there: no operator floor is taken, the
 //!   member abstains (`Lost`);
 //! * vote log holding a record, no checkpoint: accepted. The log is written
@@ -126,7 +129,8 @@ const LEGACY_RECORD_LEN: usize = 8 + 8 + 4;
 ///
 /// Rewritten in place from offset 0 and expected to fit one sector, so a torn
 /// write is not expected; the checksum is there to catch it if the storage
-/// disagrees. Bytes past the record are ignored.
+/// disagrees. Bytes past the record are ignored. A file shorter than
+/// [`VOTE_LOG_LEN`] is not written in place: see there.
 const SECTOR_BYTES: usize = 4096;
 
 /// AM38 item 9: the current-view extension written right after the record's
@@ -183,6 +187,13 @@ const ENTRY_SLOT_BASE: usize = SECTOR_BYTES;
 /// Each slot's region (16 sectors): a JC at 4,096 validators is 16,490
 /// bytes on the wire and about as much in bincode.
 const ENTRY_SLOT_SIZE: usize = 64 * 1024;
+/// The size of a vote log that holds a record: the record's sector and both
+/// slots, zeros where nothing is written yet. A shorter file, a new one with
+/// the empty record or one of an earlier build, is replaced as a whole at its
+/// next record ([`replace_whole`]), so a write in place never changes the size:
+/// after a power loss the record's bytes and the size of the file cannot belong
+/// to different writes.
+const VOTE_LOG_LEN: usize = ENTRY_SLOT_BASE + 2 * ENTRY_SLOT_SIZE;
 /// magic, index, seq, len.
 const ENTRY_SLOT_HEAD: usize = 8 + 1 + 8 + 4;
 /// v1.4 V14-1 (Q4): the tag before a slot certificate's QC signing domain,
@@ -2364,6 +2375,15 @@ impl FileVoteLog {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let at = std::time::Instant::now();
+        let len = file.metadata().map_err(n42_h2_consensus::vote_log::map_io_err)?.len();
+        if len < VOTE_LOG_LEN as u64 {
+            // The new file takes the old one's place here only once it is
+            // durable under its name.
+            *file = self
+                .write_whole(&mut file, &buf, slot.as_ref())
+                .map_err(|error| ConsensusError::VoteLogFsync(error.to_string()))?;
+            return Ok(());
+        }
         let written = file
             .seek(SeekFrom::Start(0))
             .and_then(|_| file.write_all(&buf))
@@ -2375,7 +2395,7 @@ impl FileVoteLog {
                 None => Ok(()),
             })
             // sync_data rather than sync_all: file times are not needed, and
-            // sync_data still flushes a size change when the record grows.
+            // the size does not change here.
             // `N42_VOTE_LOG_NOSYNC=1` skips the sync: a bench knob that gives
             // up crash-safety of the vote log for a measurement of what the
             // sync costs on a disk seven execution layers are committing to.
@@ -2386,6 +2406,19 @@ impl FileVoteLog {
             tracing::info!(target: "n42.h2.store", vote, commit, sync_ms = took.as_millis() as u64, "vote log sync was slow");
         }
         written
+    }
+
+    /// Replaces a file shorter than [`VOTE_LOG_LEN`] by one of that size: what
+    /// it holds, with `record` and `slot` written over it.
+    fn write_whole(&self, file: &mut File, record: &[u8], slot: Option<&(usize, Vec<u8>)>) -> Result<File, StoreError> {
+        let mut whole = Vec::with_capacity(VOTE_LOG_LEN);
+        file.seek(SeekFrom::Start(0)).and_then(|_| file.read_to_end(&mut whole)).map_err(io(&self.path))?;
+        whole.resize(VOTE_LOG_LEN, 0);
+        whole[..record.len()].copy_from_slice(record);
+        if let Some((offset, bytes)) = slot {
+            whole[*offset..*offset + bytes.len()].copy_from_slice(bytes);
+        }
+        replace_whole(&self.path, &whole)
     }
 
     /// Raises a watermark, the current view or the lock, if the new value is
@@ -2619,17 +2652,23 @@ fn floor_file(state: u8, floor: u64) -> Vec<u8> {
 fn replace_durably(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     #[cfg(test)]
     write_cut::next(path)?;
-    let temp = path.with_extension("tmp");
-    {
-        let mut file = File::create(&temp).map_err(io(&temp))?;
-        file.write_all(bytes).map_err(io(&temp))?;
-        file.sync_all().map_err(io(&temp))?;
-    }
-    std::fs::rename(&temp, path).map_err(io(path))?;
-    sync_parent(path)?;
+    replace_whole(path, bytes)?;
     #[cfg(test)]
     write_cut::written();
     Ok(())
+}
+
+/// The writes of [`replace_durably`]. Gives the new file, open for reading and
+/// writing.
+fn replace_whole(path: &Path, bytes: &[u8]) -> Result<File, StoreError> {
+    let temp = path.with_extension("tmp");
+    let mut file =
+        OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&temp).map_err(io(&temp))?;
+    file.write_all(bytes).map_err(io(&temp))?;
+    file.sync_all().map_err(io(&temp))?;
+    std::fs::rename(&temp, path).map_err(io(path))?;
+    sync_parent(path)?;
+    Ok(file)
 }
 
 /// Removes `path`, if it is there, and syncs the directory.
@@ -2715,7 +2754,8 @@ pub(crate) fn sync_parent(path: &Path) -> Result<(), StoreError> {
 
 /// Creates the vote log at `path` holding the empty record, unless one with
 /// content is there. The form is the pre-lock one, which every build reads as
-/// a log that recorded nothing.
+/// a log that recorded nothing; it is told by its exact size, so it is not
+/// written at [`VOTE_LOG_LEN`].
 fn create_vote_log(path: &Path) -> Result<(), StoreError> {
     if std::fs::metadata(path).is_ok_and(|meta| meta.len() > 0) {
         return Ok(());
@@ -3109,6 +3149,10 @@ mod timeout_record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "vote_log_size_tests.rs"]
+mod vote_log_size_tests;
 
 /// v1.4 V14-1 (Q4): the QC signing domain rides in the entry slot as a
 /// trailer after the certificate; the largest certificates at the

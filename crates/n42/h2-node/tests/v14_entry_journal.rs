@@ -685,6 +685,10 @@ fn the_vote_record_bytes_are_the_v13_bytes() {
     assert_eq!(u32::from_le_bytes(ext[12..16].try_into().expect("4")), v13_pin::crc32(&v14[..pin.len() + 12]));
     let end = pin.len() + TIMEOUTS_EXT_LEN;
     assert!(v14[end..SLOT_A].iter().all(|b| *b == 0), "nothing else between the record and slot A");
+    // The full size, zeros behind slot B's certificate: the pin reads it as it
+    // reads the file cut behind the record.
+    assert_eq!(v14.len(), SLOT_B + 64 * 1024);
+    assert_eq!(v13_pin::decode(&v14), v13_pin::decode(&v14[..end]));
     assert!(end <= SLOT_A, "the record keeps one sector");
 }
 

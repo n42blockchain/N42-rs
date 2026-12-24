@@ -138,14 +138,18 @@ fn a_start_reads_the_stored_files() {
 }
 
 /// What an older version of the upgrade reads: this version writes the same
-/// bytes. Whoever changes a format on purpose changes this test, and keeps
+/// bytes, and zeros behind them up to the vote log's full size, which every
+/// version reads as slots without an entry. Whoever changes a format on purpose changes this test, and keeps
 /// the one above.
 #[test]
 fn this_version_writes_the_stored_bytes() {
     let dir = tempfile::tempdir().expect("a dir");
     write_all(dir.path());
     for (name, _) in FILES {
-        let (now, then) = (std::fs::read(dir.path().join(name)).expect("written"), std::fs::read(stored(name)).expect("stored"));
+        let (now, mut then) = (std::fs::read(dir.path().join(name)).expect("written"), std::fs::read(stored(name)).expect("stored"));
+        if name == "vote-log.bin" {
+            then.resize(4096 + 2 * 64 * 1024, 0);
+        }
         assert!(now == then, "{name}: {} bytes written, {} stored, first difference at {:?}", now.len(), then.len(),
             now.iter().zip(&then).position(|(a, b)| a != b));
     }

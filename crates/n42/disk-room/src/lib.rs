@@ -14,6 +14,7 @@ use std::io::{self, Write as _};
 use std::mem::ManuallyDrop;
 use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _, io::FromRawFd as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,9 @@ pub const LOOK_EVERY: Duration = Duration::from_secs(10);
 /// Exit code of both programs: too little room. Not to be started again until
 /// there is room (`RestartPreventExitStatus`, `docs/OPERATOR_FAULTS.md`).
 pub const NO_ROOM_EXIT_CODE: i32 = 6;
+
+/// How long an output may take for a line before the end.
+const SAY_LIMIT: Duration = Duration::from_secs(2);
 
 /// How often a disk that can't be looked at is named.
 const SAY_FAILED_EVERY: Duration = Duration::from_secs(60);
@@ -142,7 +146,7 @@ impl Guard {
     /// it is named, once a minute at most.
     pub fn look(&mut self) -> Option<Room> {
         if let Some(line) = self.tell() {
-            warn!(target: "n42.room", "{line}");
+            aside(move || warn!(target: "n42.room", "{line}"));
         }
         let (least, failed) = self.look_at_all();
         let failed = failed.map(|(place, err)| (place.to_owned(), err));
@@ -150,11 +154,13 @@ impl Guard {
             && self.failed_said.is_none_or(|said| said.elapsed() >= SAY_FAILED_EVERY)
         {
             self.failed_said = Some(Instant::now());
-            error!(target: "n42.room", place = %place.display(), %err, "can't look at how much room the disk has; going on");
+            aside(move || error!(target: "n42.room", place = %place.display(), %err, "can't look at how much room the disk has; going on"));
         }
-        if let Some(room) = least.as_ref().filter(|room| !room.is_too_little() && room.free_bytes < LITTLE_ROOM) {
-            error!(target: "n42.room", place = %room.place, free_mib = room.free_bytes >> 20, limit_mib = room.limit_bytes >> 20,
-                "little room is left on the disk; this member ends below the limit");
+        if let Some(room) = least.clone().filter(|room| !room.is_too_little() && room.free_bytes < LITTLE_ROOM) {
+            aside(move || {
+                error!(target: "n42.room", place = %room.place, free_mib = room.free_bytes >> 20, limit_mib = room.limit_bytes >> 20,
+                    "little room is left on the disk; this member ends below the limit");
+            });
         }
         least
     }
@@ -200,19 +206,38 @@ pub fn free_bytes(path: &Path) -> io::Result<u64> {
 }
 
 /// Writes `line` to the standard output and error, once where both are one
-/// file. No failure stops it, for the disk of either may be full, and no lock:
-/// another thread may hold it for good.
+/// file. No failure stops it, for the disk of either may be full, and no lock,
+/// which another thread may hold for good. A pipe nobody reads holds it for
+/// [`SAY_LIMIT`] at most, and the other output has the line all the same.
 pub fn say_last(line: &str) {
     let file = |fd: &str| std::fs::metadata(fd).ok().map(|file| (file.dev(), file.ino()));
-    if file("/proc/self/fd/1") != file("/proc/self/fd/2") {
-        write_to(1, line);
+    let one = file("/proc/self/fd/1") == file("/proc/self/fd/2");
+    let (written, done) = std::sync::mpsc::channel::<()>();
+    for fd in if one { 2..=2 } else { 1..=2 } {
+        let (line, written) = (line.to_owned(), written.clone());
+        let _ = std::thread::Builder::new().spawn(move || {
+            write_to(fd, &line);
+            drop(written);
+        });
     }
-    write_to(2, line);
+    drop(written);
+    // Ends when every writer has dropped its side.
+    let _ = done.recv_timeout(SAY_LIMIT);
 }
 
-/// Gives a line to the log.
+/// Gives a line to the log from a thread of its own, so that an output that
+/// blocks doesn't hold the guard; left out while the one before still waits.
 pub fn aside(log: impl FnOnce() + Send + 'static) {
-    log();
+    static WAITS: AtomicBool = AtomicBool::new(false);
+    if !WAITS.swap(true, Ordering::SeqCst) {
+        let thread = std::thread::Builder::new().spawn(move || {
+            log();
+            WAITS.store(false, Ordering::SeqCst);
+        });
+        if thread.is_err() {
+            WAITS.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 /// The file in the data directory with the reason of the last such stop.

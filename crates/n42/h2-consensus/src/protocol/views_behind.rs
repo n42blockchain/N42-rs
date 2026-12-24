@@ -140,6 +140,11 @@ impl ConsensusEngine {
             self.entry.views_behind = wished;
             return Err(error);
         }
+        // The write may have taken long: asked again before the signatures.
+        if self.signs_nothing() {
+            self.entry.views_behind = wished;
+            return Ok(());
+        }
         // One time for all sent here, so that the highest goes first again.
         let now = Instant::now();
         let mut out = Vec::new();

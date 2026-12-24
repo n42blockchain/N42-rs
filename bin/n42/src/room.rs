@@ -105,11 +105,18 @@ pub fn spawn(guard: Guard, datadir: PathBuf, shared: &Arc<LayerRoom>) -> std::io
     let room = Arc::clone(shared);
     let reason = move |line: &str| {
         n42_disk_room::write_reason(&datadir, line);
-        error!(target: "n42.room", "{line}");
+        let line = line.to_owned();
+        std::thread::spawn(move || error!(target: "n42.room", "{line}"));
     };
     std::thread::Builder::new()
         .name("room".to_owned())
-        .spawn(move || room.run(guard, reason, LOOK_EVERY, QUIET, WAIT_LIMIT))?;
+        .spawn(move || {
+            room.run(guard, reason, LOOK_EVERY, QUIET, WAIT_LIMIT);
+            // The normal shutdown ends the process long before this, unless
+            // something holds it: an output nobody reads, for one.
+            std::thread::sleep(WAIT_LIMIT);
+            n42_disk_room::end(&room.ended().unwrap_or_default());
+        })?;
     Ok(())
 }
 

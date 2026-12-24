@@ -39,7 +39,9 @@ pub async fn too_little<T: JsonRpcTransport>(mut guard: Guard, mut layer: Option
                 }
             }
             Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => {
-                warn!(target: "n42.room", "the execution layer doesn't know {DISK_ROOM_METHOD}: only this validator's own disks are looked at");
+                n42_disk_room::aside(|| {
+                    warn!(target: "n42.room", "the execution layer doesn't know {DISK_ROOM_METHOD}: only this validator's own disks are looked at");
+                });
                 layer = None;
             }
             Err(_) => {}

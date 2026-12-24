@@ -245,6 +245,63 @@ fn a_second_block_of_a_view_halts_in_every_wait() {
     }
 }
 
+/// A member that signed until it was halted and follows on since: a message counts
+/// above what was on record at the halt, not above the view it has followed to. The
+/// first base stays, and a second block of a view signed here is a halt of its own.
+#[test]
+fn a_halted_member_listens_from_where_it_halted() {
+    let me = follower_of(&[1]);
+    for started_halted in [false, true] {
+        let (mut e, sks, _rx, log) = watching(me);
+        let block = B256::repeat_byte(0xA1);
+        e.note_own_signature(OwnKind::Vote, 1, block);
+        if started_halted {
+            e.abstain_without_floor();
+            e.listen_while_halted(Some(3));
+        } else {
+            e.set_vote_floor(3).expect("in force");
+            e.listen_while_halted(None);
+        }
+        e.halt_voting("commit_invalid");
+        for view in 1..9 {
+            for sender in (0..4).filter(|sender| *sender != me) {
+                let _ = e.process_event(timeout(&e, &sks, view, sender, QuorumCertificate::genesis()));
+            }
+        }
+        assert_eq!(e.current_view(), 9, "it follows on");
+        // A later base changes nothing.
+        e.listen_while_halted(Some(100));
+        e.listen_while_halted(None);
+        e.note_shown(&vote_of(&e, &sks, me, 3, block), None);
+        assert_eq!(log.state(), None, "on record when it halted");
+        for (view, highest) in [(4, 4), (6, 6), (5, 6)] {
+            e.note_shown(&vote_of(&e, &sks, me, view, block), None);
+            assert_eq!(log.state(), Some((OwnKeyState::Waits, highest)), "{started_halted}, {view}");
+        }
+        assert_eq!(log.kept.lock().expect("kept").as_ref().map(|record| record.counted), Some(true));
+        assert!(e.vote_floor().is_abstaining());
+        e.note_shown(&vote_of(&e, &sks, me, 1, B256::repeat_byte(0xA2)), None);
+        assert_eq!((log.state(), e.voting_halted()), (Some((OwnKeyState::DoubleSigned, 6)), Some("commit_invalid")));
+    }
+}
+
+/// A member that waited or abstained when it was halted goes on by its floor.
+#[test]
+fn a_halted_member_with_a_floor_goes_on_by_it() {
+    let me = follower_of(&[1]);
+    for (floor, counted) in [(VoteFloor::Given(20), true), (VoteFloor::Handed(20), true), (VoteFloor::Collected(20), false)] {
+        let (mut e, sks, _rx, log) = watching(me);
+        *e.round_state.vote_floor_mut() = floor;
+        e.listen_while_halted(None);
+        e.halt_voting("commit_invalid");
+        for (view, state) in [(20, None), (21, Some((OwnKeyState::Waits, 21)))] {
+            e.note_shown(&vote_of(&e, &sks, me, view, B256::repeat_byte(0xB0)), None);
+            assert_eq!(log.state(), state, "{floor:?}");
+        }
+        assert_eq!(log.kept.lock().expect("kept").as_ref().map(|record| record.counted), Some(counted), "{floor:?}");
+    }
+}
+
 /// A Timeout of a view that the record names may come with any certificate, and
 /// where nothing is kept for a view and kind an old message says nothing new.
 #[test]

@@ -35,6 +35,12 @@
 //! yet its earlier life is all it can hear of: such a message raises the least
 //! floor, on the disk too, and is not counted.
 //!
+//! A member that is halted for another reason and only follows signs nothing. What
+//! was on record when it halted is what a message has to be above then: the views
+//! it follows through since show no signature of its own. The first one above
+//! that is counted, a further one raises the view, and the wait begins when the
+//! halt is over ([`ConsensusEngine::listen_while_halted`]).
+//!
 //! Only a message whose signature and certificates hold gets here, and only one
 //! of a chain with H2-v4 signatures, which name the chain, is looked at. An observer,
 //! which signs nothing, does not look.
@@ -149,6 +155,8 @@ pub(super) struct OwnKey {
     unwritten: bool,
     /// A floor that is barred: what counts is still what is above it.
     barred_floor: Option<BarredFloor>,
+    /// What was on record when a member that signed was halted, or `None`.
+    halted_from: Option<ViewNumber>,
     /// What this process signed, by view and kind.
     signed: BTreeMap<(ViewNumber, OwnKind), B256>,
     /// The least floor by what was heard without a floor, and the one of it that
@@ -203,6 +211,31 @@ impl ConsensusEngine {
         }
         let own = &mut self.entry.own_key;
         (own.watched, own.record, own.barred_floor) = (true, record, barred_floor);
+    }
+
+    /// Goes on looking at messages of its own key while this member is halted and
+    /// only follows. A message then has to be above `base`, or above what is on
+    /// record now where none is given and the member signed until now; one that
+    /// waits or abstains goes on by its floor. The first call decides.
+    pub fn listen_while_halted(&mut self, base: Option<ViewNumber>) {
+        let base = base.or_else(|| match *self.vote_floor() {
+            VoteFloor::Off => Some(self.entered_on_record()),
+            VoteFloor::At(floor) => Some(self.entered_on_record().max(floor)),
+            VoteFloor::Abstaining | VoteFloor::Collected(_) | VoteFloor::Given(_) | VoteFloor::Handed(_) => None,
+        });
+        let own = &mut self.entry.own_key;
+        own.halted_from = own.halted_from.or(base);
+    }
+
+    /// The highest view signed in, or heard of and on record.
+    fn signed_on_record(&self) -> ViewNumber {
+        let heard = self.entry.own_key.record.as_ref().map_or(0, |record| record.view);
+        self.round_state.last_voted_view().max(self.round_state.last_commit_voted_view()).max(heard)
+    }
+
+    /// The highest view on record, one that was only entered included.
+    fn entered_on_record(&self) -> ViewNumber {
+        self.signed_on_record().max(self.current_view()).max(self.journalled_enter()).max(self.last_committed_qc().view)
     }
 
     /// The record of the own key's messages from elsewhere.
@@ -300,14 +333,14 @@ impl ConsensusEngine {
         if self.entry.own_key.has_halted() {
             return;
         }
-        let signed_in = self.round_state.last_voted_view().max(self.round_state.last_commit_voted_view());
         // What was heard and is on record already is no news.
+        let (signed_in, entered) = (self.signed_on_record(), self.entered_on_record());
         let own = &self.entry.own_key;
-        let signed_in = signed_in.max(own.record.as_ref().map_or(0, |record| record.view));
-        let entered = signed_in.max(self.current_view()).max(self.journalled_enter()).max(self.last_committed_qc().view);
+        let halted_from = own.halted_from.filter(|_| matches!(self.vote_floor(), VoteFloor::Off | VoteFloor::At(_) | VoteFloor::Abstaining));
         // Whether the member signs, whether a message counts, and what is on
         // record.
         let (signs, counts, on_record) = match *self.vote_floor() {
+            _ if halted_from.is_some() => (false, true, signed_in.max(halted_from.unwrap_or(0))),
             VoteFloor::Off => (true, true, entered),
             VoteFloor::At(floor) => (true, true, entered.max(floor)),
             VoteFloor::Given(floor) | VoteFloor::Handed(floor) => (false, true, signed_in.max(floor)),
@@ -326,8 +359,10 @@ impl ConsensusEngine {
             return;
         }
         let heard = self.heard(message, kind, view, block_hash);
-        // The one place that decides between waiting and halting.
-        if signs && self.entry.own_key.record.as_ref().is_some_and(|record| record.counted) {
+        // The one place that decides between waiting and halting. A halted member
+        // that had come back before is one that signed.
+        let came_back = |record: &OwnKeyRecord| record.state == OwnKeyState::CameBack && halted_from.is_some();
+        if self.entry.own_key.record.as_ref().is_some_and(|record| record.counted && (signs || came_back(record))) {
             tracing::error!(target: "n42::cl::own_key", view, ?kind, on_record,
                 "{LINE_OWN_KEY_HALT}: this key has signed elsewhere again: there is a second signer, and this member signs nothing until people have \
                  looked. Look for a second process or a copied directory");

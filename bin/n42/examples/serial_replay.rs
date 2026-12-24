@@ -10,7 +10,7 @@
 //!   --genesis-datadir <a datadir `n42 init` made from the same genesis>
 //!   [--full-blocks 256] [--min-compared 256] [--full-txs 100000]
 //!   [--max-block N] [--tamper-at N] [--root-path small|pooled] [--tsv <file>]
-//!   [--max-mismatches 16] [--frame-sizes 500[,n...]]`
+//!   [--max-mismatches 16] [--frame-sizes 500[,n...]] [--layouts <file>]`
 //!
 //! What it trusts from the kept datadir: the canonical blocks (headers and
 //! bodies) and nothing else. Every block is read, sealed again (its hash
@@ -55,7 +55,10 @@
 //! dry, followed by full frames of other sources). It is found by the root
 //! itself, so a match binds the body as a uniform one does. A root neither
 //! reproduces counts as a transactions-root mismatch (`tx_unresolved`), so
-//! the body is never taken as bound. `--tx-root-only <block,…>` checks the
+//! the body is never taken as bound. With `--layouts <frame-layouts.log>` the
+//! frame lengths a node recorded are tried last. They are a hint and nothing
+//! more: the frame tree is computed from the body's own hashes and must give
+//! the header's root. `--tx-root-only <block,…>` checks the
 //! transactions roots of the named blocks alone and executes nothing.
 //!
 //! A block counts as matched when every field agrees. The run fails with
@@ -138,6 +141,8 @@ struct Fields {
 /// How a block's own transactions root was reproduced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TxRoot {
+    /// The frame tree under a layout from `--layouts`, of this many frames.
+    Listed(usize),
     /// The MPT root over the body.
     Mpt,
     /// The frame tree over the body, uniform frames of this many transactions.
@@ -155,6 +160,7 @@ impl std::fmt::Display for TxRoot {
             Self::Mpt => write!(f, "mpt"),
             Self::Frame(size) => write!(f, "frame{size}"),
             Self::ShortFrame { size, short, at } => write!(f, "frame{size}-short{short}@{at}"),
+            Self::Listed(frames) => write!(f, "listed{frames}"),
             Self::Unresolved => write!(f, "MISMATCH"),
         }
     }
@@ -197,6 +203,33 @@ struct Args {
     max_mismatches: u64,
     frame_sizes: Vec<usize>,
     tx_root_only: Vec<u64>,
+    layouts: Layouts,
+}
+
+/// Frame lengths by transactions root, as a node recorded them.
+type Layouts = BTreeMap<B256, Vec<Vec<usize>>>;
+
+/// Reads a node's `frame-layouts.log` (`n42_engine_types::frame_blocks`,
+/// "sidecar"). Its checksums are not verified: a layout counts only when the
+/// root it gives over the body is the header's.
+fn read_layouts(path: &std::path::Path) -> Result<Layouts> {
+    let bytes = std::fs::read(path)?;
+    let (mut rest, mut layouts) = (bytes.as_slice(), Layouts::new());
+    while let Some((head, tail)) = rest.split_at_checked(8) {
+        let length = u32::from_le_bytes(head[..4].try_into()?) as usize;
+        let Some((record, next)) = tail.split_at_checked(length) else { break };
+        ensure!(length >= 86, "{}: a record of {length} bytes", path.display());
+        let frames: Vec<usize> = record[86..]
+            .chunks_exact(36)
+            .map(|frame| Ok(u32::from_le_bytes(frame[32..].try_into()?) as usize))
+            .collect::<Result<_>>()?;
+        let known = layouts.entry(B256::from_slice(&record[41..73])).or_default();
+        if !known.contains(&frames) {
+            known.push(frames);
+        }
+        rest = next;
+    }
+    Ok(layouts)
 }
 
 fn parse_args() -> Result<Args> {
@@ -214,6 +247,7 @@ fn parse_args() -> Result<Args> {
         max_mismatches: 16,
         frame_sizes: vec![500],
         tx_root_only: Vec::new(),
+        layouts: Layouts::new(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -236,6 +270,7 @@ fn parse_args() -> Result<Args> {
             "--tx-root-only" => {
                 args.tx_root_only = value()?.split(',').map(str::parse).collect::<Result<_, _>>()?;
             }
+            "--layouts" => args.layouts = read_layouts(&PathBuf::from(value()?))?,
             "--root-path" => {
                 args.pooled_root = match value()?.as_str() {
                     "small" => false,
@@ -268,9 +303,9 @@ fn check_tx_roots(
         let root = block.header.transactions_root();
         let total = block.body.transactions.len();
         ensure!(total >= 2, "block {number}: the controls need two transactions");
-        let own = transactions_root(root, &block.body, frames, &args.frame_sizes);
+        let own = transactions_root(root, &block.body, frames, &args.frame_sizes, &args.layouts);
         let refused = |body: &n42_tx_types::BlockBody| {
-            transactions_root(root, body, frames, &args.frame_sizes) == TxRoot::Unresolved
+            transactions_root(root, body, frames, &args.frame_sizes, &args.layouts) == TxRoot::Unresolved
         };
         // One bit of the recipient of the middle transaction, in its bytes.
         let mut changed = block.body.clone();
@@ -290,6 +325,10 @@ fn check_tx_roots(
                 let mut layout = vec![size; total / size];
                 layout.insert(at, short);
                 (layout, true)
+            }
+            TxRoot::Listed(_) => {
+                let given = |layout: &&Vec<usize>| n42_tx_types::frame_tree_root_of(&hashes, layout) == Some(root);
+                (args.layouts[&root].iter().find(given).cloned().unwrap_or_default(), true)
             }
             _ => (Vec::new(), false),
         };
@@ -391,7 +430,7 @@ fn short_frame_place(root: B256, hashes: &[B256], size: usize) -> Option<usize> 
 /// `frameBlocks` chain first the frame tree under each uniform layout (a
 /// body with a duplicate hash never matches one, as in
 /// `frame_blocks::root_for_body`), then the MPT root.
-fn transactions_root(header_root: B256, body: &n42_tx_types::BlockBody, frames: bool, sizes: &[usize]) -> TxRoot {
+fn transactions_root(header_root: B256, body: &n42_tx_types::BlockBody, frames: bool, sizes: &[usize], layouts: &Layouts) -> TxRoot {
     if frames && !body.transactions.is_empty() {
         let hashes: Vec<B256> = body.transactions.iter().map(|tx| *tx.tx_hash()).collect();
         if !n42_tx_types::has_duplicate_hash(&hashes) {
@@ -403,6 +442,13 @@ fn transactions_root(header_root: B256, body: &n42_tx_types::BlockBody, frames: 
             for &size in sizes {
                 if let Some(at) = short_frame_place(header_root, &hashes, size) {
                     return TxRoot::ShortFrame { size, short: hashes.len() % size, at };
+                }
+            }
+            for layout in layouts.get(&header_root).into_iter().flatten() {
+                if layout.iter().sum::<usize>() == hashes.len()
+                    && n42_tx_types::frame_tree_root_of(&hashes, layout) == Some(header_root)
+                {
+                    return TxRoot::Listed(layout.len());
                 }
             }
         }
@@ -551,7 +597,7 @@ fn main() -> Result<()> {
     let mut parent_hash = header0.header.hash_slow();
     let (mut executed, mut compared, mut matched, mut full_compared, mut genesis_checks) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut mismatches, mut state_mismatches) = (0u64, 0u64);
-    let (mut tx_mpt, mut tx_frame, mut tx_short_frame, mut tx_unresolved) = (0u64, 0u64, 0u64, 0u64);
+    let (mut tx_mpt, mut tx_frame, mut tx_short_frame, mut tx_listed, mut tx_unresolved) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut withdrawals_mismatches, mut requests_mismatches, mut upper_full_mismatches) = (0u64, 0u64, 0u64);
     let mut first_mismatch: Option<u64> = None;
     let started = Instant::now();
@@ -628,6 +674,10 @@ fn main() -> Result<()> {
             match own.tx_root {
                 TxRoot::Mpt => tx_mpt += 1,
                 TxRoot::Frame(_) => tx_frame += 1,
+                TxRoot::Listed(_) => {
+                    tx_frame += 1;
+                    tx_listed += 1;
+                }
                 TxRoot::ShortFrame { .. } => {
                     tx_frame += 1;
                     tx_short_frame += 1;
@@ -695,7 +745,7 @@ fn main() -> Result<()> {
         // 2. Check this block's body against its own header, execute it
         //    serially and file its results.
         let at = Instant::now();
-        let tx_root = transactions_root(sealed.header().transactions_root(), sealed.body(), frames, &args.frame_sizes);
+        let tx_root = transactions_root(sealed.header().transactions_root(), sealed.body(), frames, &args.frame_sizes, &args.layouts);
         let withdrawals_ok = withdrawals_root_ok(sealed.header().withdrawals_root(), sealed.body(), profile1);
         let own_requests_header = sealed.header().requests_hash();
         let recovered = match sealed.try_recover() {
@@ -769,7 +819,7 @@ fn main() -> Result<()> {
         failure = Some(format!("a shortcut path ran in the replay: {}", ran.join(" ")));
     }
     println!(
-        "serial-replay executed={executed} compared={compared} matched={matched} full_compared={full_compared} mismatches={mismatches} state_mismatches={state_mismatches} tx_mpt={tx_mpt} tx_frame={tx_frame} tx_short_frame={tx_short_frame} tx_unresolved={tx_unresolved} withdrawals_mismatches={withdrawals_mismatches} requests_mismatches={requests_mismatches} upper_full_mismatches={upper_full_mismatches} genesis_checks={genesis_checks} {} first_mismatch={} secs={:.0} -- {BOUNDARY}",
+        "serial-replay executed={executed} compared={compared} matched={matched} full_compared={full_compared} mismatches={mismatches} state_mismatches={state_mismatches} tx_mpt={tx_mpt} tx_frame={tx_frame} tx_short_frame={tx_short_frame} tx_listed={tx_listed} tx_unresolved={tx_unresolved} withdrawals_mismatches={withdrawals_mismatches} requests_mismatches={requests_mismatches} upper_full_mismatches={upper_full_mismatches} genesis_checks={genesis_checks} {} first_mismatch={} secs={:.0} -- {BOUNDARY}",
         counters.iter().map(|(name, count)| format!("{name}={count}")).collect::<Vec<_>>().join(" "),
         first_mismatch.map_or_else(|| "none".to_string(), |n| n.to_string()),
         started.elapsed().as_secs_f64()

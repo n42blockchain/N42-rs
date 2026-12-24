@@ -2065,6 +2065,15 @@ fn init_leaves_nothing_of_the_genesis_state_the_head_no_longer_has() {
         slot(8),
         slot(4),
     ));
+    // Enough accounts, and slots of one, for either trie to have nodes to store.
+    let many: Vec<_> = (0u8..64).map(|i| format!(r#""{}": "{}""#, slot(i), slot(1))).collect();
+    GENESIS_ALLOC.with_borrow_mut(|alloc| {
+        for i in 0u8..64 {
+            let address = Address::with_last_byte(0x80 + i);
+            let storage = if i == 0 { many.join(",") } else { String::new() };
+            alloc.push_str(&format!(r#", "{address}": {{ "balance": "0x1", "storage": {{ {storage} }} }}"#));
+        }
+    });
     for file_mode in [false, true] {
         FILE_MODE.set(Some(file_mode));
         let scratch = Scratch::new();
@@ -2094,6 +2103,8 @@ fn init_leaves_nothing_of_the_genesis_state_the_head_no_longer_has() {
         let tx = provider.tx_ref();
         assert_eq!(tx.entries::<tables::HashedAccounts>().unwrap(), 3, "file mode {file_mode}");
         assert_eq!(tx.entries::<tables::HashedStorages>().unwrap(), 2, "file mode {file_mode}");
+        assert_eq!(tx.entries::<tables::AccountsTrie>().unwrap(), 0, "file mode {file_mode}");
+        assert_eq!(tx.entries::<tables::StoragesTrie>().unwrap(), 0, "file mode {file_mode}");
         let rocksdb = provider_factory.rocksdb_provider();
         assert!(rocksdb.account_history_shards(gone).unwrap().is_empty(), "file mode {file_mode}");
         for (address, slot, shards) in [(bob, one, 1), (bob, two, 1), (bob, three, 0), (gone, one, 0)] {

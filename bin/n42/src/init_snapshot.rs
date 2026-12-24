@@ -1488,7 +1488,8 @@ where
 
 /// Empties the tables the genesis initialisation wrote the allocation to:
 /// the hashed accounts and storages (a duplicate-sorted table, where a slot's
-/// new value would stand beside its old one) and both history indices. Its
+/// new value would stand beside its old one), the trie nodes over them and
+/// both history indices. Its
 /// changesets go with their static-file segments; its bytecodes are keyed by
 /// hash and stay.
 fn clear_genesis_state<P>(provider_rw: &P) -> eyre::Result<()>
@@ -1498,6 +1499,8 @@ where
     let tx = provider_rw.tx_ref();
     tx.clear::<tables::HashedAccounts>()?;
     tx.clear::<tables::HashedStorages>()?;
+    tx.clear::<tables::AccountsTrie>()?;
+    tx.clear::<tables::StoragesTrie>()?;
     let rocksdb = provider_rw.rocksdb_provider();
     rocksdb.clear::<tables::AccountsHistory>()?;
     rocksdb.clear::<tables::StoragesHistory>()?;

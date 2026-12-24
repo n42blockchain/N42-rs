@@ -116,3 +116,65 @@ fn an_output_is_named_by_the_path_of_its_file() {
     assert_eq!(found.file_name(), path.file_name());
     assert_eq!(file_behind(std::fs::File::open("/dev/null").expect("a device").as_raw_fd()), None);
 }
+
+const CHILD: &str = "N42_TEST_ENDS_ON_FULL_PIPES";
+
+/// Not a test of its own: the process that
+/// [`a_full_pipe_nobody_reads_does_not_hold_the_end`] starts. It fills both its
+/// outputs and ends.
+#[test]
+fn ends_on_full_pipes() {
+    if std::env::var_os(CHILD).is_none() {
+        return;
+    }
+    for fd in [1, 2] {
+        // SAFETY: the flags of an own descriptor, and writes from a live buffer.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            while libc::write(fd, [b'.'; 512].as_ptr().cast(), 512) > 0 {}
+            while libc::write(fd, b".".as_ptr().cast(), 1) > 0 {}
+            libc::fcntl(fd, libc::F_SETFL, flags);
+        }
+    }
+    say_last("a line before the last one");
+    end("STOPPED: x");
+}
+
+#[test]
+fn a_full_pipe_nobody_reads_does_not_hold_the_end() {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(std::env::current_exe().expect("this program"))
+        .args(["--exact", "tests::ends_on_full_pipes", "--nocapture"])
+        .env(CHILD, "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("started");
+    let since = Instant::now();
+    let code = loop {
+        if let Some(status) = child.try_wait().expect("a state") {
+            break status.code();
+        }
+        if since.elapsed() > Duration::from_secs(20) {
+            child.kill().expect("killed");
+            child.wait().expect("reaped");
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(code, Some(NO_ROOM_EXIT_CODE), "it ends all the same");
+}
+
+#[test]
+fn a_log_that_blocks_holds_no_look() {
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let (done, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        aside(move || drop(wait.recv()));
+        aside(|| unreachable!("one at a time"));
+        done.send(()).expect("the test waits");
+    });
+    ended.recv_timeout(Duration::from_secs(5)).expect("neither line holds the caller");
+    drop(go_on);
+}

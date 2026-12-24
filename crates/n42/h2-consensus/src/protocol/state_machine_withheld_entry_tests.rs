@@ -462,6 +462,34 @@ fn a_view_behind_is_answered_once_the_lock_is_written() {
     assert_eq!(views(&timeouts(&mut r)), vec![(ENTRY, LOCK)]);
 }
 
+/// The process is being ended while the lock is written: the Timeout stays
+/// unsigned.
+#[test]
+fn a_stop_during_the_lock_write_leaves_a_view_behind_unanswered() {
+    #[derive(Debug)]
+    struct StopsMeanwhile(Arc<std::sync::atomic::AtomicBool>);
+    impl crate::vote_log::VoteLogWriter for StopsMeanwhile {
+        fn record_vote(&self, _: u64, _: &QuorumCertificate) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_commit_vote(&self, _: u64, _: &QuorumCertificate) -> ConsensusResult<()> {
+            Ok(())
+        }
+        fn record_lock(&self, _: &QuorumCertificate) -> ConsensusResult<()> {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut r = gave_up_now(true);
+    r.e.vote_log = Arc::new(StopsMeanwhile(Arc::clone(&stop)));
+    r.e.stop_signing_on(Arc::clone(&stop));
+    behind(&mut r, ENTRY, 1);
+    assert!(stop.load(std::sync::atomic::Ordering::SeqCst), "the lock was written");
+    assert_eq!(timeouts(&mut r), []);
+    assert!(r.e.entry.views_behind_sent.is_empty(), "none counts as sent");
+}
+
 /// Twenty wishes at once: the own view's Timeout, then the four highest;
 /// four more with every interval, until each has gone out once.
 #[test]

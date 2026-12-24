@@ -210,6 +210,11 @@ pub fn say_last(line: &str) {
     write_to(2, line);
 }
 
+/// Gives a line to the log.
+pub fn aside(log: impl FnOnce() + Send + 'static) {
+    log();
+}
+
 /// The file in the data directory with the reason of the last such stop.
 pub const REASON_FILE: &str = "stop_reason.txt";
 

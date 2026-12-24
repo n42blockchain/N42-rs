@@ -1276,7 +1276,7 @@ async fn the_range_ceiling_is_the_committed_height_or_after_a_restart_the_restor
     let mut rig = node_in(&keys, &set, 0, None).await;
     let blocks = hold_chain(&rig, 4).await;
     restore_commit(&mut rig, &keys, &set, blocks[1].0, 5);
-    assert_eq!(rig.svc.serve_ceiling(), ServeCeiling::Block(blocks[1].0), "the layer is asked for its number");
+    assert_eq!(rig.svc.serve_ceiling(), ServeCeiling::Block(blocks[1].0, 0), "the layer is asked for its number");
     assert_eq!(within(rig.svc.unproven_after_restart()).await, Some(3), "blocks 3 and 4 are not committed");
     assert_eq!(rig.svc.restored_committed, Some((blocks[1].0, 2)));
     assert_eq!(rig.svc.serve_ceiling(), ServeCeiling::Height(2));

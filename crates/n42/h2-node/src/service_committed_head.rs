@@ -827,6 +827,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             if self.committed_head_marker_owed {
                 self.write_start_marker();
             }
+            if self.held_below_placed.is_some() {
+                Box::pin(self.serve_placed_once_held()).await;
+            }
             self.try_keep_first_commit();
             self.say_unmet_commit();
             self.say_lost_commits(now);
@@ -1411,6 +1414,54 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.committed_height = Some(number);
     }
 
+    /// At a start whose execution layer does not hold the placed commit's block:
+    /// the highest verified commit of an earlier view, or set aside below it,
+    /// that the layer's chain holds at a lower height is served up to until the
+    /// layer holds the other. No vote, no commit and no pull goes by it.
+    async fn learn_held_below_placed(&mut self, sources: &[(&'static str, QuorumCertificate)]) {
+        let placed = self.engine.placed_commit().map(|(hash, height, qc)| (hash, height, qc.view));
+        let Some((placed, top, view)) = placed.filter(|_| self.committed_height.is_none()) else {
+            return;
+        };
+        let el = self.driver.execution_layer_arc();
+        if Self::el_header(std::sync::Arc::clone(&el), placed).await.is_some() {
+            return;
+        }
+        let earlier = sources.iter().filter(|(_, qc)| qc.view < view).map(|(_, qc)| qc.block_hash);
+        let lower: Vec<B256> = earlier.chain(self.engine.committed_head_aside().into_iter().map(|(hash, _)| hash)).collect();
+        let mut held = None;
+        for hash in lower {
+            if let Some(header) = Self::el_header(std::sync::Arc::clone(&el), hash).await
+                && (held.map_or(0, |(_, height)| height) + 1..top).contains(&header.number)
+                && !self.engine.beside_placed_chain(hash)
+                && Self::el_canonical(&el, header.number, hash).await
+            {
+                held = Some((hash, header.number));
+            }
+        }
+        if let Some((block, held)) = held {
+            info!(target: "n42.h2.node", held, %block, %placed, height = top,
+                "the execution layer does not hold the last commit's block: the highest commit it holds below is advertised and served until it does");
+            self.transport.set_advertised_height(held);
+            self.held_below_placed = Some((block, held));
+        }
+    }
+
+    /// Serves up to the placed commit once the execution layer's chain holds
+    /// its block ([`Self::learn_held_below_placed`]).
+    async fn serve_placed_once_held(&mut self) {
+        let Some((placed, height, _)) = self.engine.placed_commit() else {
+            return;
+        };
+        if self.committed_height.is_none_or(|known| known < height) {
+            if !Self::el_canonical(&self.driver.execution_layer_arc(), height, placed).await {
+                return;
+            }
+            self.learn_held_commit(height);
+        }
+        self.held_below_placed = None;
+    }
+
     /// Seeds C at start from every verified source (module docs). Reads
     /// only: nothing is written here.
     pub(super) async fn start_committed_head(&mut self) {
@@ -1617,5 +1668,6 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.learn_held_commit(number);
             }
         }
+        self.learn_held_below_placed(&sources).await;
     }
 }

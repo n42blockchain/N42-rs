@@ -253,7 +253,10 @@ async fn again_beside(
 ) -> (Rig, std::path::PathBuf, std::path::PathBuf) {
     let set = m.rig.svc.engine.epoch_manager().current_validator_set().clone();
     let (keys, engine) = (m.rig.keys.clone(), &m.rig.svc.engine);
-    let kept = crate::persistence::checkpoint_from(engine);
+    let mut kept = crate::persistence::checkpoint_from(engine);
+    if let Some((lock, last)) = m.kept.clone() {
+        (kept.locked_qc, kept.last_committed_qc) = (lock, last);
+    }
     let state = (kept.view, kept.locked_qc, kept.last_committed_qc);
     let (path, dir) = (m.path.clone(), m.dir.clone());
     drop(m);
@@ -2364,4 +2367,96 @@ async fn a_fleet_that_restarts_above_a_gap_one_member_can_fill_goes_on() {
         assert!(svc.safety_halt().is_none());
     }
     assert!(went_on.is_ok(), "commits above view 9 on each member: {commits:?}");
+}
+
+/// A stop between the marker's write and the checkpoint's, of a node whose
+/// execution layer then does not hold the last block: `kept` is the checkpoint's
+/// commit, the lock too with `lock`. The marker names block 3.
+async fn cut(name: &str, lock: bool, held: &[&Header], mut m: Member, kept: QuorumCertificate) -> (Rig, std::path::PathBuf) {
+    let locked = if lock { m.rig.svc.engine.locked_qc().clone() } else { kept.clone() };
+    m.kept = Some((locked, kept));
+    let (rig, _, dir) = again(m, held).await;
+    assert!(rig.svc.safety_halt().is_none(), "{name}");
+    (rig, dir)
+}
+
+/// One more look at what the execution layer holds.
+async fn look(rig: &mut Rig) {
+    rig.svc.committed_head_looked = None;
+    within(rig.svc.fill_committed_head_links()).await;
+    drained(rig).await;
+}
+
+/// The commit below the last one is served while the execution layer does not
+/// hold the last one's block, and the last one as soon as it does, for good.
+/// What this node stands on is the last one throughout.
+#[tokio::test]
+async fn a_start_without_the_last_block_serves_the_commit_below_until_it_is_held() {
+    for lock in [true, false] {
+        let what = format!("the lock names the last block: {lock}");
+        let Chain { m, two, three, .. } = chain(&format!("cut-{lock}")).await;
+        let (ours, kept) = (m.ours.1.clone(), commit_qc(&m.rig, 3, two.0));
+        let before = moved(&m.rig, &m.dir);
+        let (mut rig, dir) = cut(&what, lock, &[&ours, &two.1], m, kept).await;
+        for _ in 0..3 {
+            let el = rig.svc.driver.execution_layer_arc();
+            assert_eq!(resolve_serve_ceiling(&*el, rig.svc.serve_ceiling()).await, (2, None), "{what}");
+            let now = moved(&rig, &dir);
+            assert_eq!((now.placed, now.served_qc, now.height), (Some(three.0), Some(three.0), None), "{what}");
+            assert_eq!(now.marker, before.marker, "{what}");
+            look(&mut rig).await;
+        }
+        hold(&rig, &three.1);
+        look(&mut rig).await;
+        assert_eq!((rig.svc.serve_ceiling(), rig.svc.held_below_placed), (ServeCeiling::Height(3), None), "{what}");
+        look(&mut rig).await;
+        assert_eq!((rig.svc.serve_ceiling(), moved(&rig, &dir).placed), (ServeCeiling::Height(3), Some(three.0)), "{what}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Only a verified commit below the last one, on the execution layer's own
+/// chain, is served in its place.
+#[tokio::test]
+async fn a_start_without_the_last_block_serves_no_other_block_in_its_place() {
+    // At the last block's height: the commit its header carries is below both.
+    let Chain { m, two, .. } = chain("cut-beside").await;
+    let (ours, beside) = (m.ours.1.clone(), header_with(&m.rig, 3, two.0, 4, two.0));
+    let kept = commit_qc(&m.rig, 5, beside.0);
+    let (rig, dir) = cut("beside", false, &[&ours, &two.1, &beside.1], m, kept).await;
+    assert_eq!(rig.svc.held_below_placed, Some((two.0, 2)));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Known to the layer by its hash, another block at its height on its chain
+    // (the mock layer: the one held last), whose header carries block 1's commit.
+    let Chain { m, other, .. } = chain("cut-off-chain").await;
+    let (ours, kept) = (m.ours.clone(), commit_qc(&m.rig, 3, other.0));
+    let two = header_with(&m.rig, 2, ours.0, 2, ours.0);
+    let (rig, dir) = cut("off the chain", false, &[&ours.1, &other.1, &two.1], m, kept).await;
+    assert_eq!(rig.svc.held_below_placed, Some((ours.0, 1)));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // On the layer's chain, and beside the last block as soon as that one's
+    // header shows it.
+    let Chain { m, three, other, .. } = chain("cut-other-chain").await;
+    let (ours, kept) = (m.ours.1.clone(), commit_qc(&m.rig, 3, other.0));
+    let (mut rig, dir) = cut("another chain", false, &[&ours, &other.1], m, kept).await;
+    assert_eq!(rig.svc.serve_ceiling(), ServeCeiling::Block(three.0, 2));
+    rig.svc.remember_block(three.0, &three.1);
+    look(&mut rig).await;
+    assert!(rig.svc.engine.beside_placed_chain(other.0));
+    let el = rig.svc.driver.execution_layer_arc();
+    assert_ne!(resolve_serve_ceiling(&*el, rig.svc.serve_ceiling()).await.0, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A certificate that does not verify: the lock's.
+    let Chain { m, two, .. } = chain("cut-unverified").await;
+    let (ours, kept) = (m.ours.clone(), commit_qc(&m.rig, 2, m.ours.0));
+    let mut m = m;
+    let mut lock = commit_qc(&m.rig, 3, two.0);
+    lock.aggregate_signature = commit_qc(&m.rig, 4, two.0).aggregate_signature;
+    m.kept = Some((lock, kept));
+    let (rig, _, dir) = again(m, &[&ours.1, &two.1]).await;
+    assert_eq!(rig.svc.held_below_placed, Some((ours.0, 1)));
+    let _ = std::fs::remove_dir_all(&dir);
 }

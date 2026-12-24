@@ -302,11 +302,11 @@ async fn a_range_is_served_up_to_the_committed_height_only() {
 
     // After a restart, before a live commit: the restored commit's block,
     // numbered by the execution layer, and the number comes back to be kept.
-    let restored = serve(1, 10, ServeCeiling::Block(hashes[2])).await;
+    let restored = serve(1, 10, ServeCeiling::Block(hashes[2], 0)).await;
     assert_eq!(numbers(&restored), vec![1, 2]);
     assert_eq!(restored.restored, Some((hashes[2], 2)));
     // A restored block the layer does not hold: fail closed.
-    let unknown = serve(1, 10, ServeCeiling::Block(B256::repeat_byte(9))).await;
+    let unknown = serve(1, 10, ServeCeiling::Block(B256::repeat_byte(9), 0)).await;
     assert!(unknown.rlps.is_empty() && unknown.restored.is_none());
 }
 

@@ -56,6 +56,9 @@ struct Member {
     ours: (B256, Header),
     /// Another block 1.
     theirs: (B256, Header),
+    /// The lock and the last commit of the checkpoint a restart reads, where
+    /// they are not the last ones.
+    kept: Option<(QuorumCertificate, QuorumCertificate)>,
 }
 
 /// The member of index `me` as a start leaves it: no header and no block here
@@ -89,7 +92,7 @@ async fn member(name: &str, me: usize) -> Member {
     assert_eq!(rig.svc.engine.current_view(), 5);
     while rig.svc.outputs.try_recv().is_ok() {}
     records.take();
-    Member { rig, records, path, dir, ours: (hash, header), theirs }
+    Member { rig, records, path, dir, ours: (hash, header), theirs, kept: None }
 }
 
 fn engine_qc(wire: &[u8]) -> QuorumCertificate {

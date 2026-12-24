@@ -466,6 +466,11 @@ pub struct H2Service<E> {
     /// what is known committed before the first live commit. Read for range
     /// serving ([`Self::serve_ceiling`]) and the status height.
     restored_committed: Option<(B256, u64)>,
+    /// The highest commit below the placed one that the execution layer's
+    /// chain held at a start where it did not hold that one's block: served up
+    /// to until it does, unless headers show it on another chain. Nothing else
+    /// goes by it.
+    held_below_placed: Option<(B256, u64)>,
     /// The restored `last_committed_qc` and the outcome of its full
     /// commit-domain check at load ([`Self::check_restored_commit`]). One
     /// that failed is neither a committed-head source nor recorded with
@@ -2574,6 +2579,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             prepare_on: None,
             committed_height: None,
             restored_committed: None,
+            held_below_placed: None,
             restored_commit_check: None,
             prepare_ahead: false,
             defer_reason: None,
@@ -9590,7 +9596,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     ///   commit's, or that of blocks held below a verified commit QC.
     /// - Before the first live commit, the block of the commit restored at
     ///   start (the engine's persisted `last_committed_qc`, commit domain
-    ///   only), by the number the execution layer gives it.
+    ///   only), by the number the execution layer gives it; while that does
+    ///   not hold the block, the highest verified commit below it that its
+    ///   chain holds ([`Self::held_below_placed`]).
     /// - Nothing committed at all (a fresh consensus state, also a node
     ///   started on a snapshot): genesis only.
     fn serve_ceiling(&self) -> ServeCeiling {
@@ -9609,7 +9617,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         match self.block_numbers.get(&qc.block_hash) {
             Some(number) => ServeCeiling::Height(*number),
-            None => ServeCeiling::Block(qc.block_hash),
+            None => {
+                let below = self.held_below_placed.filter(|(hash, _)| !self.engine.beside_placed_chain(*hash));
+                ServeCeiling::Block(qc.block_hash, below.map_or(0, |(_, height)| height))
+            }
         }
     }
 
@@ -11981,16 +11992,17 @@ fn sync_v11_rate_limited() -> n42_h2_net::sync_v11::frame::CodeError {
 }
 
 /// The committed height a reply is capped at, and the restored commit's
-/// block and number when that had to be looked up (fail closed at genesis).
+/// block and number when that had to be looked up: one the execution layer does
+/// not give leaves the height that comes with it, genesis where none is known.
 async fn resolve_serve_ceiling<E: ExecutionLayer>(el: &E, ceiling: ServeCeiling) -> (u64, Option<(B256, u64)>) {
     match ceiling {
         ServeCeiling::Height(height) => (height, None),
-        ServeCeiling::Block(hash) => match el.block_by_hash(hash).await {
+        ServeCeiling::Block(hash, below) => match el.block_by_hash(hash).await {
             Ok(Some(block)) => (block.header.number, Some((hash, block.header.number))),
-            Ok(None) => (0, None),
+            Ok(None) => (below, None),
             Err(err) => {
                 debug!(target: "n42.h2.node", ?hash, %err, "execution layer could not give the restored commit's number");
-                (0, None)
+                (below, None)
             }
         },
     }
@@ -12123,19 +12135,7 @@ async fn serve_range_metered<E: ExecutionLayer>(
     ceiling: ServeCeiling,
     meter: Option<(SharedBucket, (f64, f64))>,
 ) -> ServedRange {
-    let (ceiling, restored) = match ceiling {
-        ServeCeiling::Height(height) => (height, None),
-        // The restored commit's number, once: a block the execution layer
-        // does not give is served nothing above genesis (fail closed).
-        ServeCeiling::Block(hash) => match el.block_by_hash(hash).await {
-            Ok(Some(block)) => (block.header.number, Some((hash, block.header.number))),
-            Ok(None) => (0, None),
-            Err(err) => {
-                debug!(target: "n42.h2.node", ?hash, %err, "execution layer could not give the restored commit's number");
-                (0, None)
-            }
-        },
-    };
+    let (ceiling, restored) = resolve_serve_ceiling(el, ceiling).await;
     let count = request
         .count
         .min(MAX_RANGE_BLOCKS)
@@ -12216,8 +12216,8 @@ enum ServeCeiling {
     /// The height, known.
     Height(u64),
     /// The block of the commit restored at start, whose number the
-    /// execution layer gives.
-    Block(B256),
+    /// execution layer gives, and the height while it does not hold it.
+    Block(B256, u64),
 }
 
 /// A range reply and the share of [`MAX_SERVE_BYTES`] it holds until it is

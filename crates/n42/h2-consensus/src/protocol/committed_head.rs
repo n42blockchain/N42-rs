@@ -3032,6 +3032,25 @@ mod tests {
         }
     }
 
+    /// The last placed commit may be one that a certificate only covers. The
+    /// execution layer's chain shows a block above a gap on it all the same.
+    #[test]
+    fn a_row_shows_a_covered_commit_as_well() {
+        let none = HashMap::new();
+        let mut rule = chain();
+        rule.note_commit(h(0x11), qc(3, h(0x11)));
+        rule.note_commit(h(0x12), qc(5, h(0x19)));
+        // The later commit's own header is not here, its child's is.
+        rule.note_commit(h(0x15), qc(9, h(0x15)));
+        rule.note_link(h(0x16), 6, h(0x15));
+        assert_eq!(rule.placed().map(|(hash, ..)| *hash), Some(h(0x12)));
+        assert_eq!(rule.verdict(h(0x16), h(0x01), &none, B256::ZERO), ChVerdict::Wait(PASSED_OVER));
+        assert_eq!(rule.held_by(h(0x16), &none), vec![(h(0x12), Some(2))]);
+        rule.join_rows(h(0x16), h(0x12));
+        assert_eq!(rule.verdict(h(0x16), h(0x01), &none, B256::ZERO), ChVerdict::Allow);
+        assert_eq!(rule.placed().map(|(hash, ..)| *hash), Some(h(0x12)), "only the headers place the later one");
+    }
+
     /// What a commit has to show against the lock before it ends
     /// the wait of a start without one.
     #[test]

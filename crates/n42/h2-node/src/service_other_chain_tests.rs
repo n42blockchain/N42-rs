@@ -2800,6 +2800,70 @@ async fn a_look_at_a_silent_layer_is_bounded() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same where the layer's chain ends far below the block: what a question
+/// found of that chain is not looked for again.
+#[tokio::test]
+async fn a_slow_layer_is_asked_on_from_the_block_it_was_found_to_hold() {
+    let Gap { mut rig, dir, three, between, .. } = gap("slow-search", 3).await;
+    let commit = block_with_qc(7, between[2].0, 8, Vec::new());
+    let mut above = vec![block_with_qc(8, commit.0, 9, Vec::new())];
+    for number in 9..80 {
+        above.push(block_with_qc(number, above.last().expect("one").0, 9, Vec::new()));
+    }
+    let top = above.last().expect("one").clone();
+    let child = block_with_qc(80, top.0, 10, Vec::new());
+    for block in between.iter().chain([&three, &commit]).chain(&above[..40]) {
+        hold(&rig, &block.1);
+    }
+    let qc = commit_qc(&rig, 8, commit.0);
+    rig.svc.accept_message(decide(qc));
+    for (hash, header) in &above {
+        rig.svc.note_committed_head_link(*hash, header);
+    }
+    let entered = tc(&rig, 9, QuorumCertificate::genesis());
+    rig.svc.engine.adopt_embedded_tc(&entered).expect("view 10");
+    propose(&mut rig, top.0, child.0);
+    executed(&mut rig, &child);
+    rig.el.delay_reads(Duration::from_millis(125));
+    within(async {
+        while rig.svc.engine.last_voted_view() < 10 {
+            rig.svc.drain_outputs(&mut Vec::new()).await.expect("drained");
+            if !answered(&mut rig).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A walk down from a certificate reads no longer than a look may take, and goes on
+/// from there with the next one.
+#[tokio::test]
+async fn a_walk_over_the_headers_of_a_slow_layer_goes_on_later() {
+    let Gap { mut rig, dir, between, .. } = gap("slow-walk", 60).await;
+    for block in &between {
+        hold(&rig, &block.1);
+    }
+    let lock = rig.svc.engine.locked_qc().clone();
+    let from = between[59].0;
+    let walk = committed_head::HeadWalk::new(from, lock.view + 1);
+    let left = |rig: &Rig| rig.svc.committed_head_withheld.as_ref().map_or(0, |walk| walk.left);
+    let whole = walk.left;
+    rig.svc.committed_head_withheld = Some(walk);
+    rig.el.delay_reads(Duration::from_millis(40));
+    let at = std::time::Instant::now();
+    rig.svc.committed_head_looked = None;
+    within(rig.svc.fill_committed_head_links()).await;
+    let read = whole - left(&rig);
+    assert!(at.elapsed() < Duration::from_millis(1_200) && (1..=8).contains(&read), "{read} in {:?}", at.elapsed());
+    rig.el.delay_reads(Duration::ZERO);
+    rig.svc.committed_head_looked = None;
+    within(rig.svc.fill_committed_head_links()).await;
+    assert!(rig.svc.engine.header_link(&between[0].0).is_some(), "the rest");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The answer wakes the loop, which waits for nothing else then.
 #[tokio::test]
 async fn the_answer_of_the_layer_wakes_the_loop() {

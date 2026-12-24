@@ -111,7 +111,13 @@ operator-supplied number, the v1.3 transitional vote floor, is bounded from belo
    the datadir, and compares again on the tree it built before it writes a row of the state. A refusal names both
    numbers. A last twig that is full and wholly dead is a state like another (the position is then a multiple of
    2048). Without a bundle there is nothing to compare with; `init` prints the position and says so.
-5. Both files come from one frozen copy of the node at H. An exporter writes the bundle only after its own
+5. **Manifest fields.** `deferred_depth`, `post_state_root`, `anchor_block_number`, `anchor_block_hash`,
+   `anchor_qc_view` and `anchor_lowest_header` are compared with the headers and the CommitQC before the datadir is
+   opened; `accounts`, `storage_slots` and `qmdb_live_leaves` with what `init` read, before the forest is restored.
+   A refusal names the field, its value and the files' value. In `state.jsonl` a slot key is `0x` and 64 hex
+   digits, and no slot stands twice in one account. The genesis allocation that opening the datadir wrote is
+   cleared before the dump's rows go in, and the state tables' own row counts must then be the dump's.
+6. Both files come from one frozen copy of the node at H. An exporter writes the bundle only after its own
    forest root equals the header's: gov5 `n42-qmdb-export`, `n42-init-snapshot export` `:821`.
 
 ## 5. Accepted export forms (finding 2; ruling 2: FMT_03_TOMBSTONE only)

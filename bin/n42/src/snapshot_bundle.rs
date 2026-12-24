@@ -107,6 +107,14 @@ pub fn check_canonical(header: &N42Header, bytes: &[u8]) -> eyre::Result<()> {
     Ok(())
 }
 
+/// A manifest field must be what the bundle's files come to.
+pub fn check_field<T: PartialEq + std::fmt::Display>(field: &str, given: T, found: T) -> eyre::Result<()> {
+    if given != found {
+        eyre::bail!("bundle manifest: {field} is {given}, the bundle's files have {found}");
+    }
+    Ok(())
+}
+
 /// Checks the manifest of the bundle in `dir`: format, chain, genesis and the
 /// sha256 of every file it lists (which must include the six data files
 /// this importer reads, `block.rlp` excepted). On profile 1 only [`FORMAT`]
@@ -123,9 +131,8 @@ pub fn check_manifest(dir: &Path, chain_id: u64, genesis_hash: B256, profile1: b
             manifest.genesis_hash
         );
     }
-    if manifest.deferred_depth != 1 {
-        eyre::bail!("bundle deferred depth {}: profile 1 is depth 1", manifest.deferred_depth);
-    }
+    // The state after P is in header(P+1).
+    check_field("deferred_depth", manifest.deferred_depth, 1)?;
     for name in [STATE, HEADER, QMDB, NEXT_HEADER, COMMIT_QC] {
         if !manifest.files_sha256.contains_key(name) {
             eyre::bail!("bundle manifest lists no sha256 for {name}");

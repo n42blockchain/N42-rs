@@ -92,7 +92,7 @@ fn v3_imports_with_its_empty_counts_compared() {
         write_bundle(&v3, dir.path(), |manifest| manifest[key] = serde_json::json!(1));
         let (ok, out) = init(dir.path());
         assert!(!ok, "{key}: {out}");
-        assert!(out.contains(&format!("bundle manifest: {key} is 1, init counted 0")), "{key}: {out}");
+        assert!(out.contains(&format!("bundle manifest: {key} is 1, the bundle's files have 0")), "{key}: {out}");
     }
 }
 

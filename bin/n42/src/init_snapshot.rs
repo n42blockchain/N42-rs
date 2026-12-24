@@ -183,12 +183,69 @@ struct ExportArgs {
     format: Option<PortableFormat>,
 }
 
-/// One account line of the JSONL, as reth's `init-state` reads it.
+/// One account line of the JSONL, as reth's `init-state` reads it, except
+/// that its storage is read as [`Slots`].
 #[derive(Debug, serde::Deserialize)]
+#[serde(from = "RawDumpLine")]
 struct DumpLine {
     address: Address,
+    account: GenesisAccount,
+}
+
+#[derive(serde::Deserialize)]
+struct RawDumpLine {
+    address: Address,
+    /// Taken here, before `account` sees it.
+    #[serde(default)]
+    storage: Option<Slots>,
     #[serde(flatten)]
     account: GenesisAccount,
+}
+
+impl From<RawDumpLine> for DumpLine {
+    fn from(raw: RawDumpLine) -> Self {
+        let account = GenesisAccount { storage: raw.storage.map(|slots| slots.0), ..raw.account };
+        Self { address: raw.address, account }
+    }
+}
+
+/// An account's storage rows: each slot written out as `0x` and 64 hex
+/// digits, and none twice. A map read the usual way keeps one of two equal
+/// keys and says nothing.
+struct Slots(std::collections::BTreeMap<B256, B256>);
+
+impl<'de> serde::Deserialize<'de> for Slots {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        struct Rows;
+        impl<'de> serde::de::Visitor<'de> for Rows {
+            type Value = Slots;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of storage slots")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Slots, A::Error> {
+                let mut slots = std::collections::BTreeMap::new();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    let slot = key
+                        .strip_prefix("0x")
+                        .filter(|digits| digits.len() == 64)
+                        .and_then(|digits| digits.parse::<B256>().ok())
+                        .ok_or_else(|| A::Error::custom(format!("storage slot {key:?} is not 0x and 64 hex digits")))?;
+                    let value = map.next_value::<alloy_primitives::Bytes>()?;
+                    if value.len() > 32 {
+                        return Err(A::Error::custom(format!("storage slot {slot}: a value of {} bytes", value.len())));
+                    }
+                    if slots.insert(slot, B256::left_padding_from(&value)).is_some() {
+                        return Err(A::Error::custom(format!("storage slot {slot} stands twice in one account")));
+                    }
+                }
+                Ok(Slots(slots))
+            }
+        }
+        deserializer.deserialize_map(Rows)
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -750,7 +807,8 @@ fn read_bytes_or_hex(path: &std::path::Path) -> eyre::Result<Vec<u8>> {
 }
 
 /// The anchor of a bundle (`dir`) at `header`: the manifest (format, chain,
-/// genesis, sha256 of every file, pivot, the QC's view), `commit-qc.bin`'s headers linking
+/// genesis, sha256 of every file, pivot, and the root and anchor fields
+/// against the headers and the QC), `commit-qc.bin`'s headers linking
 /// from the QC's block down (to genesis when they reach block 1) and holding
 /// header P and `next-header.rlp` as P+1, and [`check_anchor_chain`] on
 /// P+1.. with the payload's QC, and block P+1 where the bundle has it.
@@ -789,18 +847,11 @@ fn bundle_anchor(
     let rules = n42_engine_types::hotstuff_consensus::chain_header_rules(chain);
     let named = check_anchor_chain(&rules, (header.number, hash), &anchors, Some(&qc))?;
     check_bundle_window(header.number, named, top, bottom, manifest.anchor_lowest_header)?;
-    if (named, manifest.post_state_root) != (manifest.anchor_block_number, next.state_root) {
-        bail!(
-            "bundle manifest: anchor block {} / root {}, the payload certifies block {named} / root {}",
-            manifest.anchor_block_number,
-            manifest.post_state_root,
-            next.state_root
-        );
-    }
-    let view = n42_h2_wire::h2_wire::decode_h2_qc(&qc).map_err(|e| eyre::eyre!("CommitQC: {e}"))?.view;
-    if view != manifest.anchor_qc_view {
-        bail!("bundle manifest: anchor_qc_view is {}, the payload's CommitQC is of view {view}", manifest.anchor_qc_view);
-    }
+    let certified = n42_h2_wire::h2_wire::decode_h2_qc(&qc).map_err(|e| eyre::eyre!("CommitQC: {e}"))?;
+    bundle::check_field("anchor_block_number", manifest.anchor_block_number, named)?;
+    bundle::check_field("anchor_block_hash", manifest.anchor_block_hash, certified.block_hash)?;
+    bundle::check_field("anchor_qc_view", manifest.anchor_qc_view, certified.view)?;
+    bundle::check_field("post_state_root", manifest.post_state_root, next.state_root)?;
     let next_block = bundle::next_block(dir, &manifest, next.hash_slow(), profile1)?;
     println!("bundle: pivot {} certified by a CommitQC on block {named}", header.number);
     if next_block.is_some() {
@@ -880,10 +931,7 @@ fn check_manifest_counts(manifest: &ManifestCounts, counts: InitCounts) -> eyre:
         let Some(theirs) = manifest_count(manifest, key)? else {
             bail!("bundle manifest: no {key:?}; {required}");
         };
-        if theirs != ours {
-            bail!("bundle manifest: {key} is {theirs}, init counted {ours}");
-        }
-        Ok(())
+        bundle::check_field(key, theirs, ours)
     };
     compare("accounts", counts.accounts, "every bundle carries it")?;
     compare("storage_slots", counts.storage_slots, "every bundle carries it")?;
@@ -968,10 +1016,7 @@ fn check_bundle_window(pivot: u64, named: u64, top: Option<u64>, bottom: Option<
     if bottom != Some(lowest) {
         bail!("commit-qc.bin's headers end at block {bottom:?}; a bundle at {pivot} carries them down to exactly {lowest}");
     }
-    if manifest_lowest != lowest {
-        bail!("bundle manifest: lowest header {manifest_lowest}, the bundle's is {lowest}");
-    }
-    Ok(())
+    bundle::check_field("anchor_lowest_header", manifest_lowest, lowest)
 }
 
 /// A bundle's header file (CP1): one header as raw canonical RLP, nothing

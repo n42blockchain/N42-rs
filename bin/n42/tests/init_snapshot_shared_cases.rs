@@ -1,10 +1,9 @@
 // Copyright (c) 2017-2025 N42 Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `n42-init-snapshot init` compares the append position of the snapshot it
-//! imports with the manifest's `qmdb_next_slot`: on gov5's CP1 bundle (vector
-//! v3), and on a directory of cases shared between clients. The manifest's
-//! `anchor_qc_view` is compared with the certificate's in the same way.
+//! `n42-init-snapshot init` compares what a bundle's manifest says with what
+//! its files hold: on gov5's CP1 bundle (vector v3), and on directories of
+//! cases shared between clients.
 
 #![allow(missing_docs, unused_crate_dependencies)]
 
@@ -90,20 +89,27 @@ fn the_manifests_append_position_must_be_the_snapshots() {
     }
 }
 
-/// `anchor_qc_view` is the view of the bundle's own certificate.
+/// The root, depth and anchor fields are what the bundle's headers and
+/// certificate say; refused by name before the datadir is opened.
 #[test]
-fn the_manifests_anchor_view_must_be_the_certificates() {
-    for off in [-1_i64, 1] {
+fn the_manifests_anchor_fields_must_be_the_files() {
+    let other = "0x0101010101010101010101010101010101010101010101010101010101010101";
+    for field in
+        ["deferred_depth", "anchor_qc_view", "anchor_block_number", "anchor_lowest_header", "anchor_block_hash", "post_state_root"]
+    {
         let scratch = tempfile::tempdir().unwrap();
-        let mut view = 0;
+        let mut text = String::new();
         write_bundle(scratch.path(), |m| {
-            view = m["anchor_qc_view"].as_i64().unwrap();
-            m["anchor_qc_view"] = (view + off).into();
+            let (given, found) = match m[field].as_u64() {
+                Some(number) => ((number + 1).into(), number.to_string()),
+                None => (serde_json::json!(other), m[field].as_str().unwrap().to_owned()),
+            };
+            text = format!("{field} is {}, the bundle's files have {found}", given.as_str().unwrap_or(&given.to_string()));
+            m[field] = given;
         });
         let datadir = scratch.path().join("datadir");
         let (ok, out) = run("init", &scratch.path().join("genesis.json"), &datadir, &[("--bundle", &scratch.path().join("bundle"))]);
-        let text = format!("anchor_qc_view is {}, the payload's CommitQC is of view {view}", view + off);
-        assert!(!ok && out.contains(&text), "{out}");
+        assert!(!ok && out.contains(&text), "{text}: {out}");
         assert!(!datadir.exists(), "the datadir was opened");
     }
 }
@@ -148,8 +154,8 @@ fn a_bare_snapshot_file_prints_its_append_position() {
     assert!(out.contains("append position: 42; no bundle manifest, so nothing to compare it with"), "{out}");
 }
 
-/// What every case of the shared directory must come to.
-const CASES: [(&str, bool); 11] = [
+/// The append-position cases, and whether each is imported.
+const APPEND_POSITION: [(&str, bool); 11] = [
     ("good", true),
     ("partial-dead-last-twig", true),
     ("full-dead-last-twig", true),
@@ -163,13 +169,28 @@ const CASES: [(&str, bool); 11] = [
     ("field-one-too-high", false),
 ];
 
-/// Every case of the directory `APPEND_POSITION_VECTORS` names, through
-/// `init --bundle`. A directory, case or file that is missing, or a file with
-/// another sha256 than the index says, fails the test.
-#[test]
-#[ignore = "needs APPEND_POSITION_VECTORS, a directory with vectors.json"]
-fn the_shared_cases_come_out_as_expected() {
-    let root = PathBuf::from(std::env::var_os("APPEND_POSITION_VECTORS").expect("APPEND_POSITION_VECTORS"));
+/// The manifest-field and storage-row cases, and whether each is imported.
+const IMPORT_FIELDS: [(&str, bool); 12] = [
+    ("good", true),
+    ("slot-missing-other-twice-short", false),
+    ("slot-missing-other-twice-full", false),
+    ("accounts-one-too-high", false),
+    ("storage-slots-one-too-high", false),
+    ("qmdb-live-leaves-one-too-high", false),
+    ("post-state-root-other", false),
+    ("deferred-depth-two", false),
+    ("anchor-qc-view-one-too-high", false),
+    ("anchor-block-number-one-too-high", false),
+    ("anchor-block-hash-other", false),
+    ("anchor-lowest-header-one-too-high", false),
+];
+
+/// Every case of the directory the variable `var` names, through
+/// `init --bundle`; `wants` are the texts one of which must be in a refusal.
+/// A directory, case or file that is missing, or a file with another sha256
+/// than the index says, fails the test.
+fn run_cases(var: &str, expected: &[(&str, bool)], wants: impl Fn(&serde_json::Value) -> Vec<String>) {
+    let root = PathBuf::from(std::env::var_os(var).unwrap_or_else(|| panic!("{var}")));
     let read = |name: &str, sha256: &serde_json::Value| {
         let bytes = std::fs::read(root.join(name)).unwrap_or_else(|err| panic!("{name}: {err}"));
         assert_eq!(format!("0x{}", hex::encode(sha2::Sha256::digest(&bytes))), sha256.as_str().unwrap(), "{name}");
@@ -189,8 +210,8 @@ fn the_shared_cases_come_out_as_expected() {
             (case["name"].as_str().unwrap(), accept)
         })
         .collect();
-    assert_eq!(listed, BTreeSet::from(CASES));
-    assert_eq!(cases.len(), CASES.len());
+    assert_eq!(listed, expected.iter().copied().collect());
+    assert_eq!(cases.len(), expected.len());
 
     let mut wrong = Vec::new();
     for case in cases {
@@ -199,14 +220,14 @@ fn the_shared_cases_come_out_as_expected() {
         let genesis = dir.path().join("genesis.json");
         std::fs::write(&genesis, read("genesis.json", &index["genesis"]["sha256"])).unwrap();
         for file in case["files"].as_array().unwrap() {
-            let path = file["file"].as_str().unwrap();
+            let path = file["file"].as_str().or_else(|| file["path"].as_str()).unwrap();
             assert!(path.starts_with(&format!("{name}/")) && !path.contains(".."), "{path}");
             std::fs::create_dir_all(dir.path().join(path).parent().unwrap()).unwrap();
             std::fs::write(dir.path().join(path), read(path, &file["sha256"])).unwrap();
         }
         let datadir = dir.path().join("datadir");
         let (ok, out) = run("init", &genesis, &datadir, &[("--bundle", &dir.path().join(name))]);
-        println!("{name}: {}", if ok { "accepted" } else { "refused" });
+        println!("{name}: {}{}", if ok { "accepted" } else { "refused" }, if datadir.exists() { "" } else { ", no datadir" });
         if ok != accept {
             wrong.push(name);
             continue;
@@ -216,17 +237,45 @@ fn the_shared_cases_come_out_as_expected() {
             let exported = dir.path().join("exported");
             let (ok, out) = run("export", &genesis, &datadir, &[("--bundle", &exported)]);
             assert!(ok, "{name}: {out}");
-            assert_eq!(file_next_slot(&exported.join("qmdb.bin")), case["true_next_slot"].as_u64().unwrap(), "{name}");
+            let (there, back) = (file_next_slot(&dir.path().join(name).join("qmdb.bin")), file_next_slot(&exported.join("qmdb.bin")));
+            assert_eq!(back, case["true_next_slot"].as_u64().unwrap_or(there), "{name}");
         } else {
-            // Refused for what the case is about (a position without a record
-            // already by the file's own slot log), before the datadir is opened.
-            let words: &[&str] =
-                if case["rule"] == 1 { &["all-zero leaf hash"] } else { &["qmdb_next_slot", "slot log is not contiguous"] };
-            if !words.iter().any(|word| out.contains(word)) || datadir.exists() {
-                println!("{name}: none of {words:?}, or the datadir was opened: {out}");
+            let wants = wants(case);
+            let error = out.lines().find(|line| line.starts_with("Error:")).unwrap_or(&out);
+            println!("    {error}");
+            // Refused for what the case is about, and nothing to start from:
+            // no datadir, or one that says it was refused and holds no forest.
+            let qmdb = datadir.join("qmdb");
+            let unusable = !datadir.exists() || (qmdb.join("INIT-REFUSED").exists() && !qmdb.join("entries.log").exists());
+            if !wants.iter().any(|want| out.contains(want)) || !unusable {
+                println!("{name}: none of {wants:?}, or something to start from: {out}");
                 wrong.push(name);
             }
         }
     }
     assert!(wrong.is_empty(), "not as expected: {wrong:?}");
+}
+
+#[test]
+#[ignore = "needs APPEND_POSITION_VECTORS, a directory with vectors.json"]
+fn the_append_position_cases_come_out_as_expected() {
+    run_cases("APPEND_POSITION_VECTORS", &APPEND_POSITION, |case| {
+        // A position without a record is refused by the file's own slot log.
+        let wants: &[&str] =
+            if case["rule"] == 1 { &["all-zero leaf hash"] } else { &["qmdb_next_slot", "slot log is not contiguous"] };
+        wants.iter().map(ToString::to_string).collect()
+    });
+}
+
+#[test]
+#[ignore = "needs IMPORT_FIELDS_VECTORS, a directory with vectors.json"]
+fn the_import_field_cases_come_out_as_expected() {
+    run_cases("IMPORT_FIELDS_VECTORS", &IMPORT_FIELDS, |case| match case["field"].as_str() {
+        // The field, the manifest's value and the files'.
+        Some(field) => {
+            let text = |value: &serde_json::Value| value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+            vec![format!("bundle manifest: {field} is {}, the bundle's files have {}", text(&case["given_value"]), text(&case["true_value"]))]
+        }
+        None => vec!["storage slot".to_owned()],
+    });
 }

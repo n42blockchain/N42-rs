@@ -201,6 +201,25 @@ fn the_dump_lines_parse_as_reth_init_state_writes_them() {
     assert_eq!(parsed.account.storage.unwrap().len(), 1);
 
     assert!(serde_json::from_str::<DumpLine>(r#"{"balance":"0x1"}"#).is_err(), "an address is required");
+
+    // Slots are spelt out, and none stands twice, whatever else is right.
+    let with = |storage: &str| {
+        serde_json::from_str::<DumpLine>(&format!(r#"{{"address":"{}","balance":"0x1","storage":{storage}}}"#, Address::repeat_byte(5)))
+    };
+    let (one, two) = (B256::with_last_byte(1), B256::with_last_byte(2));
+    let slots = with(&format!(r#"{{"{one}":"0x09","{two}":"{one}"}}"#)).unwrap().account.storage.unwrap();
+    assert_eq!(slots, BTreeMap::from([(one, B256::with_last_byte(9)), (two, one)]), "a short value is a number");
+    assert_eq!(with("null").unwrap().account.storage, None);
+    for (storage, text) in [
+        (format!(r#"{{"{two}":"{one}","{one}":"{one}","{two}":"{one}"}}"#), format!("storage slot {two} stands twice")),
+        (format!(r#"{{"{:x}":"{one}"}}"#, U256::from(1)), "storage slot \"1\" is not".to_owned()),
+        (r#"{"0x":"0x01"}"#.to_owned(), "storage slot \"0x\" is not".to_owned()),
+        (r#"{"0x1":"0x01"}"#.to_owned(), "storage slot \"0x1\" is not".to_owned()),
+        (format!(r#"{{"{one}":"0x{}"}}"#, "01".repeat(33)), "a value of 33 bytes".to_owned()),
+    ] {
+        let err = with(&storage).unwrap_err().to_string();
+        assert!(err.contains(&text), "{storage}: {err}");
+    }
     assert!(serde_json::from_str::<RootLine>(r#"{"state":"0x1"}"#).is_err());
 }
 
@@ -1277,7 +1296,7 @@ fn the_manifests_counts_must_be_inits() {
         let mut off = current.clone();
         off.insert(key.to_owned(), 12.into());
         let err = check_manifest_counts(&off, counts).unwrap_err();
-        assert!(err.to_string().contains(&format!("{key} is 12, init counted")), "{key}: {err}");
+        assert!(err.to_string().contains(&format!("{key} is 12, the bundle's files have")), "{key}: {err}");
         off.insert(key.to_owned(), "13".into());
         let err = check_manifest_counts(&off, counts).unwrap_err();
         assert!(err.to_string().contains("not a count"), "{key}: {err}");
@@ -1296,7 +1315,7 @@ fn the_manifests_counts_must_be_inits() {
         let mut off = complete.clone();
         off.insert(key.to_owned(), wrong.into());
         let err = check_manifest_counts(&off, counts).unwrap_err();
-        assert!(err.to_string().contains(&format!("{key} is {wrong}, init counted")), "{key}: {err}");
+        assert!(err.to_string().contains(&format!("{key} is {wrong}, the bundle's files have")), "{key}: {err}");
         off.remove(key);
         let err = check_manifest_counts(&off, counts).unwrap_err();
         assert!(err.to_string().contains(&format!("no {key:?}; empty_counts_complete requires it")), "{key}: {err}");

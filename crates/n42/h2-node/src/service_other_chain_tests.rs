@@ -532,8 +532,9 @@ async fn a_pulled_block_is_made_the_head_only_on_the_committed_chain() {
 /// marker is one lower). The commit of another block of that height, whichever
 /// is the older, by every road and with its block executed here or not, moves
 /// nothing when that header is here: it is compared with the highest commit
-/// known. Without the header it stands on the marker's block and is placed;
-/// the header is the halt when it comes, and nothing moves any more.
+/// known. Nor does the newer one without it: its own headers leave the known
+/// one out. The older one is placed; the header is the halt when it comes, and
+/// nothing moves any more.
 #[tokio::test]
 async fn a_commit_beside_the_highest_known_one_moves_nothing() {
     const VIEWS: [(u64, bool); 2] = [(9, false), (7, true)];
@@ -563,8 +564,9 @@ async fn a_commit_beside_the_highest_known_one_moves_nothing() {
             give(&mut m, &beside, view);
             let mut events = drained(&mut m.rig).await;
             let now = moved(&m.rig, &m.dir);
-            assert_eq!(m.rig.svc.safety_halt().is_some(), known_header, "{what}");
-            if known_header {
+            let found = known_header || !older;
+            assert_eq!(m.rig.svc.safety_halt().is_some(), found, "{what}");
+            if found {
                 assert_eq!(now, before, "{what}");
                 assert_eq!(committed_events(&events), Vec::<u64>::new(), "{what}");
             } else {
@@ -943,21 +945,19 @@ async fn the_oldest_and_the_highest_waiting_commits_are_kept() {
     let _ = std::fs::remove_dir_all(&m.dir);
 }
 
-/// Two certificates of a pull that has ended, the lower one's header missing:
-/// both count, and the lower one's header is the halt when it comes.
+/// Two certificates of a pull, the lower one's header missing: both count, and
+/// the headers of the higher one's block, which leave the lower one out, are
+/// the halt.
 #[tokio::test]
 async fn a_lower_certificate_of_a_pull_is_not_forgotten() {
     let Chain { mut m, three, .. } = chain("pull-lower").await;
     let beside = block_with_qc(4, m.theirs.0, 7, Vec::new());
     let four = block_with_qc(4, three.0, 8, Vec::new());
     m.rig.svc.remember_block(four.0, &four.1);
-    for (view, block) in [(7, beside.0), (8, four.0)] {
+    for (view, block, found) in [(7, beside.0, false), (8, four.0, true)] {
         let qc = commit_qc(&m.rig, view, block);
-        assert!(!m.rig.svc.adopt_pulled_qc(&qc));
+        assert_eq!(m.rig.svc.adopt_pulled_qc(&qc), found);
     }
-    m.rig.svc.enter_after_pull();
-    assert!(m.rig.svc.safety_halt().is_none());
-    m.rig.svc.remember_block(beside.0, &beside.1);
     assert!(crate::safety_halt::load(&m.path).is_some());
     let _ = std::fs::remove_dir_all(&m.dir);
 }
@@ -1234,4 +1234,63 @@ async fn a_pulled_commit_on_another_chain_is_not_executed() {
     assert_eq!(m.rig.el.calls().len(), calls);
     assert!(crate::safety_halt::load(&m.path).is_some());
     let _ = std::fs::remove_dir_all(&m.dir);
+}
+
+/// A commit without its header, then a later one whose headers are here down
+/// to the committed chain and do not hold the first: that shows two chains.
+/// The member halts before the later one moves anything, the checkpoint
+/// included, whether the headers were here before it or came after, also with
+/// a restart between the two commits. Where the headers do hold the first, both
+/// are placed.
+#[tokio::test]
+async fn a_later_commit_shows_the_one_without_a_header_on_another_chain() {
+    for at in 0..8 {
+        let (fits, restart, late) = (at & 1 == 0, at & 2 == 0, at & 4 == 0);
+        let what = format!("fits {fits}, restart {restart}, headers late {late}");
+        let Chain { mut m, two, three, .. } = chain(&format!("left-out-{at}")).await;
+        let four = block_with_qc(4, three.0, 8, Vec::new());
+        let five = block_with_qc(5, four.0, 10, Vec::new());
+        let first = if fits { four.0 } else { block_with_qc(4, three.0, 7, Vec::new()).0 };
+        let qc = commit_qc(&m.rig, 8, first);
+        m.rig.svc.accept_message(decide(qc));
+        drained(&mut m.rig).await;
+        let path = m.path.clone();
+        let ours = m.ours.1.clone();
+        let (mut rig, dir) = if restart {
+            let (rig, _, dir) = again(m, &[&ours, &two.1, &three.1]).await;
+            (rig, dir)
+        } else {
+            (m.rig, m.dir)
+        };
+        drained(&mut rig).await;
+        let before = moved(&rig, &dir);
+        assert_eq!((before.placed, before.last_commit), (Some(three.0), (first, 8)), "{what}");
+        let give = |rig: &mut Rig| {
+            for block in [&five, &four] {
+                rig.svc.remember_block(block.0, &block.1);
+                rig.svc.remember_imported(block.0);
+            }
+        };
+        if !late {
+            give(&mut rig);
+        }
+        let qc = commit_qc(&rig, 10, five.0);
+        rig.svc.accept_message(decide(qc));
+        let mut events = drained(&mut rig).await;
+        if late {
+            assert!(rig.svc.safety_halt().is_none(), "{what}: nothing is shown yet");
+            give(&mut rig);
+            events.extend(drained(&mut rig).await);
+        }
+        assert_eq!(crate::safety_halt::load(&path).is_some(), !fits, "{what}");
+        let after = moved(&rig, &dir);
+        if fits {
+            assert_eq!(after.placed, Some(five.0), "{what}");
+        } else {
+            assert_eq!(committed_events(&events), Vec::<u64>::new(), "{what}");
+            let expected = if late { Moved { lock: after.lock, last_commit: after.last_commit, ..before } } else { before };
+            assert_eq!(after, expected, "{what}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -856,8 +856,8 @@ fn a_prepare_qc_is_compared_before_the_commit_vote_is_recorded() {
 }
 
 /// The commit certificates of pulled blocks count at once: without its
-/// header nothing is signed on a chain that does not hold one, and its header
-/// decides, also after a higher one has moved the lock past it.
+/// header nothing is signed on a chain that does not hold one. Its header
+/// decides, or before that a higher one whose headers leave it out.
 #[test]
 fn a_pulled_certificate_is_offered_before_the_lock_follows_it() {
     for higher in [false, true] {
@@ -865,19 +865,58 @@ fn a_pulled_certificate_is_offered_before_the_lock_follows_it() {
         for (hash, height, parent) in [(A4, 4, A3), (A3, 3, A2), (A2, 2, C)] {
             m.e.note_header_link(hash, height, parent).expect("link");
         }
-        for (view, block) in [(3, X), (4, A3)].into_iter().take(1 + usize::from(higher)) {
-            let qc = m.commit(view, block);
+        let qc = m.commit(3, X);
+        m.e.note_verified_qc_domain(&qc, QcDomain::Commit(B256::ZERO));
+        assert!(!m.e.offer_pulled_commit(&qc));
+        assert!(m.e.adopt_verified_qc(&qc));
+        if higher {
+            let qc = m.commit(4, A3);
             m.e.note_verified_qc_domain(&qc, QcDomain::Commit(B256::ZERO));
-            assert!(!m.e.offer_pulled_commit(&qc));
-            assert!(m.e.adopt_verified_qc(&qc));
-        }
-        if !higher {
+            assert!(m.e.offer_pulled_commit(&qc));
+            assert_eq!(m.e.placed_commit().map(|(hash, ..)| hash), Some(C), "the higher one is not placed");
+        } else {
             let justify = prepare_qc(&m.e, &m.sks, &m.vs, 4, A3);
             assert_eq!((round1(&mut m, justify), round2(&mut m)), (0, 0));
+            m.e.note_header_link(X, 2, S).expect("link");
         }
-        m.e.note_header_link(X, 2, S).expect("link");
         assert!(m.e.committed_head_conflict().is_some(), "higher {higher}");
     }
+}
+
+/// A commit without its header is left out only by a commit of a later view
+/// whose links are whole down to the last placed one: not by an earlier one, not
+/// when it was certified before that placed one, not over a gap, not by a pulled block whose certificate names one above it,
+/// and not when the links meet it.
+#[test]
+fn a_commit_is_left_out_only_by_whole_links_of_a_later_one() {
+    let give = |m: &mut Member, links: &[(B256, u64, B256)], commits: &[(u64, B256)]| {
+        for (hash, height, parent) in links {
+            m.e.note_header_link(*hash, *height, *parent).expect("link");
+        }
+        for (view, block) in commits {
+            let qc = m.commit(*view, *block);
+            m.e.note_verified_commit(*block, qc).expect("the commit");
+        }
+        m.e.committed_head_conflict().map(|found| (found.head.0, found.other))
+    };
+    let whole = [(A4, 4, A3), (A3, 3, A2), (A2, 2, C)];
+    let found = Some((A4, (X, None)));
+    assert_eq!(give(&mut member(1), &whole, &[(5, X), (6, A4)]), found);
+    assert_eq!(give(&mut member(1), &whole, &[(7, X), (6, A4)]), None, "an earlier one");
+    assert_eq!(give(&mut member(1), &whole, &[(1, X), (6, A4)]), None, "certified before the last placed one");
+    let mut m = member(1);
+    assert_eq!(give(&mut m, &whole[..2], &[(5, X), (6, A4)]), None, "a gap");
+    assert_eq!(give(&mut m, &whole[2..], &[]), found, "closed");
+    let mut m = member(1);
+    assert_eq!(give(&mut m, &whole[..1], &[(5, A2), (6, A4)]), None);
+    assert_eq!(give(&mut m, &whole[1..], &[]), None, "met on the way");
+    assert_eq!(m.e.placed_commit().map(|(hash, ..)| hash), Some(A4));
+    let mut m = member(1);
+    assert_eq!(give(&mut m, &whole, &[(5, X)]), None);
+    let anchor = m.commit(9, b(0x5a));
+    m.e.note_verified_commit(A4, anchor).expect("a pulled block");
+    assert!(m.e.committed_head_conflict().is_none(), "X may be above it");
+    assert_eq!(m.e.placed_commit().map(|(hash, ..)| hash), Some(A4));
 }
 
 /// A commit without its header is met on the way down also where the link

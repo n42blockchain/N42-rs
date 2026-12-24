@@ -37,7 +37,8 @@
 //! layer follows no commit that is not on its chain. A commit shown to stand
 //! there is placed also while another one's header is missing: that one is
 //! kept and looked for, and compared with the placed commit as soon as headers
-//! show where it stands. A start knows it again from the checkpoint or the
+//! show where it stands: its own, or those of a later commit, which hold it or
+//! show another chain ([`CommittedHeadRule::left_out`]). A start knows it again from the checkpoint or the
 //! lock when it was the highest.
 //!
 //! A start that finds no commit waits, and any verified commit QC, old or
@@ -196,6 +197,9 @@ pub(super) struct CommittedHeadRule {
     /// The placed commit (module docs), its height and its certificate, which
     /// may name a block above it (a pulled block's).
     placed: Option<(B256, u64, QuorumCertificate)>,
+    /// The last placed commit that was placed with its own certificate, and
+    /// that one's view.
+    certified: Option<(B256, ViewNumber)>,
     /// How far down C's links lead: C and the lowest block reached.
     head_way: Option<(B256, B256)>,
     pending: VecDeque<(B256, QuorumCertificate)>,
@@ -250,6 +254,7 @@ impl Default for CommittedHeadRule {
             head: CommittedHead::Unavailable,
             head_qc: None,
             placed: None,
+            certified: None,
             head_way: None,
             pending: VecDeque::new(),
             wait_lock: None,
@@ -347,6 +352,9 @@ impl CommittedHeadRule {
 
     fn set_placed(&mut self, hash: B256, height: u64, qc: QuorumCertificate) {
         self.changes += 1;
+        if qc.block_hash == hash {
+            self.certified = Some((hash, qc.view));
+        }
         self.placed = Some((hash, height, qc));
     }
 
@@ -380,8 +388,11 @@ impl CommittedHeadRule {
             return true;
         }
         match self.to_placed(block) {
-            Some(Relation::Ancestor | Relation::Extends) => true,
+            Some(Relation::Ancestor) => true,
             Some(Relation::Conflict) => false,
+            // Nothing is added to the chain once two commits contradict.
+            _ if self.conflict.is_some() => false,
+            Some(Relation::Extends) => true,
             _ => self.above_joined_lock(block, *placed),
         }
     }
@@ -427,7 +438,10 @@ impl CommittedHeadRule {
             return;
         };
         match self.relation(hash, height, placed, at, MAX_LINKS as u64) {
-            Relation::Extends => self.set_placed(hash, height, qc.clone()),
+            Relation::Extends => match self.left_out(hash, qc) {
+                Some(other) => self.conflict_with_left_out((hash, height), qc.clone(), other),
+                None => self.set_placed(hash, height, qc.clone()),
+            },
             Relation::Conflict => {
                 let placed_qc = self.placed.as_ref().map(|(_, _, qc)| qc.clone());
                 self.conflict_between((placed, at), placed_qc, (hash, height), qc.clone());
@@ -436,6 +450,42 @@ impl CommittedHeadRule {
                 self.set_placed(hash, height, qc.clone());
             }
             Relation::Ancestor | Relation::Undecided => {}
+        }
+    }
+
+    /// A verified commit without its header that the commit `hash`, about to be
+    /// placed, shows on another chain: it was certified in a view between
+    /// those of the last placed commit and of `hash`, and the links, whole
+    /// between the two, do not meet it. A commit whose certificate names a
+    /// block above it (a pulled one) shows nothing.
+    fn left_out(&self, hash: B256, qc: &QuorumCertificate) -> Option<QuorumCertificate> {
+        let (base, base_view) = self.certified.filter(|_| qc.block_hash == hash)?;
+        let between = |other: &QuorumCertificate| other.view > base_view && other.view < qc.view;
+        let mut missing: Vec<&QuorumCertificate> = self
+            .pending
+            .iter()
+            .chain(&self.aside)
+            .filter(|(other, other_qc)| other_qc.block_hash == *other && between(other_qc) && !self.links.contains_key(other))
+            .map(|(_, other_qc)| other_qc)
+            .collect();
+        if missing.is_empty() {
+            return None;
+        }
+        let mut cursor = hash;
+        while cursor != base {
+            missing.retain(|other| other.block_hash != cursor);
+            (_, cursor) = self.links.get(&cursor).copied()?;
+        }
+        missing.into_iter().max_by_key(|other| other.view).cloned()
+    }
+
+    fn conflict_with_left_out(&mut self, commit: (B256, u64), qc: QuorumCertificate, other: QuorumCertificate) {
+        if self.conflict.is_none() {
+            tracing::error!(target: "n42::cl::committed_head", commit = %commit.0, height = commit.1, view = qc.view,
+                other = %other.block_hash, other_view = other.view,
+                "the headers from a verified commit down to the committed chain do not hold another one certified between them");
+            self.conflict =
+                Some(ChConflict { head: (commit.0, Some(commit.1)), head_qc: Some(qc), other: (other.block_hash, None), other_qc: other });
         }
     }
 

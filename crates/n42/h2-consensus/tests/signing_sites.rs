@@ -3,6 +3,13 @@
 
 //! Every place that signs with the validator's key, with the check that stands
 //! before it. A call that is new, gone or moved to another function fails here.
+//!
+//! It reads the sources and runs nothing. It does not see a check that is
+//! taken away before a listed call: the column names it, the tests of that
+//! check hold it. Nor does it see a signing function that is passed on without
+//! being called (`map(BlsSecretKey::sign)`) or called with its types written
+//! out, a new function that signs under another name (it belongs in `CALLS`),
+//! or a crate that is not in `SOURCES`.
 
 use std::{
     collections::BTreeMap,
@@ -15,7 +22,7 @@ const SOURCES: [&str; 6] =
 
 /// What signs: the key's own calls and the header profile's functions, which
 /// seal with the key they are given.
-const CALLS: [&str; 10] = [
+const CALLS: [&str; 12] = [
     "sign",
     "sign_h2_v4",
     "sign_with_dst",
@@ -23,6 +30,8 @@ const CALLS: [&str; 10] = [
     "seal_header",
     "gov5_h2_header_for_view",
     "gov5_h2_header_for_view_with_qc",
+    "normalize_to_gov5_h2",
+    "normalize_to_gov5_h2_from_header",
     "normalize_to_gov5_h2_with_header",
     "normalize_to_gov5_h2_with_header_with_qc",
     "normalize_to_gov5_h2_from_header_with_qc",
@@ -91,12 +100,22 @@ fn code(text: &str) -> String {
     }
     let mut text = String::from_utf8_lossy(&out).into_owned();
     while let Some(from) = text.find("#[cfg(test)]") {
-        // The next item: up to its `;` or its closing brace.
-        let mut depth = 0;
+        // What it stands on: up to the `;` or the closing brace of an item, the
+        // comma after a field or an arm, or the brace that ends those.
+        let (mut braces, mut inner) = (0, 0);
         let mut end = text.len();
+        let bytes = text.as_bytes();
         for (index, byte) in text.bytes().enumerate().skip(from) {
-            depth += i32::from(byte == b'{') - i32::from(byte == b'}');
-            if depth == 0 && (byte == b';' || byte == b'}') {
+            braces += i32::from(byte == b'{') - i32::from(byte == b'}');
+            if braces < 0 {
+                end = index;
+                break;
+            }
+            if braces == 0 {
+                let arrow = byte == b'>' && matches!(bytes[index - 1], b'-' | b'=');
+                inner += i32::from(matches!(byte, b'(' | b'[' | b'<')) - i32::from(matches!(byte, b')' | b']' | b'>') && !arrow);
+            }
+            if braces == 0 && (byte == b';' || byte == b'}' || byte == b',') && inner == 0 {
                 end = index + 1;
                 break;
             }
@@ -201,8 +220,18 @@ fn four() {
     key
         .sign(&m)
 }
+struct Five {
+    #[cfg(test)]
+    seen: HashMap<u8, fn(u8, u8) -> u8>,
+    kept: u8,
+}
+fn six() { key.sign(&m); let five = Five { #[cfg(test)] seen: HashMap::new(), kept: 1 }; key.sign(&m); }
+fn seven() { let five = Five { kept: 1, #[cfg(test)] seen: HashMap::new() }; key.sign(&m); }
+#[cfg(test)]
+fn eight(a: u8, b: u8) -> Result<u8, u8> { if a < b { key.sign(&m); } Ok(a) }
+fn nine() { normalize_to_gov5_h2(&key); }
 "#;
     let found = sites(&code(text));
-    let expected = [("one", 2), ("one", 2), ("two", 4), ("four", 9)];
+    let expected = [("one", 2), ("one", 2), ("two", 4), ("four", 9), ("six", 16), ("six", 16), ("seven", 17), ("nine", 20)];
     assert_eq!(found, expected.map(|(function, line)| (function.to_owned(), line)));
 }

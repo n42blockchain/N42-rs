@@ -9,7 +9,8 @@
 //!    every ancestor. Later commits, whose blocks may be on their way, change
 //!    nothing about it.
 //! 2. Every message that had arrived by then is handled, wherever it waits:
-//!    in the transport, for its connection's budget or its second, in a check,
+//!    in the transport, for its verdict on a block's body, for its connection's
+//!    budget or its second, in a check,
 //!    behind a check of the same bytes, or as the certificate in the header of
 //!    a block that waits. What comes later delays nothing ([`Checks::mark`]).
 //! 3. The checkpoint is written, then the floor, raised over every view those
@@ -212,16 +213,27 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Handles what the transport holds, until nothing came for a moment, so
     /// that what is still in a connection's task comes too. A peer may never
     /// stop sending: all that had arrived is taken too once the transport was
-    /// found empty, or once as many events are taken as it can hold. `false`
-    /// when none of that happened in time. Beside it, whether any was handled.
+    /// found empty, or once as many events are taken as it can hold, if no body
+    /// that had arrived is still being judged there: its header may hold a
+    /// certificate. `false` when that did not happen in time. Beside it, whether
+    /// any was handled.
     async fn take_what_arrived(&mut self, events: &mut Vec<ServiceEvent>) -> Result<(bool, bool), ServiceError> {
         const QUIET: Duration = Duration::from_millis(100);
         const AT_MOST: Duration = Duration::from_secs(5);
         let end = Instant::now() + AT_MOST;
+        let bodies = self.transport.body_mark();
+        // Since when none of them waits. Where one did, the event of the last verdict
+        // may be on its way for a moment more.
+        let waited = self.transport.bodies_wait_before(bodies);
+        let mut judged = (!waited).then(Instant::now);
+        let came = |judged: Option<Instant>| judged.is_some_and(|at| !waited || at.elapsed() >= QUIET);
         let (mut was_empty, mut took) = (false, false);
         for _ in 0..TRANSPORT_HOLDS {
+            if judged.is_none() && !self.transport.bodies_wait_before(bodies) {
+                judged = Some(Instant::now());
+            }
             if Instant::now() >= end {
-                return Ok((was_empty, took));
+                return Ok((was_empty && came(judged), took));
             }
             // Unconstrained: a spent task budget is not an empty transport.
             let held = tokio::task::unconstrained(async {
@@ -237,7 +249,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                     was_empty = true;
                     match tokio::time::timeout(QUIET, self.transport.next_event()).await {
                         Ok(event) => event,
-                        Err(_) => return Ok((true, took)),
+                        Err(_) if judged.is_some() => return Ok((true, took)),
+                        Err(_) => continue,
                     }
                 }
             };
@@ -247,7 +260,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.handle_output(output, events).await?;
             }
         }
-        Ok((true, took))
+        Ok((came(judged), took))
     }
 
     /// Lets the floor cover the certificates in the headers of blocks that

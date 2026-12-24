@@ -27,7 +27,7 @@
 //! view at most. Any other is ignored before it takes a place and marks nobody.
 //! Pushes and answers know no window.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use alloy_primitives::{keccak256, Address, Bytes, B256};
@@ -444,6 +444,56 @@ pub(crate) enum NotTaken {
     },
 }
 
+/// The bodies taken to be judged whose verdict is not handed up yet, in the
+/// order they came. Shared with the caller's side of the transport.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct UnderWay(Arc<Mutex<Taken>>);
+
+#[derive(Debug, Default)]
+struct Taken {
+    /// The place of the next one.
+    next: u64,
+    places: BTreeSet<u64>,
+}
+
+impl UnderWay {
+    fn taken(&self) -> std::sync::MutexGuard<'_, Taken> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Gives the next body its place until the guard is dropped.
+    pub(crate) fn enter(&self) -> Place {
+        let mut taken = self.taken();
+        let place = taken.next;
+        taken.next += 1;
+        taken.places.insert(place);
+        Place { of: self.clone(), place }
+    }
+
+    /// Behind every body taken so far.
+    pub(crate) fn mark(&self) -> u64 {
+        self.taken().next
+    }
+
+    /// Whether a body before `mark` is under way.
+    pub(crate) fn before(&self, mark: u64) -> bool {
+        self.taken().places.first().is_some_and(|place| *place < mark)
+    }
+}
+
+/// The place of one body in [`UnderWay`].
+#[derive(Debug)]
+pub(crate) struct Place {
+    of: UnderWay,
+    place: u64,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.of.taken().places.remove(&self.place);
+    }
+}
+
 struct Job {
     peer: PeerId,
     origin: Origin,
@@ -451,6 +501,7 @@ struct Job {
     data: Bytes,
     /// What it counts for.
     bytes: usize,
+    place: Place,
 }
 
 /// The bodies of one peer.
@@ -538,6 +589,9 @@ pub(crate) enum PassOn {
     Again,
 }
 
+/// What comes back of a judged body, with its place among those under way.
+type Verdict = (Judged, Place);
+
 /// The bodies waiting for a verdict; see the module docs.
 pub(crate) struct BodyChecks {
     rules: Arc<HeaderRules>,
@@ -556,7 +610,8 @@ pub(crate) struct BodyChecks {
     window: ViewWindow,
     passed: Passed,
     started: u64,
-    back: (mpsc::UnboundedSender<Judged>, mpsc::UnboundedReceiver<Judged>),
+    under_way: UnderWay,
+    back: (mpsc::UnboundedSender<Verdict>, mpsc::UnboundedReceiver<Verdict>),
 }
 
 impl BodyChecks {
@@ -576,8 +631,14 @@ impl BodyChecks {
             window: ViewWindow::default(),
             passed: Passed::default(),
             started: 0,
+            under_way: UnderWay::default(),
             back: mpsc::unbounded_channel(),
         }
+    }
+
+    /// The bodies here, for the caller's side of the transport.
+    pub(crate) fn under_way(&self) -> UnderWay {
+        self.under_way.clone()
     }
 
     /// Bounds the views of the topic by `window`.
@@ -701,7 +762,7 @@ impl BodyChecks {
             self.bytes += bytes;
         }
         *load.of(kind) += 1;
-        let job = Job { peer, origin, data, bytes };
+        let job = Job { peer, origin, data, bytes, place: self.under_way.enter() };
         if kind == Kind::Answer {
             self.waiting.push_front(job);
         } else {
@@ -749,7 +810,7 @@ impl BodyChecks {
 
     /// The next verdict. Cancel safe.
     pub(crate) async fn next(&mut self) -> Judged {
-        let Some(judged) = self.back.1.recv().await else {
+        let Some((judged, _place)) = self.back.1.recv().await else {
             // Never: `self` holds a sender.
             return std::future::pending().await;
         };
@@ -784,14 +845,14 @@ impl BodyChecks {
             let (rules, profile, known, back) =
                 (Arc::clone(&self.rules), self.profile, Arc::clone(&self.known), self.back.0.clone());
             tokio::task::spawn_blocking(move || {
-                let Job { peer, origin, data, bytes } = job;
+                let Job { peer, origin, data, bytes, place } = job;
                 // A panic must not keep the peer's share for ever.
                 let verdict = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     judge_delivered(&origin, data, profile, &rules, &known)
                 }))
                 .unwrap_or_else(|_| BodyVerdict::Unjudged("the check did not finish", Bytes::new()));
                 // The receiver is gone when the transport is: nothing is owed.
-                let _ = back.send(Judged { peer, origin, verdict, bytes });
+                let _ = back.send((Judged { peer, origin, verdict, bytes }, place));
             });
         }
     }

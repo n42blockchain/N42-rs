@@ -160,6 +160,60 @@ async fn the_floor_covers_the_certificate_in_a_waiting_blocks_header() {
     assert_eq!(end_of(&mut rig).await, VoteFloor::At(45));
 }
 
+/// And for the one in a body that the transport still judges: the try waits for
+/// the verdict, and gives up while there is none. One that comes after the mark
+/// is not waited for.
+#[tokio::test]
+async fn the_floor_covers_the_certificate_in_a_body_that_is_judged() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let judged = rig.svc.transport.body_holder_for_tests()();
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    assert!(!ended(&rig) && rig.svc.floor_mark.is_none(), "it is not judged yet");
+
+    let mut extra = n42_h2_consensus::HeaderExtra::for_view(43);
+    extra.qc = n42_h2_wire::h2_wire::encode_h2_qc(&qc(&rig, 42, B256::repeat_byte(0x71))).expect("wire");
+    let mut header = Header::default();
+    header.number = 9;
+    header.extra_data = extra.encode();
+    let mut held = Some(judged);
+    let end = async {
+        steps_for(&mut rig, Duration::from_millis(900), ended).await;
+        assert!(!ended(&rig), "the next try waits too");
+        // What the verdict lets through, then the place is free.
+        rig.svc.remember_block(header.hash_slow(), &header);
+        held = None;
+        end_of(&mut rig).await
+    };
+    assert_eq!(end.await, VoteFloor::At(43));
+    assert!(held.is_none());
+}
+
+/// Bodies that keep coming do not hold the end up: those before the mark are
+/// judged one after the other.
+#[tokio::test]
+async fn bodies_that_keep_coming_do_not_hold_the_end_up() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready(dir.path()).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let hold = rig.svc.transport.body_holder_for_tests();
+    let bodies = tokio::spawn(async move {
+        // Two at any time, a new one before the oldest goes.
+        let mut held = std::collections::VecDeque::from([hold()]);
+        let mut stopped = std::pin::pin!(stopped);
+        loop {
+            held.push_back(hold());
+            if tokio::time::timeout(Duration::from_millis(150), &mut stopped).await.is_ok() {
+                return;
+            }
+            held.pop_front();
+        }
+    });
+    assert_eq!(end_of(&mut rig).await, VoteFloor::At(34));
+    let _ = stop.send(());
+    bodies.await.expect("it ran");
+}
+
 /// One member never stops sending, each message under a budget long used up.
 /// What comes after the mark does not hold the end up.
 #[tokio::test]

@@ -2765,6 +2765,8 @@ pub struct H2V4Transport {
     /// Profile 1: the views the transport judges staleness and the block
     /// topic by.
     views: Option<crate::body_check::ViewWindow>,
+    /// The bodies being judged.
+    bodies: crate::body_check::UnderWay,
     /// The configured fleet members' peer ids (static).
     fleet_peers: Vec<PeerId>,
     /// The connection allowlist's counters, when it is configured.
@@ -2805,6 +2807,7 @@ impl H2V4Transport {
             views,
             fleet_peers: core.fleet_peer_ids(),
             allowlist_stats: core.allowlist_stats(),
+            bodies: core.bodies.as_ref().map(BodyChecks::under_way).unwrap_or_default(),
             order: Default::default(),
             inner: Inner::Inline(Box::new(core)),
         })
@@ -2828,6 +2831,7 @@ impl H2V4Transport {
             views,
             fleet_peers: core.fleet_peer_ids(),
             allowlist_stats: core.allowlist_stats(),
+            bodies: core.bodies.as_ref().map(BodyChecks::under_way).unwrap_or_default(),
             order: Default::default(),
             inner: Inner::OffLoop(crate::pump::OffLoop::spawn(core)),
         })
@@ -3328,6 +3332,26 @@ impl H2V4Transport {
     /// one the highest certificate names.
     pub fn keep_bodies(&mut self, named: [Option<B256>; 2], waiting: impl Iterator<Item = B256>) {
         self.order.keep_bodies(named, waiting);
+    }
+
+    /// Behind every body that has arrived and is judged before it comes as an
+    /// event; for [`Self::bodies_wait_before`].
+    pub fn body_mark(&self) -> u64 {
+        self.bodies.mark()
+    }
+
+    /// Whether a body that had arrived by `mark` is still being judged, or waits
+    /// for it. Once none is, what became of them is on its way as events.
+    pub fn bodies_wait_before(&self, mark: u64) -> bool {
+        self.bodies.before(mark)
+    }
+
+    /// Each call is a body that is being judged until what it returns is
+    /// dropped. For the consumer's tests of its own loop.
+    #[doc(hidden)]
+    pub fn body_holder_for_tests(&self) -> impl Fn() -> Box<dyn std::any::Any + Send> + Send + 'static {
+        let bodies = self.bodies.clone();
+        move || Box::new(bodies.enter())
     }
 
     /// Puts `event` behind what was read ahead, as if the network had brought

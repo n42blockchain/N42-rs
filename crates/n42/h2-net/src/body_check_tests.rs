@@ -203,6 +203,41 @@ async fn a_peer_has_its_share_of_pushes_and_answers_are_always_taken() {
     assert!(checks.take(busy, push(), rlp).is_ok());
 }
 
+/// A body is under way from its arrival until its verdict is taken, wherever it
+/// waits, or until it is forgotten. One that came after a mark is not before it.
+#[tokio::test]
+async fn a_body_is_under_way_until_its_verdict_is_taken() {
+    let mut checks = BodyChecks::new(Arc::new(rules()), PROFILE).with_window(window(0, 5));
+    let here = checks.under_way();
+    let rlp = body(&header(5, GAS_LIMIT, &txs(1), leader(5)), &txs(1));
+    assert!(!here.before(here.mark()));
+    let peer = PeerId::random();
+    for _ in 0..PUSHES_PER_PEER {
+        assert!(checks.take(peer, push(), rlp.clone()).is_ok());
+    }
+    let mark = here.mark();
+    assert!(checks.take(peer, push(), rlp.clone()).is_err(), "one that gives way has no place");
+    assert_eq!(here.mark(), mark);
+    let hash = B256::repeat_byte(3);
+    let asked = PeerId::random();
+    for n in [4, 5, 3] {
+        let origin = Origin::Fetched { hash: B256::repeat_byte(n), fork_digest: [0; 4] };
+        assert!(checks.take(asked, origin, rlp.clone()).is_ok());
+    }
+    // One peer's third is not started before a verdict is taken.
+    let with_it = here.mark();
+    let one_less = checks.waiting.len() - 1;
+    checks.forget_answers(&hash);
+    assert_eq!(checks.waiting.len(), one_less);
+    for left in (0..PUSHES_PER_PEER + 2).rev() {
+        assert!(here.before(with_it));
+        verdicts(&mut checks, 1).await;
+        assert_eq!(here.before(with_it), left > 0);
+    }
+    assert!(checks.take(peer, push(), rlp).is_ok());
+    assert!(!here.before(mark) && here.before(here.mark()));
+}
+
 /// The header of [`header`] with `salt` in it, sealed by member `signer`.
 fn salted(salt: u64, signer: usize) -> N42Header {
     let mut salted = header(5, GAS_LIMIT, &txs(1), signer);

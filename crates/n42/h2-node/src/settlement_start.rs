@@ -176,11 +176,11 @@ pub async fn read_el_head<E: ExecutionLayer>(el: &E) -> Result<(u64, B256), ElEr
         .latest_block_number()
         .await?
         .ok_or_else(|| ElError::new("the execution layer reports no head"))?;
-    let block = el
-        .block_by_number(number)
+    let header = el
+        .header_by_number(number)
         .await?
         .ok_or_else(|| ElError::new(format!("the execution layer does not serve its head block {number}")))?;
-    Ok((number, block.header.hash_slow()))
+    Ok((number, header.hash_slow()))
 }
 
 /// The execution layer's head for the vote-floor checks

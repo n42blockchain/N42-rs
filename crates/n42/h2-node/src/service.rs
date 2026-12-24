@@ -873,6 +873,10 @@ pub struct H2Service<E> {
     /// went without an answer.
     layer_asked: Option<committed_head::LayerAsked>,
     layer_unanswered: Option<std::time::Instant>,
+    /// Whether a read of the layer's chain is waited for as long as it takes:
+    /// until the start is done.
+    layer_patient: bool,
+    layer_pace: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     committed_head_asked: Option<std::time::Instant>,
     /// The walk from the lock's block down that the start still owes.
     committed_head_lock: Option<committed_head::HeadWalk>,
@@ -2717,6 +2721,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             committed_head_held: None,
             layer_asked: None,
             layer_unanswered: None,
+            layer_patient: true,
+            layer_pace: std::sync::Arc::default(),
             committed_head_asked: None,
             committed_head_lock: None,
             committed_head_withheld: None,
@@ -4151,6 +4157,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.retry_halt_persist();
         if !self.committed_head_started {
             Box::pin(self.start_committed_head()).await;
+            self.layer_patient = false;
         }
         self.halt_on_found_conflict();
         // Boxed: the step future is near the limit of a test thread's stack.
@@ -8562,8 +8569,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.safety_halt.is_some() {
             return false;
         }
-        let el = self.driver.execution_layer_arc();
-        if Self::el_canonical(&el, number, block_hash).await {
+        let layer = committed_head::Layer { el: self.driver.execution_layer_arc(), pace: None };
+        if layer.canonical(number, block_hash).await {
             return true;
         }
         let current = self.block_numbers.get(&self.driver.head()).copied();
@@ -8574,7 +8581,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             warn!(target: "n42.h2.node", number, ?block_hash, %err, "forkchoice to a pulled block executed before failed; its height is not advertised");
             return false;
         }
-        Self::el_canonical(&el, number, block_hash).await
+        layer.canonical(number, block_hash).await
     }
 
     /// A live commit, for the sync importer: recorded against the anchors

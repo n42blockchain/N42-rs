@@ -85,6 +85,94 @@ const LAYER_LINKS: usize = 16_384;
 /// The most headers one answer of the layer brings.
 const LAYER_HEADERS: usize = 512;
 
+/// How long this loop waits for one answer of the execution layer in the looks
+/// below, and how long it goes without them after one that did not come.
+const LOOK_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
+const LOOK_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Until when the execution layer is not asked, after an answer that did not
+/// come in time.
+type Pace = std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>;
+
+/// The execution layer as the rule reads it: headers only, and what does not
+/// come is as what is not there. With a `pace` no answer is waited for longer
+/// than [`LOOK_LIMIT`].
+pub(super) struct Layer<E> {
+    pub(super) el: std::sync::Arc<E>,
+    pub(super) pace: Option<Pace>,
+}
+
+impl<E: ExecutionLayer> Layer<E> {
+    async fn ask<T>(&self, answer: impl std::future::Future<Output = Result<T, n42_h2_execution::ElError>>) -> Option<T> {
+        let Some(pace) = &self.pace else { return answer.await.ok() };
+        let until = || pace.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if until().is_some_and(|until| std::time::Instant::now() < until) {
+            return None;
+        }
+        if let Ok(answer) = tokio::time::timeout(LOOK_LIMIT, answer).await {
+            return answer.ok();
+        }
+        debug!(target: "n42.h2.node", "the execution layer did not answer about its chain in time; it is not asked for a while");
+        *until() = Some(std::time::Instant::now() + LOOK_PAUSE);
+        None
+    }
+
+    /// The header of `hash`, when the layer's block hashes to it.
+    async fn header(&self, hash: B256) -> Option<Header> {
+        self.ask(self.el.header_by_hash(hash)).await.flatten().filter(|header| header.hash_slow() == hash)
+    }
+
+    /// The hash of the block the layer's chain has at `number`.
+    async fn row(&self, number: u64) -> Option<B256> {
+        self.ask(self.el.header_by_number(number)).await.flatten().map(|header| header.hash_slow())
+    }
+
+    /// Whether the layer's chain has `hash` at `number`: what it serves by
+    /// number, not only by hash.
+    pub(super) async fn canonical(&self, number: u64, hash: B256) -> bool {
+        self.row(number).await == Some(hash)
+    }
+
+    /// Whether the layer's chain holds `top` and `low` (each a hash and its
+    /// height): `None` when it does not hold `top` or cannot say.
+    /// `top` is compared by hash before and after `low` is read, and `low`
+    /// once more after that: when the layer's chain has another block at
+    /// either height in between, the rows say nothing. For a commit set
+    /// aside, `top` is the committed head itself; for the first commit after
+    /// a start, a block of the lock's chain. That commit and the lock stay
+    /// compared by the headers between them, whatever the rows said.
+    pub(super) async fn joins(&self, low: (B256, u64), top: (B256, u64)) -> Option<bool> {
+        if !self.canonical(top.1, top.0).await {
+            return None;
+        }
+        let row = self.row(low.1).await?;
+        (self.canonical(top.1, top.0).await && self.canonical(low.1, row).await).then_some(row == low.0)
+    }
+
+    /// The highest of `links` (a chain from the top down, each with its height)
+    /// that the layer's chain holds. It holds whatever is below that one too, so
+    /// a few requests find it.
+    async fn highest_held(&self, links: &[(B256, u64)]) -> Option<(B256, u64)> {
+        let last = links.len().checked_sub(1)?;
+        if self.canonical(links[0].1, links[0].0).await {
+            return Some(links[0]);
+        }
+        if !self.canonical(links[last].1, links[last].0).await {
+            return None;
+        }
+        let (mut above, mut held) = (0, last);
+        while held - above > 1 {
+            let middle = above + (held - above) / 2;
+            if self.canonical(links[middle].1, links[middle].0).await {
+                held = middle;
+            } else {
+                above = middle;
+            }
+        }
+        Some(links[held])
+    }
+}
+
 /// What the execution layer is asked: which of `commits` it holds below
 /// `block`. `links`: the blocks from there down whose headers are here, each
 /// with its height; `below` is the one under them.
@@ -122,54 +210,33 @@ impl LayerQuestion {
     /// has executed is on that chain only once its head was moved there: from
     /// the lowest link on, the headers are read by hash down to one that is.
     async fn ask<E: ExecutionLayer>(self, el: std::sync::Arc<E>, answer: &mut LayerAnswer) {
-        let mut top = self.highest_held(&el).await;
+        let layer = Layer { el, pace: None };
+        let mut top = layer.highest_held(&self.links).await;
         let mut below = self.below;
         while top.is_none() && answer.headers.len() < LAYER_HEADERS && !self.commits.iter().any(|(hash, height)| *hash == below && height.is_some()) {
-            let Some(header) = H2Service::el_header(std::sync::Arc::clone(&el), below).await else { break };
+            let Some(header) = layer.header(below).await else { break };
             let (hash, number) = (below, header.number);
             below = header.parent_hash;
             answer.headers.push((hash, header));
-            top = H2Service::el_canonical(&el, number, hash).await.then_some((hash, number));
+            top = layer.canonical(number, hash).await.then_some((hash, number));
         }
         for (commit, height) in &self.commits {
             let known = height.or_else(|| answer.headers.iter().find(|(hash, _)| hash == commit).map(|(_, header)| header.number));
             let height = match known {
                 Some(height) => height,
                 None => {
-                    let Some(header) = H2Service::el_header(std::sync::Arc::clone(&el), *commit).await else { continue };
+                    let Some(header) = layer.header(*commit).await else { continue };
                     let height = header.number;
                     answer.headers.push((*commit, header));
                     height
                 }
             };
             if let Some(top) = top.filter(|(_, at)| *at >= height)
-                && H2Service::el_joins(&el, (*commit, height), top).await == Some(true)
+                && layer.joins((*commit, height), top).await == Some(true)
             {
                 answer.rows.push((top.0, *commit));
             }
         }
-    }
-
-    /// The highest of the links the layer's chain holds. It holds whatever is
-    /// below that one too, so a few requests find it.
-    async fn highest_held<E: ExecutionLayer>(&self, el: &std::sync::Arc<E>) -> Option<(B256, u64)> {
-        let last = self.links.len().checked_sub(1)?;
-        let (mut above, mut held) = (0, last);
-        if H2Service::el_canonical(el, self.links[0].1, self.links[0].0).await {
-            return Some(self.links[0]);
-        }
-        if !H2Service::el_canonical(el, self.links[last].1, self.links[last].0).await {
-            return None;
-        }
-        while held - above > 1 {
-            let middle = above + (held - above) / 2;
-            if H2Service::el_canonical(el, self.links[middle].1, self.links[middle].0).await {
-                held = middle;
-            } else {
-                above = middle;
-            }
-        }
-        Some(self.links[held])
     }
 }
 
@@ -678,7 +745,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         let mut cursor = placed;
         for _ in 0..=START_WALK {
-            let Some(header) = Self::el_header(self.driver.execution_layer_arc(), cursor).await else {
+            let Some(header) = self.layer().header(cursor).await else {
                 let Some(parent) = self.engine.linked_parent(&cursor) else { break };
                 cursor = parent;
                 continue;
@@ -712,7 +779,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         let height = match marker.height {
             Some(height) => height,
-            None => match Self::el_header(self.driver.execution_layer_arc(), marker.hash).await {
+            None => match self.layer().header(marker.hash).await {
                 Some(header) => header.number,
                 None => return,
             },
@@ -860,15 +927,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         true
     }
 
-    /// The header of `hash` from the execution layer, when it hashes to it.
-    async fn el_header(el: std::sync::Arc<E>, hash: B256) -> Option<Header> {
-        el.header_by_hash(hash).await.ok().flatten().filter(|header| header.hash_slow() == hash)
-    }
-
-    /// Whether the execution layer's chain has `hash` at `number`: what it
-    /// serves by number, not only by hash.
-    pub(super) async fn el_canonical(el: &std::sync::Arc<E>, number: u64, hash: B256) -> bool {
-        matches!(el.header_by_number(number).await, Ok(Some(header)) if header.hash_slow() == hash)
+    /// The execution layer for a read this loop waits for: at a start, before
+    /// anything is signed, as long as it takes, later no longer than
+    /// [`LOOK_LIMIT`].
+    pub(super) fn layer(&self) -> Layer<E> {
+        Layer { el: self.driver.execution_layer_arc(), pace: (!self.layer_patient).then(|| std::sync::Arc::clone(&self.layer_pace)) }
     }
 
     /// Notes the hash-checked links from `from` down to height `down_to` or
@@ -878,7 +941,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let mut cursor = from;
         let mut top = None;
         for _ in 0..=START_WALK {
-            let header = Self::el_header(self.driver.execution_layer_arc(), cursor).await?;
+            let header = self.layer().header(cursor).await?;
             top.get_or_insert(header.number);
             if let Err(err) = self.engine.note_header_link(cursor, header.number, header.parent_hash) {
                 report_engine_error(&err, "committed-head link", &mut self.fatal);
@@ -942,7 +1005,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             };
             let header = match self.block_headers.get(&missing).cloned() {
                 Some(header) => Some(header),
-                None => Self::el_header(self.driver.execution_layer_arc(), missing).await,
+                None => self.layer().header(missing).await,
             };
             match header {
                 Some(header) => self.note_wanted_header(missing, &header),
@@ -1029,15 +1092,15 @@ impl<E: ExecutionLayer> H2Service<E> {
         let CommittedHead::Known { hash, height } = self.engine.committed_head() else {
             return;
         };
-        let el = self.driver.execution_layer_arc();
+        let layer = self.layer();
         for (aside, known) in self.engine.committed_head_aside() {
             let Some(at) = known else {
-                if let Some(header) = Self::el_header(std::sync::Arc::clone(&el), aside).await {
+                if let Some(header) = layer.header(aside).await {
                     self.note_committed_head_link(aside, &header);
                 }
                 continue;
             };
-            if let Some(on_chain) = Self::el_joins(&el, (aside, at), (hash, height)).await
+            if let Some(on_chain) = layer.joins((aside, at), (hash, height)).await
                 && let Err(err) = self.engine.settle_committed_head_aside(aside, on_chain)
             {
                 report_engine_error(&err, "committed-head aside", &mut self.fatal);
@@ -1096,7 +1159,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             };
             let header = match self.block_headers.get(&cursor).filter(|header| header.hash_slow() == cursor).cloned() {
                 Some(header) => Some(header),
-                None => Self::el_header(self.driver.execution_layer_arc(), cursor).await,
+                None => self.layer().header(cursor).await,
             };
             let Some(header) = header else {
                 // A withheld certificate's own block has its own asking, less
@@ -1128,9 +1191,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// lock's block down are read by [`Self::walk_from_lock`].
     async fn seek_first_commit(&mut self, now: std::time::Instant) {
         if let Some((commits, lock)) = self.engine.first_commit_undecided() {
-            let el = self.driver.execution_layer_arc();
+            let layer = self.layer();
             for (hash, height) in commits {
-                if self.row_above(&el, lock, (hash, height)).await.is_some()
+                if self.row_above(&layer, lock, (hash, height)).await.is_some()
                     && let Err(err) = self.engine.admit_first_commit(hash)
                 {
                     report_engine_error(&err, "first commit", &mut self.fatal);
@@ -1204,15 +1267,15 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// links held.
     // Shared, the borrow would make the step's future not `Send`.
     #[allow(clippy::needless_pass_by_ref_mut)]
-    async fn row_above(&mut self, el: &std::sync::Arc<E>, lock: B256, commit: (B256, u64)) -> Option<B256> {
+    async fn row_above(&mut self, layer: &Layer<E>, lock: B256, commit: (B256, u64)) -> Option<B256> {
+        let mut links = Vec::new();
         let mut cursor = lock;
         while let Some((height, parent)) = self.engine.header_link(&cursor).filter(|(height, _)| *height >= commit.1) {
-            if let Some(joined) = Self::el_joins(el, commit, (cursor, height)).await {
-                return joined.then_some(cursor);
-            }
+            links.push((cursor, height));
             cursor = parent;
         }
-        None
+        let top = layer.highest_held(&links).await?;
+        layer.joins(commit, top).await?.then_some(top.0)
     }
 
     /// Asks the execution layer's chain about the commits that hold back the
@@ -1359,23 +1422,23 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// none. `false`: that chain holds the two apart, and neither is taken:
     /// votes wait until the headers decide.
     async fn take_start_commit(&mut self, anchor: Option<QuorumCertificate>, checkpoint: Option<QuorumCertificate>) -> bool {
-        let el = self.driver.execution_layer_arc();
+        let layer = self.layer();
         let mut base = match anchor {
             Some(qc) => {
                 let height = match self.engine.header_link(&qc.block_hash) {
                     Some((height, _)) => Some(height),
-                    None => Self::el_header(std::sync::Arc::clone(&el), qc.block_hash).await.map(|header| header.number),
+                    None => layer.header(qc.block_hash).await.map(|header| header.number),
                 };
                 height.map(|height| (qc, height))
             }
             None => None,
         };
         if let Some(qc) = checkpoint.filter(|qc| base.as_ref().is_none_or(|(anchor, _)| qc.view > anchor.view))
-            && let Some(header) = Self::el_header(std::sync::Arc::clone(&el), qc.block_hash).await
-            && Self::el_canonical(&el, header.number, qc.block_hash).await
+            && let Some(header) = layer.header(qc.block_hash).await
+            && layer.canonical(header.number, qc.block_hash).await
         {
             let joined = match &base {
-                Some((anchor, height)) => Self::el_joins(&el, (anchor.block_hash, *height), (qc.block_hash, header.number)).await,
+                Some((anchor, height)) => layer.joins((anchor.block_hash, *height), (qc.block_hash, header.number)).await,
                 None => Some(true),
             };
             if let Some((anchor, height)) = base.as_ref().filter(|_| joined == Some(false)) {
@@ -1405,22 +1468,6 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
-    /// Whether the execution layer's chain holds `top` and `low` (each a hash
-    /// and its height): `None` when it does not hold `top` or cannot say.
-    /// `top` is compared by hash before and after `low` is read, and `low`
-    /// once more after that: when the layer's chain has another block at
-    /// either height in between, the rows say nothing. For a commit set
-    /// aside, `top` is the committed head itself; for the first commit after
-    /// a start, a block of the lock's chain. That commit and the lock stay
-    /// compared by the headers between them, whatever the rows said.
-    pub(super) async fn el_joins(el: &std::sync::Arc<E>, low: (B256, u64), top: (B256, u64)) -> Option<bool> {
-        if !Self::el_canonical(el, top.1, top.0).await {
-            return None;
-        }
-        let row = el.header_by_number(low.1).await.ok().flatten()?.hash_slow();
-        (Self::el_canonical(el, top.1, top.0).await && Self::el_canonical(el, low.1, row).await).then_some(row == low.0)
-    }
-
     /// Reads the execution layer's chain from `head` down to the first block a
     /// header above names as committed, a block of `known` or genesis: at most
     /// [`START_WALK`] headers, their links noted. Adds the verified commit QCs
@@ -1438,7 +1485,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             if cursor == genesis && genesis != B256::ZERO {
                 return unread.map_or(Ok(HeadChain::Genesis), Err);
             }
-            let Some(header) = Self::el_header(self.driver.execution_layer_arc(), cursor).await else {
+            let Some(header) = self.layer().header(cursor).await else {
                 return if known.contains(&cursor) {
                     Ok(HeadChain::Joined)
                 } else {
@@ -1491,13 +1538,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         known: &[B256],
         found: &mut Vec<QuorumCertificate>,
     ) -> (Option<u64>, Option<(u64, B256)>, Result<HeadChain, String>) {
-        let el = self.driver.execution_layer_arc();
-        match crate::settlement_start::read_el_head(&*el).await {
+        let layer = self.layer();
+        let head = layer.ask(async { Ok(crate::settlement_start::read_el_head(&*layer.el).await) }).await;
+        match head.unwrap_or_else(|| Err(n42_h2_execution::ElError::new("no answer in time"))) {
             Ok((0, hash)) => (Some(0), Some((0, hash)), Ok(HeadChain::Genesis)),
             Ok((number, hash)) => (Some(number), Some((number, hash)), self.head_chain(hash, known, found).await),
             // The layer's height alone decides "at block 0" (a layer that does
             // not serve its genesis block still reports its height).
-            Err(err) => match el.latest_block_number().await.ok().flatten() {
+            Err(err) => match layer.ask(layer.el.latest_block_number()).await.flatten() {
                 Some(0) => (Some(0), None, Ok(HeadChain::Genesis)),
                 number => (number, None, Err(format!("its head could not be read: {err}"))),
             },
@@ -1575,10 +1623,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// What lies deeper is compared on the execution layer's chain
     /// ([`Self::settle_committed_head_aside`]).
     async fn link_sources(&mut self, sources: &[(&'static str, QuorumCertificate)]) {
-        let el = self.driver.execution_layer_arc();
+        let layer = self.layer();
         let mut held = Vec::new();
         for (what, qc) in sources {
-            if let Some(header) = Self::el_header(std::sync::Arc::clone(&el), qc.block_hash).await {
+            if let Some(header) = layer.header(qc.block_hash).await {
                 self.note_committed_head_link(qc.block_hash, &header);
             }
             match self.engine.header_link(&qc.block_hash).map(|(height, _)| height) {
@@ -1641,18 +1689,18 @@ impl<E: ExecutionLayer> H2Service<E> {
         let Some((placed, top, view)) = placed.filter(|_| self.committed_height.is_none()) else {
             return;
         };
-        let el = self.driver.execution_layer_arc();
-        if Self::el_header(std::sync::Arc::clone(&el), placed).await.is_some() {
+        let layer = self.layer();
+        if layer.header(placed).await.is_some() {
             return;
         }
         let earlier = sources.iter().filter(|(_, qc)| qc.view < view).map(|(_, qc)| qc.block_hash);
         let lower: Vec<B256> = earlier.chain(self.engine.committed_head_aside().into_iter().map(|(hash, _)| hash)).collect();
         let mut held = None;
         for hash in lower {
-            if let Some(header) = Self::el_header(std::sync::Arc::clone(&el), hash).await
+            if let Some(header) = layer.header(hash).await
                 && (held.map_or(0, |(_, height)| height) + 1..top).contains(&header.number)
                 && !self.engine.beside_placed_chain(hash)
-                && Self::el_canonical(&el, header.number, hash).await
+                && layer.canonical(header.number, hash).await
             {
                 held = Some((hash, header.number));
             }
@@ -1672,7 +1720,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         };
         if self.committed_height.is_none_or(|known| known < height) {
-            if !Self::el_canonical(&self.driver.execution_layer_arc(), height, placed).await {
+            if !self.layer().canonical(height, placed).await {
                 return;
             }
             self.learn_held_commit(height);
@@ -1796,7 +1844,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // The lock's block carries the commit of a close ancestor.
         let lock = self.engine.locked_qc().block_hash;
         if lock != B256::ZERO
-            && let Some(header) = Self::el_header(self.driver.execution_layer_arc(), lock).await
+            && let Some(header) = self.layer().header(lock).await
             && let Some(qc) = self.header_commit(&header)
         {
             sources.push(("lock-header-qc", qc));
@@ -1878,7 +1926,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 let mut events = Vec::new();
                 self.sync_note_commit(Some(height), qc, &mut events);
             }
-            let held = Self::el_canonical(&self.driver.execution_layer_arc(), height, hash).await;
+            let held = self.layer().canonical(height, hash).await;
             let below = || self.head_below(hash, height, el_head).zip(el_head.map(|(_, head)| head));
             if let Some((number, block)) = if held { Some((height, hash)) } else { below() }
                 && self.engine.placed_covers(block)

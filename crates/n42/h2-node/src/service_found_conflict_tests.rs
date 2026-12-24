@@ -684,7 +684,7 @@ async fn rows_read_while_the_chain_moves_say_nothing() {
             after,
             fails: usize::MAX,
         });
-        assert_eq!(H2Service::<Moving>::el_joins(&el, (low, 1), (top, 2)).await, expected, "after {after} reads");
+        assert_eq!(committed_head::Layer { el, pace: None }.joins((low, 1), (top, 2)).await, expected, "after {after} reads");
     }
     // A read that fails says nothing either, whichever it is; nor does a
     // height the layer has no block at.
@@ -696,7 +696,7 @@ async fn rows_read_while_the_chain_moves_say_nothing() {
             after: usize::MAX,
             fails,
         });
-        assert_eq!(H2Service::<Moving>::el_joins(&el, (low, 1), (top, 2)).await, None, "fails from {fails}, gap {gap}");
+        assert_eq!(committed_head::Layer { el, pace: None }.joins((low, 1), (top, 2)).await, None, "fails from {fails}, gap {gap}");
     }
 }
 

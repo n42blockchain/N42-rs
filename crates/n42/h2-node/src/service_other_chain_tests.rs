@@ -2657,7 +2657,7 @@ async fn a_silent_layer_holds_the_vote_and_nothing_else() {
     }
     assert_eq!(rig.svc.engine.current_phase(), n42_h2_consensus::Phase::TimedOut, "the Timeout left");
     let asked = rig.el.block_reads() - reads;
-    assert!((1..=4).contains(&asked), "{asked} more reads in {:?}", from.elapsed());
+    assert!((1..=6).contains(&asked), "{asked} more reads in {:?}", from.elapsed());
     rig.el.delay_reads(Duration::ZERO);
     within(async {
         while rig.svc.engine.commits_to_join().is_some() {

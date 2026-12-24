@@ -3,7 +3,8 @@
 
 //! The files a validator's start reads to know what it signed and what is
 //! committed, as fixed bytes: the committed-head marker, the vote record
-//! (with one entry certificate) and the checkpoint. A later
+//! (with one entry certificate), the checkpoint and the first commit with two
+//! locks. A later
 //! version has to read these very files, whatever it writes itself; the files under
 //! `testdata/start_files` are never regenerated.
 
@@ -11,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use alloy_primitives::{b256, keccak256, B256};
 use n42_h2_consensus::committed_head_marker::{self, Marker, MARKER_FILE};
+use n42_h2_consensus::first_commit_file::{self, FirstCommitRecord, FIRST_COMMIT_FILE};
 use n42_h2_consensus::protocol::quorum::{ConsensusSigningProfile, VoteCollector};
 use n42_h2_consensus::{ValidatorInfo, ValidatorSet, VoteLogWriter};
 use n42_h2_node::{ConsensusCheckpoint, ConsensusStore};
@@ -24,7 +26,8 @@ const CERTIFIED: B256 = B256::repeat_byte(0x62);
 const HEIGHT: u64 = 14_744_720;
 const VIEW: u64 = 14_744_900;
 
-const FILES: [(&str, B256); 3] = [
+const FILES: [(&str, B256); 4] = [
+    (FIRST_COMMIT_FILE, b256!("0xd77f7c64ec81be75ffef534edcf913151a5a042505fc292ac4a65f8e6c351889")),
     (MARKER_FILE, b256!("0x7e5725901fd9a07e2c43c55b8ae857286425dffa5f960bf62a13d75d40c96d0d")),
     ("vote-log.bin", b256!("0x0a5d3c1838cff0aab8f459facaa3017b47bbac5ac95ba63a224b4a8656bba61b")),
     ("consensus-checkpoint.json", b256!("0xe7fd12a83aa217ec566d71da65f7c6101ab53b2ac62e542d3af166c8845bff95")),
@@ -66,6 +69,17 @@ fn marker() -> Marker {
     Marker { hash: COMMITTED, height: Some(HEIGHT), qc: n42_h2_wire::h2_wire::encode_h2_qc(&wire).expect("encoded") }
 }
 
+/// The commit, the lock that the execution layer's rows joined to it, and one
+/// that nothing joined yet.
+fn first_commit() -> FirstCommitRecord {
+    let encoded = |qc: &QuorumCertificate| {
+        n42_h2_wire::h2_wire::encode_h2_qc(&n42_h2_consensus::wire_bridge::qc_to_wire(qc).expect("wire")).expect("encoded")
+    };
+    let (commit, lock) = certificates();
+    let later = qc(VIEW + 2, B256::repeat_byte(0x63), &PROFILE.vote_message(VIEW + 2, B256::repeat_byte(0x63)));
+    FirstCommitRecord { height: HEIGHT, commit: encoded(&commit), locks: vec![(true, encoded(&lock)), (false, encoded(&later))] }
+}
+
 fn checkpoint() -> ConsensusCheckpoint {
     let (commit, _) = certificates();
     ConsensusCheckpoint {
@@ -78,7 +92,7 @@ fn checkpoint() -> ConsensusCheckpoint {
     }
 }
 
-/// Writes the three files with this version's writers.
+/// Writes the four files with this version's writers.
 fn write_all(dir: &Path) {
     let (_, lock) = certificates();
     let store = ConsensusStore::open(dir).expect("store");
@@ -89,6 +103,7 @@ fn write_all(dir: &Path) {
     log.record_view_entry_with_timeouts(VIEW + 2, &entry, QcDomain::Vote, 3).expect("entry");
     store.save(&checkpoint()).expect("checkpoint");
     committed_head_marker::write(&dir.join(MARKER_FILE), &marker()).expect("marker");
+    first_commit_file::write(&dir.join(FIRST_COMMIT_FILE), &first_commit()).expect("first commit");
 }
 
 #[test]
@@ -101,6 +116,7 @@ fn a_start_reads_the_stored_files() {
     }
     let (commit, lock) = certificates();
     assert_eq!(committed_head_marker::read(&dir.path().join(MARKER_FILE)).expect("readable"), Some(marker()));
+    assert_eq!(first_commit_file::read(&dir.path().join(FIRST_COMMIT_FILE)).expect("readable"), Some(first_commit()));
 
     let store = ConsensusStore::open(dir.path()).expect("store");
     let record = store.vote_log().expect("vote log").read_record().expect("readable");

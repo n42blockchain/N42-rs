@@ -812,3 +812,144 @@ fn a_commit_on_another_chain_stages_no_validator_change() {
         }
     }
 }
+
+/// A Prepare QC and a commit certificate of one view for two blocks: the
+/// member finds them before it records or signs the commit vote, as a
+/// follower and as the leader whose votes make the Prepare QC. Without the
+/// other certificate it votes.
+#[test]
+fn a_prepare_qc_is_compared_before_the_commit_vote_is_recorded() {
+    let leader = engine(0, true, VoteRules::PROFILE1).0.leader_index_for_view(5);
+    for (me, forked) in [(follower_of(&[5]), true), (follower_of(&[5]), false), (leader, true), (leader, false)] {
+        let what = format!("leader {}, forked {forked}", me == leader);
+        let mut m = member(me);
+        for (hash, height, parent) in [(A2, 2, C), (A3, 3, A2), (A4, 4, A3)] {
+            m.e.note_header_link(hash, height, parent).expect("link");
+        }
+        if forked {
+            let qc = m.commit(5, A3);
+            m.e.note_verified_commit(A3, qc).expect("the commit");
+        }
+        let lock = m.e.locked_qc().clone();
+        if me == leader {
+            m.e.executed_blocks.insert(A4);
+            m.e.process_event(ConsensusEvent::BlockImported(A4)).expect("the import");
+            m.e.process_event(ConsensusEvent::BlockDurable(A4)).expect("durable");
+            m.e.vote_collector = Some(crate::protocol::quorum::VoteCollector::new(5, A4, 4));
+            let message = m.e.signing_profile.vote_message(5, A4);
+            for voter in (0..4u32).filter(|voter| *voter != me) {
+                let signature = m.e.signing_profile.sign(&m.sks[voter as usize], &message);
+                let vote = n42_h2_primitives::consensus::Vote { view: 5, block_hash: A4, voter, signature };
+                m.give(ConsensusMessage::Vote(vote));
+            }
+        } else {
+            let justify = prepare_qc(&m.e, &m.sks, &m.vs, 4, A3);
+            assert_eq!(round1(&mut m, justify), 1, "{what}");
+            let _ = round2(&mut m);
+        }
+        assert_eq!(m.e.last_commit_voted_view() == 5, !forked, "{what}: the record");
+        assert_eq!(m.e.committed_head_conflict().is_some(), forked, "{what}");
+        if forked {
+            assert!(m.e.locked_qc().block_hash != A4 && m.e.locked_qc().view <= lock.view.max(4), "{what}: the lock");
+        }
+    }
+}
+
+/// The commit certificates of pulled blocks count at once: without its
+/// header nothing is signed on a chain that does not hold one, and its header
+/// decides, also after a higher one has moved the lock past it.
+#[test]
+fn a_pulled_certificate_is_offered_before_the_lock_follows_it() {
+    for higher in [false, true] {
+        let mut m = member(follower_of(&[5]));
+        for (hash, height, parent) in [(A4, 4, A3), (A3, 3, A2), (A2, 2, C)] {
+            m.e.note_header_link(hash, height, parent).expect("link");
+        }
+        for (view, block) in [(3, X), (4, A3)].into_iter().take(1 + usize::from(higher)) {
+            let qc = m.commit(view, block);
+            m.e.note_verified_qc_domain(&qc, QcDomain::Commit(B256::ZERO));
+            assert!(!m.e.offer_pulled_commit(&qc));
+            assert!(m.e.adopt_verified_qc(&qc));
+        }
+        if !higher {
+            let justify = prepare_qc(&m.e, &m.sks, &m.vs, 4, A3);
+            assert_eq!((round1(&mut m, justify), round2(&mut m)), (0, 0));
+        }
+        m.e.note_header_link(X, 2, S).expect("link");
+        assert!(m.e.committed_head_conflict().is_some(), "higher {higher}");
+    }
+}
+
+/// A commit without its header is met on the way down also where the link
+/// from it is only the parent the import recorded.
+#[test]
+fn a_commit_met_through_an_imported_parent_holds_no_vote() {
+    let mut m = member(follower_of(&[5]));
+    m.e.note_header_link(A3, 3, A2).expect("link");
+    m.e.remember_parent(A2, C);
+    let qc = m.commit(3, A2);
+    m.e.note_verified_commit(A2, qc).expect("the commit");
+    assert_eq!(m.e.committed_head_verdict(A3), ChVerdict::Allow);
+    m.e.round_state.update_locked_qc(&prepare_qc(&m.e, &m.sks, &m.vs, 4, A3));
+    assert_eq!(m.e.commit_not_on_the_locks_chain(), None);
+}
+
+/// A lock that does not verify, shown on another chain than the first commit
+/// by a way too long for its links to be kept: nothing on it is signed for,
+/// also while a commit has no header here.
+#[test]
+fn nothing_is_signed_on_a_lock_without_proof_shown_on_another_chain() {
+    let top = crate::protocol::committed_head::MAX_LINKS as u64 / 2 + 200;
+    let at = |height: u64| B256::from(alloy_primitives::U256::from(height + 0x1000));
+    let (mut e, sks, vs, _rx) = engine(follower_of(&[5]), true, VoteRules::PROFILE1);
+    e.set_genesis_block(b(0x01));
+    e.enable_committed_head_rule();
+    let mut lock = prepare_qc(&e, &sks, &vs, 4, at(top));
+    lock.aggregate_signature = prepare_qc(&e, &sks, &vs, 4, b(0x77)).aggregate_signature;
+    e.round_state.update_locked_qc(&lock);
+    assert!(e.await_first_commit().is_err());
+    let child = b(0x55);
+    for (hash, height, parent) in [(C, 1, b(0x01)), (at(top), top, at(top - 1)), (child, top + 1, at(top))] {
+        e.note_header_link(hash, height, parent).expect("link");
+    }
+    let qc = commit_qc(&e, &sks, &vs, 2, C, B256::ZERO);
+    e.note_verified_commit(C, qc).expect("the commit");
+    e.admit_first_commit(C).expect("the rows");
+    assert_eq!(e.committed_head_verdict(child), ChVerdict::Allow, "control: by the rows");
+    for height in (2..top).rev() {
+        e.note_wanted_header(at(height), height, if height == 2 { S } else { at(height - 1) }).expect("link");
+    }
+    e.note_wanted_header(S, 1, b(0x01)).expect("link");
+    assert!(e.committed_head_conflict().is_none(), "no proof");
+    for pending in [false, true] {
+        if pending {
+            let qc = commit_qc(&e, &sks, &vs, 3, X, B256::ZERO);
+            e.note_verified_commit(X, qc).expect("a commit without a header");
+        }
+        assert!(matches!(e.committed_head_verdict(child), ChVerdict::Refuse(_)), "pending {pending}");
+        assert!(matches!(e.committed_head_child_verdict(at(top)), ChVerdict::Refuse(_)), "pending {pending}");
+    }
+}
+
+/// The first commit is a pulled block's, certified by one above it: the pair
+/// is not kept for a later start, whose certificate would name another block
+/// than the height is of. Once its own certificate is here it is.
+#[test]
+fn a_first_commit_is_kept_only_with_its_own_certificate() {
+    let (mut e, sks, vs, _rx) = engine(follower_of(&[5]), true, VoteRules::PROFILE1);
+    e.set_genesis_block(b(0x01));
+    e.enable_committed_head_rule();
+    e.round_state.update_locked_qc(&prepare_qc(&e, &sks, &vs, 4, A4));
+    e.await_first_commit().expect("verifies");
+    e.note_header_link(C, 1, b(0x01)).expect("link");
+    e.note_header_link(A4, 4, A3).expect("link");
+    let anchor = commit_qc(&e, &sks, &vs, 3, A2, B256::ZERO);
+    e.note_verified_commit(C, anchor).expect("a pulled block");
+    e.admit_first_commit(C).expect("the rows");
+    assert_eq!(e.committed_head(), crate::CommittedHead::Known { hash: C, height: 1 });
+    assert_eq!(e.compared_first_commit(), None);
+    let own = commit_qc(&e, &sks, &vs, 2, C, B256::ZERO);
+    e.note_verified_commit(C, own.clone()).expect("its own");
+    let kept = e.compared_first_commit().expect("kept");
+    assert_eq!((kept.0, kept.1), ((C, 1), own));
+}

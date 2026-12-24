@@ -472,6 +472,10 @@ impl ConsensusEngine {
         self.view_timing.prepare_qc_formed = Some(std::time::Instant::now());
         self.view_timing.prepare_vote_count = collector.vote_count() as u32;
         self.note_qc_domain(&qc, n42_h2_primitives::consensus::QcDomain::Vote);
+        // The committed-head rule before the lock, the record and the vote.
+        if self.offer_verified_commits() {
+            return Ok(());
+        }
         self.prepare_qc = Some(qc.clone());
         self.round_state.enter_pre_commit();
         self.round_state.update_locked_qc(&qc);

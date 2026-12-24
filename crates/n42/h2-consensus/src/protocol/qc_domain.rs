@@ -127,7 +127,7 @@ impl ConsensusEngine {
     /// Records the domain of a QC that has a road of its own to the
     /// committed-head rule or none yet: one read from this node's files (the
     /// start judges those), a withheld entry certificate's, a pulled block's
-    /// (offered with the block).
+    /// ([`Self::offer_pulled_commit`]).
     pub(super) fn record_qc_domain(&self, qc: &QuorumCertificate, domain: QcDomain) {
         if domain.is_known() {
             self.name_certified(qc);
@@ -153,6 +153,17 @@ impl ConsensusEngine {
         }
         self.judge_lock_against_committed_head();
         self.stands_on_conflict()
+    }
+
+    /// Hands the rule the verified commit QC of a pulled block, whose road
+    /// only records it ([`Self::record_qc_domain`]), with every other one not
+    /// offered yet. Before the lock follows it. `true` as
+    /// [`Self::offer_verified_commits`].
+    pub fn offer_pulled_commit(&mut self, qc: &QuorumCertificate) -> bool {
+        if self.committed_head.wants(qc, true) {
+            self.note_carried_commit(qc);
+        }
+        self.offer_verified_commits()
     }
 
     /// Records the domain a full verification of `qc` has just proven, over

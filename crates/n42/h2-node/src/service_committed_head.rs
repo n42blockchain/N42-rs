@@ -581,6 +581,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         if record == self.first_commit_kept {
             return Ok(());
         }
+        // The one a start could not read is kept for whoever looks into it.
+        if self.first_commit_damaged && record.is_some() {
+            let kept = first_commit_file::set_aside(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+            self.first_commit_damaged = false;
+            warn!(target: "n42.h2.node", kept = %kept.display(), "the unreadable record of the first commit is moved aside: keep it and report it");
+        }
         match &record {
             Some(record) => first_commit_file::write(&path, record),
             None if halted && !self.safety_halt_file.as_deref().is_some_and(|halt| crate::safety_halt::load(halt).is_some()) => return Ok(()),
@@ -1003,16 +1009,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// and its height): `None` when it does not hold `top` or cannot say.
     /// `top` is compared by hash before and after `low` is read, and `low`
     /// once more after that: when the layer's chain has another block at
-    /// either height in between, the rows say nothing. For a commit set aside, `top` is the committed head itself;
-    /// for the first commit after a start, a block of the lock's chain.
-    ///
-    /// What the comparisons do not see is a layer that changes its chain
-    /// between every two of the four reads. The row of `low` could then be
-    /// another chain's, and a commit counted as settled that is not on this
-    /// one, its contradiction forgotten. That takes a found fork as well as
-    /// those three moves. It holds for a commit set
-    /// aside only: the first commit after a start and the lock stay compared
-    /// by the headers between them, whatever the rows said.
+    /// either height in between, the rows say nothing. For a commit set
+    /// aside, `top` is the committed head itself; for the first commit after
+    /// a start, a block of the lock's chain. That commit and the lock stay
+    /// compared by the headers between them, whatever the rows said.
     pub(super) async fn el_joins(el: &std::sync::Arc<E>, low: (B256, u64), top: (B256, u64)) -> Option<bool> {
         if !Self::el_canonical(el, top.1, top.0).await {
             return None;
@@ -1279,6 +1279,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             Some(Err(err)) => {
                 (store_empty, marker_file) = (false, true);
+                self.first_commit_damaged = true;
                 error!(target: "n42.h2.node", %err, "the record of the first commit is unreadable or does not verify; not a source, and what it held is not compared further: keep the file and report it");
             }
             _ => {}

@@ -914,6 +914,10 @@ impl ConsensusEngine {
         let qc_set = self.resolve_qc_validator_set(&pqc.qc)?;
         super::quorum::verify_qc_with_profile(&pqc.qc, qc_set, self.signing_profile)?;
         self.note_qc_domain(&pqc.qc, n42_h2_primitives::consensus::QcDomain::Vote);
+        // The committed-head rule before the lock, the record and the vote.
+        if self.offer_verified_commits() {
+            return Ok(());
+        }
         self.note_certificate_signers(pqc.qc.view, &pqc.qc.signers);
         self.round_state.update_locked_qc(&pqc.qc);
         self.round_state.enter_pre_commit();

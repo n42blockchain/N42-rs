@@ -950,3 +950,38 @@ async fn rows_place_no_commit_while_another_has_no_header() {
         let _ = std::fs::remove_dir_all(&m.dir);
     }
 }
+
+/// Two certificates of a pull that has ended, the lower one's header missing:
+/// both count, and the lower one's header is the halt when it comes.
+#[tokio::test]
+async fn a_lower_certificate_of_a_pull_is_not_forgotten() {
+    let Chain { mut m, three, .. } = chain("pull-lower").await;
+    let beside = block_with_qc(4, m.theirs.0, 7, Vec::new());
+    let four = block_with_qc(4, three.0, 8, Vec::new());
+    m.rig.svc.remember_block(four.0, &four.1);
+    for (view, block) in [(7, beside.0), (8, four.0)] {
+        let qc = commit_qc(&m.rig, view, block);
+        assert!(!m.rig.svc.adopt_pulled_qc(&qc));
+    }
+    m.rig.svc.enter_after_pull();
+    assert!(m.rig.svc.safety_halt().is_none());
+    m.rig.svc.remember_block(beside.0, &beside.1);
+    assert!(crate::safety_halt::load(&m.path).is_some());
+    let _ = std::fs::remove_dir_all(&m.dir);
+}
+
+/// A pulled certificate that shows another chain is the halt before the lock
+/// follows it, and the pull is told.
+#[tokio::test]
+async fn a_pulled_certificate_on_another_chain_raises_no_lock() {
+    let Chain { mut m, other, .. } = chain("pull-lock").await;
+    m.rig.svc.remember_block(other.0, &other.1);
+    let view = m.rig.svc.engine.current_view();
+    let lock = m.rig.svc.engine.locked_qc().clone();
+    assert!(lock.view < view);
+    let qc = commit_qc(&m.rig, view, other.0);
+    assert!(m.rig.svc.adopt_pulled_qc(&qc));
+    assert_eq!(*m.rig.svc.engine.locked_qc(), lock);
+    assert!(crate::safety_halt::load(&m.path).is_some());
+    let _ = std::fs::remove_dir_all(&m.dir);
+}

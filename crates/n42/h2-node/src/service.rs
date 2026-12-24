@@ -818,6 +818,9 @@ pub struct H2Service<E> {
     committed_head_misses: u64,
     /// What `keep_first_commit` last wrote.
     first_commit_kept: Option<n42_h2_consensus::first_commit_file::FirstCommitRecord>,
+    /// A start could not read `first-commit.bin`: moved aside before another
+    /// is written.
+    first_commit_damaged: bool,
     /// The commit last reported by `say_unmet_commit`.
     committed_head_unmet: Option<(B256, u64)>,
     /// Whether the next turn is that of a commit set aside.
@@ -2614,6 +2617,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             committed_head_missed: std::collections::HashMap::new(),
             committed_head_misses: 0,
             first_commit_kept: None,
+            first_commit_damaged: false,
             committed_head_unmet: None,
             committed_head_aside_next: false,
             judged_commit: None,
@@ -7954,7 +7958,13 @@ impl<E: ExecutionLayer> H2Service<E> {
         // AM38 item 1: a verified QC delivered with a fetched block raises
         // the lock (never lowers it; not persisted until durable, AM35).
         if let Some(qc) = anchor.as_ref() {
-            self.adopt_pulled_qc(qc);
+            // The block it names is the one before, as a rule.
+            if let Some(named) = self.last_pulled_header.clone() {
+                self.note_committed_head_link(qc.block_hash, &named);
+            }
+            if self.adopt_pulled_qc(qc) {
+                return false;
+            }
         }
         let breaks_link =
             self.catch_up.as_ref().and_then(|c| c.prev_hash).is_some_and(|prev| block.header.parent_hash != prev);
@@ -9024,11 +9034,20 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// domain it verified in, when it is at or below the view; one above it
     /// is held by the engine (AM48 1.1) and the view, with the lock, follows
     /// when the pull ends ([`Self::enter_after_pull`]).
-    fn adopt_pulled_qc(&mut self, qc: &QuorumCertificate) {
+    ///
+    /// The committed-head rule has it before the lock, whatever becomes of
+    /// the pull: `true` when it contradicts the committed chain and this node
+    /// is halted, the lock where it was.
+    fn adopt_pulled_qc(&mut self, qc: &QuorumCertificate) -> bool {
         self.engine.note_verified_qc_domain(qc, SYNC_ANCHOR_DOMAIN);
+        self.engine.offer_pulled_commit(qc);
+        if self.halt_on_found_conflict() {
+            return true;
+        }
         if self.engine.adopt_verified_qc(qc) {
             debug!(target: "n42.h2.node", qc_view = qc.view, block = ?qc.block_hash, "a pulled block's QC raised the lock (AM38)");
         }
+        false
     }
 
     /// The end of a pull: the QC jump by the lock its QCs raised, once.

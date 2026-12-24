@@ -455,6 +455,14 @@ Nothing else is to be done until the answer to the report is there.
 `SAFETY HALT: a safety-halt evidence file is present but cannot be read …`: the halt all
 the same. The line names the file. The same five steps.
 
+`first-commit.bin` lies beside the marker while the member still compares the first
+commit after a start with its lock: it checks that the execution layer's chain holds both
+blocks, and the headers between them decide. The member votes meanwhile, goes on with the
+comparison after a restart, and removes the file itself once the headers have decided.
+Copy it with the directory and never delete it by hand. `the record of the first commit is
+unreadable …` (an error at the start): report it and keep the file. Before the member
+writes a new one it moves the unreadable one to `first-commit.bin.damaged`.
+
 ## Exit codes
 
 | Code | Meaning | Restart |

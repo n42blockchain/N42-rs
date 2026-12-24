@@ -130,6 +130,27 @@ pub fn write(path: &Path, record: &FirstCommitRecord) -> std::io::Result<()> {
     write_durably(path, &record.encode())
 }
 
+/// Moves a file that cannot be read aside, before another is written in its
+/// place: to `first-commit.bin.damaged`, or the first free one of
+/// `first-commit.bin.damaged.1` and on. Returns where it is now.
+pub fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("the file has no directory"))?;
+    let names = std::iter::once(format!("{FIRST_COMMIT_FILE}.damaged"))
+        .chain((1..1_000).map(|at| format!("{FIRST_COMMIT_FILE}.damaged.{at}")));
+    for kept in names.map(|name| dir.join(name)) {
+        match std::fs::symlink_metadata(&kept) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::rename(path, &kept)?;
+                std::fs::File::open(dir)?.sync_all()?;
+                return Ok(kept);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::other("too many damaged records in the directory"))
+}
+
 /// Removes the file, the directory synced.
 pub fn remove(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {

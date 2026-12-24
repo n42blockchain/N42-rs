@@ -2240,12 +2240,14 @@ async fn ch_a_damaged_record_of_the_first_commit_is_not_nothing() {
     let mut forged = wire;
     let last = forged.len() - 1;
     forged[last] ^= 1;
+    let lock = first_commit_file::FirstCommitRecord { locks: vec![(true, forged.clone())], ..good.clone() }.encode();
     let forged = first_commit_file::FirstCommitRecord { commit: forged, ..good.clone() }.encode();
     let cut = good.encode()[..40].to_vec();
     for (case, name, bytes, genesis) in [
         ("cut", "first-commit.bin", cut.clone(), false),
         ("empty", "first-commit.bin", Vec::new(), false),
         ("a certificate that does not verify", "first-commit.bin", forged, false),
+        ("a lock that does not verify", "first-commit.bin", lock, false),
         ("the marker cut", "committed-head.bin", cut.clone(), false),
         ("a temporary file alone", "first-commit.bin.tmp", cut.clone(), true),
         ("the marker's temporary file alone", "committed-head.bin.tmp", cut, true),
@@ -2256,6 +2258,8 @@ async fn ch_a_damaged_record_of_the_first_commit_is_not_nothing() {
         rig.svc = rig.svc.with_committed_head_file(committed_head_marker::marker_path(&dir));
         rig.svc.start_committed_head().await;
         assert_eq!(rig.svc.committed_head() == CommittedHead::Genesis, genesis, "{case}");
+        assert_eq!(rig.svc.engine.committed_head_pending(), 0, "{case}: no source");
+        assert_eq!(rig.svc.engine.compared_first_commit(), None, "{case}");
         rig.svc.committed_head_looked = None;
         rig.svc.fill_committed_head_links().await;
         assert_eq!(std::fs::read(dir.join(name)).expect("still there"), bytes, "{case}");
@@ -2315,4 +2319,96 @@ async fn ch_the_record_of_the_first_commit_outlives_a_failed_halt_write() {
     rig.svc.try_keep_first_commit();
     assert!(!path.exists());
     let _ = std::fs::remove_dir_all(&case.dir);
+}
+
+/// An unreadable record is moved aside under a name of its own before the
+/// member writes another one, and never written over.
+#[tokio::test]
+async fn ch_a_damaged_record_is_kept_when_another_is_written() {
+    let (case, _) = ByRows::new("damaged-kept", true);
+    let path = first_commit_file::first_commit_path(&committed_head_marker::marker_path(&case.dir));
+    for (damage, kept) in [(b"first".as_slice(), "first-commit.bin.damaged"), (b"second", "first-commit.bin.damaged.1")] {
+        std::fs::write(&path, damage).expect("write");
+        let mut rig = case.start().await;
+        rig.svc.try_keep_first_commit();
+        assert!(first_commit_file::read(&path).expect("readable").is_some());
+        assert_eq!(std::fs::read(case.dir.join(kept)).expect("kept"), damage);
+    }
+    assert_eq!(std::fs::read(case.dir.join("first-commit.bin.damaged")).expect("kept"), b"first");
+    let _ = std::fs::remove_dir_all(&case.dir);
+}
+
+/// The record's commit is a source of a start that finds it nowhere else, and
+/// the lock goes on being compared with it.
+#[tokio::test]
+async fn ch_the_record_of_the_first_commit_is_a_source_of_a_start() {
+    let (case, _) = ByRows::new("record-source", true);
+    let mut rig = case.start().await;
+    rig.svc.try_keep_first_commit();
+    let probe = ruled_in(&case.keys, &case.set).await;
+    let lock = round1_qc(&probe, &case.set, 8, case.blocks[3].0);
+    let mut rig = restarted_without_a_commit(9, lock.clone(), &case.keys, &case.set).await;
+    rig.svc = rig.svc.with_committed_head_file(committed_head_marker::marker_path(&case.dir));
+    hold(&rig, &case.blocks[0].1);
+    rig.svc.start_committed_head().await;
+    let first = (case.blocks[0].0, 1);
+    assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: first.0, height: 1 });
+    let (low, _, locks) = rig.svc.engine.compared_first_commit().expect("compared");
+    assert_eq!((low, locks), (first, vec![(lock, true)]));
+    let _ = std::fs::remove_dir_all(&case.dir);
+}
+
+/// A commit vote that is on record and never left: after a restart the member
+/// signs for no other block in that view, in neither round, and goes on in the
+/// next.
+#[tokio::test]
+async fn ch_a_recorded_commit_vote_binds_after_a_restart_though_it_never_left() {
+    const VIEW: u64 = 9;
+    let (keys, set) = keys(4);
+    let one = commitless(1, ID.genesis_hash).remove(0);
+    let voted = block_with_qc(2, one.0, VIEW, Vec::new());
+    let other = block_with_qc(2, one.0, VIEW, vec![7]);
+    let other = if other.0 == voted.0 { block_with_qc(2, one.0, VIEW - 1, Vec::new()) } else { other };
+    let probe = ruled_in(&keys, &set).await;
+    let justify = commit_qc(&probe, VIEW - 1, one.0).1;
+    let dir = scratch("vote-record");
+    {
+        let store = crate::ConsensusStore::open(&dir).expect("store");
+        let log = store.vote_log().expect("vote log");
+        n42_h2_consensus::VoteLogWriter::record_vote(&log, VIEW, &justify).expect("the first vote");
+        n42_h2_consensus::VoteLogWriter::record_commit_vote(&log, VIEW, &round1_qc(&probe, &set, VIEW, voted.0)).expect("the commit vote");
+    }
+    let store = crate::ConsensusStore::open(&dir).expect("store");
+    let found = store.load().expect("readable").expect("a record");
+    assert_eq!((found.last_voted_view, found.last_commit_voted_view), (VIEW, VIEW));
+    for (control, first, commit) in [(false, found.last_voted_view, found.last_commit_voted_view), (true, 0, 0)] {
+        for only_the_commit_vote in [false, true] {
+            let what = format!("control {control}, only the commit vote {only_the_commit_vote}");
+            let mut rig = restarted_without_a_commit(VIEW, justify.clone(), &keys, &set).await;
+            let me = u32::from(rig.svc.engine.current_leader_index() == 0);
+            let (tx, rx) = mpsc::channel::<EngineOutput>(256);
+            // The lock of the record would refuse the block too: a lower one here.
+            rig.svc.engine = ConsensusEngine::with_recovered_state_and_vote_log(
+                me, keys[me as usize].clone(), n42_h2_consensus::EpochManager::new(set.clone()), 1_000, 4_000, tx,
+                VIEW, justify.clone(), justify.clone(), 0, if only_the_commit_vote { 0 } else { first }, commit,
+                Arc::new(n42_h2_consensus::NoopVoteLog),
+            );
+            rig.svc.engine.enable_h2_v4_signing(ID);
+            rig.svc.engine.set_genesis_block(ID.genesis_hash);
+            rig.svc.outputs = rx;
+            rig.svc = rig.svc.with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1);
+            rig.svc.remember_block(one.0, &one.1);
+            rig.svc.engine.note_verified_commit(one.0, justify.clone()).expect("C");
+            assert_eq!(votes_on(&mut rig, &other, justify.clone()).await, usize::from(control), "{what}");
+            let _ = rig.svc.engine.process_event(ConsensusEvent::BlockDurable(other.0));
+            let qc = round1_qc(&probe, &set, VIEW, other.0);
+            let message = n42_h2_primitives::consensus::PrepareQC { view: VIEW, block_hash: other.0, qc };
+            let _ = rig.svc.engine.process_event(ConsensusEvent::Message(n42_h2_primitives::consensus::ConsensusMessage::PrepareQC(message)));
+            let commits = std::iter::from_fn(|| rig.svc.outputs.try_recv().ok())
+                .filter(|out| matches!(out, EngineOutput::SendToValidator(_, n42_h2_primitives::consensus::ConsensusMessage::CommitVote(_))))
+                .count();
+            assert_eq!(commits, usize::from(control), "{what}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

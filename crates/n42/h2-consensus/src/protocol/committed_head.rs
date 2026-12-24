@@ -144,6 +144,7 @@ enum Relation {
 const MAX_VIEWS: usize = 1_024;
 
 const APART: &str = "the execution layer's chain does not hold a verified commit below the committed head: its headers decide";
+const BARRED: &str = "the block stands on a lock that does not verify, shown on another chain than the first commit";
 const UNMET_COMMIT: &str = "a verified commit's header is missing and the block's chain leads down to the committed head without it";
 const MISSING_COMMIT: &str = "a verified commit's header is missing and the block is not shown to extend it or the lock's block";
 
@@ -229,6 +230,9 @@ pub(super) struct CommittedHeadRule {
     /// it meets an older one; a later commit changes nothing here. Those done
     /// stay while the commit is C: they join a block above them to it.
     ways: Vec<Way>,
+    /// Locks that do not verify and that the headers showed on another chain
+    /// than the first commit: nothing on them is signed for.
+    barred: Vec<B256>,
     /// The lock last added to [`Self::ways`].
     way_lock: Option<(B256, ViewNumber)>,
     links: HashMap<B256, (u64, B256)>,
@@ -259,6 +263,7 @@ impl Default for CommittedHeadRule {
             by_view: BTreeMap::new(),
             lock_judged: None,
             ways: Vec::new(),
+            barred: Vec::new(),
             way_lock: None,
             links: HashMap::new(),
             link_fifo: VecDeque::new(),
@@ -561,7 +566,9 @@ impl CommittedHeadRule {
     /// The first commit and the locks that verify, while links have not
     /// decided.
     pub(super) fn compared_first_commit(&self) -> Option<ComparedCommit> {
-        let open = |way: &&Way| way.first && way.verified && !way.done;
+        // Only with the commit's own certificate: a pulled block's names one
+        // above it, at another height.
+        let open = |way: &&Way| way.first && way.verified && !way.done && way.low_qc.block_hash == way.low.0;
         let way = self.ways.iter().find(open)?;
         let locks = self.ways.iter().filter(open).filter(|other| other.low == way.low).map(|way| (way.top.clone(), way.joined));
         Some((way.low, way.low_qc.clone(), locks.collect()))
@@ -678,6 +685,9 @@ impl CommittedHeadRule {
 
     fn way_conflict(&mut self, way: &Way) {
         if !way.verified {
+            if !self.barred.contains(&way.top.block_hash) {
+                self.barred.push(way.top.block_hash);
+            }
             tracing::error!(target: "n42::cl::committed_head", lock = %way.top.block_hash, commit = %way.low.0,
                 "the headers show a lock that does not verify on another chain than the first commit: no proof, and no vote on it");
             return;
@@ -699,6 +709,11 @@ impl CommittedHeadRule {
         };
         let tops: Vec<B256> =
             self.ways.iter().filter(|way| way.low.0 == head && (way.joined || way.done)).map(|way| way.top.block_hash).collect();
+        self.stands_on(block, &tops, imported_parents)
+    }
+
+    /// Whether `block` is one of `tops` or descends from one.
+    fn stands_on(&self, block: B256, tops: &[B256], imported_parents: &HashMap<B256, B256>) -> bool {
         let mut cursor = block;
         for _ in 0..=if tops.is_empty() { 0 } else { VOTE_WALK_BOUND } {
             if tops.contains(&cursor) {
@@ -737,6 +752,9 @@ impl CommittedHeadRule {
         }
         if matches!(self.head, CommittedHead::Known { hash: head, .. } if head == hash) {
             // Its own certificate after its anchor's.
+            if qc.block_hash == hash {
+                self.ways.iter_mut().filter(|way| way.low.0 == hash).for_each(|way| way.low_qc = qc.clone());
+            }
             if qc.block_hash == hash && !self.views_compare() {
                 self.head_qc = Some(qc);
                 self.resolve();
@@ -1399,6 +1417,9 @@ impl CommittedHeadRule {
         let Some((height, _)) = self.step(block, Some(imported_parents)) else {
             return ChVerdict::Wait("the block's height is not known");
         };
+        if self.stands_on(block, &self.barred, imported_parents) {
+            return ChVerdict::Refuse(BARRED);
+        }
         if self.unmet_commit(block, genesis, imported_parents).is_some() {
             return ChVerdict::Wait(UNMET_COMMIT);
         }
@@ -1447,6 +1468,9 @@ impl CommittedHeadRule {
             return ChVerdict::Wait(APART);
         }
         let parent = if parent == B256::ZERO { genesis } else { parent };
+        if self.stands_on(parent, &self.barred, imported_parents) {
+            return ChVerdict::Refuse(BARRED);
+        }
         if self.unmet_commit(parent, genesis, imported_parents).is_some() {
             return ChVerdict::Wait(UNMET_COMMIT);
         }

@@ -128,6 +128,38 @@ async fn a_moved_halt_file_has_the_block_looked_at_again() {
     }
 }
 
+/// A stop cut off a later write of the record, whatever that left of it. The
+/// record itself is whole: the halt ends by it at the next start, nothing of it
+/// stands beside the running member, and the start after that finds none.
+#[tokio::test]
+async fn a_later_write_that_was_cut_off_does_not_outlive_the_halt() {
+    let whole = serde_json::to_vec_pretty(&executed(Some(7))).expect("json");
+    for left in [&whole[..], &whole[..9], b""] {
+        let dir = halted(Some(7));
+        note(dir.path(), &executed(Some(7))).expect("written");
+        begin_write(&record_path(dir.path()).with_extension(TMP_EXTENSION), left).expect("begun");
+        assert_eq!(settle_start(dir.path(), &holder(), &layer(&[(7, 1)])).await.expect("decided"), Settled::Stands);
+        std::fs::remove_file(halt_path(dir.path())).expect("moved");
+        let settled = settle_start(dir.path(), &holder(), &layer(&[(7, 1)])).await.expect("decided");
+        assert!(matches!(settled, Settled::Agrees(_)), "{settled:?}");
+        assert_eq!(files_there(dir.path()), Vec::<PathBuf>::new());
+        assert_eq!(settle_start(dir.path(), &holder(), &layer(&[(7, 1)])).await.expect("decided"), Settled::None);
+    }
+}
+
+/// The begun write goes first: with it still there the record is not put aside.
+#[tokio::test]
+async fn a_begun_write_that_cannot_be_removed_leaves_the_record() {
+    let dir = halted(Some(7));
+    note(dir.path(), &executed(Some(7))).expect("written");
+    std::fs::remove_file(halt_path(dir.path())).expect("moved");
+    let begun = record_path(dir.path()).with_extension(TMP_EXTENSION);
+    std::fs::create_dir(&begun).expect("a directory of that name");
+    let err = settle_start(dir.path(), &holder(), &layer(&[(7, 1)])).await.expect_err("not removed");
+    assert!(matches!(&err, SettleError::Io { path, .. } if *path == begun), "{err}");
+    assert_eq!(refused(dir.path(), &holder()), Ok(executed(Some(7))));
+}
+
 /// Without the note the halt stands and says so, however often the file is moved: a
 /// layer that holds the block and even one that tells of an execution now, whose
 /// time against the halt a new process cannot say.

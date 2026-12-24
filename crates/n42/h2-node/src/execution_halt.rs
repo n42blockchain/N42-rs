@@ -246,8 +246,20 @@ async fn settle_start<E: ExecutionLayer>(dir: &Path, holder: &Holder, el: &E) ->
         return Ok(Settled::HaltedAgain(why));
     }
     let (record, kept) = (record_path(dir), put_aside_path(dir));
+    // A write of the record that a stop cut off: the record was read whole and
+    // stands for it. Gone before the record is, so that it is never alone.
+    remove_durably(&record.with_extension(TMP_EXTENSION), dir)?;
     std::fs::rename(&record, &kept).and_then(|()| sync_dir(dir)).map_err(at(&record))?;
     Ok(Settled::Agrees(kept))
+}
+
+fn remove_durably(file: &Path, dir: &Path) -> Result<(), SettleError> {
+    match std::fs::remove_file(file) {
+        Ok(()) => sync_dir(dir),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+    .map_err(|source| SettleError::Io { path: file.to_owned(), source })
 }
 
 /// A name that is not taken yet: a record that was put aside before stays.

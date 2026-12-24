@@ -191,8 +191,16 @@ pub(super) struct CommittedHeadRule {
     /// The placed commit (module docs), its height and its certificate, which
     /// may name a block above it (a pulled block's).
     placed: Option<(B256, u64, QuorumCertificate)>,
+    /// The view of the placed commit: its own certificate's, or the view a
+    /// pulled block was made in.
+    placed_view: ViewNumber,
+    /// The last pulled block handed over and the view its header names.
+    pulled_view: Option<(B256, ViewNumber)>,
     /// How far down C's links lead: C and the lowest block reached.
     head_way: Option<(B256, B256)>,
+    /// Commits learnt after one of a higher view whose header was missing,
+    /// and that one: the older is not placed before the header comes.
+    overtaken: Vec<(B256, B256)>,
     pending: VecDeque<(B256, QuorumCertificate)>,
     /// Set once the start found no commit: the lock (and whether it is
     /// verified) a commit has to agree with before it ends the wait
@@ -239,7 +247,10 @@ impl Default for CommittedHeadRule {
             head: CommittedHead::Unavailable,
             head_qc: None,
             placed: None,
+            placed_view: 0,
+            pulled_view: None,
             head_way: None,
+            overtaken: Vec::new(),
             pending: VecDeque::new(),
             wait_lock: None,
             aside: Vec::new(),
@@ -315,6 +326,13 @@ impl CommittedHeadRule {
                 return;
             }
         }
+        let freed: Vec<B256> = self.overtaken.extract_if(.., |(_, newer)| *newer == hash).map(|(older, _)| older).collect();
+        for older in freed {
+            let qc = self.verified_commits().find(|(commit, _)| **commit == older).map(|(_, qc)| qc.clone());
+            if let Some(qc) = qc {
+                self.place(older, &qc);
+            }
+        }
         self.resolve();
         self.follow_ways(None);
     }
@@ -327,21 +345,106 @@ impl CommittedHeadRule {
     /// Takes the commit an earlier run had placed, before any other is noted.
     pub(super) fn restore_placed(&mut self, hash: B256, height: u64, qc: QuorumCertificate) {
         if self.placed.is_none() && self.head == CommittedHead::Unavailable && self.pending.is_empty() {
-            self.placed = Some((hash, height, qc));
+            self.set_placed(hash, height, qc);
         }
+    }
+
+    fn set_placed(&mut self, hash: B256, height: u64, qc: QuorumCertificate) {
+        self.placed_view = self.view_of(hash, &qc).unwrap_or(qc.view);
+        self.placed = Some((hash, height, qc));
+    }
+
+    /// The view the pulled block `hash` was made in, by its checked header.
+    pub(super) const fn note_pulled_view(&mut self, hash: B256, view: ViewNumber) {
+        self.pulled_view = Some((hash, view));
+    }
+
+    /// The view of a commit: its certificate's when that names it, else the
+    /// one the pulled block's header names.
+    fn view_of(&self, hash: B256, qc: &QuorumCertificate) -> Option<ViewNumber> {
+        if qc.block_hash == hash {
+            return Some(qc.view);
+        }
+        self.pulled_view.filter(|(pulled, _)| *pulled == hash).map(|(_, view)| view)
+    }
+
+    /// How `block` relates to the placed commit, by links.
+    fn to_placed(&self, block: B256) -> Option<Relation> {
+        let (placed, at, _) = self.placed.as_ref()?;
+        if block == *placed {
+            return Some(Relation::Extends);
+        }
+        let (height, _) = self.links.get(&block)?;
+        Some(self.relation(block, *height, *placed, *at, MAX_LINKS as u64))
+    }
+
+    /// Whether `block` is the placed commit or shown to be below it.
+    pub(super) fn placed_covers(&self, block: B256) -> bool {
+        self.placed.as_ref().is_some_and(|(placed, ..)| *placed == block) || self.to_placed(block) == Some(Relation::Ancestor)
+    }
+
+    /// Whether links lead from `block` down to the placed commit.
+    pub(super) fn extends_placed(&self, block: B256) -> bool {
+        self.to_placed(block) == Some(Relation::Extends)
+    }
+
+    /// Whether links show `block` beside the placed commit's chain.
+    pub(super) fn beside_placed(&self, block: B256) -> bool {
+        self.to_placed(block) == Some(Relation::Conflict)
     }
 
     /// Whether `block` is the placed commit or on its chain, above or below,
     /// by links.
     pub(super) fn on_placed_chain(&self, block: B256) -> bool {
-        let Some((placed, at, _)) = &self.placed else {
+        let Some((placed, ..)) = &self.placed else {
             return false;
         };
-        block == *placed
-            || self.links.get(&block).is_some_and(|(height, _)| {
-                matches!(self.relation(block, *height, *placed, *at, MAX_LINKS as u64), Relation::Extends | Relation::Ancestor)
+        if block == *placed {
+            return true;
+        }
+        match self.to_placed(block) {
+            Some(Relation::Ancestor) => true,
+            Some(Relation::Conflict) => false,
+            Some(Relation::Extends) => !self.above_waiting_commit(block),
+            _ => self.above_joined_lock(block, *placed) && !self.above_waiting_commit(block),
+        }
+    }
+
+    /// The verified commits held: C, those pending and those set aside.
+    fn verified_commits(&self) -> impl Iterator<Item = (&B256, &QuorumCertificate)> {
+        let head = if let CommittedHead::Known { hash, .. } = &self.head { Some(hash) } else { None };
+        head.zip(self.head_qc.as_ref()).into_iter().chain(self.pending.iter().chain(&self.aside).map(|(hash, qc)| (hash, qc)))
+    }
+
+    /// Whether the commit `hash`, whose links lead down to the placed one, has
+    /// to wait for the header of another verified commit: one of a view
+    /// between the two, which is not on that way (its link would be here), or
+    /// one of a higher view known before it. A pulled block, whose
+    /// certificate names one above it, counts with its own view.
+    fn waits_for_another(&self, hash: B256, qc: &QuorumCertificate) -> bool {
+        let Some(view) = self.placed.as_ref().and_then(|_| self.view_of(hash, qc)) else {
+            return false;
+        };
+        self.pending.iter().chain(&self.aside).any(|(other, other_qc)| {
+            *other != hash
+                && *other != qc.block_hash
+                && other_qc.view > self.placed_view
+                && !self.links.contains_key(other)
+                && (other_qc.view < view || self.overtaken.contains(&(hash, *other)))
+        })
+    }
+
+    /// Whether `block`, above the placed commit, is or descends from a commit
+    /// that waits ([`Self::waits_for_another`]). A pulled block that waits
+    /// is none: its chain may be the execution layer's head, nothing more.
+    fn above_waiting_commit(&self, block: B256) -> bool {
+        self.pending.iter().chain(&self.aside).any(|(other, _)| !self.links.contains_key(other))
+            && self.verified_commits().any(|(commit, qc)| {
+                qc.block_hash == *commit
+                    && self.waits_for_another(*commit, qc)
+                    && matches!((self.links.get(&block), self.links.get(commit)), (Some((height, _)), Some((at, _)))
+                        if height >= at && self.relation(block, *height, *commit, *at, MAX_LINKS as u64) == Relation::Extends)
             })
-            || self.above_joined_lock(block, *placed)
     }
 
     /// Whether `block` is, or descends by links from, a lock that the
@@ -374,13 +477,14 @@ impl CommittedHeadRule {
             return;
         };
         match self.relation(hash, height, placed, at, MAX_LINKS as u64) {
-            Relation::Extends => self.placed = Some((hash, height, qc.clone())),
+            Relation::Extends if self.waits_for_another(hash, qc) => {}
+            Relation::Extends => self.set_placed(hash, height, qc.clone()),
             Relation::Conflict => {
                 let placed_qc = self.placed.as_ref().map(|(_, _, qc)| qc.clone());
                 self.conflict_between((placed, at), placed_qc, (hash, height), qc.clone());
             }
-            Relation::Undecided if height > at && self.above_joined_lock(hash, placed) => {
-                self.placed = Some((hash, height, qc.clone()));
+            Relation::Undecided if height > at && self.above_joined_lock(hash, placed) && !self.waits_for_another(hash, qc) => {
+                self.set_placed(hash, height, qc.clone());
             }
             Relation::Ancestor | Relation::Undecided => {}
         }
@@ -394,12 +498,12 @@ impl CommittedHeadRule {
             return;
         };
         let Some((placed, at, placed_qc)) = &self.placed else {
-            self.placed = Some((hash, height, qc));
+            self.set_placed(hash, height, qc);
             return;
         };
         if *placed == hash {
             if *placed_qc != qc && qc.block_hash == hash {
-                self.placed = Some((hash, height, qc));
+                self.set_placed(hash, height, qc);
             }
             return;
         }
@@ -413,8 +517,8 @@ impl CommittedHeadRule {
             cursor = *parent;
         }
         self.head_way = Some((hash, cursor));
-        if !self.links.contains_key(&cursor) && self.above_joined_lock(hash, placed) {
-            self.placed = Some((hash, height, qc));
+        if !self.links.contains_key(&cursor) && self.above_joined_lock(hash, placed) && !self.waits_for_another(hash, &qc) {
+            self.set_placed(hash, height, qc);
         }
     }
 
@@ -618,6 +722,13 @@ impl CommittedHeadRule {
     /// caller hash-linked down to it).
     pub(super) fn note_commit(&mut self, hash: B256, qc: QuorumCertificate) {
         self.judge_view(&qc, true);
+        if qc.block_hash == hash && self.verified_commits().all(|(known, _)| *known != hash) {
+            let newer = self.pending.iter().chain(&self.aside).filter(|(other, other_qc)| other_qc.view > qc.view && !self.links.contains_key(other));
+            let newer: Vec<_> = newer.map(|(other, _)| (hash, *other)).collect();
+            self.overtaken.extend(newer);
+            let excess = self.overtaken.len().saturating_sub(MAX_ASIDE);
+            self.overtaken.drain(..excess);
+        }
         if !matches!(self.head, CommittedHead::Known { hash: head, .. } if head == hash) {
             self.place(hash, &qc);
         }
@@ -708,9 +819,12 @@ impl CommittedHeadRule {
         };
         if on_chain {
             if self.placed.as_ref().is_some_and(|(placed, ..)| *placed == hash)
-                && let (CommittedHead::Known { hash, height }, Some(qc)) = (self.head, &self.head_qc)
+                && let (CommittedHead::Known { hash, height }, Some(qc)) = (self.head, self.head_qc.clone())
             {
-                self.placed = Some((hash, height, qc.clone()));
+                if self.waits_for_another(hash, &qc) {
+                    return;
+                }
+                self.set_placed(hash, height, qc);
             }
             self.aside.remove(index);
             self.apart.retain(|apart| *apart != hash);

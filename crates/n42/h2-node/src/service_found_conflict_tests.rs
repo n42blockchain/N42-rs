@@ -506,7 +506,7 @@ async fn rows_read_while_the_chain_moves_say_nothing() {
     other.timestamp += 1;
     let (top, top_header, _) = block(2, low);
     let (_, other_top, _) = block(2, other.hash_slow());
-    for (after, expected) in [(usize::MAX, Some(true)), (1, None), (2, None), (0, None)] {
+    for (after, expected) in [(usize::MAX, Some(true)), (1, None), (2, None), (3, None), (0, None)] {
         let el = Arc::new(Moving {
             first: layer(&[&low_header, &top_header]),
             then: layer(&[&other, &other_top]),

@@ -5,7 +5,7 @@
 //! on another chain moves nothing but the halt, one whose headers are missing
 //! waits for them, and the same is true after a restart.
 
-use n42_h2_consensus::committed_head_marker;
+use n42_h2_consensus::{committed_head_marker, CommittedHead};
 use n42_h2_execution::ElCall;
 
 use super::super::committed_head_tests::block_with_qc;
@@ -22,6 +22,7 @@ struct Moved {
     height: Option<u64>,
     ceiling: ServeCeiling,
     served_qc: Option<B256>,
+    placed: Option<B256>,
 }
 
 struct Chain {
@@ -54,6 +55,7 @@ fn moved(rig: &Rig, dir: &std::path::Path) -> Moved {
         height: svc.committed_height,
         ceiling: svc.serve_ceiling(),
         served_qc: svc.carried_commit().map(|qc| qc.block_hash),
+        placed: svc.engine.placed_commit().map(|(hash, ..)| hash),
     }
 }
 
@@ -195,15 +197,27 @@ async fn a_commit_whose_headers_join_it_later_is_carried_out() {
         }
         let before = moved(&m.rig, &m.dir);
         assert_eq!(committed_events(&drained(&mut m.rig).await), Vec::<u64>::new());
-        assert_eq!(moved(&m.rig, &m.dir), Moved { lock: (six.0, 9), last_commit: (six.0, 9), ..before });
+        assert_eq!(moved(&m.rig, &m.dir), Moved { lock: (six.0, 9), last_commit: (six.0, 9), ..before.clone() });
         assert_eq!(m.rig.svc.held_commits.len(), 2);
         let mut order = vec![&four, &five, &six];
         if top_first {
             order.reverse();
         }
+        let last = order.pop().expect("three");
         for (hash, header) in order {
             m.rig.svc.remember_block(*hash, header);
         }
+        // Two of the three: only from below may one be carried out.
+        let first = drained(&mut m.rig).await;
+        if top_first {
+            assert_eq!(m.rig.svc.committed_head(), CommittedHead::Known { hash: six.0, height: 6 });
+            assert_eq!(moved(&m.rig, &m.dir), Moved { lock: (six.0, 9), last_commit: (six.0, 9), ..before.clone() });
+            // The header still missing is looked for.
+            assert!(m.rig.svc.engine.committed_head_missing_links().1.contains(&four.0));
+        } else {
+            assert_eq!(committed_events(&first), vec![8]);
+        }
+        m.rig.svc.remember_block(last.0, &last.1);
         assert_eq!(committed_events(&drained(&mut m.rig).await), vec![9], "the highest, once");
         assert_eq!(committed_events(&drained(&mut m.rig).await), Vec::<u64>::new());
         let state = moved(&m.rig, &m.dir);
@@ -490,6 +504,10 @@ async fn a_pulled_block_is_made_the_head_only_on_the_committed_chain() {
         assert_eq!(imported.is_ok(), own);
         assert_eq!(m.rig.svc.driver.head(), if own { next.0 } else { three.0 });
         assert!(m.rig.svc.safety_halt().is_none(), "not known is no conflict");
+        // Another block of that height is the layer's: the head would move.
+        if !own {
+            hold(&m.rig, &block_with_qc(4, three.0, 7, Vec::new()).1);
+        }
         within(m.rig.svc.make_pulled_canonical(4, next.0)).await;
         assert_eq!(forkchoices(&m.rig).contains(&next.0), own);
         // Its header comes, and the commit of it: found.
@@ -505,6 +523,430 @@ async fn a_pulled_block_is_made_the_head_only_on_the_committed_chain() {
             assert!(within(m.rig.svc.import_pulled_timed(block.execution_data())).await.is_err());
             assert_eq!(m.rig.el.calls().len(), calls, "halted: nothing executed");
         }
+        let _ = std::fs::remove_dir_all(&m.dir);
+    }
+}
+
+/// The member knows a commit above the one it has executed: with its header
+/// (the marker names it, the execution waits for the block) or without (the
+/// marker is one lower). The commit of another block of that height, whichever
+/// is the older, by every road and with its block executed here or not, moves
+/// nothing: it is compared with the highest commit known.
+#[tokio::test]
+async fn a_commit_beside_the_highest_known_one_moves_nothing() {
+    const VIEWS: [(u64, bool); 2] = [(9, false), (7, true)];
+    for (at, (road, give)) in GIVE_IN.into_iter().enumerate() {
+        for ((view, older), known_header, executed) in
+            VIEWS.into_iter().flat_map(|view| [(view, true, true), (view, true, false), (view, false, true), (view, false, false)])
+        {
+            let what = format!("{road}, older {older}, the known one's header {known_header}, executed {executed}");
+            let Chain { mut m, three, .. } = chain(&format!("known-{at}-{older}-{known_header}-{executed}")).await;
+            let four = block_with_qc(4, three.0, 7, Vec::new());
+            let beside = block_with_qc(4, three.0, 6, Vec::new());
+            if known_header {
+                m.rig.svc.remember_block(four.0, &four.1);
+            }
+            let qc = commit_qc(&m.rig, 8, four.0);
+            m.rig.svc.accept_message(decide(qc));
+            drained(&mut m.rig).await;
+            let before = moved(&m.rig, &m.dir);
+            assert_eq!((before.head, before.last_commit.0), (three.0, four.0), "{what}");
+            assert_eq!(before.placed, Some(if known_header { four.0 } else { three.0 }), "{what}");
+
+            m.rig.svc.remember_block(beside.0, &beside.1);
+            if executed {
+                m.rig.svc.remember_imported(beside.0);
+                hold(&m.rig, &beside.1);
+            }
+            give(&mut m, &beside, view);
+            let mut events = drained(&mut m.rig).await;
+            let now = moved(&m.rig, &m.dir);
+            assert_eq!(m.rig.svc.safety_halt().is_some(), known_header, "{what}");
+            if known_header {
+                assert_eq!(now, before, "{what}");
+            } else {
+                assert_eq!(Moved { lock: before.lock, last_commit: before.last_commit, ..now }, before, "{what}");
+                m.rig.svc.remember_block(four.0, &four.1);
+                events.extend(drained(&mut m.rig).await);
+                assert!(crate::safety_halt::load(&m.path).is_some(), "{what}: once the header is here");
+            }
+            m.rig.svc.remember_imported(four.0);
+            events.extend(drained(&mut m.rig).await);
+            let after = moved(&m.rig, &m.dir);
+            assert_eq!((after.head, after.marker, after.forkchoices), (before.head, before.marker, before.forkchoices), "{what}");
+            assert_eq!(committed_events(&events), Vec::<u64>::new(), "{what}");
+            let _ = std::fs::remove_dir_all(&m.dir);
+        }
+    }
+}
+
+type GiveIn = (&'static str, fn(&mut Member, &(B256, Header), u64));
+
+const GIVE_IN: [GiveIn; 4] = [
+    ("a Decide", |m, block, view| {
+        let qc = commit_qc(&m.rig, view, block.0);
+        m.rig.svc.accept_message(decide(qc));
+    }),
+    ("a peer's certificate", |m, block, view| {
+        let qc = commit_qc(&m.rig, view, block.0);
+        m.rig.svc.adopt_fetched_qc(&qc, "commit_qc/1", Some(SYNC_ANCHOR_DOMAIN));
+    }),
+    ("a header", |m, block, view| {
+        let (hash, header) = header_with(&m.rig, 5, block.0, view, block.0);
+        assert!(m.rig.svc.check_header_qc(&header).expect("verifies").is_some());
+        m.rig.svc.awaiting_bodies.insert(hash);
+        m.rig.svc.remember_block(hash, &header);
+    }),
+    ("a Timeout", |m, block, view| {
+        let now = m.rig.svc.engine.current_view().max(view + 1);
+        let message = timeout(&m.rig, now, 3, commit_qc(&m.rig, view, block.0));
+        m.rig.svc.accept_message(message);
+    }),
+];
+
+/// The honest case beside it: an older commit of the own chain that comes
+/// after a newer one whose header is missing waits for that header, and both
+/// are placed with it.
+#[tokio::test]
+async fn an_older_commit_after_a_newer_one_is_placed_with_it() {
+    let Chain { mut m, three, .. } = chain("older-own").await;
+    let four = block_with_qc(4, three.0, 7, Vec::new());
+    let five = block_with_qc(5, four.0, 8, Vec::new());
+    for (view, block) in [(8, &five), (7, &four)] {
+        let qc = commit_qc(&m.rig, view, block.0);
+        m.rig.svc.accept_message(decide(qc));
+    }
+    m.rig.svc.remember_block(four.0, &four.1);
+    drained(&mut m.rig).await;
+    assert_eq!(moved(&m.rig, &m.dir).placed, Some(three.0));
+    m.rig.svc.remember_block(five.0, &five.1);
+    for block in [&four, &five] {
+        m.rig.svc.remember_imported(block.0);
+    }
+    assert_eq!(committed_events(&drained(&mut m.rig).await), vec![8]);
+    let state = moved(&m.rig, &m.dir);
+    assert_eq!((state.head, state.placed), (five.0, Some(five.0)));
+    assert!(m.rig.svc.safety_halt().is_none());
+    let _ = std::fs::remove_dir_all(&m.dir);
+}
+
+/// A certificate, older or newer than the own commit, for a block above the
+/// marker whose parent is beside it. The peers give the blocks, the import of
+/// none goes through: the headers reach the rule, the halt is written, and
+/// the child of the own commit gets no vote.
+#[tokio::test]
+async fn the_headers_of_a_commit_count_though_its_block_cannot_be_imported() {
+    for view in [8, 10] {
+        let Chain { mut m, three, .. } = chain(&format!("no-parent-{view}")).await;
+        let four = block_with_qc(4, three.0, 7, Vec::new());
+        let beside = block_with_qc(4, three.0, 6, Vec::new());
+        let middle = block_with_qc(5, beside.0, 7, Vec::new());
+        let above = block_with_qc(6, middle.0, 8, Vec::new());
+        m.rig.svc.remember_block(four.0, &four.1);
+        m.rig.svc.remember_imported(four.0);
+        let qc = commit_qc(&m.rig, 9, four.0);
+        m.rig.svc.accept_message(decide(qc));
+        drained(&mut m.rig).await;
+        let before = moved(&m.rig, &m.dir);
+        assert_eq!(before.head, four.0);
+        m.rig.el.set_behaviour(MockBehaviour {
+            new_payload_status: alloy_rpc_types_engine::PayloadStatusEnum::Syncing,
+            ..Default::default()
+        });
+        let qc = commit_qc(&m.rig, view, above.0);
+        m.rig.svc.accept_message(decide(qc));
+        drained(&mut m.rig).await;
+        assert!(m.rig.svc.safety_halt().is_none(), "not known yet");
+        for block in [&above, &middle] {
+            // The older one is found by its own header: it is higher.
+            if m.rig.svc.safety_halt().is_some() {
+                assert_eq!(view, 8);
+                break;
+            }
+            let asked = m.rig.svc.engine.committed_head_missing_links();
+            assert!(asked.0.contains(&block.0) || asked.1.contains(&block.0), "asked for: {asked:?}");
+            let reply = Ok(chunk(&body_of(&block.1)));
+            m.rig.svc.handle_transport_event(TransportEvent::BlockFetched { peer: PeerId::random(), hash: block.0, reply }).expect("taken");
+            drained(&mut m.rig).await;
+            assert!(!m.rig.svc.imported.contains(&block.0));
+        }
+        assert!(crate::safety_halt::load(&m.path).is_some(), "view {view}");
+        signed(&mut m.rig);
+        let now = m.rig.svc.engine.current_view();
+        let child = block_with_qc(5, four.0, now, Vec::new());
+        m.rig.svc.remember_block(child.0, &child.1);
+        let message = proposal(&m.rig, now, child.0, commit_qc(&m.rig, 9, four.0));
+        m.rig.svc.accept_message(message);
+        let _ = m.rig.svc.tell_engine(ConsensusEvent::BlockImported(child.0));
+        assert_eq!(signed(&mut m.rig), 0);
+        let after = moved(&m.rig, &m.dir);
+        assert_eq!(Moved { lock: before.lock, last_commit: before.last_commit, ..after }, before);
+        assert!(after.lock == before.lock || view == 10);
+        let _ = std::fs::remove_dir_all(&m.dir);
+    }
+}
+
+/// A certificate that was the lock while its header was missing, after the
+/// halt, a restart and the operator's step: with the header at the execution
+/// layer the start finds the two chains again, before anything is signed;
+/// without it the member votes for neither chain until the header comes.
+#[tokio::test]
+async fn an_undecided_lock_gets_no_vote_after_a_restart_without_the_halt_file() {
+    for layer_holds in [true, false] {
+        let Chain { mut m, two, three, other } = chain(&format!("file-gone-{layer_holds}")).await;
+        let qc = commit_qc(&m.rig, 9, other.0);
+        m.rig.svc.accept_message(decide(qc.clone()));
+        m.rig.svc.committed_head_looked = Some(std::time::Instant::now());
+        drained(&mut m.rig).await;
+        m.rig.svc.remember_block(other.0, &other.1);
+        assert!(m.rig.svc.safety_halt().is_some());
+        std::fs::rename(&m.path, m.dir.join("kept.json")).expect("moved");
+        let ours = m.ours.1.clone();
+        let mut held = vec![&ours, &two.1, &three.1];
+        held.extend(layer_holds.then_some(&other.1));
+        let (mut rig, path, dir) = again(m, &held).await;
+        assert_eq!(crate::safety_halt::load(&path).is_some(), layer_holds, "found again at the start");
+        for (parent, justify) in [(three.0, commit_qc(&rig, 6, three.0)), (other.0, qc.clone())] {
+            let view = rig.svc.engine.current_view();
+            let child = block_with_qc(if parent == three.0 { 4 } else { 3 }, parent, view, Vec::new());
+            rig.svc.remember_block(child.0, &child.1);
+            assert!(!matches!(rig.svc.engine.committed_head_verdict(child.0), n42_h2_consensus::ChVerdict::Allow) || rig.svc.safety_halt().is_some());
+            let message = proposal(&rig, view, child.0, justify);
+            rig.svc.accept_message(message);
+            let _ = rig.svc.tell_engine(ConsensusEvent::BlockImported(child.0));
+        }
+        let voted = std::iter::from_fn(|| rig.svc.outputs.try_recv().ok()).any(|out| {
+            matches!(out, EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_)))
+        });
+        assert!(!voted, "the layer holds the header {layer_holds}");
+        assert_eq!(rig.svc.driver.head(), three.0);
+        rig.svc.remember_block(other.0, &other.1);
+        assert!(crate::safety_halt::load(&path).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The execution layer's rows join the checkpoint's commit to the marker's
+/// where the headers between them are nowhere: it is carried out.
+#[tokio::test]
+async fn rows_place_the_commit_of_a_restart() {
+    let Chain { mut m, two, three, .. } = chain("rows-place").await;
+    let four = block_with_qc(4, three.0, 7, Vec::new());
+    let five = block_with_qc(5, four.0, 8, Vec::new());
+    let qc = commit_qc(&m.rig, 9, five.0);
+    m.rig.svc.accept_message(decide(qc));
+    drained(&mut m.rig).await;
+    let ours = m.ours.1.clone();
+    let (rig, _, dir) = again(m, &[&ours, &two.1, &three.1, &five.1]).await;
+    assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(five.0));
+    assert!(rig.svc.safety_halt().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A commit step while a pull is below its anchor: the placed block's
+/// certificate names the anchor, and no marker a start would refuse is
+/// written from it.
+#[tokio::test]
+async fn the_marker_is_not_written_from_an_anchors_certificate() {
+    let Chain { mut m, three, .. } = chain("anchor-marker").await;
+    let four = block_with_qc(4, three.0, 7, Vec::new());
+    let before = std::fs::read(marker_file(&m.dir)).expect("a marker");
+    let anchor = commit_qc(&m.rig, 9, B256::repeat_byte(0x66));
+    m.rig.svc.note_committed_head_sync(four.0, &four.1, anchor);
+    assert_eq!(moved(&m.rig, &m.dir).placed, Some(four.0));
+    let qc = commit_qc(&m.rig, 10, B256::repeat_byte(0x67));
+    m.rig.svc.accept_message(decide(qc));
+    drained(&mut m.rig).await;
+    assert_eq!(std::fs::read(marker_file(&m.dir)).expect("a marker"), before);
+    let _ = std::fs::remove_dir_all(&m.dir);
+}
+
+/// An older commit joined to the placed one, learnt after a higher one whose
+/// header was missing: it is the placed one when that header comes, though
+/// the headers between the two are still missing. The newer one, carried out
+/// with them, covers it.
+#[tokio::test]
+async fn an_older_commit_is_placed_before_the_headers_below_the_newer_one() {
+    let Chain { mut m, three, .. } = chain("older-gap").await;
+    let four = block_with_qc(4, three.0, 7, Vec::new());
+    let five = block_with_qc(5, four.0, 8, Vec::new());
+    let six = block_with_qc(6, five.0, 9, Vec::new());
+    for (view, block) in [(10, &six), (8, &four)] {
+        let qc = commit_qc(&m.rig, view, block.0);
+        m.rig.svc.accept_message(decide(qc));
+    }
+    m.rig.svc.remember_block(four.0, &four.1);
+    m.rig.svc.remember_imported(four.0);
+    drained(&mut m.rig).await;
+    assert_eq!(moved(&m.rig, &m.dir).placed, Some(three.0));
+    m.rig.svc.remember_block(six.0, &six.1);
+    assert_eq!(committed_events(&drained(&mut m.rig).await), Vec::<u64>::new());
+    assert_eq!(moved(&m.rig, &m.dir).placed, Some(four.0));
+    for block in [&five, &six] {
+        m.rig.svc.remember_block(block.0, &block.1);
+        m.rig.svc.remember_imported(block.0);
+    }
+    assert_eq!(committed_events(&drained(&mut m.rig).await), vec![10]);
+    assert_eq!(moved(&m.rig, &m.dir).placed, Some(six.0));
+    let _ = std::fs::remove_dir_all(&m.dir);
+}
+
+/// A block pulled under an anchor while the header of a commit of a view
+/// before the block's is missing: the layer's head may go to it, and nothing
+/// else does. The missing header shows two chains: the halt.
+#[tokio::test]
+async fn a_pulled_block_is_no_more_than_the_head_while_a_commit_has_no_header() {
+    for waits in [true, false] {
+        let Chain { mut m, three, .. } = chain(&format!("anchor-waits-{waits}")).await;
+        let beside = block_with_qc(4, three.0, 7, Vec::new());
+        let four = block_with_qc(4, three.0, 9, Vec::new());
+        if waits {
+            let qc = commit_qc(&m.rig, 8, beside.0);
+            m.rig.svc.accept_message(decide(qc));
+            drained(&mut m.rig).await;
+        }
+        let before = moved(&m.rig, &m.dir);
+        let anchor = commit_qc(&m.rig, 12, B256::repeat_byte(0x66));
+        m.rig.svc.remember_block(four.0, &four.1);
+        m.rig.svc.note_committed_head_sync(four.0, &four.1, anchor);
+        let block = m.rig.svc.decode_body(&body_of(&four.1)).expect("decodes");
+        within(m.rig.svc.import_pulled_timed(block.execution_data())).await.expect("the head");
+        let events = drained(&mut m.rig).await;
+        let after = moved(&m.rig, &m.dir);
+        assert_eq!(after.head, four.0);
+        assert_eq!(after.placed, Some(if waits { three.0 } else { four.0 }));
+        assert_eq!(m.rig.svc.engine.placed_covers(four.0), !waits);
+        assert_eq!(committed_events(&events), Vec::<u64>::new());
+        if waits {
+            let limits = Moved { lock: after.lock, last_commit: after.last_commit, head: before.head, forkchoices: before.forkchoices.clone(), ..after };
+            assert_eq!(limits, before);
+            m.rig.svc.remember_block(beside.0, &beside.1);
+            assert!(crate::safety_halt::load(&m.path).is_some());
+        }
+        let _ = std::fs::remove_dir_all(&m.dir);
+    }
+}
+
+/// The layer is far below the marker and holds none of the headers between: a
+/// pulled block there may be its head, and nothing else follows it. Once the
+/// headers show it beside the committed chain the head goes back by itself to
+/// the highest block of that chain the layer holds, and the block is refused
+/// from then on.
+#[tokio::test]
+async fn a_head_beside_the_committed_chain_goes_back_when_the_headers_come() {
+    for holds_two in [false, true] {
+        let Chain { m, two, three, other } = chain(&format!("head-back-{holds_two}")).await;
+        let ours = m.ours.clone();
+        let (mut rig, path, dir) = again(m, &[&ours.1]).await;
+        drained(&mut rig).await;
+        assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(three.0));
+        let before = moved(&rig, &dir);
+        rig.svc.in_import.push_back(InImport { number: 2, hash: other.0, header: other.1.clone(), rlp: Vec::new().into(), proven: None });
+        let batch = crate::sync_pipeline::ImportBatch {
+            generation: rig.svc.import_generation,
+            done: vec![(2, other.0)],
+            failed: None,
+            new_payload: Duration::ZERO,
+        };
+        if holds_two {
+            hold(&rig, &two.1);
+        }
+        hold(&rig, &other.1);
+        within(rig.svc.drain_pulled_imports(&mut Vec::new(), Some(batch))).await;
+        let after = moved(&rig, &dir);
+        assert_eq!(after.head, other.0, "its place is not known");
+        assert_eq!(Moved { head: before.head, forkchoices: before.forkchoices.clone(), ..after }, before, "the head and nothing else");
+        assert!(!rig.svc.driver.is_committed(&other.0));
+        let states = rig.el.calls().into_iter().filter_map(|call| if let ElCall::ForkchoiceUpdated(state) = call { Some(state) } else { None });
+        assert!(states.into_iter().all(|state| state.safe_block_hash != other.0 && state.finalized_block_hash != other.0));
+
+        for block in [&three, &two] {
+            rig.svc.remember_block(block.0, &block.1);
+        }
+        rig.svc.head_looked = None;
+        let events = drained(&mut rig).await;
+        let to = if holds_two { two.0 } else { ours.0 };
+        assert_eq!(rig.svc.driver.head(), to);
+        assert_eq!(forkchoices(&rig).last(), Some(&to));
+        assert_eq!(rig.svc.imported_height, Some(if holds_two { 2 } else { 1 }));
+        assert_eq!(committed_events(&events), Vec::<u64>::new());
+        assert!(rig.svc.safety_halt().is_none() && crate::safety_halt::load(&path).is_none());
+        let sent = forkchoices(&rig).len();
+        let block = rig.svc.decode_body(&body_of(&other.1)).expect("decodes");
+        assert!(within(rig.svc.import_pulled_timed(block.execution_data())).await.is_err(), "refused, not unknown");
+        assert_eq!(forkchoices(&rig).len(), sent);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The lines logged while a guard is alive.
+#[derive(Clone, Default)]
+struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("the lines").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Of more commits waiting than are kept, the oldest and the highest stay;
+/// one that goes is named.
+#[tokio::test]
+async fn the_oldest_and_the_highest_waiting_commits_are_kept() {
+    let Chain { mut m, .. } = chain("held-bound").await;
+    // Two subscribers alive: every callsite asks them.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for view in [20, 40].into_iter().chain(21..=36) {
+            let qc = commit_qc(&m.rig, view, B256::repeat_byte(view as u8));
+            m.rig.svc.hold_commit(qc);
+        }
+    }
+    let lines = String::from_utf8(lines.0.lock().expect("the lines").clone()).expect("utf-8");
+    let gone: Vec<&str> = lines.lines().filter(|line| line.contains("not carried out by itself any more")).collect();
+    assert_eq!(gone.len(), 2);
+    for (line, view) in gone.iter().zip([21_u64, 22]) {
+        assert!(line.contains("ERROR") && line.contains(&format!("view={view} ")) && line.contains(&format!("{}", B256::repeat_byte(view as u8))), "{line}");
+    }
+    let kept: Vec<u64> = m.rig.svc.held_commits.iter().map(|qc| qc.view).collect();
+    let expected: Vec<u64> = [20, 40].into_iter().chain(23..=36).collect();
+    assert_eq!(kept, expected);
+    // An oldest one of a low view, and a newest that is the lowest of the rest.
+    let qc = commit_qc(&m.rig, 10, B256::repeat_byte(10));
+    m.rig.svc.hold_commit(qc);
+    assert_eq!(m.rig.svc.held_commits.iter().map(|qc| qc.view).collect::<Vec<_>>(), expected);
+    let _ = std::fs::remove_dir_all(&m.dir);
+}
+
+/// Rows join a commit to the placed one only when no other verified commit
+/// below it waits for its header.
+#[tokio::test]
+async fn rows_place_no_commit_while_another_has_no_header() {
+    for waits in [true, false] {
+        let Chain { mut m, three, .. } = chain(&format!("rows-wait-{waits}")).await;
+        let four = block_with_qc(4, three.0, 7, Vec::new());
+        let five = block_with_qc(5, four.0, 9, Vec::new());
+        if waits {
+            let qc = commit_qc(&m.rig, 8, B256::repeat_byte(0x77));
+            m.rig.svc.accept_message(decide(qc));
+        }
+        hold(&m.rig, &five.1);
+        m.rig.svc.remember_block(five.0, &five.1);
+        m.rig.svc.remember_imported(five.0);
+        let qc = commit_qc(&m.rig, 10, five.0);
+        m.rig.svc.accept_message(decide(qc));
+        m.rig.svc.committed_head_looked = None;
+        drained(&mut m.rig).await;
+        within(m.rig.svc.settle_committed_head_aside()).await;
+        assert_eq!(moved(&m.rig, &m.dir).placed, Some(if waits { three.0 } else { five.0 }));
         let _ = std::fs::remove_dir_all(&m.dir);
     }
 }

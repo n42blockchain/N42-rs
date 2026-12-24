@@ -1473,6 +1473,28 @@ impl ConsensusEngine {
         !self.committed_head.active || self.committed_head.on_placed_chain(block)
     }
 
+    /// Whether `block` is the placed commit or, by links, below it: what this
+    /// node may advertise and serve as committed. `true` where the rule is off.
+    pub fn placed_covers(&self, block: B256) -> bool {
+        !self.committed_head.active || self.committed_head.placed_covers(block)
+    }
+
+    /// Whether links lead from `block` down to the placed commit, whatever
+    /// other commit waits for its header.
+    pub fn extends_placed_chain(&self, block: B256) -> bool {
+        self.committed_head.active && self.committed_head.extends_placed(block)
+    }
+
+    /// Whether links show `block` on another chain than the placed commit's.
+    pub fn beside_placed_chain(&self, block: B256) -> bool {
+        self.committed_head.active && self.committed_head.beside_placed(block)
+    }
+
+    /// The view a pulled block was made in, by its hash-checked header.
+    pub const fn note_pulled_view(&mut self, block: B256, view: ViewNumber) {
+        self.committed_head.note_pulled_view(block, view);
+    }
+
     /// Takes the commit an earlier run had placed (its marker's), verified by
     /// the caller. Before any verified commit is noted.
     pub fn restore_placed_commit(&mut self, hash: B256, height: u64, qc: QuorumCertificate) {

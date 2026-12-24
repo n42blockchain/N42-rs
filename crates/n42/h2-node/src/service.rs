@@ -844,6 +844,8 @@ pub struct H2Service<E> {
     /// Verified commits not carried out yet: their blocks are not shown to
     /// stand on the placed commit ([`Self::hold_commit`]).
     held_commits: Vec<QuorumCertificate>,
+    /// When `Self::return_head_to_placed` last looked.
+    head_looked: Option<std::time::Instant>,
     /// The checkpoint names a later commit than the marker: the run before
     /// had not carried it out.
     restored_waiting: bool,
@@ -2624,6 +2626,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             committed_head_wait_on: n42_h2_consensus::CommittedHead::Unavailable,
             committed_head_marker_written: None,
             held_commits: Vec::new(),
+            head_looked: None,
             restored_waiting: false,
             committed_head_wait: None,
             start_anchor: None,
@@ -2974,7 +2977,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                  This node no longer votes, proposes, imports or commits; it serves what it committed. Operator: stop \
                  every member, leave the directories as they are (delete nothing, put no older copy back, start this key on \
                  no other directory) and report; the evidence file is moved out of the datadir (keep it) only once it is \
-                 decided which chain goes on (docs/OPERATOR_FAULTS.md, section 11)"
+                 decided which chain goes on: without that decision a start may find the same two certificates and halt \
+                 again (docs/OPERATOR_FAULTS.md, section 11)"
             ),
             Some(crate::safety_halt::SafetyHalt::Unreadable { path, error }) => error!(
                 target: "n42.h2.node",
@@ -5539,6 +5543,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             moved = true;
             self.handle_output(output, events).await?;
         }
+        moved |= Box::pin(self.return_head_to_placed(events)).await;
         // A commit whose headers have come since.
         if let Some(commit_qc) = self.placed_held_commit() {
             moved = true;
@@ -8182,7 +8187,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             if let Some(c) = self.catch_up.as_mut() {
                 c.executed = ready.number;
             }
-            if canonical {
+            if canonical && self.engine.placed_covers(ready.hash) {
                 self.learn_held_commit(ready.number);
             }
         }
@@ -8566,12 +8571,13 @@ impl<E: ExecutionLayer> H2Service<E> {
             // A head a certificate proves is committed: a build ahead may name
             // it the head. One in the unproven tail is not, and a build ahead
             // on it waits for the next commit.
-            if headed.is_ok() && pulled_head_proven(self.unproven_from, head_number) {
+            let covered = headed.is_ok() && self.engine.placed_covers(head);
+            if covered && pulled_head_proven(self.unproven_from, head_number) {
                 self.driver.note_committed(head);
             }
             // Whatever is unproven above the commit restored at start: this
             // block lies at or below a verified commit QC.
-            if headed.is_ok() && certified {
+            if covered && certified {
                 self.learn_held_commit(head_number);
             }
             if let Some(c) = self.catch_up.as_mut() {

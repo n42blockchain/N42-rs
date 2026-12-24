@@ -2290,3 +2290,29 @@ async fn ch_the_marker_waits_for_the_record_of_the_first_commit() {
     assert_eq!(committed_head_marker::read(&marker).expect("readable").map(|marker| marker.hash), Some(later.0));
     let _ = std::fs::remove_dir_all(&case.dir);
 }
+
+/// A conflict whose evidence could not be written leaves the record of the
+/// first commit where it is; it goes once the halt is on disk.
+#[tokio::test]
+async fn ch_the_record_of_the_first_commit_outlives_a_failed_halt_write() {
+    fn fails(_: &std::path::Path, _: &crate::safety_halt::SafetyEvidence) -> std::io::Result<()> {
+        Err(std::io::Error::other("injected"))
+    }
+    let (case, base) = ByRows::new("record-halt", false);
+    let path = first_commit_file::first_commit_path(&committed_head_marker::marker_path(&case.dir));
+    let mut rig = case.start().await;
+    rig.svc.try_keep_first_commit();
+    assert!(path.exists());
+    rig.svc = rig.svc.with_safety_halt_persist_for_tests(fails).with_halt_persist_retry_for_tests(Duration::ZERO);
+    for (hash, header) in case.blocks[1..3].iter().chain([&base]) {
+        rig.svc.remember_block(*hash, header);
+    }
+    assert!(rig.svc.safety_halt().is_some() && rig.svc.safety_halt_unpersisted());
+    rig.svc.try_keep_first_commit();
+    assert!(path.exists(), "the halt is not on disk");
+    rig.svc = rig.svc.with_safety_halt_persist_for_tests(crate::safety_halt::persist);
+    rig.svc.retry_halt_persist();
+    rig.svc.try_keep_first_commit();
+    assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(&case.dir);
+}

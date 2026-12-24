@@ -50,7 +50,7 @@ use n42_h2_consensus::first_commit_file::{self, FirstCommitRecord};
 use n42_h2_consensus::{CommittedHead, ComparedCommit};
 use n42_h2_execution::ExecutionLayer;
 use n42_h2_primitives::consensus::QuorumCertificate;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::{report_engine_error, H2Service, Header};
 use crate::persistence::FloorStart;
@@ -253,6 +253,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let Err(err) = self.engine.note_header_link(block_hash, header.number, header.parent_hash) {
             report_engine_error(&err, "committed-head link", &mut self.fatal);
         }
+        if let Ok(extra) = n42_h2_consensus::HeaderExtra::decode(&header.extra_data) {
+            self.engine.note_pulled_view(block_hash, extra.view);
+        }
         // The anchor is a verified commit itself, above this block: until the
         // pull has reached it, only what extends it or the lock's block goes.
         for commit in [qc.block_hash, block_hash] {
@@ -394,11 +397,16 @@ impl<E: ExecutionLayer> H2Service<E> {
             "a verified commit is not carried out yet: the headers between it and the committed chain are missing");
         self.anchor_by_commit(&commit_qc);
         self.held_commits.push(commit_qc);
-        // The newest decide; the rule keeps the certificate of one let go.
-        if self.held_commits.len() > MAX_HELD_COMMITS
-            && let Some(lowest) = (0..self.held_commits.len()).min_by_key(|at| self.held_commits[*at].view)
-        {
-            self.held_commits.remove(lowest);
+        // The oldest and the highest stay; the lowest of the others goes. The
+        // rule keeps its certificate.
+        if self.held_commits.len() > MAX_HELD_COMMITS {
+            let highest = self.held_commits.iter().map(|held| held.view).max();
+            let others = (1..self.held_commits.len()).filter(|at| Some(self.held_commits[*at].view) != highest);
+            if let Some(lowest) = others.min_by_key(|at| self.held_commits[*at].view) {
+                let lost = self.held_commits.remove(lowest);
+                error!(target: "n42.h2.node", block = %lost.block_hash, view = lost.view, kept = MAX_HELD_COMMITS,
+                    "too many verified commits wait for their headers; this one is not carried out by itself any more");
+            }
         }
     }
 
@@ -454,8 +462,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     /// Whether the execution layer's head may go to the pulled block: not
-    /// when this node is halted, and above the placed commit only to a block
-    /// shown to descend from it. One below it is on the way there.
+    /// when this node is halted, not to a block links show beside the placed
+    /// commit's chain, and above that commit only to one shown to descend
+    /// from it. A block below it whose place is not known may be the head on
+    /// the way there, and nothing more ([`Self::return_head_to_placed`]).
     pub(super) async fn may_head_pulled(&mut self, number: u64, block_hash: B256) -> bool {
         if self.halt_on_found_conflict() {
             return false;
@@ -463,16 +473,59 @@ impl<E: ExecutionLayer> H2Service<E> {
         let Some((placed, at, _)) = self.engine.placed_commit() else {
             return true;
         };
-        if self.engine.on_placed_chain(block_hash) || number < at {
+        let beside = self.engine.beside_placed_chain(block_hash);
+        if !beside && (number < at || self.engine.extends_placed_chain(block_hash) || self.engine.on_placed_chain(block_hash)) {
             return true;
         }
-        self.note_el_links(block_hash, at, Some(placed)).await;
-        let joined = !self.check_committed_head_conflict() && self.engine.on_placed_chain(block_hash);
+        if !beside {
+            self.note_el_links(block_hash, at, Some(placed)).await;
+        }
+        let joined = !self.check_committed_head_conflict()
+            && (self.engine.extends_placed_chain(block_hash) || self.engine.on_placed_chain(block_hash));
         if !joined {
             warn!(target: "n42.h2.node", number, %block_hash, %placed, placed_height = at,
                 "a pulled block is not shown to stand on the committed chain; the execution layer's head stays");
         }
         joined
+    }
+
+    /// Moves the execution layer's head back to the placed commit's chain once
+    /// links show it beside: to the highest block of that chain the layer
+    /// holds. The pull that led there ends. `true` when it moved.
+    pub(super) async fn return_head_to_placed(&mut self, events: &mut Vec<super::ServiceEvent>) -> bool {
+        let now = std::time::Instant::now();
+        if self.head_looked.is_some_and(|at| now.saturating_duration_since(at) < LOOK_EVERY) {
+            return false;
+        }
+        self.head_looked = Some(now);
+        let head = self.driver.head();
+        if !self.engine.beside_placed_chain(head) || self.halt_on_found_conflict() {
+            return false;
+        }
+        let Some((placed, at, _)) = self.engine.placed_commit().map(|(hash, height, qc)| (hash, height, qc.view)) else {
+            return false;
+        };
+        let mut cursor = placed;
+        for _ in 0..=START_WALK {
+            let Some(header) = Self::el_header(self.driver.execution_layer_arc(), cursor).await else {
+                let Some(parent) = self.engine.linked_parent(&cursor) else { break };
+                cursor = parent;
+                continue;
+            };
+            self.abandon_pulled_imports();
+            self.finish_catch_up(events, false);
+            if let Err(err) = self.driver.head_to_pulled(cursor).await {
+                warn!(target: "n42.h2.node", block = %cursor, %err, "the execution layer's head could not go back to the committed chain; tried again");
+                return false;
+            }
+            warn!(target: "n42.h2.node", from = %head, to = %cursor, number = header.number, %placed, placed_height = at,
+                "the execution layer's head was beside the committed chain by the headers that came; it is back on it");
+            self.imported_height = Some(header.number);
+            self.sync_head = self.sync_head.filter(|(_, hash)| !self.engine.beside_placed_chain(*hash));
+            return true;
+        }
+        debug!(target: "n42.h2.node", %head, %placed, "the execution layer's head is beside the committed chain and the layer holds no block of that chain the headers reach");
+        false
     }
 
     /// The commit the marker names, taken as placed before any other source.
@@ -539,7 +592,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     /// [`Self::keep_first_commit`] outside the commit step, which tries again.
-    fn try_keep_first_commit(&mut self) {
+    pub(super) fn try_keep_first_commit(&mut self) {
         if let Err(err) = self.keep_first_commit() {
             error!(target: "n42.h2.node", %err, "could not write down the first commit and the locks it is compared with; tried again");
         }
@@ -948,16 +1001,16 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// Whether the execution layer's chain holds `top` and `low` (each a hash
     /// and its height): `None` when it does not hold `top` or cannot say.
-    /// `top` is compared by hash before and after `low` is read: when the
-    /// layer's chain has another block there either time, the rows say
-    /// nothing. For a commit set aside, `top` is the committed head itself;
+    /// `top` is compared by hash before and after `low` is read, and `low`
+    /// once more after that: when the layer's chain has another block at
+    /// either height in between, the rows say nothing. For a commit set aside, `top` is the committed head itself;
     /// for the first commit after a start, a block of the lock's chain.
     ///
-    /// What the two comparisons do not see is a layer that leaves the chain of
-    /// `top` and is back on it by the second one. The row of `low` could then
-    /// be another chain's, and a commit counted as settled that is not on this
-    /// one, its contradiction forgotten. That takes a found fork as well as two
-    /// such moves of the layer between two reads. It holds for a commit set
+    /// What the comparisons do not see is a layer that changes its chain
+    /// between every two of the four reads. The row of `low` could then be
+    /// another chain's, and a commit counted as settled that is not on this
+    /// one, its contradiction forgotten. That takes a found fork as well as
+    /// those three moves. It holds for a commit set
     /// aside only: the first commit after a start and the lock stay compared
     /// by the headers between them, whatever the rows said.
     pub(super) async fn el_joins(el: &std::sync::Arc<E>, low: (B256, u64), top: (B256, u64)) -> Option<bool> {
@@ -965,7 +1018,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             return None;
         }
         let block = el.block_by_number(low.1).await.ok().flatten()?;
-        Self::el_canonical(el, top.1, top.0).await.then(|| block.header.hash_slow() == low.0)
+        let row = block.header.hash_slow();
+        (Self::el_canonical(el, top.1, top.0).await && Self::el_canonical(el, low.1, row).await).then_some(row == low.0)
     }
 
     /// Reads the execution layer's chain from `head` down to the first block a
@@ -1361,7 +1415,10 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.sync_note_commit(Some(height), qc, &mut events);
             }
             let held = Self::el_canonical(&self.driver.execution_layer_arc(), height, hash).await;
-            if let Some(number) = if held { Some(height) } else { self.head_below(hash, height, el_head) } {
+            let below = || self.head_below(hash, height, el_head).zip(el_head.map(|(_, head)| head));
+            if let Some((number, block)) = if held { Some((height, hash)) } else { below() }
+                && self.engine.placed_covers(block)
+            {
                 self.learn_held_commit(number);
             }
         }

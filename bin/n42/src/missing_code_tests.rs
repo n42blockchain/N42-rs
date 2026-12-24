@@ -3,7 +3,7 @@
 
 //! An account whose code hash this node holds no bytecode for.
 //!
-//! The execution ends with an internal error that names the code hash, which
+//! The execution ends with an internal error that names it, which
 //! no road turns into a verdict on the block. An account without code (the
 //! hash of empty code, the zero hash, or none) reads as empty code.
 
@@ -11,7 +11,7 @@ use crate::block_hash_tests::{chain, signer};
 use alloy_consensus::{SignableTransaction as _, TxLegacy};
 use alloy_primitives::{keccak256, Address, Bytes, TxKind, B256, KECCAK256_EMPTY, U256};
 use alloy_signer::SignerSync as _;
-use n42_engine_types::{parallel_build::import_block, parallel_transfer::Dispatch, N42EvmConfig};
+use n42_engine_types::{parallel_build::import_block, parallel_transfer::Dispatch, unknown_code::CodeUnknownToBlock, N42EvmConfig};
 use n42_tx_types::{Block, N42Primitives};
 use reth_evm::{
     database::StateProviderDatabase,
@@ -95,13 +95,15 @@ fn stored(provider: &Provider, block: &RecoveredBlock<Block>, account: Address, 
     Ok(slot.map(|slot| slot.present_value).unwrap_or_default())
 }
 
-/// `result` is an internal error naming the target's code hash: a validation
-/// error would make the block INVALID.
+/// `result` is an internal error naming the block, `account` and the target's
+/// code hash: a validation error would make the block INVALID.
 #[track_caller]
-fn assert_no_verdict<T: std::fmt::Debug>(result: Result<T, BlockExecutionError>, what: &str) {
+fn assert_no_verdict<T: std::fmt::Debug>(result: Result<T, BlockExecutionError>, account: Address, what: &str) {
     match result {
         Err(BlockExecutionError::Internal(err)) => {
-            assert!(err.to_string().contains(&keccak256(CODE).to_string()), "{what}: the error names the code hash: {err}");
+            let named = err.downcast_other::<CodeUnknownToBlock>().unwrap_or_else(|| panic!("{what}: {err}"));
+            assert_eq!((named.asking, named.parent), (NUMBER, B256::repeat_byte(0x01)), "{what}");
+            assert_eq!((named.account, named.code_hash), (Some(account), keccak256(CODE)), "{what}");
         }
         other => panic!("{what}: {other:?}"),
     }
@@ -113,10 +115,10 @@ fn a_missing_code_is_an_internal_error_until_it_is_there() {
     let provider = provider(without_its_code());
     let (called, read) = (block(TARGET, Bytes::new()), size_of_the_target());
     for _ in 0..2 {
-        assert_no_verdict(stored(&provider, &called, TARGET, 1), "called");
-        assert_no_verdict(stored(&provider, &read, READER, NUMBER), "read");
+        assert_no_verdict(stored(&provider, &called, TARGET, 1), TARGET, "called");
+        assert_no_verdict(stored(&provider, &read, READER, NUMBER), TARGET, "read");
         let again = n42_engine_types::head_reexecution::reexecute_block(&N42EvmConfig::new(chain()), database(&provider), &called);
-        assert_no_verdict(again, "a head executed once more");
+        assert_no_verdict(again, TARGET, "a head executed once more");
     }
     provider.add_account(TARGET, with_code());
     assert_eq!(stored(&provider, &called, TARGET, 1).expect("executes"), U256::from(1));
@@ -130,7 +132,7 @@ fn a_sender_whose_code_is_missing_is_not_judged() {
     provider.add_account(signer().address(), sender().with_code_hash(keccak256(CODE)));
     // The target's code is the sender's here: take it away as well.
     provider.add_account(TARGET, ExtendedAccount::new(1, U256::ZERO));
-    assert_no_verdict(stored(&provider, &size_of_the_target(), READER, NUMBER), "sent");
+    assert_no_verdict(stored(&provider, &size_of_the_target(), READER, NUMBER), signer().address(), "sent");
 }
 
 #[test]

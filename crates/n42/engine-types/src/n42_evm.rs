@@ -83,10 +83,26 @@ impl<'a, T: evm2::EvmTypes<Tx: alloy_eips::eip2718::Typed2718, TxResultExt: Send
     }
 
     /// `err` with the executing block's number and parent when a transaction
-    /// asked for a block hash this node does not know ([`crate::unknown_hash`]);
-    /// any other error as it is.
+    /// asked for a block hash this node does not know ([`crate::unknown_hash`])
+    /// or needed bytecode it does not hold ([`crate::unknown_code`]); any
+    /// other error as it is.
     fn naming_the_block(&self, err: reth_evm::BlockExecutionError) -> reth_evm::BlockExecutionError {
-        crate::unknown_hash::name(err, self.inner.inner.evm.block().number.saturating_to(), self.parent_hash, self.quiet)
+        let evm = &self.inner.inner.evm;
+        let number = evm.block().number.saturating_to();
+        let err = crate::unknown_hash::name(err, number, self.parent_hash, self.quiet);
+        // The database is asked by code hash alone; the accounts the block has
+        // read say whose it is.
+        let account_of = |code_hash: B256| {
+            let accounts = evm.overlay_db().cache.accounts.iter();
+            accounts.filter(|(_, info)| info.as_ref().is_some_and(|info| info.code_hash == code_hash)).map(|(address, _)| *address).min()
+        };
+        crate::unknown_code::name(err, number, self.parent_hash, account_of, self.quiet)
+    }
+
+    /// What names the block at its end, which consumes the executor (the
+    /// account can no longer be looked up then): number, parent, quiet.
+    fn block_named(&self) -> (u64, B256, bool) {
+        (self.inner.inner.evm.block().number.saturating_to(), self.parent_hash, self.quiet)
     }
 
     /// Hands over the batches' merge for `finish` to fold into the block's
@@ -168,7 +184,7 @@ impl<'a, T: evm2::EvmTypes<Tx: alloy_eips::eip2718::Typed2718, TxResultExt: Send
         self.inner.take_block_access_list()
     }
     fn apply_pre_execution_changes(&mut self) -> Result<(), reth_evm::BlockExecutionError> {
-        self.inner.apply_pre_execution_changes()
+        self.inner.apply_pre_execution_changes().map_err(|err| self.naming_the_block(err))
     }
     fn into_state(self) -> reth_trie::bundle_state::BundleState {
         let mut state = self.inner.into_state();
@@ -211,7 +227,9 @@ impl<'a, T: evm2::EvmTypes<Tx: alloy_eips::eip2718::Typed2718, TxResultExt: Send
         (reth_evm::BlockExecutionOutput<Self::Receipt>, Option<alloy_eip7928::BlockAccessList>),
         reth_evm::BlockExecutionError,
     > {
-        let (mut output, bal) = self.inner.finish_with_block_access_list()?;
+        let (number, parent, quiet) = self.block_named();
+        let (mut output, bal) = self.inner.finish_with_block_access_list()
+            .map_err(|err| crate::unknown_code::name(err, number, parent, |_| None, quiet))?;
         Self::fold(self.pending_fold, &mut output.state)?;
         Ok((output, bal))
     }
@@ -219,7 +237,9 @@ impl<'a, T: evm2::EvmTypes<Tx: alloy_eips::eip2718::Typed2718, TxResultExt: Send
         self,
     ) -> Result<(reth_evm::BlockExecutionOutput<Self::Receipt>, Option<evm2::evm::Bal>), reth_evm::BlockExecutionError>
     {
-        let (mut output, bal) = self.inner.finish_with_prepared_block_access_list()?;
+        let (number, parent, quiet) = self.block_named();
+        let (mut output, bal) = self.inner.finish_with_prepared_block_access_list()
+            .map_err(|err| crate::unknown_code::name(err, number, parent, |_| None, quiet))?;
         Self::fold(self.pending_fold, &mut output.state)?;
         Ok((output, bal))
     }

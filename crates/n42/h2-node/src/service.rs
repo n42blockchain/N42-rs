@@ -159,15 +159,11 @@ pub const SAFETY_HALT_UNWRITABLE: &str = "safety_halt_unwritable";
 /// How often a halt whose evidence could not be written is retried.
 const HALT_PERSIST_RETRY: Duration = Duration::from_secs(5);
 
-/// How often an unpersisted halt repeats its ERROR line.
-const HALT_PERSIST_LOG_EVERY: Duration = Duration::from_secs(60);
-
 /// A safety halt whose evidence is not on disk yet.
 #[derive(Debug)]
 struct HaltUnpersisted {
     evidence: crate::safety_halt::SafetyEvidence,
     next_try: std::time::Instant,
-    logged: std::time::Instant,
     failures: u64,
 }
 
@@ -853,6 +849,9 @@ pub struct H2Service<E> {
     /// How many commits were given up of too many that wait, and when that
     /// was last said.
     held_lost: (u64, Option<std::time::Instant>),
+    /// The lowest and the highest height the last pull gave to the execution
+    /// layer.
+    pull_released: Option<(u64, u64)>,
     /// When `Self::return_head_to_placed` last looked.
     head_looked: Option<std::time::Instant>,
     /// The checkpoint names a later commit than the marker: the run before
@@ -2638,6 +2637,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             held_commits: Vec::new(),
             held_looked: None,
             held_lost: (0, None),
+            pull_released: None,
             head_looked: None,
             restored_waiting: false,
             committed_head_wait: None,
@@ -2888,7 +2888,6 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.halt_unpersisted = Some(HaltUnpersisted {
                 evidence: evidence.clone(),
                 next_try: now + self.halt_persist_retry,
-                logged: now,
                 failures: 1,
             });
         }
@@ -2896,8 +2895,8 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     /// Retries the write of a halt whose evidence is not on disk yet, when
-    /// due: the node stays halted either way; an ERROR once a minute until
-    /// the write lands.
+    /// due: the node stays halted either way; an ERROR at each try until the
+    /// write lands.
     pub(crate) fn retry_halt_persist(&mut self) {
         let Some(pending) = self.halt_unpersisted.as_mut() else { return };
         let now = std::time::Instant::now();
@@ -2917,11 +2916,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             Err(err) => {
                 pending.failures += 1;
                 pending.next_try = now + self.halt_persist_retry;
-                if now.duration_since(pending.logged) >= HALT_PERSIST_LOG_EVERY {
-                    pending.logged = now;
-                    error!(target: "n42.h2.node", path = %path.display(), %err, failures = pending.failures,
-                        "the safety halt's evidence still cannot be persisted; halted in memory, never signing. Operator: do not restart this validator; copy the log and report (R10)");
-                }
+                error!(target: "n42.h2.node", path = %path.display(), %err, failures = pending.failures,
+                    "the safety halt's evidence still cannot be persisted; halted in memory, never signing. Operator: do not restart this validator; copy the log and report (R10)");
             }
         }
     }
@@ -2955,6 +2951,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.unnamed.halt();
         self.unchecked_commits.clear();
         self.say_held_commits();
+        self.say_pull_released();
         self.proposal_deferred = false;
         if self.catch_up.take().is_some() {
             self.pending_imports.clear();
@@ -7608,6 +7605,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             anchor_catch_up_by_commit(&mut catch_up, commit_qc);
         }
         self.catch_up = Some(catch_up);
+        self.pull_released = None;
         if self.sync_pipeline {
             // Profile 1's nodes are sized for 0.5 GB: the pull's bytes in
             // flight and in the reorder buffer are bounded for them.
@@ -8491,6 +8489,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.pulled_reports = Some(reports);
         }
         self.driver.note_pulled(&payload);
+        self.note_pull_released(number);
         let job = crate::sync_pipeline::ImportJob { generation: self.import_generation, number, hash, payload };
         let Some(importer) = self.pulled_importer.as_ref() else {
             return;
@@ -8686,6 +8685,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             return Err(n42_h2_execution::ElError::new(NOT_ON_PLACED_CHAIN));
         }
         self.driver.note_pulled(&payload);
+        self.note_pull_released(number);
         let at = std::time::Instant::now();
         let el = self.driver.execution_layer_arc();
         let executed = ExecutionDriver::pulled_new_payload(&*el, payload).await;

@@ -402,12 +402,6 @@ impl CommittedHeadRule {
         self.changes
     }
 
-    /// The verified commits held: C, those pending and those set aside.
-    fn verified_commits(&self) -> impl Iterator<Item = (&B256, &QuorumCertificate)> {
-        let head = if let CommittedHead::Known { hash, .. } = &self.head { Some(hash) } else { None };
-        head.zip(self.head_qc.as_ref()).into_iter().chain(self.pending.iter().chain(&self.aside).map(|(hash, qc)| (hash, qc)))
-    }
-
     /// Whether `block` is, or descends by links from, a lock that the
     /// execution layer's chain or a way followed to its end joins to the
     /// commit `low`. The headers between the two go on being compared.

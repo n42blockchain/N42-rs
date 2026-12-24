@@ -468,7 +468,7 @@ async fn the_journal_replays_the_chain_that_was_carried_out() {
         m.rig.svc.accept_message(decide(qc));
         m.rig.svc.committed_head_looked = Some(std::time::Instant::now());
         drained(&mut m.rig).await;
-        let mut journal = crate::block_journal::BlockJournal::open(&m.dir.join("journal")).expect("journal");
+        let mut journal = crate::block_journal::BlockJournal::open(m.dir.join("journal")).expect("journal");
         for (hash, header) in [&m.ours, &two, &three, &last] {
             journal.append(header.number, *hash, header.parent_hash, &body_of(header)).expect("append");
         }
@@ -1081,6 +1081,172 @@ async fn a_long_pull_goes_on_after_a_restart_where_it_was() {
     assert!(within(rig.svc.may_head_pulled(1_502, next.0)).await);
     assert!(rig.svc.safety_halt().is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the node logs while `act` runs.
+fn logged<T>(act: impl FnOnce() -> T) -> (T, String) {
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    let out = tracing::subscriber::with_default(subscriber, act);
+    let said = String::from_utf8(lines.0.lock().expect("the lines").clone()).expect("utf-8");
+    (out, said)
+}
+
+/// A stop in the middle of a pull: the layer's head is above the marker. The
+/// start raises no alarm and takes nothing back, and the pull goes on. A commit
+/// beside the pulled blocks is the halt, and the ERROR lines name the head and
+/// the heights the pull had given to the layer. Started again, the member is
+/// halted.
+#[tokio::test]
+async fn a_commit_beside_the_blocks_of_a_pull_that_stopped_is_the_halt() {
+    let Chain { m, two, three, .. } = chain("pull-stopped").await;
+    let four = block_with_qc(4, three.0, 8, Vec::new());
+    let five = header_with(&m.rig, 5, four.0, 9, four.0);
+    let six = header_with(&m.rig, 6, five.0, 10, five.0);
+    let seven = header_with(&m.rig, 7, six.0, 12, six.0);
+    let beside = block_with_qc(5, four.0, 11, Vec::new());
+    let ours = m.ours.1.clone();
+    let marker = std::fs::read(marker_file(&m.dir)).expect("a marker");
+    let (mut rig, path, dir) = again(m, &[&ours, &two.1, &three.1, &four.1, &five.1, &six.1]).await;
+    drained(&mut rig).await;
+    assert!(rig.svc.safety_halt().is_none());
+    assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(five.0), "by the layer's own headers");
+    let block = rig.svc.decode_body(&body_of(&seven.1)).expect("decodes");
+    within(rig.svc.import_pulled_timed(block.execution_data())).await.expect("the pull goes on");
+    assert_eq!(rig.svc.driver.head(), seven.0);
+
+    let before = moved(&rig, &dir);
+    rig.svc.remember_block(beside.0, &beside.1);
+    let qc = commit_qc(&rig, 13, beside.0);
+    let ((), said) = logged(|| rig.svc.accept_message(decide(qc)));
+    assert_eq!(committed_events(&drained(&mut rig).await), Vec::<u64>::new());
+    assert!(crate::safety_halt::load(&path).is_some());
+    let after = moved(&rig, &dir);
+    assert_eq!((after.head, after.forkchoices, after.placed), (before.head, before.forkchoices, before.placed));
+    assert_eq!(after.marker, Some(marker), "not taken back, not moved on");
+    let line = said.lines().find(|line| line.contains("what this node had moved")).expect("the line");
+    assert!(line.contains(&format!("head={}", seven.0)) && line.contains(&format!("other={}", beside.0)), "{line}");
+    let line = said.lines().find(|line| line.contains("they may not belong to this node's chain")).expect("the line");
+    assert!(line.contains("lowest=7") && line.contains("highest=7"), "{line}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The layer holds blocks of another chain below the commit this node knows,
+/// and the stop came before the halt was written. The commit is known from the
+/// marker, from the checkpoint with the lock, or from the lock alone. A child
+/// of it gets no vote: the layer can neither import nor check a block whose
+/// parent it lacks. Under profile 1 neither `N42_VOTE_BEFORE_IMPORT` nor the
+/// two-phase gate changes that. Its headers down to the other chain are the
+/// halt.
+#[tokio::test]
+async fn a_child_of_the_known_commit_gets_no_vote_while_the_layer_is_on_another_chain() {
+    const KNOBS: [&str; 4] = ["plain", "before import", "two-phase", "before import, other rules"];
+    for (at, known_from) in ["marker", "checkpoint", "lock"].into_iter().enumerate() {
+        for (check, knob) in [false, true].into_iter().flat_map(|check| KNOBS.map(|knob| (check, knob))) {
+            let what = format!("the commit from the {known_from}, check first {check}, {knob}");
+            let Chain { mut m, two, three, .. } = chain(&format!("window-{at}-{check}-{knob}")).await;
+            let four = block_with_qc(4, three.0, 8, Vec::new());
+            let five = block_with_qc(5, four.0, 9, Vec::new());
+            if known_from == "marker" {
+                for block in [&four, &five] {
+                    m.rig.svc.remember_block(block.0, &block.1);
+                    m.rig.svc.remember_imported(block.0);
+                }
+            }
+            let qc = commit_qc(&m.rig, 9, five.0);
+            if known_from == "lock" {
+                m.rig.svc.adopt_fetched_qc(&qc, "commit_qc/1", Some(SYNC_ANCHOR_DOMAIN));
+            } else {
+                m.rig.svc.accept_message(decide(qc.clone()));
+            }
+            drained(&mut m.rig).await;
+            assert_eq!(moved(&m.rig, &m.dir).placed, Some(if known_from == "marker" { five.0 } else { three.0 }), "{what}");
+            // The other chain leaves at block 1; its block 3 carries the
+            // commit of its block 2.
+            let foreign = block_with_qc(2, m.ours.0, 4, Vec::new());
+            let above = header_with(&m.rig, 3, foreign.0, 5, foreign.0);
+            let ours = m.ours.1.clone();
+            let (mut rig, path, dir) = again(m, &[&ours, &foreign.1, &above.1]).await;
+            drained(&mut rig).await;
+            assert!(crate::safety_halt::load(&path).is_none(), "{what}: not to be seen without the headers between");
+            rig.el.set_behaviour(n42_h2_execution::MockBehaviour {
+                needs_parent_result: true,
+                check_only: check.then_some(Some(B256::ZERO)),
+                ..Default::default()
+            });
+            if check {
+                rig.svc.driver.set_deferred_execution_time(Some(0));
+                rig.svc.driver.set_check_before_slot(true);
+            }
+            let control = knob == "before import, other rules";
+            if control {
+                rig.svc.engine.set_vote_rules(n42_h2_consensus::VoteRules::TODAY);
+                rig.svc.driver.set_vote_rules(n42_h2_consensus::VoteRules::TODAY);
+            }
+            if control || knob == "before import" {
+                rig.svc.engine.set_vote_before_import(true);
+                rig.svc.driver.set_spawn_imports(true);
+            }
+            rig.svc.engine.set_two_phase_vote_gate(knob == "two-phase");
+            let view = rig.svc.engine.current_view();
+            let six = block_with_qc(6, five.0, view, Vec::new());
+            let message = proposal(&rig, view, six.0, qc.clone());
+            rig.svc.accept_message(message);
+            rig.svc.handle_direct_body(body_of(&six.1).into());
+            let mut voted = false;
+            for _ in 0..20 {
+                while let Some(out) = rig.svc.next_output() {
+                    voted |= matches!(
+                        out,
+                        EngineOutput::SendToValidator(_, ConsensusMessage::Vote(_) | ConsensusMessage::CommitVote(_))
+                    );
+                    within(rig.svc.handle_output(out, &mut Vec::new())).await.expect("handled");
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if control {
+                assert!(voted, "{what}: the control, a vote on the proposal alone is seen here");
+                let _ = std::fs::remove_dir_all(&dir);
+                continue;
+            }
+            assert!(!voted && rig.svc.engine.last_voted_view() < view, "{what}");
+            for block in [&five, &four, &three, &two] {
+                rig.svc.remember_block(block.0, &block.1);
+            }
+            assert!(crate::safety_halt::load(&path).is_some(), "{what}: the headers show it");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// While the halt's evidence cannot be written the member signs nothing at
+/// all, and says so in an ERROR at each try.
+#[tokio::test]
+async fn a_halt_that_cannot_be_written_signs_nothing_and_says_so_at_each_try() {
+    fn fails(_: &std::path::Path, _: &crate::safety_halt::SafetyEvidence) -> std::io::Result<()> {
+        Err(std::io::Error::other("injected"))
+    }
+    for me in 0..4 {
+        let mut m = member("never-written", me).await;
+        m.rig.svc = m.rig.svc.with_safety_halt_persist_for_tests(fails).with_halt_persist_retry_for_tests(Duration::ZERO);
+        let qc = commit_qc(&m.rig, 4, m.theirs.0);
+        let ((), said) = logged(|| m.rig.svc.accept_message(decide(qc)));
+        assert_eq!(said.matches("could not persist the safety halt's evidence").count(), 1, "member {me}");
+        for _ in 0..3 {
+            let ((), said) = logged(|| m.rig.svc.retry_halt_persist());
+            assert_eq!(said.matches("still cannot be persisted; halted in memory, never signing").count(), 1, "member {me}");
+            provoke(&mut m.rig).await;
+            assert_eq!(signed(&mut m.rig), 0, "member {me}");
+            let written = m.records.take();
+            assert!(written.iter().all(|(kind, _)| *kind == "entry"), "member {me}: {written:?}");
+            let answer = m.rig.svc.answer_view_report(&PeerId::random(), B256::repeat_byte(0x31));
+            assert_eq!(answer, Err(crate::view_reports::NoReply::SafetyHalt), "member {me}");
+        }
+        assert!(crate::safety_halt::load(&m.path).is_none() && m.rig.svc.safety_halt_unpersisted());
+        let _ = std::fs::remove_dir_all(&m.dir);
+    }
 }
 
 /// A pulled block above the placed commit whose headers do not reach down to

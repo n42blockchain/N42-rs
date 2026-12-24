@@ -118,8 +118,8 @@ impl StartEvidence {
         let height = self.committed_height.map_or_else(|| "unknown".to_owned(), |height| height.to_string());
         Some(format!(
             "this consensus directory is older than the execution layer's head: committed height {height}, highest view \
-             {here} in {}; the head is block {} of view {there}. If an older copy of the directory was put back, stop this \
-             validator: its key may have signed in later views",
+             {here} in {}; the head is block {} of view {there}. A pull that was cut off looks the same. If an older copy of \
+             the directory was put back, stop this validator: its key may have signed in later views",
             self.dir.display(),
             el.number
         ))

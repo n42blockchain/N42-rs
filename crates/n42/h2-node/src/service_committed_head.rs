@@ -477,6 +477,20 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
     }
 
+    /// A pull gives the block at `number` to the execution layer.
+    pub(super) fn note_pull_released(&mut self, number: u64) {
+        let (low, high) = self.pull_released.unwrap_or((number, number));
+        self.pull_released = Some((low.min(number), high.max(number)));
+    }
+
+    /// Names, at a halt, the heights the last pull gave to the execution layer.
+    pub(super) fn say_pull_released(&self) {
+        if let Some((lowest, highest)) = self.pull_released {
+            error!(target: "n42.h2.node", lowest, highest,
+                "the last pull gave the execution layer the blocks of these heights before the halt; they may not belong to this node's chain, and the layer's head may be one of them");
+        }
+    }
+
     /// The commit this node carries out: the engine's last one when its block
     /// is on the placed commit's chain, else the placed one. A restored one
     /// that failed its check is absent.

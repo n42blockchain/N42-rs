@@ -459,6 +459,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             if !self.engine.committed_head_aside().is_empty() {
                 Box::pin(self.settle_committed_head_aside()).await;
             }
+            self.say_unmet_commit();
             self.say_committed_head();
         }
         for _ in 0..64 {
@@ -495,6 +496,18 @@ impl<E: ExecutionLayer> H2Service<E> {
                 return;
             }
         }
+    }
+
+    /// Says once for each commit that the lock's chain leads down to the
+    /// committed head without it; the wait itself is reported with the others.
+    fn say_unmet_commit(&mut self) {
+        let unmet = self.engine.commit_not_on_the_locks_chain();
+        if let Some((block, view)) = unmet.filter(|_| unmet != self.committed_head_unmet) {
+            error!(target: "n42.h2.node", %block, commit_view = view, head = ?self.engine.committed_head(),
+                lock = %self.engine.locked_qc().block_hash, lock_view = self.engine.locked_qc().view,
+                "a verified commit whose header is missing is not on the chain this node votes for, down to the committed head: no vote, commit vote or proposal on that chain until its header decides; asking for it");
+        }
+        self.committed_head_unmet = unmet;
     }
 
     /// The next header to look for, and whether it was missed before. One
@@ -717,8 +730,15 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// Whether the execution layer's chain holds `top` and `low` (each a hash
     /// and its height): `None` when it does not hold `top` or cannot say.
-    /// `top` is read before and after `low`: when its chain changed between
-    /// the two reads, they say nothing.
+    /// `top` is compared by hash before and after `low` is read: when the
+    /// layer's chain has another block there either time, the rows say
+    /// nothing. For a commit set aside, `top` is the committed head itself.
+    ///
+    /// What the two comparisons do not see is a layer that leaves the chain of
+    /// `top` and is back on it by the second one. The row of `low` could then
+    /// be another chain's, and a commit counted as settled that is not on this
+    /// one, its contradiction forgotten. That takes a found fork as well as two
+    /// such moves of the layer between two reads.
     pub(super) async fn el_joins(el: &std::sync::Arc<E>, low: (B256, u64), top: (B256, u64)) -> Option<bool> {
         if !Self::el_canonical(el, top.1, top.0).await {
             return None;

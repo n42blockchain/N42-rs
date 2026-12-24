@@ -816,6 +816,8 @@ pub struct H2Service<E> {
     /// its last miss: the lowest is asked for next.
     committed_head_missed: std::collections::HashMap<B256, u64>,
     committed_head_misses: u64,
+    /// The commit last reported by `say_unmet_commit`.
+    committed_head_unmet: Option<(B256, u64)>,
     /// Whether the next turn is that of a commit set aside.
     committed_head_aside_next: bool,
     /// The commit [`Self::halt_on_found_conflict`] judged last.
@@ -2601,6 +2603,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             committed_head_link_miss: None,
             committed_head_missed: std::collections::HashMap::new(),
             committed_head_misses: 0,
+            committed_head_unmet: None,
             committed_head_aside_next: false,
             judged_commit: None,
             committed_head_looked: None,

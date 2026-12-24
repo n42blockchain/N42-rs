@@ -46,8 +46,9 @@ fn key(qc: &QuorumCertificate) -> QcKey {
 pub struct QcDomains {
     known: HashMap<QcKey, QcDomain>,
     order: VecDeque<QcKey>,
-    /// Commit QCs recorded and not yet offered to the committed-head rule.
-    unoffered: Vec<QuorumCertificate>,
+    /// Verified QCs recorded and not yet offered to the committed-head rule,
+    /// and whether each is a commit QC.
+    unoffered: Vec<(QuorumCertificate, bool)>,
 }
 
 impl QcDomains {
@@ -105,19 +106,20 @@ impl QcDomains {
 }
 
 impl ConsensusEngine {
-    /// Records the domain `qc` was formed or just verified in. A commit QC the
+    /// Records the domain `qc` was formed or just verified in. One the
     /// committed-head rule has not seen is offered to it
     /// ([`Self::offer_verified_commits`]), whatever message, header or answer
     /// it came in.
     pub(super) fn note_qc_domain(&self, qc: &QuorumCertificate, domain: QcDomain) {
-        let offered = matches!(domain, QcDomain::Commit(_)) && self.committed_head.wants(qc);
+        let commit = matches!(domain, QcDomain::Commit(_));
+        let offered = domain.is_known() && self.committed_head.wants(qc, commit);
         self.record_qc_domain(qc, domain);
         if offered {
             let mut domains = self.entry.domains.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             // The callers take them with the event; the bound is for one that
             // only verifies.
             if domains.unoffered.len() < QC_DOMAIN_MEMO {
-                domains.unoffered.push(qc.clone());
+                domains.unoffered.push((qc.clone(), commit));
             }
         }
     }
@@ -133,16 +135,23 @@ impl ConsensusEngine {
         self.entry.domains.lock().unwrap_or_else(std::sync::PoisonError::into_inner).note(qc, domain);
     }
 
-    /// Hands the committed-head rule every commit QC verified since the last
-    /// call. `true` when two verified commits are on different chains and the
-    /// service has not halted this engine yet ([`Self::halt_voting`]): until
-    /// then it enters no view, takes no event and signs nothing.
+    /// Hands the committed-head rule every QC verified since the last call: a
+    /// commit QC as a commit, any other to be compared with those of its view.
+    /// The lock is judged against the committed head when either moved.
+    /// `true` when two of them contradict each other and the service has not
+    /// halted this engine yet ([`Self::halt_voting`]): until then it enters no
+    /// view, takes no event and signs nothing.
     pub fn offer_verified_commits(&mut self) -> bool {
         let verified =
             std::mem::take(&mut self.entry.domains.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unoffered);
-        for qc in verified {
-            self.note_own_commit(&qc);
+        for (qc, commit) in verified {
+            if commit {
+                self.note_own_commit(&qc);
+            } else {
+                self.committed_head.judge_view(&qc, false);
+            }
         }
+        self.judge_lock_against_committed_head();
         self.stands_on_conflict()
     }
 

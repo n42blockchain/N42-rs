@@ -309,8 +309,8 @@ fn member() -> Member {
         e.note_header_link(block, height, parent).expect("a link");
         e.remember_parent(block, parent);
     }
+    // Below view 1, whose certificate the tests give to `BLOCK`.
     let mut qc = QuorumCertificate::genesis();
-    qc.view = 1;
     qc.block_hash = COMMITTED;
     e.note_verified_commit(COMMITTED, qc).expect("the commit");
     Member { e, sks, vs, rx }

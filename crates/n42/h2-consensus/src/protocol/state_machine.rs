@@ -1480,6 +1480,7 @@ impl ConsensusEngine {
             return Ok(());
         }
         self.committed_head.note_link(hash, height, parent);
+        self.judge_lock_against_committed_head();
         self.recheck_committed_head_hold()
     }
 
@@ -1490,6 +1491,7 @@ impl ConsensusEngine {
             return Ok(());
         }
         self.note_commit(hash, qc);
+        self.judge_lock_against_committed_head();
         self.recheck_committed_head_hold()
     }
 
@@ -1529,6 +1531,29 @@ impl ConsensusEngine {
         if self.committed_head.active && lock.view > 0 && self.resolve_qc_domain(&lock).is_known() {
             self.committed_head.judge_lock(&lock);
         }
+    }
+
+    /// [`Self::check_lock_against_committed_head`] while running, once for each
+    /// pair of lock and head: also when a header that was missing decides it.
+    pub(super) fn judge_lock_against_committed_head(&mut self) {
+        let lock = self.round_state.locked_qc();
+        if self.committed_head.lock_unjudged(lock) {
+            let lock = lock.clone();
+            // Verified once for each pair: one that does not verify says
+            // nothing about this head.
+            let verified = self.resolve_qc_domain(&lock).is_known();
+            self.committed_head.judge_lock_once(&lock, verified);
+        }
+    }
+
+    /// A verified commit whose header is missing and which the chain of the
+    /// block this member would sign for next (the held one, or the lock's)
+    /// does not hold although it leads down to the committed head, with the
+    /// view of its certificate. Nothing on that chain is signed for until the
+    /// commit's header decides.
+    pub fn commit_not_on_the_locks_chain(&self) -> Option<(B256, ViewNumber)> {
+        let block = self.committed_head_wanted_block()?;
+        self.committed_head.unmet_commit(block, self.genesis_block, &self.imported_parents)
     }
 
     /// Verified commits below the committed head that are not joined to it,

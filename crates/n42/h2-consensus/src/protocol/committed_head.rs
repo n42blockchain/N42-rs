@@ -25,7 +25,10 @@
 //! recognised on another chain. A verified commit whose own header is
 //! missing raises the lock and is fetched, and becomes C when its height is
 //! known; until then it holds only the votes for a block that is not shown to
-//! extend it or the lock's block.
+//! extend it or the lock's block. One certified later than C has to stand on
+//! C, so a block whose links lead down to C without meeting it waits too, on
+//! the lock's chain as well: its header decides
+//! ([`CommittedHeadRule::unmet_commit`]).
 //!
 //! A start that finds no commit waits, and any verified commit QC, old or
 //! new, ends that wait once it agrees with the lock
@@ -135,6 +138,7 @@ enum Relation {
 const MAX_VIEWS: usize = 1_024;
 
 const APART: &str = "the execution layer's chain does not hold a verified commit below the committed head: its headers decide";
+const UNMET_COMMIT: &str = "a verified commit's header is missing and the block's chain leads down to the committed head without it";
 const MISSING_COMMIT: &str = "a verified commit's header is missing and the block is not shown to extend it or the lock's block";
 
 /// The rule's state (see the module documentation).
@@ -160,9 +164,13 @@ pub(super) struct CommittedHeadRule {
     apart: Vec<B256>,
     /// The next block on that way down and its height, when it is begun.
     descent: Option<(B256, u64)>,
-    /// The verified commit QCs by view, the newest [`MAX_VIEWS`]: two of one
-    /// view for two blocks need no header to contradict each other.
-    by_view: BTreeMap<ViewNumber, QuorumCertificate>,
+    /// The verified certificates by view, the newest [`MAX_VIEWS`], and
+    /// whether each is a commit QC: two of one view for two blocks need no
+    /// header to contradict each other.
+    by_view: BTreeMap<ViewNumber, (QuorumCertificate, bool)>,
+    /// The lock (block and view) and the head last judged against each other
+    /// by links that decided it.
+    lock_judged: Option<(B256, ViewNumber, B256)>,
     links: HashMap<B256, (u64, B256)>,
     link_fifo: VecDeque<B256>,
     /// The service could not write the marker of the last commit: every
@@ -184,6 +192,7 @@ impl Default for CommittedHeadRule {
             apart: Vec::new(),
             descent: None,
             by_view: BTreeMap::new(),
+            lock_judged: None,
             links: HashMap::new(),
             link_fifo: VecDeque::new(),
             write_blocked: false,
@@ -247,7 +256,7 @@ impl CommittedHeadRule {
     /// A verified commit of `hash` (its QC names it or a descendant the
     /// caller hash-linked down to it).
     pub(super) fn note_commit(&mut self, hash: B256, qc: QuorumCertificate) {
-        self.judge_view(&qc);
+        self.judge_view(&qc, true);
         if matches!(self.head, CommittedHead::Known { hash: head, .. } if head == hash) {
             // Its own certificate after its anchor's.
             if qc.block_hash == hash && !self.views_compare() {
@@ -272,27 +281,40 @@ impl CommittedHeadRule {
         self.resolve();
     }
 
-    /// Whether the rule is on and holds no commit QC of `qc`'s view and block.
-    pub(super) fn wants(&self, qc: &QuorumCertificate) -> bool {
-        self.active && self.by_view.get(&qc.view).is_none_or(|held| held.block_hash != qc.block_hash)
+    /// Whether the rule is on and holds no certificate of `qc`'s view and
+    /// block (`commit`: no commit QC).
+    pub(super) fn wants(&self, qc: &QuorumCertificate, commit: bool) -> bool {
+        self.active
+            && qc.view > 0
+            && self
+                .by_view
+                .get(&qc.view)
+                .is_none_or(|(held, held_commit)| held.block_hash != qc.block_hash || (commit && !held_commit))
     }
 
-    /// `qc` against the commit QC held of its view: for another block, no
-    /// height is needed.
-    fn judge_view(&mut self, qc: &QuorumCertificate) {
-        if qc.view == 0 {
+    /// The verified `qc` against the certificate held of its view: for
+    /// another block, no height is needed.
+    pub(super) fn judge_view(&mut self, qc: &QuorumCertificate, commit: bool) {
+        if !self.active || qc.view == 0 {
             return;
         }
-        let Some(held) = self.by_view.get(&qc.view) else {
-            self.by_view.insert(qc.view, qc.clone());
+        let Some((held, held_commit)) = self.by_view.get_mut(&qc.view) else {
+            self.by_view.insert(qc.view, (qc.clone(), commit));
             if self.by_view.len() > MAX_VIEWS {
                 self.by_view.pop_first();
             }
             return;
         };
-        if held.block_hash != qc.block_hash && self.conflict.is_none() {
+        if held.block_hash == qc.block_hash {
+            if commit && !*held_commit {
+                (*held, *held_commit) = (qc.clone(), true);
+            }
+            return;
+        }
+        if self.conflict.is_none() {
+            let held = held.clone();
             tracing::error!(target: "n42::cl::committed_head", view = qc.view, first = %held.block_hash, second = %qc.block_hash,
-                "two verified commit certificates of one view for two blocks");
+                "two verified certificates of one view for two blocks");
             let side = |hash: B256| (hash, self.links.get(&hash).map(|(height, _)| *height));
             self.conflict = Some(ChConflict {
                 head: side(held.block_hash),
@@ -408,6 +430,41 @@ impl CommittedHeadRule {
             self.take_first_commit(hash, height, qc);
             self.resolve();
         }
+    }
+
+    /// The verified lock against C whenever one of them moved, or a link that
+    /// was missing came: see [`Self::judge_lock`].
+    pub(super) fn judge_lock_once(&mut self, lock: &QuorumCertificate, verified: bool) {
+        let CommittedHead::Known { hash, height } = self.head else {
+            return;
+        };
+        let pair = (lock.block_hash, lock.view, hash);
+        if self.conflict.is_some() || self.lock_judged == Some(pair) {
+            return;
+        }
+        if !verified {
+            self.lock_judged = Some(pair);
+            return;
+        }
+        let Some(qc) = self.head_qc.clone() else {
+            return;
+        };
+        let waited = self.wait_lock.replace(Box::new((lock.clone(), true)));
+        match self.admits(hash, height, &qc) {
+            Relation::Conflict => self.lock_conflict((hash, height), qc),
+            Relation::Undecided => {}
+            Relation::Extends | Relation::Ancestor => self.lock_judged = Some(pair),
+        }
+        self.wait_lock = waited;
+    }
+
+    /// Whether [`Self::judge_lock_once`] has something to judge.
+    pub(super) fn lock_unjudged(&self, lock: &QuorumCertificate) -> bool {
+        matches!(self.head, CommittedHead::Known { hash, .. } if self.lock_judged != Some((lock.block_hash, lock.view, hash)))
+            && self.active
+            && lock.view > 0
+            && lock.view >= self.head_view()
+            && self.conflict.is_none()
     }
 
     /// The lock against C at the start: two verified certificates of one
@@ -771,6 +828,37 @@ impl CommittedHeadRule {
         Some(false)
     }
 
+    /// A verified commit without its header that `block`'s chain should hold
+    /// and does not: its certificate is later than C's, so it stands on C, and
+    /// the links from `block` (the block voted for, or the parent built on)
+    /// lead down to C (`genesis` before the first commit) without meeting it.
+    /// `None` while a link is missing on the way.
+    pub(super) fn unmet_commit(
+        &self,
+        block: B256,
+        genesis: B256,
+        imported_parents: &HashMap<B256, B256>,
+    ) -> Option<(B256, ViewNumber)> {
+        let (head, head_height) = match self.head {
+            CommittedHead::Known { hash, height } => (hash, height),
+            CommittedHead::Genesis => (genesis, 0),
+            CommittedHead::Unavailable => return None,
+        };
+        let later = self.pending.iter().filter(|(hash, qc)| qc.view > self.head_view() && !self.links.contains_key(hash));
+        let mut owed: Vec<(B256, ViewNumber)> = later.map(|(hash, qc)| (*hash, qc.view)).collect();
+        let mut cursor = block;
+        for _ in 0..=VOTE_WALK_BOUND {
+            owed.retain(|(hash, _)| *hash != cursor);
+            if owed.is_empty() || cursor == head {
+                break;
+            }
+            // Below C and not C: another chain, which the relation refuses.
+            let (_, parent) = self.step(cursor, Some(imported_parents)).filter(|(height, _)| *height > head_height)?;
+            cursor = parent;
+        }
+        owed.into_iter().max_by_key(|(_, view)| *view).filter(|_| cursor == head)
+    }
+
     /// The verdict for endorsing `block` (`genesis`: the genesis block's
     /// hash; `imported_parents`: the parents the import recorded; `lock`: the
     /// block of the lock, zero when a waiting commit is above it).
@@ -790,6 +878,9 @@ impl CommittedHeadRule {
         let Some((height, _)) = self.step(block, Some(imported_parents)) else {
             return ChVerdict::Wait("the block's height is not known");
         };
+        if self.unmet_commit(block, genesis, imported_parents).is_some() {
+            return ChVerdict::Wait(UNMET_COMMIT);
+        }
         let on_missing = match self.beside_missing_commit(block, imported_parents, lock) {
             Some(false) => return ChVerdict::Wait(MISSING_COMMIT),
             shown => shown.is_some(),
@@ -835,6 +926,9 @@ impl CommittedHeadRule {
             return ChVerdict::Wait(APART);
         }
         let parent = if parent == B256::ZERO { genesis } else { parent };
+        if self.unmet_commit(parent, genesis, imported_parents).is_some() {
+            return ChVerdict::Wait(UNMET_COMMIT);
+        }
         let on_missing = match self.beside_missing_commit(parent, imported_parents, lock) {
             Some(false) => return ChVerdict::Wait(MISSING_COMMIT),
             shown => shown.is_some(),
@@ -952,8 +1046,8 @@ mod tests {
             // A block that is not shown to extend it waits, one that is goes.
             rule.note_link(h(0x14), 4, h(0x13));
             rule.note_link(h(0x24), 4, h(0x23));
-            assert_eq!(rule.verdict(h(0x11), h(0x01), &none, B256::ZERO), ChVerdict::Wait(MISSING_COMMIT));
-            assert_eq!(rule.child_verdict(h(0x11), h(0x01), &none, B256::ZERO), ChVerdict::Wait(MISSING_COMMIT));
+            assert_eq!(rule.verdict(h(0x11), h(0x01), &none, B256::ZERO), ChVerdict::Wait(UNMET_COMMIT));
+            assert_eq!(rule.child_verdict(h(0x11), h(0x01), &none, B256::ZERO), ChVerdict::Wait(UNMET_COMMIT));
             assert_eq!(rule.verdict(h(0x24), h(0x01), &none, h(0x13)), ChVerdict::Wait(MISSING_COMMIT));
             assert_eq!(rule.verdict(h(0x24), h(0x01), &none, h(0x23)), ChVerdict::Allow, "on the lock's block");
             assert_eq!(rule.verdict(h(0x14), h(0x01), &none, B256::ZERO), ChVerdict::Allow);

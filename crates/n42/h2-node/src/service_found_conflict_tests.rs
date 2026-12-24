@@ -490,7 +490,8 @@ impl ExecutionLayer for Moving {
 }
 
 /// Two rows of two chains say nothing: neither that a commit is on the
-/// head's chain nor that it is not.
+/// head's chain nor that it is not. Nor do the rows of a layer that stays on
+/// another chain than the head's (after 0 reads).
 #[tokio::test]
 async fn rows_read_while_the_chain_moves_say_nothing() {
     let layer = |blocks: &[&Header]| {
@@ -547,5 +548,38 @@ async fn a_header_nobody_serves_keeps_no_other_back() {
         asked.push(hash);
     }
     assert_eq!(asked, vec![first, third, first, third]);
+    let _ = std::fs::remove_dir_all(&m.dir);
+}
+
+/// The commit certificate in the header of an imported block counts although
+/// the block it names is not here: that block is asked for, and nothing is
+/// signed on a chain that leads down to the committed head without it. Its
+/// header ends that in the halt, on disk when the call returns.
+#[tokio::test]
+async fn a_commit_named_by_a_header_is_looked_for_and_decides() {
+    let mut m = member("named", 0).await;
+    let block_with_qc = super::committed_head_tests::block_with_qc;
+    let missing = block_with_qc(2, m.ours.0, 9, Vec::new());
+    let wire = header_qc(&m.rig.svc, &m.rig.keys, &[0, 1, 2], 3, missing.0, missing.0);
+    let carrier = block_with_qc(3, missing.0, 4, wire);
+    let two = block_with_qc(2, m.ours.0, 3, Vec::new());
+    m.rig.svc.remember_block(two.0, &two.1);
+    let lock = engine_qc(&prepare_qc(&m.rig.svc, &m.rig.keys, &[0, 1, 2], 4, two.0));
+    assert!(m.rig.svc.engine.adopt_qc(&lock));
+    assert_eq!(m.rig.svc.engine.committed_head_child_verdict(two.0), n42_h2_consensus::ChVerdict::Allow, "control");
+    m.rig.svc.remember_block(carrier.0, &carrier.1);
+    assert!(m.rig.svc.check_header_qc(&carrier.1).expect("verifies").is_some());
+    assert!(!m.rig.svc.halt_on_found_conflict());
+    let engine = &m.rig.svc.engine;
+    assert_eq!(engine.committed_head_pending_commits().iter().map(|(hash, _)| *hash).collect::<Vec<_>>(), vec![missing.0]);
+    assert_eq!(engine.commit_not_on_the_locks_chain(), Some((missing.0, 3)));
+    assert!(matches!(engine.committed_head_child_verdict(two.0), n42_h2_consensus::ChVerdict::Wait(_)));
+    m.rig.svc.committed_head_looked = None;
+    m.rig.svc.fill_committed_head_links().await;
+    assert_eq!(m.rig.svc.committed_head_unmet, Some((missing.0, 3)), "reported");
+    assert!(m.rig.svc.committed_head_missed.contains_key(&missing.0), "looked for");
+    assert!(m.rig.svc.safety_halt().is_none());
+    m.rig.svc.remember_block(missing.0, &missing.1);
+    assert!(crate::safety_halt::load(&m.path).is_some_and(|halt| halt.evidence().is_some()), "on disk");
     let _ = std::fs::remove_dir_all(&m.dir);
 }

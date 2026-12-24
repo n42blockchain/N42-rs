@@ -60,7 +60,7 @@ fn sibling(number: u64, parent: B256) -> (B256, Header) {
 }
 
 /// A mock block whose header carries gov5's extra layout with `qc`.
-fn block_with_qc(number: u64, parent: B256, view: u64, qc: Vec<u8>) -> (B256, Header) {
+pub(super) fn block_with_qc(number: u64, parent: B256, view: u64, qc: Vec<u8>) -> (B256, Header) {
     let built = MockExecutionLayer::built_block_on(number, parent);
     let mut header = n42_h2_consensus::N42Header::from(built.execution_data.into_block_raw().expect("raw block").header);
     let extra = n42_h2_consensus::HeaderExtra { view, qc, seal: Some([0; n42_h2_consensus::EXTRA_SEAL_LEN]) };

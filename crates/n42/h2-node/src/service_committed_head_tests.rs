@@ -226,8 +226,10 @@ async fn ch_start_halts_only_on_a_proven_conflict_and_takes_the_higher_over_a_ga
         assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: blocks[2].0, height: 3 }, "the higher counts");
         assert_eq!((rig.svc.engine.committed_head_pending(), rig.svc.engine.committed_head_aside().len()), (0, 1));
         assert!(rig.svc.safety_halt().is_none(), "undecidable is never a halt");
-        assert_eq!(rig.svc.engine.committed_head_verdict(blocks[2].0), ChVerdict::Allow, "nothing waits for the lower one");
+        assert!(matches!(rig.svc.engine.committed_head_verdict(blocks[2].0), ChVerdict::Wait(_)), "not shown on the marker's commit yet");
+        assert!(rig.svc.engine.committed_head_missing_links().0.contains(&blocks[1].0), "asked for");
         rig.svc.remember_block(blocks[1].0, &blocks[1].1);
+        assert_eq!(rig.svc.engine.committed_head_verdict(blocks[2].0) == ChVerdict::Allow, !other_chain);
         assert_eq!(rig.svc.engine.committed_head_aside().len(), 0, "judged when the link arrives");
         assert_eq!(rig.svc.safety_halt().is_some(), other_chain, "and a halt only on another chain");
         let _ = std::fs::remove_dir_all(&dir);
@@ -354,7 +356,7 @@ async fn ch_a_bundle_started_member_takes_c_from_its_anchor_above_the_head() {
             let (child, header, _) = block(5, anchor);
             rig.svc.remember_block(child, &header);
             assert_eq!(rig.svc.engine.committed_head_verdict(child), ChVerdict::Allow);
-            assert!(matches!(rig.svc.engine.committed_head_verdict(blocks[2].0), ChVerdict::Allow), "below C on its chain");
+            assert!(matches!(rig.svc.engine.committed_head_verdict(blocks[2].0), ChVerdict::Wait(_)), "below C on its chain");
         } else {
             assert_eq!(rig.svc.committed_head(), CommittedHead::Unavailable, "a refused anchor: wait");
         }
@@ -1115,8 +1117,8 @@ async fn ch_a_layer_far_above_marker_and_checkpoint_gives_the_head() {
 }
 
 /// The same while running: a verified commit more than 1,280 blocks above C
-/// counts at once; the execution layer's chain then says whether the old C is
-/// below it, and nothing waits while it cannot.
+/// counts at once; votes on it wait until the execution layer's chain or the
+/// headers say whether the old C is below it.
 #[tokio::test]
 async fn ch_a_commit_far_above_the_head_while_running_counts() {
     let (keys, set) = keys(4);
@@ -1139,22 +1141,31 @@ async fn ch_a_commit_far_above_the_head_while_running_counts() {
         rig.svc.remember_block(*next, next_header);
         rig.svc.engine.note_verified_commit(*top, commit_qc(&probe, 5_000, *top).1).expect("commit");
         assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: *top, height: 1_400 }, "{case}");
-        assert_eq!(rig.svc.engine.committed_head_verdict(*next), ChVerdict::Allow, "{case}");
+        assert!(matches!(rig.svc.engine.committed_head_verdict(*next), ChVerdict::Wait(_)), "{case}");
         rig.svc.committed_head_looked = None;
         rig.svc.fill_committed_head_links().await;
         assert!(rig.svc.safety_halt().is_none(), "{case}: a row alone");
         look_for_links(&mut rig).await;
         assert_eq!(rig.svc.engine.committed_head_aside().len(), usize::from(case == "not held"), "{case}");
         assert_eq!(rig.svc.safety_halt().is_some(), case == "another chain", "{case}");
-        assert_eq!(rig.svc.engine.committed_head_verdict(*next) == ChVerdict::Allow, case != "another chain", "{case}");
+        assert_eq!(rig.svc.engine.committed_head_verdict(*next) == ChVerdict::Allow, case == "its chain", "{case}");
+        if case == "not held" {
+            for (_, header, _) in &blocks[..1_400] {
+                hold(&rig, header);
+            }
+            rig.svc.committed_head_looked = None;
+            look_for_links(&mut rig).await;
+            assert_eq!(rig.svc.engine.committed_head_verdict(*next), ChVerdict::Allow, "held since");
+        }
     }
 }
 
-/// The highest source has no header here: the lower one counts, a vote for
-/// the higher one's child goes, and the lock (what is written before the next signature too) is the
-/// higher one's QC. Its header makes it the head.
+/// The highest source has no header here: the lower one counts, and the lock
+/// (what is written before the next signature too) is the higher one's QC. Its
+/// header makes it the head; a vote for its child goes once the headers show
+/// it on the lower one.
 #[tokio::test]
-async fn ch_a_source_without_its_header_raises_the_lock_and_holds_only_other_branches() {
+async fn ch_a_source_without_its_header_raises_the_lock_and_holds_votes_until_it_is_shown() {
     let (keys, set) = keys(4);
     let probe = ruled_in(&keys, &set).await;
     let blocks = super::net_tests::chain(5);
@@ -1174,10 +1185,12 @@ async fn ch_a_source_without_its_header_raises_the_lock_and_holds_only_other_bra
     assert_eq!(rig.svc.engine.persistable_lock(), &high, "written although its block is not durable here");
     assert!(matches!(rig.svc.engine.committed_head_verdict(blocks[0].0), ChVerdict::Wait(_)), "not shown to extend it");
     rig.svc.remember_block(blocks[4].0, &blocks[4].1);
-    assert_eq!(rig.svc.engine.committed_head_verdict(blocks[4].0), ChVerdict::Allow, "its child");
+    assert!(matches!(rig.svc.engine.committed_head_verdict(blocks[4].0), ChVerdict::Wait(_)), "its child, not shown on the checkpoint's yet");
     assert_eq!(rig.svc.engine.committed_head_missing_link(), Some(blocks[3].0), "fetched");
     rig.svc.remember_block(blocks[3].0, &blocks[3].1);
     assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: blocks[3].0, height: 4 });
+    rig.svc.remember_block(blocks[2].0, &blocks[2].1);
+    assert_eq!(rig.svc.engine.committed_head_verdict(blocks[4].0), ChVerdict::Allow, "shown");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1349,6 +1362,12 @@ async fn ch_a_start_reads_the_headers_from_the_lock_down_for_commits() {
         let next = block_with_qc(206, chain[204].0, view, Vec::new());
         // One proposal a view: the fork's was this one's.
         if !fork_proposed {
+            rig.svc.remember_block(next.0, &next.1);
+            assert!(matches!(rig.svc.engine.committed_head_verdict(next.0), ChVerdict::Wait(_)), "X is not shown on C");
+            for (_, header) in &chain {
+                hold(&rig, header);
+            }
+            look_for_links(&mut rig).await;
             assert_eq!(votes_on(&mut rig, &next, lock.clone()).await, 1, "votes go on");
         }
     }

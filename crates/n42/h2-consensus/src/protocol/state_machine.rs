@@ -1420,6 +1420,7 @@ impl ConsensusEngine {
     /// ([`crate::VoteRules::genesis_justify_extends_genesis`]).
     pub fn set_genesis_block(&mut self, genesis: B256) {
         self.genesis_block = genesis;
+        self.committed_head.genesis = genesis;
     }
 
     /// The genesis block ([`Self::set_genesis_block`]); zero when not named.
@@ -1610,13 +1611,13 @@ impl ConsensusEngine {
     pub fn check_lock_against_committed_head(&mut self) {
         let lock = self.round_state.locked_qc().clone();
         if self.committed_head.active && lock.view > 0 && self.resolve_qc_domain(&lock).is_known() {
-            self.committed_head.judge_lock(&lock);
+            self.committed_head.judge_lock(&lock, true);
             self.committed_head.follow_lock(&lock);
         }
     }
 
-    /// [`Self::check_lock_against_committed_head`] while running, once for each
-    /// pair of lock and head: also when a header that was missing decides it.
+    /// [`Self::check_lock_against_committed_head`] while running: the lock is
+    /// one more certificate the rule compares with every commit.
     pub(super) fn judge_lock_against_committed_head(&mut self) {
         let lock = self.round_state.locked_qc();
         if self.committed_head.way_wants(lock) {
@@ -1627,10 +1628,9 @@ impl ConsensusEngine {
         let lock = self.round_state.locked_qc();
         if self.committed_head.lock_unjudged(lock) {
             let lock = lock.clone();
-            // Verified once for each pair: one that does not verify says
-            // nothing about this head.
+            // Verified once. A wrong one in a file proves nothing.
             let verified = self.resolve_qc_domain(&lock).is_known();
-            self.committed_head.judge_lock_once(&lock, verified);
+            self.committed_head.judge_lock(&lock, verified);
         }
     }
 
@@ -1650,8 +1650,31 @@ impl ConsensusEngine {
     /// that the headers do not show on the head's chain yet, with its view:
     /// votes wait until they decide.
     pub fn commit_passed_over(&self) -> Option<(B256, ViewNumber)> {
-        let super::committed_head::CommittedHead::Known { hash, .. } = self.committed_head.head() else { return None };
-        self.committed_head.holds_votes(hash, &self.imported_parents)
+        self.committed_head.head_passes_over(&self.imported_parents)
+    }
+
+    /// At a start, once its sources are noted: a block is signed for only when
+    /// the headers, or the execution layer's chain, show it on the placed
+    /// commit, as in a node that was running all the time.
+    pub fn show_placed_commit(&mut self) {
+        self.committed_head.show_placed();
+    }
+
+    /// The block this member would sign for next (as in
+    /// [`Self::commit_not_on_the_locks_chain`]) and the commits of known height
+    /// that hold it back.
+    pub fn commits_to_join(&self) -> Option<(B256, Vec<(B256, u64)>)> {
+        let block = self.committed_head_wanted_block()?;
+        let commits = self.committed_head.held_by(block, &self.imported_parents);
+        (self.committed_head.active && !commits.is_empty()).then_some((block, commits))
+    }
+
+    /// The execution layer's chain holds the commit `low` below `top`: a block
+    /// that stands on `top` is not held back by it. The headers go on being
+    /// compared.
+    pub fn join_passed_commit(&mut self, top: B256, low: B256) -> ConsensusResult<()> {
+        self.committed_head.join_rows(top, low);
+        self.recheck_committed_head_hold()
     }
 
     /// Verified commits below the committed head that are not joined to it,

@@ -73,6 +73,19 @@ async fn member(
     dir: &Path,
     el: MockExecutionLayer,
 ) -> (H2Service<MockExecutionLayer>, libp2p::Multiaddr) {
+    member_with(index, key, set, peers, dir, el, 1_000).await
+}
+
+/// [`member`] with a base timeout of `base` ms.
+async fn member_with(
+    index: usize,
+    key: BlsSecretKey,
+    set: &ValidatorSet,
+    peers: &[libp2p::Multiaddr],
+    dir: &Path,
+    el: MockExecutionLayer,
+    base: u64,
+) -> (H2Service<MockExecutionLayer>, libp2p::Multiaddr) {
     let identity = identity();
     let mut config = TransportConfig::new(identity).with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().expect("addr"));
     for peer in peers {
@@ -102,8 +115,8 @@ async fn member(
             index as u32,
             key,
             epochs,
-            1_000,
-            4_000,
+            base,
+            4 * base,
             output_tx,
             r.view,
             r.locked_qc,
@@ -113,7 +126,7 @@ async fn member(
             r.last_commit_voted_view,
             vote_log,
         ),
-        None => ConsensusEngine::with_epoch_manager_and_vote_log(index as u32, key, epochs, 1_000, 4_000, output_tx, vote_log),
+        None => ConsensusEngine::with_epoch_manager_and_vote_log(index as u32, key, epochs, base, 4 * base, output_tx, vote_log),
     };
     engine.enable_h2_v4_signing(identity);
     let mut driver = ExecutionDriver::new(el, head);
@@ -304,4 +317,43 @@ async fn three_of_seven_without_a_committed_head_take_a_peers_commit() {
         }
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Healthy fleets of four and of seven commit a block in every view: no
+/// member waits for a commit it could have shown. A lost view would cost the
+/// base timeout, which is far longer than a view takes here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_healthy_fleet_commits_a_block_in_every_view() {
+    const BLOCKS: usize = 24;
+    for count in [4, 7] {
+        let (keys, set) = validator_keys(count);
+        let root = tempfile::tempdir().expect("a dir");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (mut handles, mut addrs) = (Vec::new(), Vec::<libp2p::Multiaddr>::new());
+        for (index, key) in keys.iter().enumerate() {
+            let dir = root.path().join(format!("node{index}"));
+            let (svc, addr) = member_with(index, key.clone(), &set, &addrs, &dir, MockExecutionLayer::new(), 15_000).await;
+            addrs.push(addr);
+            handles.push(spawn(index, svc, tx.clone()));
+        }
+        let mut views = Vec::new();
+        let done = tokio::time::timeout(Duration::from_secs(120), async {
+            while let Some((index, event)) = rx.recv().await {
+                if let (0, ServiceEvent::Committed { view, .. }) = (index, event) {
+                    views.push(view);
+                    if views.len() == BLOCKS {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        for running in handles {
+            running.stop().await.expect("stops");
+        }
+        println!("{count} members: {} blocks in views {:?}..{:?}", views.len(), views.first(), views.last());
+        assert!(done.is_ok(), "{count} members: {views:?}");
+        // The mesh forms in the first view, which may be lost.
+        assert!(views.windows(2).all(|pair| pair[1] == pair[0] + 1), "{count} members: {views:?}");
+    }
 }

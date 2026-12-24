@@ -289,6 +289,7 @@ async fn again_beside(
         0,
     );
     engine.enable_h2_v4_signing(ID);
+    engine.set_genesis_block(ID.genesis_hash);
     let retry = crate::settlement_start::StartRetry { attempts: 1, delay: Duration::ZERO };
     let start = crate::settlement_start::decide_start(&rig.el, &mut engine, Some(state.2.block_hash), true, Some(&dir), retry)
         .await
@@ -503,12 +504,13 @@ async fn the_journal_replays_the_chain_that_was_carried_out() {
         })
         .await;
         assert!(rig.el.calls().iter().any(|call| matches!(call, ElCall::NewPayload(hash) if *hash == last.0)), "{joined}: executed");
-        assert!(forkchoices(&rig).contains(&three.0), "{joined}: {:?}", forkchoices(&rig));
+        // Halted by the headers of the journal, it moves no head at all.
+        assert_eq!(forkchoices(&rig).contains(&three.0), joined, "{joined}: {:?}", forkchoices(&rig));
         assert!(!forkchoices(&rig).contains(&last.0) || joined, "{joined}: {:?}", forkchoices(&rig));
         assert_eq!(crate::safety_halt::load(&path).is_some(), !joined, "{joined}: its header came with the body");
         let mut rig = rig;
         drained(&mut rig).await;
-        assert_eq!(rig.svc.driver.head(), if joined { last.0 } else { three.0 }, "{joined}");
+        assert_eq!(rig.svc.driver.head(), if joined { last.0 } else { two.0 }, "{joined}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -687,9 +689,9 @@ async fn the_headers_of_a_commit_count_though_its_block_cannot_be_imported() {
         let qc = commit_qc(&m.rig, view, above.0);
         m.rig.svc.accept_message(decide(qc));
         drained(&mut m.rig).await;
-        assert!(m.rig.svc.safety_halt().is_none(), "not known yet");
+        // The older one is certified after block 3 and not below the own commit.
+        assert_eq!(m.rig.svc.safety_halt().is_some(), view == 8, "view {view}, no header yet");
         for block in [&above, &middle] {
-            // The older one is found by its own header: it is higher.
             if m.rig.svc.safety_halt().is_some() {
                 assert_eq!(view, 8);
                 break;
@@ -1231,7 +1233,9 @@ async fn a_child_of_the_known_commit_gets_no_vote_while_the_layer_is_on_another_
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             if control {
-                assert!(voted, "{what}: the control, a vote on the proposal alone is seen here");
+                // From the checkpoint or the lock the block is not shown on the
+                // placed commit: nothing is signed whatever the rules.
+                assert_eq!(voted, known_from == "marker", "{what}: the control, a vote on the proposal alone is seen here");
                 let _ = std::fs::remove_dir_all(&dir);
                 continue;
             }
@@ -1301,22 +1305,26 @@ async fn a_pulled_block_above_a_gap_is_not_made_the_head() {
 #[tokio::test]
 async fn a_commit_no_record_names_is_compared_when_it_comes_again() {
     let Chain { mut m, two, three, .. } = chain("memory-only").await;
-    let four = block_with_qc(4, three.0, 9, Vec::new());
-    let five = block_with_qc(5, four.0, 10, Vec::new());
-    let beside = block_with_qc(4, three.0, 7, Vec::new());
-    for block in [&four, &five] {
-        m.rig.svc.remember_block(block.0, &block.1);
+    let four = block_with_qc(4, three.0, 7, Vec::new());
+    let five = block_with_qc(5, four.0, 9, Vec::new());
+    let six = block_with_qc(6, five.0, 10, Vec::new());
+    let beside = block_with_qc(5, four.0, 8, Vec::new());
+    // The header of block 5 is missing: nothing shows the two apart yet.
+    m.rig.svc.remember_block(six.0, &six.1);
+    // The checkpoint keeps the lowest that waits, the lock the highest.
+    for (view, block) in [(7, four.0), (10, six.0)] {
+        let qc = commit_qc(&m.rig, view, block);
+        m.rig.svc.adopt_fetched_qc(&qc, "commit_qc/1", Some(SYNC_ANCHOR_DOMAIN));
     }
-    let qc = commit_qc(&m.rig, 10, five.0);
-    m.rig.svc.adopt_fetched_qc(&qc, "commit_qc/1", Some(SYNC_ANCHOR_DOMAIN));
     let known = commit_qc(&m.rig, 8, beside.0);
     m.rig.svc.adopt_fetched_qc(&known, "commit_qc/1", Some(SYNC_ANCHOR_DOMAIN));
     drained(&mut m.rig).await;
-    assert!(m.rig.svc.engine.committed_head_missing_links().1.contains(&beside.0));
+    let (wanted, aside) = m.rig.svc.engine.committed_head_missing_links();
+    assert!(m.rig.svc.safety_halt().is_none() && wanted.iter().chain(&aside).any(|hash| *hash == beside.0));
     let ours = m.ours.1.clone();
-    let (mut rig, path, dir) = again(m, &[&ours, &two.1, &three.1, &four.1, &five.1]).await;
+    let (mut rig, path, dir) = again(m, &[&ours, &two.1, &three.1, &four.1, &five.1, &six.1]).await;
     drained(&mut rig).await;
-    assert_eq!(rig.svc.engine.locked_qc().block_hash, five.0);
+    assert_eq!(rig.svc.engine.locked_qc().block_hash, six.0);
     assert!(rig.svc.safety_halt().is_none() && !rig.svc.engine.committed_head_missing_links().1.contains(&beside.0));
     rig.svc.adopt_fetched_qc(&known, "commit_qc/1", Some(SYNC_ANCHOR_DOMAIN));
     rig.svc.remember_block(beside.0, &beside.1);
@@ -1752,4 +1760,592 @@ async fn a_start_between_two_writes_or_after_a_halt_takes_nothing_for_more_than_
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A start whose marker is gone or unreadable: a commit without its header
+/// below the highest one is measured from genesis.
+#[tokio::test]
+async fn a_start_without_a_marker_measures_a_passed_commit_from_genesis() {
+    for (fits, damaged) in [(true, false), (false, false), (true, true), (false, true)] {
+        let what = format!("fits {fits}, damaged {damaged}");
+        let Chain { mut m, two, three, .. } = chain("no-marker").await;
+        let four = block_with_qc(4, three.0, 8, Vec::new());
+        let five = block_with_qc(5, four.0, 9, Vec::new());
+        let six = block_with_qc(6, five.0, 10, Vec::new());
+        let known = if fits { four.0 } else { block_with_qc(4, three.0, 7, Vec::new()).0 };
+        for (view, block) in [(8, known), (10, six.0)] {
+            let qc = commit_qc(&m.rig, view, block);
+            m.rig.svc.accept_message(decide(qc));
+            drained(&mut m.rig).await;
+        }
+        let marker = marker_file(&m.dir);
+        if damaged {
+            std::fs::write(&marker, b"no marker").expect("written");
+        } else {
+            std::fs::remove_file(&marker).expect("removed");
+        }
+        let ours = m.ours.1.clone();
+        let (mut rig, path, dir) = again(m, &[&ours, &two.1, &three.1, &six.1]).await;
+        assert!(rig.svc.safety_halt().is_none(), "{what}");
+        assert!(matches!(rig.svc.engine.committed_head_child_verdict(six.0), n42_h2_consensus::ChVerdict::Wait(_)), "{what}");
+        let (wanted, _) = rig.svc.engine.committed_head_missing_links();
+        assert!(wanted.contains(&known) && wanted.contains(&five.0), "{what}: {wanted:?}");
+        for block in [&five, &four] {
+            rig.svc.remember_block(block.0, &block.1);
+        }
+        rig.svc.fill_committed_head_links().await;
+        assert_eq!(crate::safety_halt::load(&path).is_some(), !fits, "{what}");
+        assert_eq!(rig.svc.engine.committed_head_child_verdict(six.0) == n42_h2_consensus::ChVerdict::Allow, fits, "{what}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// What reaches a member of one view, in some order.
+enum Comes<'a> {
+    Decide(u64, &'a (B256, Header)),
+    Body(&'a (B256, Header)),
+    /// The proposal of the view, on the `PrepareQC` of the view given for the
+    /// block's parent.
+    Proposal(&'a (B256, Header), u64),
+    /// The views up to this one pass without a commit.
+    Passed(u64),
+}
+
+/// Gives `rig` all of it, handling what it puts out in between; the import of a
+/// body ends once its parent's has. The Round-1 votes for `block`, each with
+/// its view.
+async fn votes_after(rig: &mut Rig, comes: &[Comes<'_>], block: B256) -> Vec<u64> {
+    let mut votes = Vec::new();
+    let mut bodies: Vec<(B256, B256)> = Vec::new();
+    for what in comes {
+        match what {
+            Comes::Decide(view, block) => {
+                let qc = commit_qc(rig, *view, block.0);
+                rig.svc.accept_message(decide(qc));
+            }
+            Comes::Body(block) => {
+                rig.svc.remember_block(block.0, &block.1);
+                rig.svc.handle_direct_body(body_of(&block.1).into());
+                let extra = n42_h2_consensus::HeaderExtra::decode(&block.1.extra_data).expect("an extra");
+                rig.svc.engine.remember_header_view(block.0, extra.view);
+                rig.svc.engine.remember_parent(block.0, block.1.parent_hash);
+                bodies.push((block.0, block.1.parent_hash));
+            }
+            Comes::Proposal(block, on) => {
+                let view = rig.svc.engine.current_view();
+                let qc = engine_qc(&prepare_qc(&rig.svc, &rig.keys, &[0, 1, 2], *on, block.1.parent_hash));
+                let message = proposal(rig, view, block.0, qc);
+                rig.svc.accept_message(message);
+            }
+            Comes::Passed(view) => {
+                let tc = tc(rig, *view, rig.svc.engine.locked_qc().clone());
+                rig.svc.engine.adopt_embedded_tc(&tc).expect("the view");
+            }
+        }
+        for _ in 0..10 {
+            if let Some(at) = bodies.iter().position(|(_, parent)| rig.svc.imported.contains(parent) || rig.svc.driver.head() == *parent) {
+                let (body, _) = bodies.remove(at);
+                rig.svc.remember_imported(body);
+                for event in [ConsensusEvent::BlockImported(body), ConsensusEvent::BlockDurable(body)] {
+                    rig.svc.tell_engine(event).expect("the import");
+                }
+            }
+            while let Some(out) = rig.svc.next_output() {
+                if let EngineOutput::SendToValidator(_, ConsensusMessage::Vote(vote)) = &out
+                    && vote.block_hash == block
+                {
+                    votes.push(vote.view);
+                }
+                within(rig.svc.handle_output(out, &mut Vec::new())).await.expect("handled");
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    votes
+}
+
+/// A healthy member's votes do not wait: it votes once, in the view the
+/// proposal is of, whatever order the Decide, the bodies and the proposal come
+/// in, after a pull and after a restart.
+#[tokio::test]
+async fn a_healthy_member_votes_in_the_same_view_whatever_comes_first() {
+    let roads =
+        ["the Decide before its body", "the body last", "two commits without headers", "after a pull", "after a restart", "a prepared lock"];
+    for road in roads {
+        let Chain { mut m, two, three, .. } = chain("healthy").await;
+        let four = block_with_qc(4, three.0, 7, Vec::new());
+        let five = block_with_qc(5, four.0, 8, Vec::new());
+        let six = block_with_qc(6, five.0, 9, Vec::new());
+        let seven = block_with_qc(7, six.0, 10, Vec::new());
+        let ours = m.ours.1.clone();
+        // On five, which has only a certificate of round 1.
+        let on_five = block_with_qc(6, five.0, 10, Vec::new());
+        use Comes::{Body, Decide, Passed, Proposal};
+        for block in [&four, &five] {
+            let missing = (block.0 == five.0 && road == "two commits without headers") || (block.0 == four.0 && road == "a prepared lock");
+            if road != "after a pull" && !missing {
+                votes_after(&mut m.rig, &[Body(block)], block.0).await;
+            }
+        }
+        let below = [Decide(7, &four), Decide(8, &five)];
+        let (mut rig, dir) = match road {
+            "after a restart" => {
+                votes_after(&mut m.rig, &below, B256::ZERO).await;
+                votes_after(&mut m.rig, &[Body(&six), Decide(9, &six)], B256::ZERO).await;
+                let (rig, _, dir) = again(m, &[&ours, &two.1, &three.1, &four.1, &five.1, &six.1]).await;
+                (rig, dir)
+            }
+            "after a pull" => {
+                votes_after(&mut m.rig, &[Decide(8, &five)], B256::ZERO).await;
+                for block in [&four, &five, &six] {
+                    let decoded = m.rig.svc.decode_body(&body_of(&block.1)).expect("decodes");
+                    within(m.rig.svc.import_pulled_timed(decoded.execution_data())).await.expect("pulled");
+                    m.rig.svc.remember_block(block.0, &block.1);
+                    m.rig.svc.remember_imported(block.0);
+                }
+                votes_after(&mut m.rig, &[Decide(9, &six)], B256::ZERO).await;
+                (m.rig, m.dir)
+            }
+            "two commits without headers" | "a prepared lock" => (m.rig, m.dir),
+            _ => {
+                votes_after(&mut m.rig, &below, B256::ZERO).await;
+                (m.rig, m.dir)
+            }
+        };
+        let comes = match road {
+            "the Decide before its body" => vec![Decide(9, &six), Body(&six), Proposal(&seven, 9), Body(&seven)],
+            "the body last" => vec![Decide(9, &six), Proposal(&seven, 9), Body(&seven), Body(&six)],
+            "two commits without headers" => {
+                vec![Decide(8, &five), Decide(9, &six), Proposal(&seven, 9), Body(&seven), Body(&six), Body(&five)]
+            }
+            // The commit of the parent's parent, whose block never comes.
+            "a prepared lock" => vec![Passed(9), Proposal(&on_five, 8), Decide(7, &four), Body(&on_five)],
+            _ => vec![Proposal(&seven, 9), Body(&seven)],
+        };
+        let voted = if road == "a prepared lock" { on_five.0 } else { seven.0 };
+        if road == "a prepared lock" {
+            rig.svc.remember_imported(five.0);
+        }
+        let votes = votes_after(&mut rig, &comes, voted).await;
+        assert_eq!(votes, vec![10], "{road}");
+        assert_eq!(rig.svc.engine.current_view(), 10, "{road}");
+        assert!(rig.svc.safety_halt().is_none(), "{road}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A directory without a marker (an earlier version wrote none): the start
+/// measures from its checkpoint's commit, which the layer's chain holds, or
+/// from the anchor of an imported chain when that is later, writes the marker
+/// and votes. A commit above that without its header holds the votes until the
+/// headers decide.
+#[tokio::test]
+async fn a_first_start_without_a_marker_measures_from_its_own_commit() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Known {
+        Nothing,
+        Fits,
+        Other,
+        /// An earlier commit whose header is not here.
+        Older,
+        /// The anchor of the chain's import, below the checkpoint or above it.
+        AnchorBelow,
+        AnchorAbove,
+    }
+    for known in [Known::Nothing, Known::Fits, Known::Other, Known::Older, Known::AnchorBelow, Known::AnchorAbove] {
+        let Chain { m, two, three, .. } = chain("older").await;
+        let four = block_with_qc(4, three.0, 8, Vec::new());
+        let five = block_with_qc(5, four.0, 9, Vec::new());
+        let six = block_with_qc(6, five.0, 10, Vec::new());
+        let beside = block_with_qc(4, three.0, 7, Vec::new());
+        let waits = if known == Known::Other { beside.0 } else { four.0 };
+        let locks = match known {
+            Known::Fits | Known::Other => vec![commit_qc(&m.rig, 8, waits), commit_qc(&m.rig, 10, six.0)],
+            Known::Older => vec![commit_qc(&m.rig, 4, B256::repeat_byte(0x99))],
+            _ => Vec::new(),
+        };
+        let anchor = match known {
+            Known::AnchorBelow => Some((commit_qc(&m.rig, 3, two.0), vec![two.clone()])),
+            Known::AnchorAbove => Some((commit_qc(&m.rig, 10, six.0), vec![six.clone()])),
+            _ => None,
+        };
+        std::fs::remove_file(marker_file(&m.dir)).expect("removed");
+        let ours = m.ours.1.clone();
+        let (mut rig, path, dir) = again_with(m, &[&ours, &two.1, &three.1, &six.1], |svc| {
+            let svc = svc.with_recorded_locks(locks);
+            match anchor {
+                Some((qc, headers)) => svc.with_start_anchor(qc, headers),
+                None => svc,
+            }
+        })
+        .await;
+        let base = if known == Known::AnchorAbove { &six } else { &three };
+        assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(base.0), "{known:?}");
+        let marker = committed_head_marker::read(&marker_file(&dir)).expect("read").expect("a marker");
+        assert_eq!(marker.hash, base.0, "{known:?}: written by the start");
+        assert!(rig.svc.safety_halt().is_none(), "{known:?}");
+        let held = matches!(known, Known::Fits | Known::Other);
+        let top = if held { six.0 } else { base.0 };
+        let allowed = |rig: &Rig| rig.svc.engine.committed_head_child_verdict(top) == n42_h2_consensus::ChVerdict::Allow;
+        assert_eq!(allowed(&rig), !held, "{known:?}");
+        if held {
+            for block in [&five, &four] {
+                rig.svc.remember_block(block.0, &block.1);
+            }
+            assert_eq!(crate::safety_halt::load(&path).is_some(), known == Known::Other, "{known:?}");
+            assert_eq!(allowed(&rig), known == Known::Fits, "{known:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The marker of such a start cannot be written: nothing is signed for until a
+/// later try writes it.
+#[tokio::test]
+async fn a_first_start_signs_nothing_before_its_marker_is_written() {
+    let Chain { m, two, three, .. } = chain("unwritten").await;
+    let (ours, gone) = (m.ours.1.clone(), m.dir.join("gone"));
+    let marker = committed_head_marker::marker_path(&gone);
+    let (mut rig, _, dir) = again_with(m, &[&ours, &two.1, &three.1], |svc| svc.with_committed_head_file(marker.clone())).await;
+    let verdict = |rig: &Rig| rig.svc.engine.committed_head_child_verdict(three.0);
+    assert!(matches!(verdict(&rig), n42_h2_consensus::ChVerdict::Wait(_)), "not written");
+    std::fs::create_dir_all(&gone).expect("a dir");
+    rig.svc.committed_head_looked = None;
+    rig.svc.fill_committed_head_links().await;
+    assert_eq!(committed_head_marker::read(&marker).expect("read").map(|marker| marker.hash), Some(three.0));
+    assert_eq!(verdict(&rig), n42_h2_consensus::ChVerdict::Allow);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// After a restart the links below the lock stop above a commit far over the
+/// placed one: the layer's chain, which holds both, shows it below the lock,
+/// and it holds nothing back, also when that chain has them only later.
+#[tokio::test]
+async fn a_restart_goes_by_the_rows_where_the_links_do_not_reach_the_commit() {
+    const COMMIT: u64 = 2_800;
+    const LOCK: u64 = 4_200;
+    for later in [false, true] {
+        let Chain { mut m, two, three, .. } = chain(&format!("rows-{later}")).await;
+        let mut held = vec![m.ours.1.clone(), two.1.clone(), three.1.clone()];
+        let (mut top, mut commit) = (three.0, B256::ZERO);
+        for number in 4..=LOCK {
+            let (hash, header) = block_with_qc(number, top, number + 5, Vec::new());
+            held.push(header);
+            top = hash;
+            if number == COMMIT {
+                commit = hash;
+            }
+        }
+        let lock = engine_qc(&prepare_qc(&m.rig.svc, &m.rig.keys, &[0, 1, 2], LOCK + 5, top));
+        let entered = tc(&m.rig, LOCK + 5, QuorumCertificate::genesis());
+        m.rig.svc.engine.adopt_embedded_tc(&entered).expect("the view");
+        assert!(m.rig.svc.engine.adopt_qc(&lock));
+        let qc = commit_qc(&m.rig, COMMIT + 5, commit);
+        let held: Vec<&Header> = held.iter().collect();
+        m.rig.svc.tell_engine(ConsensusEvent::BlockDurable(top)).expect("durable");
+        let at_start = if later { vec![held[0], held[1], held[COMMIT as usize - 1], held[LOCK as usize - 1]] } else { held.clone() };
+        let (mut rig, _, dir) = again_with(m, &at_start, |svc| svc.with_recorded_locks(vec![qc])).await;
+        if later {
+            assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(three.0), "no rows yet");
+            assert!(rig.svc.engine.commit_not_on_the_locks_chain().is_some());
+            for header in held {
+                hold(&rig, header);
+            }
+            rig.svc.committed_head_looked = None;
+            rig.svc.fill_committed_head_links().await;
+        }
+        assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(if later { three.0 } else { commit }), "{later}: later it takes the headers");
+        assert_eq!(rig.svc.engine.locked_qc().block_hash, top);
+        assert_eq!(rig.svc.engine.commit_not_on_the_locks_chain(), None, "{later}: by the layer's chain");
+        assert!(rig.svc.safety_halt().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A commit the lock's chain does not show is not reported while a pull runs.
+#[tokio::test]
+async fn an_unmet_commit_is_said_only_outside_a_pull() {
+    let Chain { mut m, three, .. } = chain("quiet-pull").await;
+    let five = block_with_qc(5, B256::repeat_byte(0x44), 8, Vec::new());
+    m.rig.svc.remember_block(five.0, &five.1);
+    let lock = engine_qc(&prepare_qc(&m.rig.svc, &m.rig.keys, &[0, 1, 2], 8, five.0));
+    let entered = tc(&m.rig, 8, QuorumCertificate::genesis());
+    m.rig.svc.engine.adopt_embedded_tc(&entered).expect("the view");
+    assert!(m.rig.svc.engine.adopt_qc(&lock));
+    let beside = block_with_qc(4, three.0, 7, Vec::new()).0;
+    let qc = commit_qc(&m.rig, 7, beside);
+    m.rig.svc.engine.note_verified_commit(beside, qc).expect("noted");
+    for pulls in [true, false] {
+        m.rig.svc.catch_up = pulls.then(|| CatchUp::new(PeerId::random(), 1, 9));
+        m.rig.svc.committed_head_looked = None;
+        m.rig.svc.fill_committed_head_links().await;
+        assert_eq!(m.rig.svc.committed_head_unmet, (!pulls).then_some((beside, 7)), "pulls {pulls}");
+    }
+    let _ = std::fs::remove_dir_all(&m.dir);
+}
+
+/// A certificate for a block beside the later commit, wherever a start reads
+/// one. Of round 1 it is ordinary: the view ended without a commit, and the
+/// member votes again. A commit there is the halt.
+#[tokio::test]
+async fn a_start_goes_on_beside_a_prepared_sibling_and_halts_on_a_committed_one() {
+    use n42_h2_primitives::consensus::QcDomain;
+    for place in ["the entry", "the entry's timeout certificate", "a recorded lock"] {
+        for commit in [false, true] {
+            let what = format!("{place}, commit {commit}");
+            let Chain { m, two, three, .. } = chain("sibling").await;
+            // Prepared in view 5 at the height of the block committed in view 6.
+            let beside = block_with_qc(3, two.0, 5, Vec::new());
+            let qc = if commit {
+                commit_qc(&m.rig, 5, beside.0)
+            } else {
+                engine_qc(&prepare_qc(&m.rig.svc, &m.rig.keys, &[0, 1, 2], 5, beside.0))
+            };
+            let domain = if commit { QcDomain::Commit(B256::ZERO) } else { QcDomain::Vote };
+            let entry = match place {
+                "the entry" => Some(EntryCertificate::Qc(qc.clone())),
+                "the entry's timeout certificate" => Some(EntryCertificate::Tc(tc(&m.rig, 5, qc.clone()))),
+                _ => None,
+            };
+            let ours = m.ours.1.clone();
+            let (mut rig, path, dir) = again_with(m, &[&ours, &two.1, &three.1, &beside.1], |mut svc| {
+                match entry {
+                    Some(entry) => svc.engine.restore_entry_certificates_with_domains([(entry, domain)]),
+                    None => svc = svc.with_recorded_locks(vec![qc]),
+                }
+                svc
+            })
+            .await;
+            assert_eq!(crate::safety_halt::load(&path).is_some(), commit, "{what}");
+            if !commit {
+                rig.svc.remember_block(beside.0, &beside.1);
+                let four = block_with_qc(4, three.0, 7, Vec::new());
+                let votes = votes_after(&mut rig, &[Comes::Proposal(&four, 6), Comes::Body(&four)], four.0).await;
+                assert_eq!(votes, vec![7], "{what}");
+                assert!(rig.svc.safety_halt().is_none(), "{what}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// A halted member's start serves by its checkpoint's commit when the marker
+/// names an earlier one on the same chain.
+#[tokio::test]
+async fn a_halted_start_takes_the_checkpoints_commit_above_the_marker() {
+    let Chain { mut m, two, three, other } = chain("halted-above").await;
+    let earlier = std::fs::read(marker_file(&m.dir)).expect("a marker");
+    let four = block_with_qc(4, three.0, 8, Vec::new());
+    votes_after(&mut m.rig, &[Comes::Body(&four), Comes::Decide(8, &four)], B256::ZERO).await;
+    assert_eq!(m.rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(four.0));
+    m.rig.svc.remember_block(other.0, &other.1);
+    let qc = commit_qc(&m.rig, 9, other.0);
+    m.rig.svc.accept_message(decide(qc));
+    assert!(crate::safety_halt::load(&m.path).is_some(), "halted");
+    assert_eq!(m.rig.svc.engine.last_committed_qc().block_hash, four.0);
+    std::fs::write(marker_file(&m.dir), earlier).expect("the earlier marker");
+    let ours = m.ours.1.clone();
+    let (rig, _, dir) = again(m, &[&ours, &two.1, &three.1, &four.1]).await;
+    assert!(rig.svc.safety_halt().is_some());
+    assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(four.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A halt names the heights the last pull gave to the execution layer.
+#[tokio::test]
+async fn a_halt_after_a_pull_names_its_heights() {
+    for pulled in [true, false] {
+        let Chain { mut m, other, .. } = chain("pull-heights").await;
+        for number in [5, 4, 6].into_iter().filter(|_| pulled) {
+            m.rig.svc.note_pull_released(number);
+        }
+        m.rig.svc.remember_block(other.0, &other.1);
+        let qc = commit_qc(&m.rig, 9, other.0);
+        let ((), said) = logged(|| m.rig.svc.accept_message(decide(qc)));
+        let line = said.lines().find(|line| line.contains("the last pull gave the execution layer"));
+        assert_eq!(line.is_some(), pulled, "{said}");
+        assert!(line.is_none_or(|line| line.contains("lowest=4") && line.contains("highest=6")), "{said}");
+        let _ = std::fs::remove_dir_all(&m.dir);
+    }
+}
+
+/// The layer's chain holds the checkpoint's commit and another block than the
+/// anchor at the anchor's height: neither is taken, no marker is written and
+/// nothing is signed for. The headers between them are the halt.
+#[tokio::test]
+async fn a_first_start_with_an_anchor_beside_its_checkpoint_takes_neither() {
+    const TOP: u64 = 1_500;
+    let Chain { mut m, two, three, other } = chain("anchor-beside").await;
+    let mut held = vec![m.ours.1.clone(), two.1.clone(), three.1.clone()];
+    let mut top = three.0;
+    for number in 4..=TOP {
+        let (hash, header) = block_with_qc(number, top, number + 5, Vec::new());
+        held.push(header);
+        top = hash;
+    }
+    let qc = commit_qc(&m.rig, TOP + 5, top);
+    m.rig.svc.accept_message(decide(qc));
+    assert_eq!(m.rig.svc.engine.checkpoint_commit().block_hash, top);
+    std::fs::remove_file(marker_file(&m.dir)).expect("removed");
+    let anchor = commit_qc(&m.rig, 3, other.0);
+    let held: Vec<&Header> = held.iter().collect();
+    let (mut rig, path, dir) = again_with(m, &held, |svc| svc.with_start_anchor(anchor, vec![other.clone()])).await;
+    assert!(rig.svc.safety_halt().is_none(), "the rows are no proof");
+    assert!(matches!(rig.svc.engine.committed_head_child_verdict(top), n42_h2_consensus::ChVerdict::Wait(_)));
+    let next = commit_qc(&rig, TOP + 6, B256::repeat_byte(0x77));
+    rig.svc.accept_message(decide(next));
+    drained(&mut rig).await;
+    assert!(!marker_file(&dir).exists(), "no marker, at a later commit neither");
+    for _ in 0..40 {
+        rig.svc.fill_committed_head_links().await;
+    }
+    assert!(crate::safety_halt::load(&path).is_some(), "the headers show two chains");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A block committed in view 6 and certified again in view 10, another commit
+/// of view 8 between the two: the halt names the earlier view too, which the
+/// proof rests on.
+#[tokio::test]
+async fn a_halt_by_an_earlier_certificate_names_its_view() {
+    let Chain { mut m, three, .. } = chain("earlier-view").await;
+    for (view, block) in [(8, B256::repeat_byte(0x99)), (10, three.0)] {
+        assert!(m.rig.svc.safety_halt().is_none(), "view {view}");
+        let qc = commit_qc(&m.rig, view, block);
+        m.rig.svc.accept_message(decide(qc));
+        drained(&mut m.rig).await;
+    }
+    let halt = crate::safety_halt::load(&m.path).expect("a halt");
+    let source = &halt.evidence().expect("its evidence").source;
+    assert!(source.ends_with(&format!("{} was committed in view 6 already", three.0)), "{source}");
+    let _ = std::fs::remove_dir_all(&m.dir);
+}
+
+/// A start without a marker, its checkpoint's commit 1,500 blocks above an
+/// earlier commit it knows: where the execution layer's chain holds both, the
+/// checkpoint's is the one the others are measured from, and is in the marker.
+/// Where that chain holds another block at its height, the earlier one is, and
+/// the block below the checkpoint's shows it on that chain.
+#[tokio::test]
+async fn a_first_start_takes_its_checkpoint_only_from_the_layers_chain() {
+    const TOP: u64 = 1_500;
+    for on_the_chain in [true, false] {
+        let Chain { mut m, two, three, .. } = chain(&format!("far-{on_the_chain}")).await;
+        let mut held = vec![m.ours.1.clone(), two.1.clone(), three.1.clone()];
+        let mut top = three.0;
+        for number in 4..=TOP {
+            let (hash, header) = block_with_qc(number, top, number + 5, Vec::new());
+            held.push(header);
+            top = hash;
+        }
+        if !on_the_chain {
+            held.push(block_with_qc(TOP, held[TOP as usize - 2].hash_slow(), TOP + 9, Vec::new()).1);
+        }
+        let qc = commit_qc(&m.rig, TOP + 5, top);
+        m.rig.svc.accept_message(decide(qc));
+        std::fs::remove_file(marker_file(&m.dir)).expect("removed");
+        let early = commit_qc(&m.rig, 3, two.0);
+        let held: Vec<&Header> = held.iter().collect();
+        let (rig, _, dir) = again_with(m, &held, |svc| if on_the_chain { svc.with_start_anchor(early, vec![two.clone()]) } else { svc.with_recorded_locks(vec![early]) }).await;
+        let base = if on_the_chain { top } else { two.0 };
+        assert!(rig.svc.safety_halt().is_none(), "{on_the_chain}");
+        assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(base), "{on_the_chain}");
+        let marker = committed_head_marker::read(&marker_file(&dir)).expect("read").expect("a marker");
+        assert_eq!(marker.hash, base, "{on_the_chain}");
+        assert_eq!(rig.svc.engine.committed_head_child_verdict(top), n42_h2_consensus::ChVerdict::Allow, "{on_the_chain}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn restart_attributes(context: ProposalContext) -> Option<PayloadAttributes> {
+    Some(PayloadAttributes {
+        timestamp: 1_700_000_000 + context.view,
+        prev_randao: B256::ZERO,
+        suggested_fee_recipient: alloy_primitives::Address::ZERO,
+        withdrawals: Some(Vec::new()),
+        parent_beacon_block_root: Some(B256::ZERO),
+        target_gas_limit: None,
+        slot_number: None,
+        mobile_registry_root: None,
+    })
+}
+
+/// Every member of a fleet starts again with the marker on block 1 and a
+/// checkpoint and lock that name block 3; blocks 2 and 3 are on one member
+/// only. Each holds its votes, asks, is served, and the fleet commits on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fleet_that_restarts_above_a_gap_one_member_can_fill_goes_on() {
+    let (keys, set) = keys(4);
+    let (one, one_header, _) = block(1, ID.genesis_hash);
+    let (two, two_header, _) = block(2, one);
+    let (three, three_header, _) = block(3, two);
+    let root = tempfile::tempdir().expect("a dir");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let (mut dial, mut handles) = (None, Vec::new());
+    for index in 0..4 {
+        let mut rig = node_in(&keys, &set, index, dial.clone()).await;
+        dial.get_or_insert_with(|| rig.addr.clone());
+        hold(&rig, &one_header);
+        if index == 0 {
+            hold(&rig, &two_header);
+            hold(&rig, &three_header);
+        }
+        let marker = marker_file(&root.path().join(index.to_string()));
+        std::fs::create_dir_all(marker.parent().expect("a dir")).expect("created");
+        let qc = header_qc(&rig.svc, &keys, &[0, 1, 2], 2, one, one);
+        committed_head_marker::write(&marker, &committed_head_marker::Marker { hash: one, height: Some(1), qc }).expect("a marker");
+        let last = commit_qc(&rig, 9, three);
+        let (tx, rx) = mpsc::channel(256);
+        let mut engine = n42_h2_consensus::ConsensusEngine::with_recovered_state(
+            index as u32,
+            keys[index].clone(),
+            n42_h2_consensus::EpochManager::new(set.clone()),
+            1_000,
+            4_000,
+            tx,
+            10,
+            last.clone(),
+            last,
+            0,
+            9,
+        );
+        engine.enable_h2_v4_signing(ID);
+        engine.set_genesis_block(ID.genesis_hash);
+        rig.svc.engine = engine;
+        rig.svc.outputs = rx;
+        rig.svc.driver = ExecutionDriver::new(rig.el.clone(), one);
+        let mut svc = rig
+            .svc
+            .with_committed_head_rule_for_tests()
+            .with_committed_head_file(marker)
+            .with_checkpoint(|_| Ok(()))
+            .with_payload_attributes(restart_attributes);
+        let (events_tx, stop) = (events_tx.clone(), stop.clone());
+        handles.push(tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok(events) = svc.step().await else { break };
+                for event in events {
+                    if let ServiceEvent::Committed { view, .. } = event {
+                        let _ = events_tx.send((index, view));
+                    }
+                }
+            }
+            svc
+        }));
+    }
+    let mut commits = [0; 4];
+    let went_on = tokio::time::timeout(Duration::from_secs(90), async {
+        while commits.iter().any(|count| *count < 2) {
+            let Some((index, view)) = events_rx.recv().await else { break };
+            commits[index] += usize::from(view > 9);
+        }
+    })
+    .await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for handle in handles {
+        let svc = tokio::time::timeout(Duration::from_secs(30), handle).await.expect("stops").expect("its task");
+        assert!(svc.safety_halt().is_none());
+    }
+    assert!(went_on.is_ok(), "commits above view 9 on each member: {commits:?}");
 }

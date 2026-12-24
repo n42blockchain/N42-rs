@@ -300,7 +300,12 @@ impl<E: ExecutionLayer> H2Service<E> {
             },
         };
         let height = conflict.head.1.zip(conflict.other.1).map(|(head, other)| head.min(other));
-        self.enter_safety_halt(&halt, "committed-head", height);
+        // The record names the earlier view too, where the proof rests on it.
+        let source = conflict.first_view.map_or_else(
+            || "committed-head".to_owned(),
+            |(block, view)| format!("committed-head: {block} was committed in view {view} already"),
+        );
+        self.enter_safety_halt(&halt, &source, height);
         self.try_keep_first_commit();
         true
     }
@@ -357,6 +362,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.check_committed_head_conflict() {
             return false;
         }
+        self.start_commits_apart &= self.engine.committed_head_apart();
+        if self.start_commits_apart {
+            return false;
+        }
         let Some(path) = self.committed_head_file.clone() else {
             return true;
         };
@@ -375,7 +384,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if qc.block_hash != hash {
             return true;
         }
-        if self.committed_head_marker_written == Some(hash) && !self.engine.committed_head_write_blocked() {
+        if self.committed_head_marker_written == Some((hash, qc.view)) && !self.engine.committed_head_write_blocked() {
             return true;
         }
         // The first commit first: past this marker a start would not ask for
@@ -388,7 +397,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         match &written {
             Err(err) => error!(target: "n42.h2.node", path = %path.display(), %err, ?hash, height, view = qc.view,
                 "could not write the committed-head marker; no vote or proposal until a write succeeds, the commit is not finalised"),
-            Ok(()) => self.committed_head_marker_written = Some(hash),
+            Ok(()) => self.committed_head_marker_written = Some((hash, qc.view)),
         }
         if let Err(err) = self.engine.set_committed_head_write_blocked(blocked) {
             report_engine_error(&err, "committed-head marker", &mut self.fatal);
@@ -716,10 +725,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         let pending = self.engine.committed_head_pending_commits();
         let layer = self.committed_head_layer.as_ref().map(|look| look.why.as_str());
         let lock_apart = self.engine.lock_not_joined_to_committed_head();
+        let passed = self.engine.commit_not_on_the_locks_chain().or_else(|| self.engine.commit_passed_over());
         let waiting = head == CommittedHead::Unavailable
             || self.engine.committed_head_apart()
             || lock_apart
-            || self.engine.commit_passed_over().is_some()
+            || passed.is_some()
             || !pending.is_empty()
             || layer.is_some()
             || self.engine.committed_head_write_blocked();
@@ -740,9 +750,10 @@ impl<E: ExecutionLayer> H2Service<E> {
             return false;
         }
         self.committed_head_wait = Some((since, Some(now)));
-        error!(target: "n42.h2.node", waited_s = waited.as_secs(), ?head, ?pending, layer, lock_apart, passed = ?self.engine.commit_passed_over(),
+        error!(target: "n42.h2.node", waited_s = waited.as_secs(), ?head, ?pending, layer, lock_apart, ?passed, missing = ?self.engine.committed_head_missing_links().0,
+            placed = ?self.engine.placed_commit().map(|(hash, height, qc)| (hash, height, qc.view)),
             write_blocked = self.engine.committed_head_write_blocked(),
-            "votes and proposals wait on the committed head: none known that agrees with the lock, a verified commit whose header never arrived (only a block not shown to extend it waits), an execution layer above the head whose chain could not be judged, a lock whose block is not shown to stand on it, or a failed marker write");
+            "votes and proposals wait on the committed head: none known that agrees with the lock, a verified commit whose header never arrived (only a block not shown to extend it waits), an execution layer above the head whose chain could not be judged, a lock whose block is not shown to stand on it, or a failed marker write; one header or certificate that comes ends it. With no commit placed here and none coming: install again from a snapshot that carries a certificate for its block");
         true
     }
 
@@ -805,6 +816,12 @@ impl<E: ExecutionLayer> H2Service<E> {
             if !self.engine.committed_head_aside().is_empty() {
                 Box::pin(self.settle_committed_head_aside()).await;
             }
+            if self.engine.commit_not_on_the_locks_chain().is_some() {
+                Box::pin(self.join_passed_commits()).await;
+            }
+            if self.committed_head_marker_owed {
+                self.write_start_marker();
+            }
             self.try_keep_first_commit();
             self.say_unmet_commit();
             self.say_lost_commits(now);
@@ -828,7 +845,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                     // Not on the first miss: the block's own body is usually
                     // on its way.
                     // Nothing else brings those a passed commit waits for.
-                    let at_once = again || self.engine.commit_passed_over().is_some();
+                    let at_once =
+                        again || self.engine.commit_passed_over().is_some() || self.engine.commit_not_on_the_locks_chain().is_some();
                     if at_once
                         && self.catch_up.is_none()
                         && !self.imported_or_importing(&missing)
@@ -854,6 +872,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Says once for each commit that the lock's chain leads down to the
     /// committed head without it; the wait itself is reported with the others.
     fn say_unmet_commit(&mut self) {
+        // A pull places commits as it goes, and nothing is voted for then.
+        if self.catch_up.is_some() {
+            return;
+        }
         let unmet = self.engine.commit_not_on_the_locks_chain();
         if let Some((block, view)) = unmet.filter(|_| unmet != self.committed_head_unmet) {
             error!(target: "n42.h2.node", %block, commit_view = view, head = ?self.engine.committed_head(),
@@ -1002,7 +1024,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let Some((commits, lock)) = self.engine.first_commit_undecided() {
             let el = self.driver.execution_layer_arc();
             for (hash, height) in commits {
-                if self.lock_joins(&el, lock, (hash, height)).await
+                if self.row_above(&el, lock, (hash, height)).await.is_some()
                     && let Err(err) = self.engine.admit_first_commit(hash)
                 {
                     report_engine_error(&err, "first commit", &mut self.fatal);
@@ -1070,21 +1092,90 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.learn_commit(&qc, "a peer's highest commit");
     }
 
-    /// Whether the lock's block descends from `commit` by the execution
-    /// layer's chain: a block of the lock's chain at or above the commit (the
-    /// first one down that the layer's chain holds) and the commit are both on
-    /// it. No bound but the links held.
+    /// The first block down the chain of `lock` that the execution layer's
+    /// chain holds, when that holds `commit` below it too: then the lock's
+    /// block descends from the commit by the layer's chain. No bound but the
+    /// links held.
     // Shared, the borrow would make the step's future not `Send`.
     #[allow(clippy::needless_pass_by_ref_mut)]
-    async fn lock_joins(&mut self, el: &std::sync::Arc<E>, lock: B256, commit: (B256, u64)) -> bool {
+    async fn row_above(&mut self, el: &std::sync::Arc<E>, lock: B256, commit: (B256, u64)) -> Option<B256> {
         let mut cursor = lock;
         while let Some((height, parent)) = self.engine.header_link(&cursor).filter(|(height, _)| *height >= commit.1) {
             if let Some(joined) = Self::el_joins(el, commit, (cursor, height)).await {
-                return joined;
+                return joined.then_some(cursor);
             }
             cursor = parent;
         }
-        false
+        None
+    }
+
+    /// Asks the execution layer's chain about the commits that hold back the
+    /// votes, above the committed head as well as below it.
+    async fn join_passed_commits(&mut self) {
+        let Some((block, commits)) = self.engine.commits_to_join() else {
+            return;
+        };
+        let el = self.driver.execution_layer_arc();
+        for (commit, height) in commits {
+            if let Some(top) = self.row_above(&el, block, (commit, height)).await
+                && let Err(err) = self.engine.join_passed_commit(top, commit)
+            {
+                report_engine_error(&err, "committed-head rows", &mut self.fatal);
+            }
+        }
+        self.check_committed_head_conflict();
+    }
+
+    /// The commit a start without a marker measures the others from: the
+    /// anchor of an imported chain, or the checkpoint's when that is later and
+    /// the execution layer's chain holds it above the anchor. Genesis needs
+    /// none. `false`: that chain holds the two apart, and neither is taken:
+    /// votes wait until the headers decide.
+    async fn take_start_commit(&mut self, anchor: Option<QuorumCertificate>, checkpoint: Option<QuorumCertificate>) -> bool {
+        let el = self.driver.execution_layer_arc();
+        let mut base = match anchor {
+            Some(qc) => {
+                let height = match self.engine.header_link(&qc.block_hash) {
+                    Some((height, _)) => Some(height),
+                    None => Self::el_header(std::sync::Arc::clone(&el), qc.block_hash).await.map(|header| header.number),
+                };
+                height.map(|height| (qc, height))
+            }
+            None => None,
+        };
+        if let Some(qc) = checkpoint.filter(|qc| base.as_ref().is_none_or(|(anchor, _)| qc.view > anchor.view))
+            && let Some(header) = Self::el_header(std::sync::Arc::clone(&el), qc.block_hash).await
+            && Self::el_canonical(&el, header.number, qc.block_hash).await
+        {
+            let joined = match &base {
+                Some((anchor, height)) => Self::el_joins(&el, (anchor.block_hash, *height), (qc.block_hash, header.number)).await,
+                None => Some(true),
+            };
+            if let Some((anchor, height)) = base.as_ref().filter(|_| joined == Some(false)) {
+                error!(target: "n42.h2.node", anchor = %anchor.block_hash, anchor_height = height, anchor_view = anchor.view,
+                    checkpoint = %qc.block_hash, height = header.number, view = qc.view,
+                    "the execution layer's chain holds the checkpoint's commit and not the anchor of this chain: neither is taken, no vote and no marker until the headers decide");
+                return false;
+            }
+            if joined == Some(true) {
+                base = Some((qc, header.number));
+            }
+        }
+        if let Some((qc, height)) = base {
+            info!(target: "n42.h2.node", block = %qc.block_hash, height, view = qc.view,
+                "no committed-head marker yet: the start measures from this commit, the marker is written before anything is signed");
+            self.engine.restore_placed_commit(qc.block_hash, height, qc);
+        }
+        true
+    }
+
+    /// Writes the marker of a start that found none, tried again until it is
+    /// written: nothing is signed before.
+    fn write_start_marker(&mut self) {
+        let placed = self.engine.placed_commit().map(|(hash, _, qc)| (hash, qc.clone()));
+        if let Some((hash, qc)) = placed.filter(|(hash, qc)| qc.block_hash == *hash) {
+            self.committed_head_marker_owed = !self.commit_committed_head(hash, &qc);
+        }
     }
 
     /// Whether the execution layer's chain holds `top` and `low` (each a hash
@@ -1437,6 +1528,10 @@ impl<E: ExecutionLayer> H2Service<E> {
             sources.push(("lock-header-qc", qc));
         }
         self.link_sources(&sources).await;
+        if !marker_file && self.engine.placed_commit().is_none() {
+            let of = |name| sources.iter().find(|(what, _)| *what == name).map(|(_, qc)| qc.clone());
+            self.start_commits_apart = !self.take_start_commit(of("cp1-anchor"), of("checkpoint")).await;
+        }
         // The lowest first, as they were certified: a higher one is placed only
         // where its headers hold the lower ones.
         sources.sort_by_key(|(_, qc)| qc.view);
@@ -1447,6 +1542,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
         }
         self.settle_committed_head_aside().await;
+        self.engine.show_placed_commit();
+        self.join_passed_commits().await;
         self.engine.check_lock_against_committed_head();
         // One the run before had not carried out is, once it is placed.
         let waits = |qc: &&QuorumCertificate| {
@@ -1486,6 +1583,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         {
             error!(target: "n42.h2.node", view = lock.view, block = %lock.block_hash,
                 "the restored lock does not verify against the validator set of its view; it still binds, and proves nothing");
+        }
+        if !marker_file && !self.start_commits_apart {
+            self.write_start_marker();
         }
         let lock = self.engine.locked_qc();
         self.committed_head_lock = Some(HeadWalk::new(lock.block_hash, lock.view));

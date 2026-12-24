@@ -830,6 +830,11 @@ pub struct H2Service<E> {
     first_commit_damaged: bool,
     /// The commit last reported by `say_unmet_commit`.
     committed_head_unmet: Option<(B256, u64)>,
+    /// A start without a marker could not write one yet.
+    committed_head_marker_owed: bool,
+    /// The execution layer's chain holds the anchor and the checkpoint's commit
+    /// of the start apart: no marker until the headers decide.
+    start_commits_apart: bool,
     /// Whether the next turn is that of a commit set aside.
     committed_head_aside_next: bool,
     /// The commit [`Self::halt_on_found_conflict`] judged last.
@@ -849,8 +854,9 @@ pub struct H2Service<E> {
     committed_head_said: bool,
     /// The committed head the wait being timed began on.
     committed_head_wait_on: n42_h2_consensus::CommittedHead,
-    /// The block the committed-head marker last named (written this run).
-    committed_head_marker_written: Option<B256>,
+    /// The block the committed-head marker last named (written this run) and the
+    /// view of its certificate there.
+    committed_head_marker_written: Option<(B256, u64)>,
     /// Verified commits not carried out yet: their blocks are not shown to
     /// stand on the placed commit ([`Self::hold_commit`]).
     held_commits: Vec<QuorumCertificate>,
@@ -2639,6 +2645,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             first_commit_kept: None,
             first_commit_damaged: false,
             committed_head_unmet: None,
+            committed_head_marker_owed: false,
+            start_commits_apart: false,
             committed_head_aside_next: false,
             judged_commit: None,
             committed_head_looked: None,

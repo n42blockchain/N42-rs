@@ -891,6 +891,7 @@ fn hdr_rules_a_restart_takes_the_highest_verified_lock_or_refuses() {
     // The good entry: the lock is its QC, for the block proven held only.
     let (mut e, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
     e.restore_entry_certificates_with_domains([(EntryCertificate::Qc(qc.clone()), QcDomain::Commit(B256::ZERO))]);
+    assert_eq!(e.restored_entry_commits().len(), 1);
     assert_eq!(lock_from_entry(&mut e, B256::repeat_byte(0xee)), None, "another block was proven held");
     assert_eq!(seed_from_anchor(&mut e, None, true, Some(head)), AnchorSeed::JournalPresent);
     assert_eq!(e.locked_qc().view, 0, "the seed alone does not lock on the entry");
@@ -903,6 +904,7 @@ fn hdr_rules_a_restart_takes_the_highest_verified_lock_or_refuses() {
     let forged = QuorumCertificate { aggregate_signature: keys[0].sign(b"not the commit message"), ..qc };
     let (mut e, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
     e.restore_entry_certificates_with_domains([(EntryCertificate::Qc(forged), QcDomain::Commit(B256::ZERO))]);
+    assert!(e.restored_entry_commits().is_empty(), "nor is it a commit to compare with");
     assert_eq!(lock_from_entry(&mut e, held), None, "a forged entry is not adopted");
     assert_eq!(seed_from_anchor(&mut e, Some(&payload), true, Some(head)), AnchorSeed::LockRaised { qc_view: V });
     assert_eq!(e.locked_qc().view, V);

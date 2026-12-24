@@ -3,8 +3,8 @@
 
 //! Two verified commits on different chains, at the service: the halt is on
 //! disk when the call that found them returns, whatever brought the second
-//! one; a member started again after it signs nothing, and does again once
-//! the operator has moved the file away.
+//! one; a member started again after it signs nothing, also with the halt file
+//! moved away.
 
 use std::sync::Mutex;
 
@@ -733,54 +733,94 @@ async fn a_header_nobody_serves_keeps_no_other_back() {
 
 /// The commit certificate in the header of an imported block counts although
 /// the block it names is not here: that block is asked for, and nothing is
-/// signed on a chain that leads down to the committed head without it. Its
-/// header ends that in the halt, on disk when the call returns.
+/// signed on the lock's chain while a header of that is missing. The first that
+/// comes, its own or the lock's chain's, ends that in the halt, on disk when
+/// the call returns.
 #[tokio::test]
 async fn a_commit_named_by_a_header_is_looked_for_and_decides() {
-    let mut m = member("named", 0).await;
-    let block_with_qc = super::committed_head_tests::block_with_qc;
-    let missing = block_with_qc(2, m.ours.0, 9, Vec::new());
-    let wire = header_qc(&m.rig.svc, &m.rig.keys, &[0, 1, 2], 3, missing.0, missing.0);
-    let carrier = block_with_qc(3, missing.0, 4, wire);
-    let two = block_with_qc(2, m.ours.0, 3, Vec::new());
-    m.rig.svc.remember_block(two.0, &two.1);
-    let lock = engine_qc(&prepare_qc(&m.rig.svc, &m.rig.keys, &[0, 1, 2], 4, two.0));
-    assert!(m.rig.svc.engine.adopt_qc(&lock));
-    assert_eq!(m.rig.svc.engine.committed_head_child_verdict(two.0), n42_h2_consensus::ChVerdict::Allow, "control");
-    m.rig.svc.remember_block(carrier.0, &carrier.1);
-    assert!(m.rig.svc.check_header_qc(&carrier.1).expect("verifies").is_some());
-    assert!(!m.rig.svc.halt_on_found_conflict());
-    let engine = &m.rig.svc.engine;
-    assert_eq!(engine.committed_head_pending_commits().iter().map(|(hash, _)| *hash).collect::<Vec<_>>(), vec![missing.0]);
-    assert_eq!(engine.commit_not_on_the_locks_chain(), Some((missing.0, 3)));
-    assert!(matches!(engine.committed_head_child_verdict(two.0), n42_h2_consensus::ChVerdict::Wait(_)));
-    m.rig.svc.committed_head_looked = None;
-    m.rig.svc.fill_committed_head_links().await;
-    assert_eq!(m.rig.svc.committed_head_unmet, Some((missing.0, 3)), "reported");
-    assert!(m.rig.svc.committed_head_missed.contains_key(&missing.0), "looked for");
-    assert!(m.rig.svc.safety_halt().is_none());
-    m.rig.svc.remember_block(missing.0, &missing.1);
-    assert!(crate::safety_halt::load(&m.path).is_some_and(|halt| halt.evidence().is_some()), "on disk");
-    let _ = std::fs::remove_dir_all(&m.dir);
+    for own in [true, false] {
+        let mut m = member("named", 0).await;
+        let block_with_qc = super::committed_head_tests::block_with_qc;
+        let missing = block_with_qc(2, m.ours.0, 9, Vec::new());
+        let wire = header_qc(&m.rig.svc, &m.rig.keys, &[0, 1, 2], 3, missing.0, missing.0);
+        let carrier = block_with_qc(3, missing.0, 4, wire);
+        let two = block_with_qc(2, m.ours.0, 2, Vec::new());
+        let three = block_with_qc(3, two.0, 4, Vec::new());
+        m.rig.svc.remember_block(three.0, &three.1);
+        let lock = engine_qc(&prepare_qc(&m.rig.svc, &m.rig.keys, &[0, 1, 2], 4, three.0));
+        assert!(m.rig.svc.engine.adopt_qc(&lock));
+        m.rig.svc.remember_block(carrier.0, &carrier.1);
+        assert!(m.rig.svc.check_header_qc(&carrier.1).expect("verifies").is_some());
+        assert!(!m.rig.svc.halt_on_found_conflict());
+        let engine = &m.rig.svc.engine;
+        assert_eq!(engine.committed_head_pending_commits().iter().map(|(hash, _)| *hash).collect::<Vec<_>>(), vec![missing.0]);
+        assert_eq!(engine.commit_not_on_the_locks_chain(), Some((missing.0, 3)));
+        assert!(matches!(engine.committed_head_child_verdict(three.0), n42_h2_consensus::ChVerdict::Wait(_)));
+        m.rig.svc.committed_head_looked = None;
+        m.rig.svc.fill_committed_head_links().await;
+        assert_eq!(m.rig.svc.committed_head_unmet, Some((missing.0, 3)), "reported");
+        assert!(m.rig.svc.committed_head_missed.contains_key(&missing.0), "looked for");
+        assert!(m.rig.svc.safety_halt().is_none());
+        // Its own shows it at the height of the block the lock's names below it.
+        let comes = if own { &missing } else { &two };
+        m.rig.svc.remember_block(comes.0, &comes.1);
+        assert!(crate::safety_halt::load(&m.path).is_some_and(|halt| halt.evidence().is_some()), "on disk");
+        let _ = std::fs::remove_dir_all(&m.dir);
+    }
+}
+
+/// A running member, a later commit above a gap: votes on it go on, and the
+/// headers of the gap are asked for all the same, again when nobody served
+/// them. They show another chain below it: the halt.
+#[tokio::test]
+async fn the_headers_below_a_later_commit_are_asked_for_though_no_vote_waits() {
+    for beside in [false, true] {
+        let mut m = member(&format!("gap-{beside}"), 0).await;
+        let first = if beside { m.theirs.0 } else { m.ours.0 };
+        let (two, two_header, _) = block(2, first);
+        let (three, three_header, _) = block(3, two);
+        let (four, four_header, _) = block(4, three);
+        let (five, five_header, _) = block(5, four);
+        for (hash, header) in [(four, &four_header), (five, &five_header)] {
+            m.rig.svc.remember_block(hash, header);
+        }
+        let qc = commit_qc(&m.rig, 4, four);
+        m.rig.svc.engine.note_verified_commit(four, qc).expect("commit");
+        assert_eq!(m.rig.svc.engine.committed_head_verdict(five), n42_h2_consensus::ChVerdict::Allow, "{beside}");
+        for (hash, header) in [(three, &three_header), (two, &two_header)] {
+            assert_eq!(m.rig.svc.next_missing_link(), Some((hash, false)), "{beside}");
+            m.rig.svc.committed_head_link_miss = None;
+            m.rig.svc.fill_committed_head_links().await;
+            m.rig.svc.committed_head_link_miss = None;
+            assert_eq!(m.rig.svc.next_missing_link(), Some((hash, true)), "{beside}: again");
+            assert!(m.rig.svc.safety_halt().is_none(), "{beside}");
+            m.rig.svc.remember_block(hash, header);
+            m.rig.svc.check_committed_head_conflict();
+        }
+        assert_eq!(m.rig.svc.safety_halt().is_some(), beside);
+        let _ = std::fs::remove_dir_all(&m.dir);
+    }
 }
 
 /// A header votes wait for and nobody served is asked for again after its
 /// second, before the next of those nothing waits for.
 #[tokio::test]
 async fn headers_nothing_waits_for_come_after_the_missed_ones() {
-    let mut m = member("order", 0).await;
+    let (keys, set) = keys(4);
+    let dir = tempfile::tempdir().expect("a dir");
+    let (mut rig, _) = started(&keys, &set, 0, &crate::safety_halt::evidence_path(dir.path())).await;
     let (waited, aside) = (B256::repeat_byte(0x99), B256::repeat_byte(0x9B));
-    for (view, hash) in [(4, waited), (1, aside)] {
-        let qc = commit_qc(&m.rig, view, hash);
-        m.rig.svc.engine.note_verified_commit(hash, qc).expect("commit");
-    }
-    assert_eq!(m.rig.svc.engine.committed_head_missing_links(), (vec![waited], vec![aside]));
-    assert_eq!(m.rig.svc.next_missing_link(), Some((waited, false)));
-    m.rig.svc.link_missed(waited, std::time::Instant::now());
-    assert_eq!(m.rig.svc.next_missing_link(), Some((aside, false)), "within the second");
-    m.rig.svc.committed_head_link_miss = None;
-    assert_eq!(m.rig.svc.next_missing_link(), Some((waited, true)), "after it");
-    let _ = std::fs::remove_dir_all(&m.dir);
+    // The own header of the placed commit a marker names, and a later commit.
+    let placed = commit_qc(&rig, 1, aside);
+    rig.svc.engine.restore_placed_commit(aside, 1, placed);
+    let qc = commit_qc(&rig, 4, waited);
+    rig.svc.engine.note_verified_commit(waited, qc).expect("commit");
+    assert_eq!(rig.svc.engine.committed_head_missing_links(), (vec![waited], vec![aside]));
+    assert_eq!(rig.svc.next_missing_link(), Some((waited, false)));
+    rig.svc.link_missed(waited, std::time::Instant::now());
+    assert_eq!(rig.svc.next_missing_link(), Some((aside, false)), "within the second");
+    rig.svc.committed_head_link_miss = None;
+    assert_eq!(rig.svc.next_missing_link(), Some((waited, true)), "after it");
 }
 
 #[path = "service_other_chain_tests.rs"]

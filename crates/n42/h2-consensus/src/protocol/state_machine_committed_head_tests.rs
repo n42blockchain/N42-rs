@@ -180,6 +180,41 @@ fn ch_the_leaders_reservation_proposal_and_commit_vote_are_gated() {
     assert_eq!(e.last_commit_voted_view(), 1, "the leader's commit vote is cast in its view");
 }
 
+/// Every member starts without a commit source: no vote and no commit vote for
+/// the block proposed, and the views change by the Timeouts all the same.
+#[test]
+fn ch_members_without_a_commit_source_change_views_by_timeouts_and_vote_for_nothing() {
+    let b = B256::repeat_byte(0x12);
+    let mut members: Vec<_> = (0..4).map(ruled).collect();
+    let leader = members[0].0.leader_index_for_view(1) as usize;
+    for (e, sks, ..) in members.iter_mut().enumerate().filter(|(at, _)| *at != leader).map(|(_, member)| member) {
+        take_and_execute(e, sks, b);
+        assert_eq!(e.committed_head(), CommittedHead::Unavailable);
+    }
+    for view in [1, 2] {
+        let mut sent = Vec::new();
+        for (e, _, _, rx) in &mut members {
+            assert_eq!(e.current_view(), view);
+            e.on_timeout().expect("timeout");
+            let out = outputs(rx);
+            assert_eq!(timeouts(&out), 1, "view {view}: a Timeout goes");
+            assert_eq!((votes_for(&out, b), commit_votes(&out)), (0, 0), "view {view}");
+            sent.extend(out.into_iter().filter_map(|out| match out {
+                EngineOutput::BroadcastMessage(message @ ConsensusMessage::Timeout(_)) => Some(message),
+                _ => None,
+            }));
+        }
+        for (e, _, _, rx) in &mut members {
+            for message in &sent {
+                let _ = e.process_event(ConsensusEvent::Message(message.clone()));
+            }
+            assert_eq!(e.current_view(), view + 1, "by the Timeouts of view {view}");
+            let out = outputs(rx);
+            assert_eq!((votes_for(&out, b), commit_votes(&out)), (0, 0), "view {view}");
+        }
+    }
+}
+
 /// Condition 5: on a repeated timeout the view's vote is re-sent only while
 /// the rule still allows its block; the Timeout itself always goes.
 #[test]

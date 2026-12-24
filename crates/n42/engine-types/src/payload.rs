@@ -6437,6 +6437,66 @@ mod includability_tests {
         assert!(err.to_string().contains("asks for the hash of block"), "{err}");
     }
 
+    /// A contract writes its storage and then calls an account whose code this
+    /// node does not hold: the transaction leaves nothing behind. The block has
+    /// the header of a build that never saw it, also with a later transaction
+    /// in it that logs the slot the first one wrote.
+    #[test]
+    fn a_transaction_that_meets_a_missing_code_after_a_write_leaves_no_trace() {
+        use reth_evm::execute::Executor as _;
+        let (contract, damaged) = (address(900), address(901));
+        // With calldata: LOG0 of slot 0. Without: slot 0 = 1, then a call of
+        // the damaged account.
+        let code = [
+            &[0x36, 0x60, 0x2c, 0x57][..],
+            &[0x60, 0x01, 0x60, 0x00, 0x55],
+            &[0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00],
+            &[0x73],
+            damaged.as_slice(),
+            &[0x5a, 0xf1, 0x50, 0x00],
+            &[0x5b, 0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xa0, 0x00],
+        ]
+        .concat();
+        assert_eq!(code[0x2c], 0x5b, "the jump lands on its destination");
+        let accounts = vec![
+            (address(11), 0, RICH),
+            (address(12), 0, RICH),
+            (address(13), 0, RICH),
+            (contract, 1, U256::ZERO),
+            (damaged, 1, U256::ZERO),
+        ];
+        let before = call(11, 0, 21_000, address(600), 1, Bytes::new());
+        let writes = call(12, 0, 100_000, contract, 0, Bytes::new());
+        let logs = call(13, 0, 100_000, contract, 0, Bytes::from_static(&[1]));
+        let build = |parallel: bool, missing: bool, txs: &[&Candidate]| {
+            MISSING_CODE_FOR_TEST.with(|cell| cell.set(missing.then_some((damaged, B256::repeat_byte(0xcd)))));
+            CODE_FOR_TEST.with(|cell| *cell.borrow_mut() = vec![(contract, Bytes::from(code.clone()))]);
+            PARALLEL_BUILD_FOR_TEST.with(|on| on.set(Some(parallel)));
+            let listed = Listed { txs: txs.iter().map(|tx| (*tx).clone()).collect(), refused: Vec::new() };
+            let built = try_build_from_with(osaka_chain(), osaka_chain(), None, None, &accounts, Box::new(listed));
+            PARALLEL_BUILD_FOR_TEST.with(|on| on.set(None));
+            CODE_FOR_TEST.with(|cell| cell.borrow_mut().clear());
+            MISSING_CODE_FOR_TEST.with(|cell| cell.set(None));
+            built.expect("the block is built")
+        };
+        for parallel in [false, true] {
+            // With the account whole the write is made, and the log shows it.
+            let whole = build(parallel, false, &[&before, &writes, &logs]);
+            assert_eq!(whole.body().transactions.len(), 3, "parallel {parallel}");
+            let config = crate::n42_evm::N42EvmConfig::new(Arc::new(n42_header::N42ChainSpec::from((*osaka_chain()).clone())));
+            let db = parent_db(&accounts, &[(contract, Bytes::from(code.clone()))]);
+            let receipts = config.executor(db).execute(&whole).expect("the import").result.receipts;
+            assert_eq!(receipts[2].logs[0].data.data.last(), Some(&1), "parallel {parallel}");
+
+            let block = build(parallel, true, &[&before, &writes, &logs]);
+            let never_saw_it = build(parallel, true, &[&before, &logs]);
+            assert_eq!(never_saw_it.body().transactions.len(), 2, "parallel {parallel}");
+            assert_eq!(block.body(), never_saw_it.body(), "parallel {parallel}");
+            assert_eq!(block.senders(), never_saw_it.senders(), "parallel {parallel}");
+            assert_eq!(block.header(), never_saw_it.header(), "parallel {parallel}");
+        }
+    }
+
     /// Item 3, EIP-7702 on the N42 paths: a block of plain transfers, a
     /// type-4 transaction with a valid authorization delegating to a
     /// contract, one with an invalid authorization (another chain's id) and

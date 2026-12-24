@@ -476,8 +476,68 @@ fn an_end_by_a_commit_leaves_no_such_views() {
     for _ in 0..2 {
         run.hears("vote", TOP);
         assert_eq!((run.is(), ended_under(&run)), (json!({"state": "signs", "counted": false}), None));
+        // The record says so itself, not only the engine.
+        run.stop();
+        assert_eq!(run.moved.plain(None).evidence.handed, None);
         run.start(With::Nothing);
     }
+}
+
+/// The end by a commit is on the disk in two parts. After a stop between them the
+/// member waits still, and what it hears from between the views counts.
+#[test]
+fn an_end_by_a_commit_that_was_cut_off_still_has_the_views() {
+    let moved = Move::new();
+    let (_, start) = moved.check(TOP).expect("starts");
+    moved.store().begin_start(&start.plan).expect("written");
+    let mut run = Run::new(moved);
+    run.start(With::Nothing);
+    let (view, block) = (TOP + 1, B256::repeat_byte(0x71));
+    let decide = Decide { view, block_hash: block, commit_qc: qc(view, block, Domain::Commit), validator_changes_hash: B256::ZERO };
+    run.engine().process_event(ConsensusEvent::Message(ConsensusMessage::Decide(decide))).expect("the commit");
+    run.engine().process_event(ConsensusEvent::BlockDurable(block)).expect("noted");
+    write_cut::after(Some(1));
+    run.engine().settle_collected_floor().expect_err("cut off");
+    write_cut::after(None);
+    run.stop();
+    let mark = run.moved.store().handover_mark().expect("read").expect("a mark");
+    assert_eq!((mark.step, run.moved.record()), (HandoverStep::FinishedByCommit, VoteFloorRecord::Given { floor: TOP, barred: false }));
+    run.start(With::Nothing);
+    run.hears("vote", S + 1);
+    let turned = run.is();
+    assert_eq!((&turned["state"], &turned["counted"]), (&json!("waits"), &json!(true)));
+}
+
+/// The end by the lock is on the disk in parts as well: until the floor is, the
+/// record names no upper end.
+#[test]
+fn an_end_by_the_lock_that_was_cut_off_has_no_upper_end() {
+    let mut run = member_that("waits");
+    let lock = run.moved.whole.lock.block_hash;
+    run.engine().process_event(ConsensusEvent::BlockDurable(lock)).expect("noted");
+    write_cut::after(Some(1));
+    run.engine().settle_collected_floor().expect_err("cut off");
+    write_cut::after(None);
+    run.stop();
+    assert_eq!(run.moved.record(), VoteFloorRecord::Handed(TOP));
+    assert_eq!(run.moved.store().handover_mark().expect("read").expect("a mark").ended_under, Some(TOP));
+    let handed = run.moved.plain(None).evidence.handed.expect("the views");
+    assert_eq!((handed.signed_up_to, handed.up_to), (S, None));
+}
+
+/// A vote of this key from above the floor that could not be written down: the
+/// block of the lock ends no wait all the same.
+#[test]
+fn a_vote_that_is_not_written_down_keeps_the_lock_from_ending_the_wait() {
+    let mut run = member_that("waits");
+    write_cut::after(Some(0));
+    run.hears("vote", TOP + 3);
+    write_cut::after(None);
+    assert!(!run.engine().waits_for_handed_lock());
+    let lock = run.moved.whole.lock.block_hash;
+    run.engine().process_event(ConsensusEvent::BlockDurable(lock)).expect("noted");
+    let _ = run.engine().settle_collected_floor();
+    assert!(run.engine().vote_floor().is_abstaining());
 }
 
 /// A start that is made again after a stop at any write of the first one is refused

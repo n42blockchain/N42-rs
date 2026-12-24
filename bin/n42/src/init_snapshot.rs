@@ -750,7 +750,7 @@ fn read_bytes_or_hex(path: &std::path::Path) -> eyre::Result<Vec<u8>> {
 }
 
 /// The anchor of a bundle (`dir`) at `header`: the manifest (format, chain,
-/// genesis, sha256 of every file, pivot), `commit-qc.bin`'s headers linking
+/// genesis, sha256 of every file, pivot, the QC's view), `commit-qc.bin`'s headers linking
 /// from the QC's block down (to genesis when they reach block 1) and holding
 /// header P and `next-header.rlp` as P+1, and [`check_anchor_chain`] on
 /// P+1.. with the payload's QC, and block P+1 where the bundle has it.
@@ -796,6 +796,10 @@ fn bundle_anchor(
             manifest.post_state_root,
             next.state_root
         );
+    }
+    let view = n42_h2_wire::h2_wire::decode_h2_qc(&qc).map_err(|e| eyre::eyre!("CommitQC: {e}"))?.view;
+    if view != manifest.anchor_qc_view {
+        bail!("bundle manifest: anchor_qc_view is {}, the payload's CommitQC is of view {view}", manifest.anchor_qc_view);
     }
     let next_block = bundle::next_block(dir, &manifest, next.hash_slow(), profile1)?;
     println!("bundle: pivot {} certified by a CommitQC on block {named}", header.number);

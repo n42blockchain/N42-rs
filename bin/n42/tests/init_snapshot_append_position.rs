@@ -3,7 +3,8 @@
 
 //! `n42-init-snapshot init` compares the append position of the snapshot it
 //! imports with the manifest's `qmdb_next_slot`: on gov5's CP1 bundle (vector
-//! v3), and on a directory of cases shared between clients.
+//! v3), and on a directory of cases shared between clients. The manifest's
+//! `anchor_qc_view` is compared with the certificate's in the same way.
 
 #![allow(missing_docs, unused_crate_dependencies)]
 
@@ -86,6 +87,24 @@ fn the_manifests_append_position_must_be_the_snapshots() {
         let (ok, out) = run("init", &dir.path().join("genesis.json"), &datadir, &[("--bundle", &bundle)]);
         assert!(ok, "{case}: {out}");
         assert!(out.contains("append position: 42, as the bundle manifest says"), "{case}: {out}");
+    }
+}
+
+/// `anchor_qc_view` is the view of the bundle's own certificate.
+#[test]
+fn the_manifests_anchor_view_must_be_the_certificates() {
+    for off in [-1_i64, 1] {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut view = 0;
+        write_bundle(scratch.path(), |m| {
+            view = m["anchor_qc_view"].as_i64().unwrap();
+            m["anchor_qc_view"] = (view + off).into();
+        });
+        let datadir = scratch.path().join("datadir");
+        let (ok, out) = run("init", &scratch.path().join("genesis.json"), &datadir, &[("--bundle", &scratch.path().join("bundle"))]);
+        let text = format!("anchor_qc_view is {}, the payload's CommitQC is of view {view}", view + off);
+        assert!(!ok && out.contains(&text), "{out}");
+        assert!(!datadir.exists(), "the datadir was opened");
     }
 }
 

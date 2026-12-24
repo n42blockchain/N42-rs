@@ -131,7 +131,7 @@ fn halted_move() -> (Move, crate::handover::halt::TakenHalt) {
     let new = whole.sealed.root.path().join("new");
     std::fs::create_dir(&new).expect("dir");
     let sha = Handover::read(&file).expect("read").sha256;
-    let halt = crate::handover::halt::TakenHalt { file: sha, block: whole.commit.hash, height: 10, since_ms: 1_000 };
+    let halt = crate::handover::halt::TakenHalt { file: sha, block: whole.commit.hash, height: 10, qc: Some(qc(547, whole.commit.hash, Domain::Commit)) };
     (Move { sealed, whole, file, new }, halt)
 }
 

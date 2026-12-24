@@ -10,7 +10,7 @@
 //! paths: a block file's name is made from its hash and its length.
 //!
 //! Every member of the JSON is required, `null` where a client records no such
-//! thing. Only `execution_halt` is there or not: it names the block that the
+//! thing. Only `halted_execution` is there or not: it names the block that the
 //! execution layer of the sealed directory refused, and a reader that does not know
 //! it refuses the file. A member that is missing, doubled or unknown is refused, and so is a
 //! value in another spelling than the one written here (hex is lower case with
@@ -108,7 +108,7 @@ pub struct HandoverFile {
     /// The committed block on which the member has halted, left out where it has
     /// not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_halt: Option<HaltedOn>,
+    pub halted_execution: Option<HaltedOn>,
     /// Unix seconds.
     pub created_at: u64,
     /// The client that wrote the file.
@@ -181,13 +181,17 @@ pub struct RecordHash {
 }
 
 /// A committed block that the execution layer of the sealed directory refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HaltedOn {
     /// The block.
     pub block: B256,
     /// Its height.
     pub height: u64,
+    /// The commit certificate that names the block itself, in its H2 SSZ form;
+    /// `null` when the member held none.
+    #[serde(deserialize_with = "required")]
+    pub qc: Option<Bytes>,
 }
 
 /// The highest known commit.

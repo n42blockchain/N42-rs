@@ -48,6 +48,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Returns whether anything moved: events were taken, or the abstention ended.
     pub(super) async fn secure_collected_floor(&mut self, events: &mut Vec<ServiceEvent>) -> Result<bool, ServiceError> {
         self.engine.record_floor_bar();
+        self.look_at_execution_halt().await;
         self.look_at_taken_halt().await;
         let by_lock = self.engine.waits_for_handed_lock();
         if !by_lock && self.engine.collected_floor().is_none_or(|floor| self.engine.last_committed_qc().view <= floor) {

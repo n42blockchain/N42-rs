@@ -7,7 +7,7 @@ use alloy_primitives::{Bytes, B256};
 use n42_h2_consensus::{decode_raw_block_body_ref_with, header_view, N42HeaderProfile};
 use n42_h2_primitives::consensus::QuorumCertificate;
 
-use super::format::{decode_qc, BlockEntry, ChainPart, HaltedOn, LockBlock};
+use super::format::{decode_qc, BlockEntry, ChainPart, LockBlock};
 use super::{Domain, Handover, HandoverError, Member};
 
 /// A file whose every claim was checked for one member.
@@ -27,7 +27,18 @@ pub struct Verified {
     /// one at a time ([`Handover::block`]).
     pub blocks: Vec<BlockEntry>,
     /// The block on which the member has halted.
-    pub execution_halt: Option<HaltedOn>,
+    pub halted_execution: Option<HaltedBlock>,
+}
+
+/// The block on which the member that gave the file has halted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HaltedBlock {
+    /// Its hash.
+    pub block: B256,
+    /// Its height.
+    pub height: u64,
+    /// The commit certificate that names it, verified, if the file has one.
+    pub qc: Option<QuorumCertificate>,
 }
 
 /// The highest known commit of the file.
@@ -80,7 +91,7 @@ impl Handover {
         }
         same("the epoch", file.epoch.to_string(), member.epoch(lock.view).to_string())?;
         let commit = self.commit(member, &lock)?;
-        self.check_halt(commit.as_ref())?;
+        let halted_execution = self.halted_execution(member, commit.as_ref())?;
 
         let mut below: Option<HandedBlock> = None;
         for entry in &file.blocks {
@@ -107,7 +118,7 @@ impl Handover {
                 return refuse(format!("its view {} is above the lock's, {}", last.view, lock.view));
             }
         }
-        Ok(Verified { signed_up_to: file.signed_up_to, lock, domain, commit, lock_block: file.lock_block, blocks: file.blocks.clone(), execution_halt: file.execution_halt })
+        Ok(Verified { signed_up_to: file.signed_up_to, lock, domain, commit, lock_block: file.lock_block, blocks: file.blocks.clone(), halted_execution })
     }
 
     /// Checks the commit: its certificate, and that it is not above the lock.
@@ -134,12 +145,23 @@ impl Handover {
         Ok(Some(Commit { qc, height: entry.height }))
     }
 
-    /// Checks the block of the halt, which is a committed one, against the commit.
-    fn check_halt(&self, commit: Option<&Commit>) -> Result<(), HandoverError> {
-        let Some(halt) = self.file.execution_halt else { return Ok(()) };
+    /// Checks the block of the halt, which is a committed one: its certificate, and
+    /// that both fit the commit.
+    fn halted_execution(&self, member: &Member, commit: Option<&Commit>) -> Result<Option<HaltedBlock>, HandoverError> {
+        let Some(halt) = &self.file.halted_execution else { return Ok(None) };
         let refuse = |reason: &str| Err(HandoverError::Block { hash: halt.block, reason: reason.to_owned() });
         if halt.height == 0 {
             return refuse("the member has halted on it, and the genesis block is refused by nobody");
+        }
+        let qc = match &halt.qc {
+            Some(qc) => Some(decode_qc(qc, member.validators.len()).map_err(HandoverError::Commit)?),
+            None => None,
+        };
+        if let Some(qc) = &qc {
+            member.check_commit_of(qc, halt.block)?;
+            if commit.is_some_and(|commit| (commit.qc.view == qc.view) != (commit.qc.block_hash == halt.block)) {
+                return refuse("the member has halted on it, and its certificate does not fit the commit of the file");
+            }
         }
         if let Some(commit) = commit
             && let Some(height) = commit.height
@@ -147,7 +169,7 @@ impl Handover {
         {
             return refuse("the member has halted on it, and it does not fit the commit of the file");
         }
-        Ok(())
+        Ok(Some(HaltedBlock { block: halt.block, height: halt.height, qc }))
     }
 
     /// Checks the lowest block against the commit, or against the genesis block

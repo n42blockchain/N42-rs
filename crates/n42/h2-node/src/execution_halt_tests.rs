@@ -25,14 +25,19 @@ fn refused_block(number: Option<u64>) -> RefusedCommit {
         own_block: false,
         commit_qc: None,
         halted_at_ms: 1,
+        executed_at_ms: None,
     }
+}
+
+/// The same, with the note that the layer executed the block since.
+fn executed(number: Option<u64>) -> RefusedCommit {
+    RefusedCommit { executed_at_ms: Some(2), ..refused_block(number) }
 }
 
 fn layer(blocks: &[(u64, u64)]) -> MockExecutionLayer {
     let el = MockExecutionLayer::new();
     for (number, timestamp) in blocks {
         el.hold_block(block_at(*number, *timestamp));
-        el.note_executed(block_at(*number, *timestamp).header.hash_slow());
     }
     el
 }
@@ -92,28 +97,29 @@ async fn the_halt_file_stands_whatever_the_layer_says() {
 }
 
 /// The halt file was moved: the halt is over only where the layer has this very
-/// block on its chain and has executed it.
+/// block on its chain and the record notes that it executed it.
 #[tokio::test]
 async fn a_moved_halt_file_has_the_block_looked_at_again() {
     for number in [Some(7), None] {
         for (blocks, over) in [(vec![(7, 1)], true), (vec![(7, 2)], false), (vec![(6, 1)], false), (vec![], false)] {
             let dir = halted(number);
+            note(dir.path(), &executed(number)).expect("written");
             std::fs::remove_file(halt_path(dir.path())).expect("moved");
             let settled = settle_start(dir.path(), &holder(), &layer(&blocks)).await.expect("decided");
             match settled {
                 Settled::Agrees(kept) => {
                     assert!(over, "{number:?}, {blocks:?}");
                     assert!(!stands(dir.path()), "it no longer halts");
-                    assert_eq!(load(&kept, &holder()), Ok(refused_block(number)), "and is kept");
+                    assert_eq!(load(&kept, &holder()), Ok(executed(number)), "and is kept");
                     // The next one takes another name.
-                    persist(dir.path(), &refused_block(number)).expect("written");
+                    persist(dir.path(), &executed(number)).expect("written");
                     std::fs::remove_file(halt_path(dir.path())).expect("moved");
                     let again = settle_start(dir.path(), &holder(), &layer(&blocks)).await.expect("decided");
                     assert!(matches!(&again, Settled::Agrees(second) if *second != kept), "{again:?}");
                 }
                 Settled::HaltedAgain(_) => {
                     assert!(!over, "{number:?}, {blocks:?}");
-                    assert_eq!(load(&halt_path(dir.path()), &holder()), Ok(refused_block(number)));
+                    assert_eq!(load(&halt_path(dir.path()), &holder()), Ok(executed(number)));
                     assert!(!is_missing(&record_path(dir.path())));
                 }
                 other => panic!("{other:?}"),
@@ -122,40 +128,57 @@ async fn a_moved_halt_file_has_the_block_looked_at_again() {
     }
 }
 
-/// A layer that holds the block and tells of no execution of its own, or of one
-/// that ended before the halt, was filled from elsewhere or is as it was: the halt
-/// stands and says so, however often the file is moved.
+/// Without the note the halt stands and says so, however often the file is moved: a
+/// layer that holds the block and even one that tells of an execution now, whose
+/// time against the halt a new process cannot say.
 #[tokio::test]
-async fn a_layer_that_has_not_executed_the_block_since_ends_nothing() {
-    let held = MockExecutionLayer::new();
-    for number in [7, 8, 9] {
-        held.hold_block(block_at(number, 1));
-    }
-    let later = RefusedCommit { halted_at_ms: now_ms() + 60_000, ..refused_block(Some(7)) };
-    for (el, refused) in [(held, refused_block(Some(7))), (layer(&[(7, 1), (8, 1)]), later)] {
-        let dir = tempfile::tempdir().expect("a dir");
-        persist(dir.path(), &refused).expect("written");
+async fn a_record_without_the_note_ends_nothing() {
+    for told in [false, true] {
+        let el = layer(&[(7, 1), (8, 1), (9, 1)]);
+        if told {
+            el.note_executed(refused_block(None).block);
+        }
+        let dir = halted(Some(7));
         for _ in 0..2 {
             std::fs::remove_file(halt_path(dir.path())).expect("moved");
             let settled = settle_start(dir.path(), &holder(), &el).await.expect("decided");
             assert!(matches!(&settled, Settled::HaltedAgain(why) if why.contains("no execution of its own since the halt")), "{settled:?}");
-            assert_eq!(load(&halt_path(dir.path()), &holder()), Ok(refused.clone()));
+            assert_eq!(load(&halt_path(dir.path()), &holder()), Ok(refused_block(Some(7))));
         }
     }
 }
 
-/// Where the layer does not say when it executed the block there is no start.
-#[tokio::test]
-async fn an_execution_that_is_not_told_decides_nothing() {
+/// The note goes into the record alone: a halt file that was moved away does not
+/// come back by it. A record of an earlier form has no note.
+#[test]
+fn a_note_does_not_bring_the_halt_file_back() {
     let dir = halted(Some(7));
     std::fs::remove_file(halt_path(dir.path())).expect("moved");
+    note(dir.path(), &executed(Some(7))).expect("written");
+    assert!(is_missing(&halt_path(dir.path())));
+    assert_eq!(refused(dir.path(), &holder()), Ok(executed(Some(7))));
+    let mut json = serde_json::to_value(refused_block(Some(7))).expect("json");
+    json.as_object_mut().expect("an object").remove("executed_at_ms");
+    assert_eq!(serde_json::from_value::<RefusedCommit>(json).expect("read"), refused_block(Some(7)));
+}
+
+/// Only an execution that ended after the moment given counts, by ages alone: a
+/// layer that knows of none, was started again since, or gives no answer says
+/// nothing.
+#[tokio::test]
+async fn only_an_execution_after_the_moment_counts() {
+    let block = refused_block(None).block;
     let el = layer(&[(7, 1)]);
-    let mut behaviour = n42_h2_execution::mock::MockBehaviour::default();
-    behaviour.executed_ago_error = Some("busy".into());
+    let since = Instant::now();
+    assert!(!executed_after(&el, block, since).await.expect("an answer"), "only held");
+    el.note_executed(block);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(executed_after(&el, block, since - Duration::from_millis(5)).await.expect("an answer"));
+    assert!(!executed_after(&el, block, Instant::now()).await.expect("an answer"), "before that moment");
+    assert!(!executed_after(&layer(&[(7, 1)]), block, since).await.expect("an answer"), "another process");
+    let behaviour = n42_h2_execution::mock::MockBehaviour { executed_ago_error: Some("busy".into()), ..Default::default() };
     el.set_behaviour(behaviour);
-    let err = settle_start(dir.path(), &holder(), &el).await.expect_err("no answer");
-    assert!(matches!(err, SettleError::NoAnswer { .. }), "{err}");
-    assert!(is_missing(&halt_path(dir.path())) && !is_missing(&record_path(dir.path())), "nothing was changed");
+    executed_after(&el, block, since).await.expect_err("no answer");
 }
 
 /// A record that names no block of this member cannot be looked at: halted

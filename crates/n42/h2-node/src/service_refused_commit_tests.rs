@@ -24,11 +24,15 @@ fn invalid(text: &str) -> MockBehaviour {
 
 /// Block 1 of `view`'s leader, with `txs` under a header naming `named`.
 fn block_of_view(view: u64, named: &[Bytes], txs: &[Bytes]) -> (B256, Bytes) {
+    block_on(1, ID.genesis_hash, view, named, txs)
+}
+
+fn block_on(number: u64, parent_hash: B256, view: u64, named: &[Bytes], txs: &[Bytes]) -> (B256, Bytes) {
     let header = n42_h2_consensus::N42Header::from(EthHeader {
-        parent_hash: ID.genesis_hash,
-        number: 1,
+        parent_hash,
+        number,
         gas_limit: 30_000_000,
-        timestamp: 1_700_000_001,
+        timestamp: 1_700_000_000 + number,
         base_fee_per_gas: Some(7),
         ommers_hash: B256::ZERO,
         withdrawals_root: Some(n42_h2_consensus::GOV5_NIL_HASH),
@@ -274,32 +278,171 @@ async fn the_halt_on_a_refused_commit_outlives_a_restart() {
     }
 }
 
-/// The layer refuses another commit after a restart into the halt: an execution
-/// of the block before that is no longer one since the halt.
+/// A member restarted into the halt in `dir`, its execution layer answering
+/// `behaviour`.
+async fn into_the_halt(dir: &std::path::Path, behaviour: MockBehaviour) -> (Rig, u64) {
+    let (mut rig, view) = restarted(behaviour).await;
+    rig.svc = rig.svc.with_safety_halt_file(crate::safety_halt::evidence_path(dir));
+    (rig, view)
+}
+
+fn on_record(rig: &Rig, dir: &std::path::Path) -> crate::execution_halt::RefusedCommit {
+    crate::execution_halt::refused(dir, &rig.svc.halt_holder()).expect("on the disk")
+}
+
+/// The halted member notes that its layer has executed the block since. An
+/// execution before the halt was found and a VALID without one are none. The note
+/// ends nothing in the running member, and a restart keeps it.
 #[tokio::test]
-async fn a_refusal_after_a_restart_into_the_halt_renews_it() {
-    use crate::execution_halt::refused;
+async fn an_execution_since_the_halt_is_noted_on_the_disk() {
     let dir = tempfile::tempdir().expect("a dir");
     let (rig, block) = halts_in(dir.path(), None).await;
-    let first = refused(dir.path(), &rig.svc.halt_holder()).expect("on the disk");
+    let first = on_record(&rig, dir.path());
+    assert_eq!(first.executed_at_ms, None);
     drop(rig);
-    let (mut rig, view) = restarted(invalid("state root mismatch")).await;
-    rig.svc = rig.svc.with_safety_halt_file(crate::safety_halt::evidence_path(dir.path()));
-    let held = refused(dir.path(), &rig.svc.halt_holder()).expect("on the disk");
-    assert_eq!(held, first, "a start alone changes nothing");
-    tokio::time::sleep(Duration::from_millis(3)).await;
-    let (again, rlp) = block_of_view(view, &[], &[]);
-    assert_eq!(again, block);
+    let (rig, view) = restarted(MockBehaviour { valid_without_execution: true, ..Default::default() }).await;
+    rig.el.note_executed(block);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let mut rig = Rig { svc: rig.svc.with_safety_halt_file(crate::safety_halt::evidence_path(dir.path())), ..rig };
+    let (_, rlp) = block_of_view(view, &[], &[]);
+    body_arrives(&mut rig, &rlp);
+    settle(&mut rig).await;
+    within(rig.svc.look_at_execution_halt()).await;
+    assert_eq!(on_record(&rig, dir.path()), first, "an execution from before");
+    rig.el.note_executed(block);
+    within(rig.svc.look_at_execution_halt()).await;
+    assert_eq!(on_record(&rig, dir.path()), first, "not asked again at once");
+    tokio::time::sleep(Duration::from_millis(1_050)).await;
+    within(rig.svc.look_at_execution_halt()).await;
+    let noted = on_record(&rig, dir.path());
+    assert!(noted.executed_at_ms.is_some());
+    assert_eq!(crate::execution_halt::RefusedCommit { executed_at_ms: None, ..noted.clone() }, first);
+    assert_eq!(rig.svc.voting_halted(), Some("commit_invalid"));
+    assert!(!signs_a_timeout(&mut rig).await);
+    drop(rig);
+    let (mut rig, _) = into_the_halt(dir.path(), MockBehaviour::default()).await;
+    within(rig.svc.look_at_execution_halt()).await;
+    assert_eq!(on_record(&rig, dir.path()), noted, "it counts over a restart");
+}
+
+/// The layer refuses the block again after it was noted as executed: the note is
+/// taken back.
+#[tokio::test]
+async fn a_refusal_after_the_note_takes_it_back() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let (rig, block) = halts_in(dir.path(), None).await;
+    let first = on_record(&rig, dir.path());
+    let noted = crate::execution_halt::RefusedCommit { executed_at_ms: Some(5), ..first.clone() };
+    crate::execution_halt::note(dir.path(), &noted).expect("written");
+    drop(rig);
+    let (mut rig, view) = into_the_halt(dir.path(), invalid("state root mismatch")).await;
+    settle(&mut rig).await;
+    assert_eq!(on_record(&rig, dir.path()), noted, "a start alone changes nothing");
+    let (_, rlp) = block_of_view(view, &[], &[]);
     decided(&mut rig, view, block).await;
     body_arrives(&mut rig, &rlp);
     settle(&mut rig).await;
-    let renewed = refused(dir.path(), &rig.svc.halt_holder()).expect("on the disk");
-    assert!(renewed.halted_at_ms > first.halted_at_ms);
-    assert_eq!(execution_halt_of(&renewed, first.halted_at_ms), first, "and nothing else");
+    assert_eq!(on_record(&rig, dir.path()), first);
 }
 
-fn execution_halt_of(refused: &crate::execution_halt::RefusedCommit, halted_at_ms: u64) -> crate::execution_halt::RefusedCommit {
-    crate::execution_halt::RefusedCommit { halted_at_ms, ..refused.clone() }
+/// Another committed block is refused while the member is halted. It takes the
+/// first one's place once that has been executed; before, it may be refused only
+/// for the first one's sake.
+#[tokio::test]
+async fn another_refused_block_takes_the_place_of_an_executed_one() {
+    for executed in [false, true] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let (rig, block) = halts_in(dir.path(), None).await;
+        let first = on_record(&rig, dir.path());
+        let held = crate::execution_halt::RefusedCommit { executed_at_ms: executed.then_some(5), ..first };
+        crate::execution_halt::note(dir.path(), &held).expect("written");
+        std::fs::remove_file(crate::execution_halt::halt_path(dir.path())).expect("moved");
+        drop(rig);
+        let (mut rig, view) = into_the_halt(dir.path(), invalid("state root mismatch")).await;
+        let (other, rlp) = block_on(2, block, view, &[], &[]);
+        rig.svc.remember_imported(block);
+        decided(&mut rig, view, other).await;
+        body_arrives(&mut rig, &rlp);
+        settle(&mut rig).await;
+        let now = on_record(&rig, dir.path());
+        assert_eq!((now.block, now.executed_at_ms), (if executed { other } else { block }, None));
+        assert_eq!(crate::execution_halt::halt_path(dir.path()).exists(), executed, "a new halt writes both files");
+        assert!(!signs_a_timeout(&mut rig).await);
+    }
+}
+
+/// The certificate that names the block may come after the halt, or be followed by
+/// others: the record gets it all the same, and not one of another block.
+#[tokio::test]
+async fn the_record_gets_the_blocks_certificate_later() {
+    for followed in [false, true] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let (rig, view) = restarted(MockBehaviour::default()).await;
+        let mut rig = Rig { svc: rig.svc.with_safety_halt_file(crate::safety_halt::evidence_path(dir.path())), ..rig };
+        let (block, _) = block_of_view(view, &[], &[]);
+        rig.svc.halt_commit_invalid(block, Some(1), "refused".to_owned(), false);
+        assert_eq!(on_record(&rig, dir.path()).commit_qc, None);
+        let (other, _) = block_on(2, block, view + 1, &[], &[]);
+        if followed {
+            decided(&mut rig, view, block).await;
+        }
+        decided(&mut rig, view + 1, other).await;
+        within(rig.svc.look_at_execution_halt()).await;
+        assert_eq!(on_record(&rig, dir.path()).commit_qc.map(|qc| qc.block_hash), followed.then_some(block));
+    }
+}
+
+/// The halt is over and the chain goes on: the member votes for the next block only
+/// after its execution layer has executed that block and compared it with its
+/// header, which names the result of the block before.
+#[tokio::test]
+async fn after_the_halt_the_next_block_is_voted_for_only_once_it_is_executed() {
+    use super::checks_tests::{arrives, member, proposal, qc};
+    use crate::execution_halt::{halt_path, note, RefusedCommit, Settled};
+    let unknown = format!("{} parent 0x7e's result", n42_h2_consensus::NO_VERDICT_PARENT_UNKNOWN);
+    for (case, behaviour, votes) in [
+        ("executed", MockBehaviour::default(), true),
+        ("another result", invalid("state root mismatch"), false),
+        ("the parent's result is not known", invalid(&unknown), false),
+    ] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let (rig, block) = halts_in(dir.path(), None).await;
+        let noted = RefusedCommit { executed_at_ms: Some(5), ..on_record(&rig, dir.path()) };
+        note(dir.path(), &noted).expect("written");
+        std::fs::remove_file(halt_path(dir.path())).expect("moved");
+        drop(rig);
+        let (mut rig, view) = restarted(MockBehaviour::default()).await;
+        let (_, rlp) = block_of_view(view, &[], &[]);
+        decided(&mut rig, view, block).await;
+        body_arrives(&mut rig, &rlp);
+        settle(&mut rig).await;
+        let store = crate::persistence::ConsensusStore::open(dir.path()).expect("open");
+        let settled = store.settle_execution_halt(&rig.svc.halt_holder(), &rig.el).await.expect("decided");
+        assert!(matches!(settled, Settled::Agrees(_)), "{settled:?}");
+        rig.svc = rig.svc.with_safety_halt_file(crate::safety_halt::evidence_path(dir.path()));
+        assert_eq!(rig.svc.voting_halted(), None);
+
+        let next = rig.svc.engine.current_view();
+        let leader = rig.svc.engine.leader_of_view(next);
+        assert_ne!(leader, rig.svc.engine.my_index());
+        let (child, child_rlp) = block_on(2, block, next, &[], &[]);
+        rig.svc.engine.remember_header_view(child, next);
+        let mut envelope = proposal(&rig, next, qc(&rig, view, block), None);
+        let n42_h2_wire::h2_wire::H2Message::Proposal(message) = &mut envelope.message else { unreachable!("a Proposal") };
+        (message.block_hash, message.proposer) = (child, leader);
+        let signed = n42_h2_wire::h2_v4::proposal_signing_message(ID, next, child, B256::ZERO);
+        message.signature = rig.keys[leader as usize].sign_h2_v4(&signed);
+        let peer = member(&mut rig);
+        arrives(&mut rig, peer, envelope).await;
+        settle(&mut rig).await;
+        assert!(rig.svc.engine.last_voted_view() < next, "{case}: nothing is executed yet");
+        rig.el.set_behaviour(behaviour);
+        body_arrives(&mut rig, &child_rlp);
+        settle(&mut rig).await;
+        assert!(executions(&rig, child) >= 1, "{case}: asked for");
+        assert_eq!(rig.svc.engine.last_voted_view() == next, votes, "{case}");
+        assert!(rig.svc.engine.last_commit_voted_view() < next, "{case}: no commit vote");
+    }
 }
 
 /// Files that cannot be read halt the member all the same, and the log says so.

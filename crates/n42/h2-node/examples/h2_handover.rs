@@ -111,7 +111,7 @@ fn main() -> Result<(), Error> {
             println!("signed up to : {}", exported.file.signed_up_to);
             println!("lock         : view {} ({:?})", exported.file.lock.view, exported.file.lock.domain);
             println!("blocks       : {} (the lock's block: {:?}, the chain: {:?})", exported.file.blocks.len(), exported.file.lock_block, exported.file.chain);
-            if let Some(halt) = exported.file.execution_halt {
+            if let Some(halt) = &exported.file.halted_execution {
                 println!("halted on    : block {} at height {}: the new directory goes on in this halt", halt.block, halt.height);
             }
             for note in exported.notes {
@@ -127,8 +127,9 @@ fn main() -> Result<(), Error> {
             println!("least floor  : {}", member.view_after_tc(verified.signed_up_to.max(verified.lock.view))?);
             println!("lock         : view {} ({:?}) block {}", verified.lock.view, verified.domain, verified.lock.block_hash);
             println!("blocks       : {} (the lock's block: {:?})", verified.blocks.len(), verified.lock_block);
-            if let Some(halt) = verified.execution_halt {
-                println!("halted on    : block {} at height {}: nothing is signed until the new execution layer has executed it, or a bundle above it was imported", halt.block, halt.height);
+            if let Some(halt) = &verified.halted_execution {
+                println!("halted on    : block {} at height {}: nothing is signed until the new execution layer has executed it{}", halt.block, halt.height,
+                    if halt.qc.is_some() { ", or a bundle at or above it was imported" } else { "; the file holds no commit certificate of it, so a bundle above it does not end that" });
             }
             if let Some(floor) = given.vote_floor {
                 verified.check_floor(&member, floor).map_err(refused)?;

@@ -3544,17 +3544,22 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     fn halt_commit_invalid(&mut self, block: B256, number: Option<u64>, reason: String, own_block: bool) {
-        let commit = self.engine.last_committed_qc();
-        let refused = crate::execution_halt::RefusedCommit {
+        let refused = self.refused_commit(block, number, reason, own_block);
+        self.enter_execution_halt(refused);
+    }
+
+    /// The record of a refused commit, as it is known now.
+    fn refused_commit(&self, block: B256, number: Option<u64>, reason: String, own_block: bool) -> crate::execution_halt::RefusedCommit {
+        crate::execution_halt::RefusedCommit {
             holder: self.halt_holder(),
             block,
             number,
             reason,
             own_block,
-            commit_qc: (commit.view > 0 && commit.block_hash == block).then(|| commit.clone()),
+            commit_qc: self.commit_certificate_of(block),
             halted_at_ms: crate::safety_halt::now_ms(),
-        };
-        self.enter_execution_halt(refused);
+            executed_at_ms: None,
+        }
     }
 
     /// Exports the vote-log failure count, applies the commit-refusal halt,

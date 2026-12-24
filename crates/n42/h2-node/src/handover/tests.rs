@@ -31,7 +31,7 @@ fn keys() -> Vec<BlsSecretKey> {
     (0..4u8).map(|i| BlsSecretKey::key_gen(&[0x70 + i; 32]).expect("key")).collect()
 }
 
-fn member() -> Member {
+pub(in crate::handover) fn member() -> Member {
     let infos: Vec<ValidatorInfo> = keys()
         .iter()
         .enumerate()
@@ -51,7 +51,7 @@ fn member() -> Member {
     }
 }
 
-fn qc(view: u64, block: B256, domain: Domain) -> QuorumCertificate {
+pub(in crate::handover) fn qc(view: u64, block: B256, domain: Domain) -> QuorumCertificate {
     let member = member();
     let message = match domain {
         Domain::Prepare => member.signing.vote_message(view, block),
@@ -1173,6 +1173,7 @@ fn halted_on(dir: &Path, block: &Block, number: Option<u64>, holder: u64) -> cra
         own_block: false,
         commit_qc: None,
         halted_at_ms: 1,
+        executed_at_ms: None,
     };
     crate::execution_halt::persist(dir, &refused).expect("written");
     refused
@@ -1208,12 +1209,60 @@ fn a_member_halted_on_a_refused_commit_is_exported_with_its_block_named() {
     std::fs::remove_file(sealed.dir.join("own-key-halt.json")).expect("removed");
 
     let exported = export_on(sealed, Some(commit.hash)).expect("export");
-    let halt = Some(format::HaltedOn { block: commit.hash, height: 10 });
     let handover = read(&exported);
-    assert_eq!((handover.file.execution_halt, handover.verify(&member()).expect("verified").execution_halt), (halt, halt));
+    // The committed head is that block, so its certificate is there too.
+    let own = qc(547, commit.hash, Domain::Commit);
+    let halt = format::HaltedOn { block: commit.hash, height: 10, qc: Some(encode_qc(&own).expect("encode")) };
+    assert_eq!(handover.file.halted_execution, Some(halt));
+    let halted = handover.verify(&member()).expect("verified").halted_execution.expect("a halt");
+    assert_eq!((halted.block, halted.height, halted.qc), (commit.hash, 10, Some(own)));
     // What stands in the way of the halt's end belongs to the records.
     std::fs::write(sealed.dir.join("refused-commit.json"), b"{}").expect("changed");
     assert!(matches!(second_look(&handover, &sealed.dir), Err(HandoverError::Changed(what)) if what.contains("refused-commit.json")));
+}
+
+/// The certificate on record goes into the file where it is a commit certificate of
+/// the block itself, and the reader takes no other. Without one the file says so.
+#[test]
+fn the_certificate_of_the_halted_block_is_verified_at_both_ends() {
+    let whole = whole();
+    let below = block(8, B256::repeat_byte(7), 540, 0);
+    let mut refused = halted_on(&whole.sealed.dir, &below, Some(8), member().identity.chain_id);
+    let forged = QuorumCertificate { view: 541, ..qc(540, below.hash, Domain::Commit) };
+    for wrong in [qc(540, below.hash, Domain::Prepare), qc(540, whole.middle.hash, Domain::Commit), forged] {
+        refused.commit_qc = Some(wrong);
+        crate::execution_halt::persist(&whole.sealed.dir, &refused).expect("written");
+        export_on(&whole.sealed, Some(below.hash)).expect_err("not a commit of the block");
+        assert!(!whole.sealed.dir.join(MARK).exists());
+    }
+    let own = qc(540, below.hash, Domain::Commit);
+    refused.commit_qc = Some(own.clone());
+    crate::execution_halt::persist(&whole.sealed.dir, &refused).expect("written");
+    let exported = export_on(&whole.sealed, Some(below.hash)).expect("export");
+    assert_eq!(read(&exported).verify(&member()).expect("verified").halted_execution.expect("a halt").qc, Some(own));
+    assert!(!exported.notes.iter().any(|note| note.contains("no commit certificate")));
+    let hex = |qc: &QuorumCertificate| json!(encode_qc(qc).expect("encode").to_string());
+    for wrong in [hex(&qc(540, below.hash, Domain::Prepare)), hex(&qc(540, whole.middle.hash, Domain::Commit)), hex(&qc(547, below.hash, Domain::Commit))] {
+        let file = changed(&exported, |file| file["halted_execution"]["qc"] = wrong).expect("read");
+        file.verify(&member()).expect_err("not a commit of the block that fits");
+    }
+    changed(&exported, |file| drop(file["halted_execution"].as_object_mut().expect("an object").remove("qc"))).expect_err("a member is missing");
+    let whole_file = std::fs::read(&exported.path).expect("read");
+    changed(&exported, |file| file["halted_execution"]["other"] = json!(1)).expect_err("an unknown member");
+    std::fs::write(&exported.path, whole_file).expect("as it was");
+    let without = changed(&exported, |file| file["halted_execution"]["qc"] = Value::Null).expect("read");
+    assert_eq!(without.verify(&member()).expect("verified").halted_execution.expect("a halt").qc, None);
+}
+
+/// A block that no certificate names itself is exported without one, with a note.
+#[test]
+fn a_halt_without_a_certificate_is_exported_with_a_note() {
+    let whole = whole();
+    let below = block(8, B256::repeat_byte(7), 540, 0);
+    halted_on(&whole.sealed.dir, &below, Some(8), member().identity.chain_id);
+    let exported = export_on(&whole.sealed, Some(below.hash)).expect("export");
+    assert_eq!(exported.file.halted_execution, Some(format::HaltedOn { block: below.hash, height: 8, qc: None }));
+    assert!(exported.notes.iter().any(|note| note.contains("no commit certificate")), "{:?}", exported.notes);
 }
 
 /// Without a halt the block is not given, and the file has no such member; a
@@ -1224,8 +1273,8 @@ fn a_file_without_a_halt_does_not_name_one() {
     let err = export_on(&whole.sealed, Some(whole.commit.hash)).expect_err("no halt").to_string();
     assert!(err.contains("holds no such halt"), "{err}");
     let exported = whole.sealed.export().expect("export");
-    assert!(!std::fs::read_to_string(&exported.path).expect("json").contains("execution_halt"));
-    changed(&exported, |file| file["execution_halt"] = Value::Null).expect_err("another spelling");
+    assert!(!std::fs::read_to_string(&exported.path).expect("json").contains("halted_execution"));
+    changed(&exported, |file| file["halted_execution"] = Value::Null).expect_err("another spelling");
 }
 
 /// A member whose key was heard elsewhere stays where that is on record, while

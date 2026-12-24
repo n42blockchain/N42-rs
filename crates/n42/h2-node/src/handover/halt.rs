@@ -9,10 +9,13 @@
 //! abstention ends there while it stands. One of two things ends it:
 //!
 //! 1. this directory's execution layer has executed the block itself, with the
-//!    result its header names, after the file was made ([`TakenHalt::executed`]);
-//! 2. the directory was made from a bundle whose anchor is at or above the block,
-//!    on the same chain ([`TakenHalt::covered`]). The anchor's `CommitQC` is
-//!    verified at the start. The state root was checked against the anchor's header
+//!    result its header names, while the member waited
+//!    ([`crate::execution_halt::executed_after`]);
+//! 2. the directory was made from a bundle whose anchor is at or above the block
+//!    ([`TakenHalt::covered`]), and the file holds the commit certificate that
+//!    names the block itself: two committed blocks are on one chain. Both
+//!    certificates are verified at the start. Without the block's own one the
+//!    bundle ends nothing. The state root was checked against the anchor's header
 //!    by the import, which writes the anchor file only after that. In the old
 //!    directory a later state ends nothing; here none of the member's own is left.
 //!
@@ -24,11 +27,12 @@ use std::path::{Path, PathBuf};
 
 use alloy_primitives::B256;
 use n42_h2_consensus::N42Header;
-use n42_h2_execution::{ElError, ExecutionLayer};
+use n42_h2_execution::ExecutionLayer;
 use n42_h2_primitives::consensus::QuorumCertificate;
 use serde::{Deserialize, Serialize};
 
-use super::Handover;
+use super::verify::HaltedBlock;
+use super::Member;
 use crate::safety_halt::{is_missing, sync_dir, write_durably, TMP_EXTENSION};
 
 /// The file in the new directory.
@@ -46,8 +50,8 @@ pub struct TakenHalt {
     pub block: B256,
     /// Its height.
     pub height: u64,
-    /// When the handover file was made, Unix milliseconds.
-    pub since_ms: u64,
+    /// The commit certificate that names it, if the file held one.
+    pub qc: Option<QuorumCertificate>,
 }
 
 /// The halt that `dir` holds. The error says why it cannot be read; it stands all
@@ -71,11 +75,9 @@ pub fn end(dir: &Path) -> std::io::Result<PathBuf> {
 }
 
 impl TakenHalt {
-    /// The halt that `handover` names.
-    pub(super) fn of(handover: &Handover) -> Option<Self> {
-        let halt = handover.file.execution_halt?;
-        let since_ms = handover.file.created_at.saturating_mul(1_000);
-        Some(Self { file: handover.sha256, block: halt.block, height: halt.height, since_ms })
+    /// The halt that the handover file with this SHA-256 names.
+    pub(super) fn of(file: B256, halted: &HaltedBlock) -> Self {
+        Self { file, block: halted.block, height: halted.height, qc: halted.qc.clone() }
     }
 
     /// Writes it into the new directory `dir`, durably, unless it is there or is
@@ -90,17 +92,22 @@ impl TakenHalt {
         write_durably(&path, &path.with_extension(TMP_EXTENSION), &bytes, sync_dir)
     }
 
-    /// Whether `el` has executed the block itself since the file was made.
-    pub async fn executed<E: ExecutionLayer>(&self, el: &E) -> Result<bool, ElError> {
-        crate::execution_halt::executed_since(el, self.block, self.since_ms).await
-    }
-
     /// Whether the bundle this directory was made from covers the block; if not,
     /// why. `qc` is the anchor's `CommitQC`, verified, and `headers` those that came
-    /// with it, linked down from its block. The block is one of them, or lies
-    /// below them: then the execution layer must not have another one at its
-    /// height.
-    pub async fn covered<E: ExecutionLayer>(&self, qc: &QuorumCertificate, headers: &[(B256, N42Header)], el: &E) -> Result<(), String> {
+    /// with it, linked down from its block. The block's own certificate has to
+    /// verify for `member`, and neither those headers nor the execution layer may
+    /// have another block at its height.
+    pub async fn covered<E: ExecutionLayer>(
+        &self,
+        member: &Member,
+        qc: &QuorumCertificate,
+        headers: &[(B256, N42Header)],
+        el: &E,
+    ) -> Result<(), String> {
+        let Some(own) = &self.qc else {
+            return Err("the handover file held no commit certificate of that block itself, so a bundle above it does not end this".to_owned());
+        };
+        member.check_commit_of(own, self.block).map_err(|err| format!("the block's own certificate: {err}"))?;
         let Some((_, top)) = headers.first().filter(|(hash, _)| *hash == qc.block_hash) else {
             return Err("the bundle's anchor comes without its header".to_owned());
         };
@@ -108,15 +115,14 @@ impl TakenHalt {
             return Err(format!("the bundle's anchor is block {}, below block {}", top.number, self.height));
         }
         let named = headers.iter().find(|(_, header)| header.number == self.height).map(|(hash, _)| *hash);
-        let there = match named {
-            Some(hash) => Some(hash),
-            None => {
-                let held = el.block_by_number(self.height).await.map_err(|err| format!("the execution layer gave no answer: {err}"))?;
-                held.map(|held| held.header.hash_slow())
+        if let Some(hash) = named.filter(|hash| *hash != self.block) {
+            return Err(format!("the bundle's chain has block {hash} at height {}, not {}", self.height, self.block));
+        }
+        let held = el.block_by_number(self.height).await.map_err(|err| format!("the execution layer gave no answer: {err}"))?;
+        match held.map(|held| held.header.hash_slow()) {
+            Some(hash) if hash != self.block => {
+                Err(format!("the execution layer has block {hash} at height {}, not {}", self.height, self.block))
             }
-        };
-        match there {
-            Some(hash) if hash != self.block => Err(format!("the bundle's chain has block {hash} at height {}, not {}", self.height, self.block)),
             _ => Ok(()),
         }
     }
@@ -126,6 +132,7 @@ impl TakenHalt {
 /// start of the node. Returns what to tell the operator, `None` without a halt.
 pub async fn settle_by_the_bundle<E: ExecutionLayer>(
     dir: &Path,
+    member: &Member,
     anchor: Option<&(QuorumCertificate, Vec<(B256, N42Header)>)>,
     el: &E,
 ) -> std::io::Result<Option<String>> {
@@ -135,7 +142,7 @@ pub async fn settle_by_the_bundle<E: ExecutionLayer>(
         Err(why) => return Ok(Some(format!("the halt that came with the handover file cannot be read and stands: {why}"))),
     };
     let covered = match anchor {
-        Some((qc, headers)) => halt.covered(qc, headers, el).await,
+        Some((qc, headers)) => halt.covered(member, qc, headers, el).await,
         None => Err("no verified anchor of a bundle is here".to_owned()),
     };
     Ok(Some(match covered {

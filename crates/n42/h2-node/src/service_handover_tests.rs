@@ -66,24 +66,24 @@ async fn the_locks_block_ends_the_abstention_with_its_ancestors() {
 
 /// Leaves the halt on `block` in `dir`, as a handover start does, and has the
 /// member read it.
-fn with_taken_halt(mut rig: Rig, dir: &std::path::Path, block: B256, height: u64, since_ms: u64) -> Rig {
-    let halt = crate::handover::halt::TakenHalt { file: B256::repeat_byte(1), block, height, since_ms };
+fn with_taken_halt(mut rig: Rig, dir: &std::path::Path, block: B256, height: u64) -> Rig {
+    let halt = crate::handover::halt::TakenHalt { file: B256::repeat_byte(1), block, height, qc: None };
     halt.take(dir).expect("written");
     rig.svc = rig.svc.with_safety_halt_file(crate::safety_halt::evidence_path(dir));
     rig
 }
 
 /// The halt that came with the file bars the end of the abstention until this
-/// layer has executed the block after the file was made. A layer that holds the
+/// layer has executed the block while the member waits. A layer that holds the
 /// block, and one that executed it before, do not end it.
 #[tokio::test]
 async fn a_halt_that_came_with_the_file_bars_the_end() {
     for by_a_commit in [false, true] {
         let dir = tempfile::tempdir().expect("a dir");
         let (rig, [a, b]) = handed(dir.path()).await;
-        let since_ms = crate::safety_halt::now_ms() + 2_500;
         rig.el.note_executed(a.0);
-        let mut rig = with_taken_halt(rig, dir.path(), a.0, 1, since_ms);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let mut rig = with_taken_halt(rig, dir.path(), a.0, 1);
         assert_eq!(rig.svc.voting_halted(), None, "it abstains, and that is all");
         give(&mut rig, &a);
         give(&mut rig, &b);
@@ -92,8 +92,8 @@ async fn a_halt_that_came_with_the_file_bars_the_end() {
             commit_in(&mut rig, FLOOR + 1, c.0);
             give(&mut rig, &c);
         }
-        steps_for(&mut rig, Duration::from_millis(3_500), ended).await;
-        assert!(!ended(&rig), "executed before the file was made");
+        steps_for(&mut rig, Duration::from_millis(2_500), ended).await;
+        assert!(!ended(&rig), "executed before that");
         assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Handed(FLOOR));
         rig.el.note_executed(a.0);
         steps_for(&mut rig, Duration::from_secs(10), ended).await;
@@ -119,7 +119,7 @@ async fn a_taken_halt_that_cannot_be_judged_stops_the_member() {
     let dir = tempfile::tempdir().expect("a dir");
     let (mut rig, _) = on_a_store(dir.path()).await;
     rig.svc.engine.set_vote_floor(0).expect("in force");
-    let rig = with_taken_halt(rig, dir.path(), a.0, 1, 0);
+    let rig = with_taken_halt(rig, dir.path(), a.0, 1);
     assert_eq!(rig.svc.voting_halted(), Some("handover_halt"));
 }
 

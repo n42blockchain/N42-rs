@@ -7,19 +7,29 @@
 //! the safety halt as any other. It is entered beside a halt of another kind,
 //! whose reason the engine keeps; beside a safety halt it is not entered, since
 //! nothing is committed there any more.
+//!
+//! While it stands the node adds to the record what it learns of the block: its
+//! commit certificate, its height, and that the execution layer has executed it.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracing::{error, info};
 
-use super::H2Service;
+use alloy_primitives::B256;
+use n42_h2_primitives::consensus::QuorumCertificate;
+
+use super::{H2Service, OwnRefusal, EXECUTED_AGO_DEADLINE};
 use crate::execution_halt::{self, RefusedCommit, HALT_FILE, LINE_HALTED, REASON, RECORD_FILE};
 use n42_h2_execution::ExecutionLayer;
 
 /// How the files are written ([`execution_halt::persist`]; a test swaps in one
 /// that fails).
 pub(super) type Persist = fn(&Path, &RefusedCommit) -> std::io::Result<()>;
+
+/// The least time between two looks at what is known of the block. The execution
+/// layer remembers its last few thousand executions.
+pub(super) const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 /// The halt of this process, if there is one.
 #[derive(Debug)]
@@ -30,12 +40,17 @@ pub(super) struct Halted {
     unpersisted: Option<(Box<RefusedCommit>, Instant, u32)>,
     /// When the halt's line was last written.
     logged: Option<Instant>,
-    /// The record, where there is one, and how many refusals of this process it
-    /// covers.
+    /// The halt file is not written yet; else only the record is.
+    whole: bool,
+    /// The record, where there is one.
     refused: Option<Box<RefusedCommit>>,
+    /// Only an execution that ended after this counts: when this process entered
+    /// the halt or found it, or the layer last refused the block.
+    since: Instant,
+    /// The refused commits of the driver that were looked at.
     refusals: u64,
-    /// When it last covered a new one.
-    renewed: Option<Instant>,
+    /// When the block was last looked at.
+    looked: Option<Instant>,
 }
 
 impl<E: ExecutionLayer> H2Service<E> {
@@ -65,7 +80,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
         };
         let refused = refused.ok().map(Box::new);
-        self.execution_halt = Some(Halted { block, unpersisted: None, logged: None, refused, refusals: 0, renewed: None });
+        self.execution_halt = Some(Halted { block, unpersisted: None, logged: None, whole: false, refused, since: Instant::now(), refusals: 0, looked: None });
         self.stop_signatures();
         self.log_execution_halt();
     }
@@ -75,39 +90,118 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.execution_halt.is_some() {
             return;
         }
-        let block = format!("{} at height {:?}: {}", refused.block, refused.number, refused.reason);
-        let refusals = self.refused_commits();
-        let refused = Box::new(refused);
-        let unpersisted = self.execution_halt_dir().map(|_| (refused.clone(), Instant::now(), 0));
-        self.execution_halt =
-            Some(Halted { block, unpersisted, logged: None, refused: Some(refused), refusals, renewed: Some(Instant::now()) });
+        self.halt_on(refused);
         self.stop_signatures();
         self.persist_execution_halt();
     }
 
-    /// How many commits the execution layer has refused in this process, own
-    /// blocks among them.
-    fn refused_commits(&self) -> u64 {
-        self.driver.commits_refused().saturating_add(self.committed_own_refusals().count() as u64)
+    /// The halt is on this block from now on.
+    fn halt_on(&mut self, refused: RefusedCommit) {
+        let block = format!("{} at height {:?}: {}", refused.block, refused.number, refused.reason);
+        let refused = Box::new(refused);
+        let unpersisted = self.execution_halt_dir().map(|_| (refused.clone(), Instant::now(), 0));
+        let refusals = self.driver.commits_refused();
+        self.execution_halt = Some(Halted {
+            block,
+            unpersisted,
+            logged: None,
+            whole: true,
+            refused: Some(refused),
+            since: Instant::now(),
+            refusals,
+            looked: None,
+        });
     }
 
-    /// The execution layer has refused a commit again while the node is halted:
-    /// an execution of the block before that shows nothing any more, so the halt
-    /// counts from now on. Written at most once a minute.
+    /// Looks whether the execution layer has refused a committed block again while
+    /// the node is halted. Where it is the block of the halt, an execution before
+    /// that shows nothing any more, and a note of one is taken back. Another block
+    /// takes its place once the first one has been executed; until then it may be
+    /// refused for the first one's sake.
     pub(super) fn renew_execution_halt(&mut self) {
-        if self.execution_halt_dir().is_none() {
-            return;
-        }
-        let refusals = self.refused_commits();
+        let Some(halted) = &self.execution_halt else { return };
+        let Some(held) = &halted.refused else { return };
+        let (block, since, executed) = (held.block, halted.since, held.executed_at_ms.is_some());
+        let refusals = self.driver.commits_refused();
+        let refused = if refusals > halted.refusals { self.driver.last_commit_refusal() } else { None };
+        let refused = refused.map(|refusal| (refusal.block_hash, refusal.number, refusal.validation_error.clone(), false));
+        // One of this block goes before one of another.
+        let own = self.committed_own_refusals().filter(|refused| refused.now == OwnRefusal::Stands && refused.at > since);
+        let own = own.max_by_key(|refused| refused.block_hash == block);
+        let own = own.map(|refused| (refused.block_hash, refused.number, refused.reason.clone(), true));
         let Some(halted) = self.execution_halt.as_mut() else { return };
-        if refusals <= halted.refusals || halted.renewed.is_some_and(|at| at.elapsed() < crate::safety_halt::HALT_LOG_EVERY) {
+        halted.refusals = refusals;
+        let again = [&refused, &own].into_iter().flatten().any(|refused| refused.0 == block);
+        if again {
+            halted.since = Instant::now();
+            if executed && let Some(held) = halted.refused.as_mut() {
+                held.executed_at_ms = None;
+                error!(target: "n42.h2.node", %block, "{LINE_HALTED} the execution layer has refused the block again after it had executed it");
+                self.note_execution_halt();
+            }
+        } else if executed && let Some((block, number, reason, own_block)) = refused.or(own) {
+            let number = number.or_else(|| self.known_height(&block));
+            let next = self.refused_commit(block, number, reason, own_block);
+            self.halt_on(next);
+            self.log_execution_halt();
+            self.persist_execution_halt();
+        }
+    }
+
+    /// Has what the record holds now written, where there is a directory.
+    fn note_execution_halt(&mut self) {
+        let dir = self.execution_halt_dir().is_some();
+        if let Some(halted) = self.execution_halt.as_mut().filter(|_| dir) {
+            halted.unpersisted = halted.refused.clone().map(|refused| (refused, Instant::now(), 0));
+            self.persist_execution_halt();
+        }
+    }
+
+    /// Adds to the record what is known of the block by now: its certificate and its
+    /// height where they are missing, and that the execution layer has executed it.
+    /// That ends nothing here: the halt file is moved by people, and the next start
+    /// goes by the note.
+    pub(super) async fn look_at_execution_halt(&mut self) {
+        let Some(halted) = self.execution_halt.as_mut() else { return };
+        let now = Instant::now();
+        if halted.looked.is_some_and(|at| now < at + LOOK_EVERY) {
             return;
         }
-        (halted.refusals, halted.renewed) = (refusals, Some(Instant::now()));
-        let Some(refused) = halted.refused.as_mut() else { return };
-        refused.halted_at_ms = crate::safety_halt::now_ms();
-        halted.unpersisted = Some((refused.clone(), Instant::now(), 0));
-        self.persist_execution_halt();
+        halted.looked = Some(now);
+        let since = halted.since;
+        let Some(held) = halted.refused.clone() else { return };
+        let mut next = held.clone();
+        next.commit_qc = next.commit_qc.or_else(|| self.commit_certificate_of(held.block));
+        next.number = next.number.or_else(|| self.known_height(&held.block));
+        if next.executed_at_ms.is_none() && self.layer_executed_after(held.block, since).await {
+            next.executed_at_ms = Some(crate::safety_halt::now_ms());
+            info!(target: "n42.h2.node", block = %held.block, height = ?next.number,
+                "this execution layer has executed the block that it had refused, with the committed result; the halt stands until people end it \
+                 (docs/OPERATOR_FAULTS.md, section 2)");
+        }
+        if next != held {
+            if let Some(halted) = self.execution_halt.as_mut() {
+                halted.refused = Some(next);
+            }
+            self.note_execution_halt();
+        }
+    }
+
+    /// Whether the execution layer says that it has executed `block` itself after
+    /// `since`; no answer in time is a no.
+    pub(super) fn layer_executed_after(&self, block: B256, since: Instant) -> impl Future<Output = bool> + Send + use<E> {
+        let el = self.driver.execution_layer_arc();
+        async move {
+            let asked = execution_halt::executed_after(&*el, block, since);
+            matches!(tokio::time::timeout(EXECUTED_AGO_DEADLINE, asked).await, Ok(Ok(true)))
+        }
+    }
+
+    /// The verified commit certificate that names `block` itself, if one is held:
+    /// this node's last commit, or one of the last live ones.
+    pub(super) fn commit_certificate_of(&self, block: B256) -> Option<QuorumCertificate> {
+        let last = self.engine.trusted_last_committed_qc();
+        last.into_iter().chain(self.recent_commit_qcs.iter().rev()).find(|qc| qc.block_hash == block).cloned()
     }
 
     fn stop_signatures(&mut self) {
@@ -135,8 +229,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         let Some(dir) = self.execution_halt_dir() else { return true };
         let Some(halted) = self.execution_halt.as_mut() else { return true };
         let Some((refused, _, failures)) = halted.unpersisted.take() else { return true };
-        match (self.execution_halt_persist)(&dir, &refused) {
+        let write = if halted.whole { self.execution_halt_persist } else { execution_halt::note };
+        match write(&dir, &refused) {
             Ok(()) => {
+                halted.whole = false;
                 info!(target: "n42.h2.node", dir = %dir.display(), failures, "the execution halt is written; the node stays halted");
                 true
             }

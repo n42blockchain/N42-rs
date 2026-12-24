@@ -7,23 +7,23 @@
 //! block itself.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use n42_h2_execution::ExecutionLayer;
 use tracing::{error, info, warn};
 
-use super::{H2Service, EXECUTED_AGO_DEADLINE};
+use super::execution_halt::LOOK_EVERY;
+use super::H2Service;
 use crate::handover::halt;
-
-/// The least time between two questions to the execution layer, which remembers
-/// its last few thousand executions.
-const ASK_EVERY: Duration = Duration::from_secs(1);
 
 /// The halt and the work on it.
 #[derive(Debug, Default)]
 pub(super) struct TakenHalt {
     /// The directory, and the halt where it could be read.
     standing: Option<(PathBuf, Option<halt::TakenHalt>)>,
+    /// Only an execution that ended after this counts: when this process found the
+    /// halt.
+    since: Option<Instant>,
     asked: Option<Instant>,
     said: Option<Instant>,
 }
@@ -49,6 +49,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
         };
         self.taken_halt.standing = Some((dir, halt));
+        self.taken_halt.since = Some(Instant::now());
         if !self.engine.vote_floor().is_abstaining() {
             self.engine.halt_voting("handover_halt");
         }
@@ -57,18 +58,13 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Asks the execution layer whether it has executed the block since, and ends
     /// the halt then: on the disk first.
     pub(super) async fn look_at_taken_halt(&mut self) {
-        let Some((dir, Some(halt))) = self.taken_halt.standing.clone() else { return };
+        let (Some((dir, Some(halt))), Some(since)) = (self.taken_halt.standing.clone(), self.taken_halt.since) else { return };
         let now = Instant::now();
-        if self.taken_halt.asked.is_some_and(|at| now < at + ASK_EVERY) {
+        if self.taken_halt.asked.is_some_and(|at| now < at + LOOK_EVERY) {
             return;
         }
         self.taken_halt.asked = Some(now);
-        let el = self.driver.execution_layer_arc();
-        let executed = match tokio::time::timeout(EXECUTED_AGO_DEADLINE, halt.executed(&*el)).await {
-            Ok(Ok(executed)) => executed,
-            Ok(Err(_)) | Err(_) => false,
-        };
-        if executed {
+        if self.layer_executed_after(halt.block, since).await {
             match halt::end(&dir) {
                 Ok(kept) => {
                     info!(target: "n42.h2.node", block = %halt.block, height = halt.height, kept = %kept.display(),
@@ -82,8 +78,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         if self.taken_halt.said.is_none_or(|at| now >= at + crate::safety_halt::HALT_LOG_EVERY) {
             self.taken_halt.said = Some(now);
-            warn!(target: "n42.h2.node", block = %halt.block, height = halt.height,
-                "the member that gave the handover file had halted on this block: nothing is signed until this execution layer has executed it");
+            let certificate = if halt.qc.is_some() { "held" } else { "missing: a bundle above the block does not end the wait" };
+            warn!(target: "n42.h2.node", block = %halt.block, height = halt.height, commit_certificate = certificate,
+                "the member that gave the handover file had halted on this block: nothing is signed until this execution layer has executed it, \
+                 or a start with a bundle at or above it");
         }
     }
 }

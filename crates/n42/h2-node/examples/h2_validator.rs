@@ -1034,7 +1034,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // The halt that a handover file brought: a bundle above its block ends it.
         if let Some(dir) = datadir.as_deref().filter(|_| !observer)
-            && let Some(said) = n42_h2_node::handover::halt::settle_by_the_bundle(Path::new(dir), start.anchor_commit.as_ref(), &el).await?
+            && let Some(said) = n42_h2_node::handover::halt::settle_by_the_bundle(Path::new(dir), &handover_member, start.anchor_commit.as_ref(), &el).await?
         {
             tracing::warn!(target: "n42.h2.node", "{said}");
             println!("handover     : {said}");

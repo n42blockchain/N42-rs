@@ -132,6 +132,17 @@ impl Member {
             (Err(err), Err(_)) => Err(HandoverError::QcDoesNotVerify { view: qc.view, reason: err.to_string() }),
         }
     }
+
+    /// Checks that `qc` is a commit certificate of `block` itself.
+    pub fn check_commit_of(&self, qc: &QuorumCertificate, block: B256) -> Result<(), HandoverError> {
+        if qc.block_hash != block {
+            return Err(HandoverError::Commit(format!("the certificate names block {}, not {block}", qc.block_hash)));
+        }
+        if self.domain_of(qc)? != Domain::Commit {
+            return Err(HandoverError::Commit(format!("the certificate of block {block} is no commit certificate")));
+        }
+        Ok(())
+    }
 }
 
 /// Why a file is not written or not taken.

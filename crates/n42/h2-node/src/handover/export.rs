@@ -144,7 +144,7 @@ pub fn export_halted(
     if halts.safety {
         return not_whole("the member halted on a safety violation, and the directory holds its evidence".to_owned());
     }
-    let execution_halt = match (halts.execution, halted_on) {
+    let mut halted_execution = match (halts.execution, halted_on) {
         (false, None) => None,
         (false, Some(block)) => {
             return not_whole(format!("block {block} is given as the one the member halted on, and the directory holds no such halt"))
@@ -226,6 +226,19 @@ pub fn export_halted(
     let not_read = |err: crate::block_journal::JournalError| HandoverError::NotWhole(err.to_string());
     let journal = JournalReader::open(&journal_dir).map_err(not_read)?;
     let commit = held.known_commit(member, &journal)?;
+    // The committed head may be that very block.
+    if let (Some(halted), Some((qc, _))) = (&mut halted_execution, &commit)
+        && halted.qc.is_none()
+        && qc.block_hash == halted.block
+    {
+        halted.qc = Some(encode_qc(qc).map_err(HandoverError::Commit)?);
+    }
+    if let Some(HaltedOn { block, qc: None, .. }) = &halted_execution {
+        notes.push(format!(
+            "no commit certificate of block {block} itself is on record: a new directory from a bundle above it signs nothing until its execution \
+             layer has executed that block"
+        ));
+    }
     let Blocks { entries, files, lock_block, chain } = blocks_to_lock(member, &journal, &commit, lock.block_hash, &mut notes)?;
     let commit = match commit {
         Some((qc, height)) => Some(CommitEntry {
@@ -254,7 +267,7 @@ pub fn export_halted(
         lock_block,
         chain,
         blocks: entries,
-        execution_halt,
+        halted_execution,
         created_at: now,
         client: CLIENT.to_owned(),
         tool_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -307,7 +320,8 @@ fn refused_block(dir: &Path, member: &Member, given: B256) -> Result<HaltedOn, H
         return Err(not_whole(format!("the member halted on block {}, not on {given}", refused.block)));
     }
     let height = refused.number.ok_or_else(|| not_whole(format!("the member halted on block {given}, whose height is not on record")))?;
-    Ok(HaltedOn { block: given, height })
+    let qc = refused.commit_qc.as_ref().map(encode_qc).transpose().map_err(HandoverError::Commit)?;
+    Ok(HaltedOn { block: given, height, qc })
 }
 
 /// The second look at the sealed directory `dir`, directly before the new

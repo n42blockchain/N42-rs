@@ -256,7 +256,7 @@ impl ConsensusStore {
             file: handover.sha256,
             token: mark.map_or_else(|| B256::from(rand::random::<[u8; 32]>()), |mark| mark.token),
             floor,
-            halt: TakenHalt::of(&handover),
+            halt: verified.halted_execution.as_ref().map(|halted| TakenHalt::of(handover.sha256, halted)),
         });
         plan.floor = match plan.floor {
             // Given anew: a stop from here on leaves the floor without the lock,

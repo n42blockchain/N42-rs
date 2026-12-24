@@ -2781,6 +2781,25 @@ async fn a_gap_too_long_for_the_headers_waits_for_the_layers_chain() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A look of the loop waits for a silent layer once and not long, and then not at
+/// all for a while.
+#[tokio::test]
+async fn a_look_at_a_silent_layer_is_bounded() {
+    let Gap { mut rig, dir, three, .. } = gap("silent-look", 1).await;
+    hold(&rig, &three.1);
+    assert!(rig.svc.layer().canonical(3, three.0).await, "control");
+    rig.el.delay_reads(Duration::MAX);
+    for longest in [Duration::from_secs(1), Duration::from_millis(100)] {
+        let from = std::time::Instant::now();
+        assert!(!within(rig.svc.layer().canonical(3, three.0)).await);
+        assert!(from.elapsed() < longest, "{:?}", from.elapsed());
+    }
+    rig.svc.layer_pace = Default::default();
+    rig.el.delay_reads(Duration::ZERO);
+    assert!(rig.svc.layer().canonical(3, three.0).await);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The answer wakes the loop, which waits for nothing else then.
 #[tokio::test]
 async fn the_answer_of_the_layer_wakes_the_loop() {
@@ -2922,6 +2941,11 @@ async fn an_answer_counts_only_for_what_was_asked() {
         assert!(!rig.svc.settle_layer_answer(answer), "{change}");
         assert!(rig.svc.layer_asked.is_none(), "{change}");
         assert!(matches!(rig.svc.engine.committed_head_child_verdict(top.0), n42_h2_consensus::ChVerdict::Wait(_)) || change == "a halt", "{change}");
+        rig.svc.committed_head_held = None;
+        if change == "a lost task" {
+            rig.svc.look_below_held();
+            assert!(rig.svc.layer_asked.is_none(), "not at once after no answer");
+        }
         rig.svc.layer_unanswered = None;
         rig.svc.look_below_held();
         assert_eq!(rig.svc.layer_asked.is_some(), change != "a halt", "{change}: asked anew");

@@ -118,12 +118,28 @@ fn names(home: &Path, ids: &HashSet<FileId>) -> bool {
         let value = arg.iter().position(|byte| *byte == b'=').map(|at| &arg[at + 1..]);
         [Some(arg), value].into_iter().flatten().filter(|text| !text.is_empty()).any(|text| {
             let path = PathBuf::from(std::ffi::OsString::from_vec(text.to_vec()));
+            if let Some(own) = of_the_process(home, &path) {
+                return is_one_of(&own, ids);
+            }
             match path.strip_prefix("/") {
                 Ok(below) => is_one_of(&home.join("root").join(below), ids) || is_one_of(&path, ids),
                 Err(_) => is_one_of(&home.join("cwd").join(&path), ids),
             }
         })
     })
+}
+
+/// Where a path leads that means the process which reads it, for the process of
+/// `home`: its own descriptors, its own working directory. Looked up as it is
+/// written, such a path would lead to those of this process.
+fn of_the_process(home: &Path, path: &Path) -> Option<PathBuf> {
+    for (name, own) in [("/dev/stdin", "fd/0"), ("/dev/stdout", "fd/1"), ("/dev/stderr", "fd/2"), ("/dev/fd", "fd"), ("/proc/self", ""), ("/proc/thread-self", "")] {
+        if let Ok(below) = path.strip_prefix(name) {
+            // By components, so that nothing below ends in a slash.
+            return Some(home.join(own).components().chain(below.components()).collect());
+        }
+    }
+    None
 }
 
 /// This process and its parents.

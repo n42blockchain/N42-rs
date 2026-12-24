@@ -399,6 +399,49 @@ fn a_directory_in_use_is_refused() {
     assert!(matches!(second_look(&read(&exported), &sealed.dir), Err(HandoverError::InUse { .. })));
 }
 
+/// An argument like `/dev/fd/3` means a descriptor of the process that has it,
+/// not the one with that number in this process.
+#[test]
+fn an_argument_that_means_its_own_process_is_looked_up_there() {
+    let whole = whole();
+    let dir = &whole.sealed.dir;
+    let (above, name) = (dir.parent().expect("above"), dir.file_name().expect("a name").to_str().expect("text"));
+    let held = n42_h2_consensus::dir_lock::DirLock::take(dir).expect("held");
+    let child = |arg: &str, cwd: &Path, stderr: std::process::Stdio| {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "echo up; read x", "sh", arg])
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .expect("sh");
+        let mut up = [0u8; 3];
+        std::io::Read::read_exact(child.stdout.as_mut().expect("stdout"), &mut up).expect("up");
+        let looked = holders::check_unused(dir, Some(&held));
+        drop(child.stdin.take());
+        child.wait().expect("ended");
+        looked
+    };
+    let null = std::process::Stdio::null;
+    for fd in held.descriptors() {
+        for arg in [format!("/dev/fd/{fd}"), format!("--log=/dev//fd/{fd}"), format!("/proc/self/fd/{fd}"), format!("/proc/thread-self/fd/{fd}")] {
+            child(&arg, Path::new("/"), null()).unwrap_or_else(|err| panic!("{arg}: {err}"));
+        }
+    }
+    // The same directory by such a name, where that process does have it.
+    let stands = |arg: &str, cwd: &Path, stderr: std::process::Stdio| {
+        let looked = child(arg, cwd, stderr);
+        assert!(matches!(&looked, Err(HandoverError::InUse { holders, .. }) if holders.contains("argument")), "{arg}: {looked:?}");
+    };
+    let open = || std::process::Stdio::from(std::fs::File::open(dir).expect("open"));
+    for arg in ["/dev/fd/2", "/dev/stderr", "/proc/self/fd/2", "--datadir=/proc/thread-self/fd/2"] {
+        stands(arg, Path::new("/"), open());
+    }
+    stands(&format!("/proc/self/cwd/{name}"), above, null());
+    stands(&format!("/proc/self/root{}", dir.canonicalize().expect("whole").display()), Path::new("/"), null());
+}
+
 /// Another user's directory: the processes that use it cannot be seen.
 #[test]
 fn a_directory_of_another_user_is_refused() {

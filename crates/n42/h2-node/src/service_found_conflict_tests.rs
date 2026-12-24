@@ -621,6 +621,8 @@ struct Moving {
     then: MockExecutionLayer,
     reads: std::sync::atomic::AtomicUsize,
     after: usize,
+    /// The reads it answers from the first chain all the same.
+    back: &'static [usize],
     /// The reads from here on fail.
     fails: usize,
 }
@@ -632,7 +634,7 @@ impl ExecutionLayer for Moving {
         if read >= self.fails {
             return Err(ElError::new("no answer"));
         }
-        if read < self.after { self.first.block_by_number(number).await } else { self.then.block_by_number(number).await }
+        if read < self.after || self.back.contains(&read) { self.first.block_by_number(number).await } else { self.then.block_by_number(number).await }
     }
     async fn new_payload(&self, _: alloy_rpc_types_engine::ExecutionData) -> Result<alloy_rpc_types_engine::PayloadStatus, ElError> {
         Err(ElError::new("not here"))
@@ -676,24 +678,37 @@ async fn rows_read_while_the_chain_moves_say_nothing() {
     other.timestamp += 1;
     let (top, top_header, _) = block(2, low);
     let (_, other_top, _) = block(2, other.hash_slow());
-    for (after, expected) in [(usize::MAX, Some(true)), (1, None), (2, None), (3, None), (0, None)] {
+    for (after, expected) in [(usize::MAX, Some(true)), (1, None), (2, None), (3, None), (4, None), (0, None)] {
         let el = Arc::new(Moving {
             first: layer(&[&low_header, &top_header]),
             then: layer(&[&other, &other_top]),
             reads: std::sync::atomic::AtomicUsize::new(0),
             after,
+            back: &[],
             fails: usize::MAX,
         });
         assert_eq!(committed_head::Layer { el, pace: None }.joins((low, 1), (top, 2)).await, expected, "after {after} reads");
     }
+    // Nor when it moves to and fro: the head on one chain at two reads, and the
+    // same block of the other below it at both of its own.
+    let el = Arc::new(Moving {
+        first: layer(&[&low_header, &top_header]),
+        then: layer(&[&other, &other_top]),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+        after: 1,
+        back: &[2],
+        fails: usize::MAX,
+    });
+    assert_eq!(committed_head::Layer { el, pace: None }.joins((other.hash_slow(), 1), (top, 2)).await, None);
     // A read that fails says nothing either, whichever it is; nor does a
     // height the layer has no block at.
-    for (fails, gap) in [(0, false), (1, false), (2, false), (3, false), (usize::MAX, true)] {
+    for (fails, gap) in [(0, false), (1, false), (2, false), (3, false), (4, false), (usize::MAX, true)] {
         let el = Arc::new(Moving {
             first: if gap { layer(&[&top_header]) } else { layer(&[&low_header, &top_header]) },
             then: layer(&[]),
             reads: std::sync::atomic::AtomicUsize::new(0),
             after: usize::MAX,
+            back: &[],
             fails,
         });
         assert_eq!(committed_head::Layer { el, pace: None }.joins((low, 1), (top, 2)).await, None, "fails from {fails}, gap {gap}");

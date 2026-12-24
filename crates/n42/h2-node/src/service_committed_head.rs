@@ -135,8 +135,8 @@ impl<E: ExecutionLayer> Layer<E> {
 
     /// Whether the layer's chain holds `top` and `low` (each a hash and its
     /// height): `None` when it does not hold `top` or cannot say.
-    /// `top` is compared by hash before and after `low` is read, and `low`
-    /// once more after that: when the layer's chain has another block at
+    /// `top` is compared by hash before `low` is read, between its two reads
+    /// and after the last one: when the layer's chain has another block at
     /// either height in between, the rows say nothing. For a commit set
     /// aside, `top` is the committed head itself; for the first commit after
     /// a start, a block of the lock's chain. That commit and the lock stay
@@ -146,7 +146,8 @@ impl<E: ExecutionLayer> Layer<E> {
             return None;
         }
         let row = self.row(low.1).await?;
-        (self.canonical(top.1, top.0).await && self.canonical(low.1, row).await).then_some(row == low.0)
+        let stands = self.canonical(top.1, top.0).await && self.canonical(low.1, row).await && self.canonical(top.1, top.0).await;
+        stands.then_some(row == low.0)
     }
 
     /// The highest of `links` (a chain from the top down, each with its height)

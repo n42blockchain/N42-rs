@@ -873,6 +873,9 @@ pub struct H2Service<E> {
     /// went without an answer.
     layer_asked: Option<committed_head::LayerAsked>,
     layer_unanswered: Option<std::time::Instant>,
+    /// How many questions in a row were cut off, and the block the last one
+    /// had found on the layer's chain.
+    layer_cut: Option<(u32, Option<(B256, u64)>)>,
     /// Whether a read of the layer's chain is waited for as long as it takes:
     /// until the start is done.
     layer_patient: bool,
@@ -2721,6 +2724,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             committed_head_held: None,
             layer_asked: None,
             layer_unanswered: None,
+            layer_cut: None,
             layer_patient: true,
             layer_pace: std::sync::Arc::default(),
             committed_head_asked: None,

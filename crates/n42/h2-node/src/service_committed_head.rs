@@ -78,8 +78,11 @@ const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 const ASK_PEERS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long an answer of the execution layer about its chain is waited for at
-/// most; a quarter of the view timeout where that is shorter.
+/// first; a quarter of the view timeout where that is shorter. Twice as long
+/// after each question cut off, up to the cap: what came before the cut stays,
+/// and the next one goes on from there, so that a slow layer answers in the end.
 const LAYER_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+const LAYER_ANSWER_CAP: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 8 });
 /// The most links one question to the layer carries.
 const LAYER_LINKS: usize = 16_384;
 /// The most headers one answer of the layer brings: as many as a look takes.
@@ -152,20 +155,23 @@ impl<E: ExecutionLayer> Layer<E> {
 
     /// The highest of `links` (a chain from the top down, each with its height)
     /// that the layer's chain holds. It holds whatever is below that one too, so
-    /// a few requests find it.
-    async fn highest_held(&self, links: &[(B256, u64)]) -> Option<(B256, u64)> {
+    /// a few requests find it. `found`: the highest one found by now.
+    async fn highest_held(&self, links: &[(B256, u64)], found: &mut Option<(B256, u64)>) -> Option<(B256, u64)> {
         let last = links.len().checked_sub(1)?;
         if self.canonical(links[0].1, links[0].0).await {
+            *found = Some(links[0]);
             return Some(links[0]);
         }
         if !self.canonical(links[last].1, links[last].0).await {
             return None;
         }
+        *found = Some(links[last]);
         let (mut above, mut held) = (0, last);
         while held - above > 1 {
             let middle = above + (held - above) / 2;
             if self.canonical(links[middle].1, links[middle].0).await {
                 held = middle;
+                *found = Some(links[held]);
             } else {
                 above = middle;
             }
@@ -182,14 +188,20 @@ struct LayerQuestion {
     commits: Vec<(B256, Option<u64>)>,
     links: Vec<(B256, u64)>,
     below: B256,
+    /// The block the question before this one, cut off, found on the layer's
+    /// chain: it is looked for from there and not anew.
+    found: Option<(B256, u64)>,
 }
 
 /// Headers that were not here, and each commit the layer's chain holds below a
-/// block of the question's links or of these headers.
+/// block of the question's links or of these headers. Each stands alone, so
+/// one that was cut off (`whole` is not set) brings what came by then.
 #[derive(Debug, Default)]
 pub(super) struct LayerAnswer {
     headers: Vec<(B256, Header)>,
     rows: Vec<(B256, B256)>,
+    found: Option<(B256, u64)>,
+    whole: bool,
 }
 
 /// The question that is open. Dropped, its task ends.
@@ -212,7 +224,16 @@ impl LayerQuestion {
     /// the lowest link on, the headers are read by hash down to one that is.
     async fn ask<E: ExecutionLayer>(self, el: std::sync::Arc<E>, answer: &mut LayerAnswer) {
         let layer = Layer { el, pace: None };
-        let mut top = layer.highest_held(&self.links).await;
+        let mut top = None;
+        if let Some((hash, height)) = self.found.filter(|found| self.links.contains(found))
+            && layer.canonical(height, hash).await
+        {
+            top = self.found;
+            answer.found = top;
+        }
+        if top.is_none() {
+            top = layer.highest_held(&self.links, &mut answer.found).await;
+        }
         let mut below = self.below;
         while top.is_none() && answer.headers.len() < LAYER_HEADERS && !self.commits.iter().any(|(hash, height)| *hash == below && height.is_some()) {
             let Some(header) = layer.header(below).await else { break };
@@ -220,6 +241,7 @@ impl LayerQuestion {
             below = header.parent_hash;
             answer.headers.push((hash, header));
             top = layer.canonical(number, hash).await.then_some((hash, number));
+            answer.found = top;
         }
         for (commit, height) in &self.commits {
             let known = height.or_else(|| answer.headers.iter().find(|(hash, _)| hash == commit).map(|(_, header)| header.number));
@@ -238,6 +260,7 @@ impl LayerQuestion {
                 answer.rows.push((top.0, *commit));
             }
         }
+        answer.whole = true;
     }
 }
 
@@ -1275,7 +1298,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             links.push((cursor, height));
             cursor = parent;
         }
-        let top = layer.highest_held(&links).await?;
+        let top = layer.highest_held(&links, &mut None).await?;
         layer.joins(commit, top).await?.then_some(top.0)
     }
 
@@ -1299,7 +1322,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             links.push((below, height));
             below = parent;
         }
-        Some(LayerQuestion { block, commits, links, below })
+        Some(LayerQuestion { block, commits, links, below, found: self.layer_cut.and_then(|(_, found)| found) })
     }
 
     /// Asks the execution layer about what holds back the votes in the step in
@@ -1318,7 +1341,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         let held = self.engine.commits_to_join();
         if held.is_none() {
-            self.layer_unanswered = None;
+            (self.layer_unanswered, self.layer_cut) = (None, None);
         }
         if held == self.committed_head_held || self.layer_again_at().is_some_and(|at| std::time::Instant::now() < at) {
             return;
@@ -1329,13 +1352,13 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         let (block, commits) = (question.block, question.commits.iter().map(|(hash, _)| *hash).collect());
         let el = self.driver.execution_layer_arc();
-        let limit = (self.engine.pacemaker().timeout_duration(0) / 4).min(LAYER_ANSWER_LIMIT);
+        let first = (self.engine.pacemaker().timeout_duration(0) / 4).min(LAYER_ANSWER_LIMIT);
+        let cuts = self.layer_cut.map_or(0, |(cuts, _)| cuts);
+        let limit = first.saturating_mul(1 << cuts.min(16)).min(LAYER_ANSWER_CAP);
         let task = tokio::spawn(async move {
             let mut answer = LayerAnswer::default();
-            let whole = tokio::time::timeout(limit, question.ask(el, &mut answer)).await.is_ok();
-            // What came before the deadline counts, and the next question goes
-            // on below it.
-            (whole || !answer.headers.is_empty()).then_some(answer)
+            let _ = tokio::time::timeout(limit, question.ask(el, &mut answer)).await;
+            Some(answer)
         });
         self.layer_asked = Some(LayerAsked { block, commits, task });
     }
@@ -1365,7 +1388,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.safety_halt.is_some() || self.fatal.is_some() {
             return false;
         }
-        let Some(answer) = answer else {
+        if answer.as_ref().is_some_and(|answer| answer.whole) {
+            self.layer_cut = None;
+        } else {
+            let (cuts, before) = self.layer_cut.unwrap_or_default();
+            self.layer_cut = Some((cuts.saturating_add(1), answer.as_ref().and_then(|answer| answer.found).or(before)));
+        }
+        // Of one cut off what came counts, and the next goes on from there.
+        let Some(answer) = answer.filter(|answer| answer.whole || !answer.headers.is_empty() || !answer.rows.is_empty()) else {
             self.layer_unanswered = Some(std::time::Instant::now());
             self.committed_head_held = None;
             debug!(target: "n42.h2.node", block = %asked.block, commits = ?asked.commits, "the execution layer did not answer about its chain in time; votes stay held, asked again");
@@ -1380,7 +1410,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             return false;
         }
         let brought = !answer.rows.is_empty() || !answer.headers.is_empty();
-        let more = !answer.headers.is_empty() && answer.rows.is_empty();
+        let more = !answer.whole || (!answer.headers.is_empty() && answer.rows.is_empty());
         self.take_layer_answer(&answer);
         self.committed_head_held = if more { None } else { self.engine.commits_to_join() };
         brought

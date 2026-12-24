@@ -2649,6 +2649,41 @@ async fn a_late_answer_of_the_layer_lets_the_vote_go() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A layer so slow that no question about both commits ends within the longest
+/// limit: what came before each cut stays, and the votes come back.
+#[tokio::test]
+async fn a_slow_layer_lets_the_votes_go_in_the_end() {
+    let Gap { mut rig, dir, three, between, .. } = gap("slow-layer", 3).await;
+    let commit = block_with_qc(7, between[2].0, 8, Vec::new());
+    let top = block_with_qc(8, commit.0, 9, Vec::new());
+    let child = block_with_qc(9, top.0, 10, Vec::new());
+    for block in between.iter().chain([&three, &commit, &top, &child]) {
+        hold(&rig, &block.1);
+    }
+    let qc = commit_qc(&rig, 8, commit.0);
+    rig.svc.accept_message(decide(qc));
+    let entered = tc(&rig, 9, QuorumCertificate::genesis());
+    rig.svc.engine.adopt_embedded_tc(&entered).expect("view 10");
+    // Seven at most in a second; the commits take six for each of the two.
+    rig.el.delay_reads(Duration::from_millis(125));
+    let mut events = Vec::new();
+    within(async {
+        propose(&mut rig, top.0, child.0);
+        executed(&mut rig, &child);
+        while rig.svc.engine.last_voted_view() < 10 {
+            let from = std::time::Instant::now();
+            rig.svc.drain_outputs(&mut events).await.expect("drained");
+            assert!(from.elapsed() < Duration::from_millis(100), "the loop does not wait: {:?}", from.elapsed());
+            if !answered(&mut rig).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    })
+    .await;
+    assert!(rig.svc.safety_halt().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The answer wakes the loop, which waits for nothing else then.
 #[tokio::test]
 async fn the_answer_of_the_layer_wakes_the_loop() {

@@ -33,6 +33,10 @@
 //! could not look, because the member runs, a file cannot be read or an argument is
 //! wrong, and stdout is empty. The member is given with `--index`; a node without a
 //! key says so with `--observer`.
+//!
+//! `h2_handover --help` prints the commands and the words of `look`. Behind a command
+//! `--help` is no answer of that command: it goes to stderr, with its exit code for
+//! "no answer".
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -43,6 +47,32 @@ use n42_h2_node::handover::{export_halted, second_look, Handover, Member};
 use n42_h2_primitives::consensus::H2V4ChainIdentity;
 
 type Error = Box<dyn std::error::Error>;
+
+const HELP: &str = "\
+h2_handover export --chain <genesis.json> --index <i> --datadir <sealed dir>
+    --log <file> [--log <file> ...] --out <new dir> [--execution-halt <block hash>]
+    writes the handover file; from the line NO WAY BACK on the directory is never started again
+h2_handover check --chain <genesis.json> --index <i> --file <handover.json>
+    [--vote-floor <view>] [--qc <hex>]
+    says what a start with the file will check
+h2_handover second-look --file <handover.json> --datadir <sealed dir>
+    compares the sealed directory with the file
+h2_handover look --chain <genesis.json> --datadir <dir> (--index <i> | --observer)
+    says what a plain restart would find, and writes nothing
+
+look prints four lines:
+    look=1 client=rs chain=<id> key=<first 8 hex of the public key|none>
+    restart=<yes|waits|no> reason=<word>
+    signed=<view|unknown> floor=<view> given=<view> needs=<view>
+    halt=<none|double-signature|second-signer|fork|execution> handover=<none|begun|noted|finished|retired>
+  signed  no own signature on record is above this view; unknown where the record does not show it
+  floor   the floor that the start takes, also while the member only waits under it and signs
+          nothing yet; 0: none
+  given   the highest floor ever given or collected in this directory
+  needs   the member waits for a commit above this view; 0: for none
+
+Exit code of look: 0 restart=yes or waits, 1 restart=no, 2 it could not look (stdout is empty).
+Of the other commands: 0 is the only yes.";
 
 /// The member `index` of the chain in the genesis file `path`, configured as
 /// `h2_validator` configures it.
@@ -88,6 +118,10 @@ struct Args {
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_default();
+    if matches!(command.as_str(), "--help" | "-h" | "help") {
+        println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
     match run(&command, args) {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
@@ -100,6 +134,9 @@ fn main() -> ExitCode {
 fn run(command: &str, mut args: impl Iterator<Item = String>) -> Result<u8, Error> {
     let mut given = Args::default();
     while let Some(name) = args.next() {
+        if matches!(name.as_str(), "--help" | "-h") {
+            return Err(format!("no answer, only the help was asked for\n{HELP}").into());
+        }
         if name == "--observer" && command == "look" {
             given.observer = true;
             continue;

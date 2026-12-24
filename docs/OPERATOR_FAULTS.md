@@ -613,7 +613,8 @@ module text (`crates/n42/h2-node/src/look.rs`) names every word. It uses the sta
 rules, writes nothing and needs no secret key. Exit code 0: `restart=yes` or `waits`. 1:
 `restart=no`, which asks for a person's word first, also where the start by itself would only
 abstain. 2: it could not look, for example because the member runs; then nothing is on
-stdout, and that is never "none". `signed` speaks of this one directory: over a key's
+stdout, and that is never "none". `floor` is the floor that the start takes, also while the
+member only waits under it; `h2_handover --help` says what each number is. `signed` speaks of this one directory: over a key's
 directories the highest counts. `halt=none` is said of the disk; a halt whose write failed
 stands in the log alone, so search the log as well. A node without a key is named with
 `--observer`.

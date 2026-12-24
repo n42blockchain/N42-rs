@@ -43,8 +43,8 @@
 //! record's marks, of every floor, and of what was heard of the key elsewhere. It is
 //! `unknown` where the record does not show what the key signed: lost, older,
 //! damaged or absent, and while the member has no floor and collects one. It speaks
-//! of this directory alone. `floor` is the floor that the start goes by, also while
-//! the member waits under it; `given` the highest one ever given or collected here.
+//! of this directory alone. `floor` is the floor that the start takes, also while
+//! the member only waits under it; `given` the highest one ever given or collected here.
 //!
 //! Of several halts the gravest one is named, in the order above; the notes name
 //! all. `none` is said of the disk: a halt whose write failed is in the log alone.

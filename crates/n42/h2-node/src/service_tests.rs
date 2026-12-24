@@ -1320,6 +1320,9 @@ mod halt_tests;
 #[path = "service_committed_head_tests.rs"]
 mod committed_head_tests;
 
+#[path = "service_found_conflict_tests.rs"]
+mod found_conflict_tests;
+
 #[path = "service_restore_tests.rs"]
 mod restore_tests;
 

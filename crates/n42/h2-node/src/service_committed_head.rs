@@ -501,7 +501,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// never looked for comes at once; after that one a second, the one
     /// missed longest ago first, so a header nobody serves keeps no other
     /// back. Those votes wait for and those of commits set aside take turns.
-    fn next_missing_link(&mut self) -> Option<(B256, bool)> {
+    pub(super) fn next_missing_link(&mut self) -> Option<(B256, bool)> {
         let (wanted, aside) = self.engine.committed_head_missing_links();
         self.committed_head_missed.retain(|hash, _| wanted.contains(hash) || aside.contains(hash));
         if let Some(fresh) = wanted.iter().chain(&aside).find(|hash| !self.committed_head_missed.contains_key(*hash)) {
@@ -517,7 +517,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     /// `missing` was not found at `now`: it goes to the end of the turns.
-    fn link_missed(&mut self, missing: B256, now: std::time::Instant) {
+    pub(super) fn link_missed(&mut self, missing: B256, now: std::time::Instant) {
         self.committed_head_link_miss = Some((missing, now));
         self.committed_head_misses += 1;
         self.committed_head_missed.insert(missing, self.committed_head_misses);
@@ -526,7 +526,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Verified commits below C that links do not join to it: the execution
     /// layer's chain says whether they are on C's. Nothing waits for that
     /// unless it holds another block there; then the headers decide.
-    async fn settle_committed_head_aside(&mut self) {
+    pub(super) async fn settle_committed_head_aside(&mut self) {
         let CommittedHead::Known { hash, height } = self.engine.committed_head() else {
             return;
         };
@@ -538,10 +538,10 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
                 continue;
             };
-            if let Some(on_chain) = Self::el_joins(&el, (aside, at), (hash, height)).await {
-                if let Err(err) = self.engine.settle_committed_head_aside(aside, on_chain) {
-                    report_engine_error(&err, "committed-head aside", &mut self.fatal);
-                }
+            if let Some(on_chain) = Self::el_joins(&el, (aside, at), (hash, height)).await
+                && let Err(err) = self.engine.settle_committed_head_aside(aside, on_chain)
+            {
+                report_engine_error(&err, "committed-head aside", &mut self.fatal);
             }
         }
         self.check_committed_head_conflict();
@@ -719,7 +719,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// and its height): `None` when it does not hold `top` or cannot say.
     /// `top` is read before and after `low`: when its chain changed between
     /// the two reads, they say nothing.
-    async fn el_joins(el: &std::sync::Arc<E>, low: (B256, u64), top: (B256, u64)) -> Option<bool> {
+    pub(super) async fn el_joins(el: &std::sync::Arc<E>, low: (B256, u64), top: (B256, u64)) -> Option<bool> {
         if !Self::el_canonical(el, top.1, top.0).await {
             return None;
         }

@@ -1,0 +1,551 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Two verified commits on different chains, at the service: the halt is on
+//! disk when the call that found them returns, whatever brought the second
+//! one; a member started again after it signs nothing, and does again once
+//! the operator has moved the file away.
+
+use std::sync::Mutex;
+
+use super::net_tests::{catching_up, header_qc, prepare_qc};
+use super::*;
+use n42_h2_consensus::{ConsensusResult, VoteLogWriter};
+use n42_h2_execution::{ChainBlock, ElError, ExecutionLayer};
+use n42_h2_primitives::consensus::{
+    CommitVote, ConsensusMessage, Decide, EntryCertificate, NewView, PrepareQC, Proposal, QuorumCertificate, TimeoutCertificate,
+    TimeoutMessage,
+};
+
+/// Every record a member writes before a signature or an entry.
+#[derive(Debug, Default)]
+struct Records(Mutex<Vec<(&'static str, u64)>>);
+
+impl Records {
+    fn note(&self, what: &'static str, view: u64) -> ConsensusResult<()> {
+        self.0.lock().expect("records").push((what, view));
+        Ok(())
+    }
+    fn take(&self) -> Vec<(&'static str, u64)> {
+        std::mem::take(&mut *self.0.lock().expect("records"))
+    }
+}
+
+impl VoteLogWriter for Records {
+    fn record_vote(&self, view: u64, _: &QuorumCertificate) -> ConsensusResult<()> {
+        self.note("vote", view)
+    }
+    fn record_commit_vote(&self, view: u64, _: &QuorumCertificate) -> ConsensusResult<()> {
+        self.note("commit vote", view)
+    }
+    fn record_view(&self, view: u64) -> ConsensusResult<()> {
+        self.note("view", view)
+    }
+    fn record_view_entry(&self, view: u64, _: &EntryCertificate) -> ConsensusResult<()> {
+        self.note("entry", view)
+    }
+}
+
+/// A member in view 5 with block 1 committed in view 2 by its rule.
+struct Member {
+    rig: Rig,
+    records: Arc<Records>,
+    path: std::path::PathBuf,
+    dir: std::path::PathBuf,
+    /// Block 1, committed.
+    ours: (B256, Header),
+    /// Another block 1.
+    theirs: (B256, Header),
+}
+
+/// The member of index `me` as a start leaves it: no header and no block here
+/// or at the execution layer, the halt file of `dir` read.
+async fn started(keys: &[BlsSecretKey], set: &ValidatorSet, me: usize, path: &std::path::Path) -> (Rig, Arc<Records>) {
+    let records = Arc::new(Records::default());
+    let mut rig = node_in_with_vote_log(keys, set, me, None, records.clone()).await;
+    rig.svc = rig.svc.with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1).with_safety_halt_file(path.to_owned());
+    (rig, records)
+}
+
+async fn member(name: &str, me: usize) -> Member {
+    let (keys, set) = keys(4);
+    let dir = std::env::temp_dir().join(format!("n42-found-{name}-{me}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let path = crate::safety_halt::evidence_path(&dir);
+    let (mut rig, records) = started(&keys, &set, me, &path).await;
+    rig.svc.committed_head_started = true;
+    let (hash, header, _) = block(1, ID.genesis_hash);
+    let mut other = header.clone();
+    other.timestamp += 1;
+    let theirs = (other.hash_slow(), other);
+    for (hash, header) in [(hash, &header), (theirs.0, &theirs.1)] {
+        rig.svc.engine.note_header_link(hash, 1, header.parent_hash).expect("link");
+    }
+    let qc = commit_qc(&rig, 2, hash);
+    rig.svc.engine.note_verified_commit(hash, qc).expect("commit");
+    let tc = tc(&rig, 4, QuorumCertificate::genesis());
+    rig.svc.engine.adopt_embedded_tc(&tc).expect("view 5");
+    assert_eq!(rig.svc.engine.current_view(), 5);
+    while rig.svc.outputs.try_recv().is_ok() {}
+    records.take();
+    Member { rig, records, path, dir, ours: (hash, header), theirs }
+}
+
+fn engine_qc(wire: &[u8]) -> QuorumCertificate {
+    let decoded = n42_h2_wire::h2_wire::decode_h2_qc(wire).expect("a QC");
+    wire_bridge::qc_to_engine(&decoded, 4, "test").expect("an engine QC")
+}
+
+fn commit_qc(rig: &Rig, view: u64, block: B256) -> QuorumCertificate {
+    engine_qc(&header_qc(&rig.svc, &rig.keys, &[0, 1, 2], view, block, block))
+}
+
+fn decide(qc: QuorumCertificate) -> ConsensusMessage {
+    ConsensusMessage::Decide(Decide { view: qc.view, block_hash: qc.block_hash, commit_qc: qc, validator_changes_hash: B256::ZERO })
+}
+
+fn timeout(rig: &Rig, view: u64, sender: u32, high_qc: QuorumCertificate) -> ConsensusMessage {
+    let profile = rig.svc.engine.signing_profile();
+    let signature = profile.sign(&rig.keys[sender as usize], &profile.timeout_message(view));
+    ConsensusMessage::Timeout(TimeoutMessage { view, high_qc, sender, signature })
+}
+
+fn tc(rig: &Rig, view: u64, high_qc: QuorumCertificate) -> TimeoutCertificate {
+    let profile = rig.svc.engine.signing_profile();
+    let sigs: Vec<_> = (1..4).map(|i| profile.sign(&rig.keys[i], &profile.timeout_message(view))).collect();
+    let refs: Vec<_> = sigs.iter().collect();
+    TimeoutCertificate {
+        view,
+        aggregate_signature: n42_h2_primitives::bls::AggregateSignature::aggregate(&refs).expect("aggregate"),
+        signers: [false, true, true, true].into_iter().collect(),
+        high_qc,
+    }
+}
+
+fn new_view(rig: &Rig, view: u64, high_qc: QuorumCertificate) -> ConsensusMessage {
+    let profile = rig.svc.engine.signing_profile();
+    let leader = rig.svc.engine.leader_of_view(view);
+    let signature = profile.sign(&rig.keys[leader as usize], &profile.new_view_message(view));
+    ConsensusMessage::NewView(NewView { view, timeout_cert: tc(rig, view - 1, high_qc), leader, signature })
+}
+
+fn proposal(rig: &Rig, view: u64, block_hash: B256, justify_qc: QuorumCertificate) -> ConsensusMessage {
+    let profile = rig.svc.engine.signing_profile();
+    let proposer = rig.svc.engine.leader_of_view(view);
+    let signature = profile.sign(&rig.keys[proposer as usize], &profile.proposal_message(view, block_hash, &None));
+    ConsensusMessage::Proposal(Proposal {
+        view,
+        block_hash,
+        justify_qc,
+        proposer,
+        signature,
+        prepare_qc: None,
+        tx_root_hash: None,
+        validator_changes: None,
+    })
+}
+
+/// A header naming `qc` as gov5's layout does, at `number` on `parent`.
+fn header_with(rig: &Rig, number: u64, parent: B256, view: u64, block: B256) -> (B256, Header) {
+    let qc = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], view, block, block);
+    let (_, mut header, _) = self::block(number, parent);
+    header.extra_data =
+        n42_h2_consensus::HeaderExtra { view: view + 1, qc, seal: Some([0; n42_h2_consensus::EXTRA_SEAL_LEN]) }.encode();
+    (header.hash_slow(), header)
+}
+
+/// The messages signed here that the engine has put out since the last look;
+/// another member's Timeout passed on is none.
+fn signed(rig: &mut Rig) -> usize {
+    let me = rig.svc.engine.my_index();
+    std::iter::from_fn(|| rig.svc.outputs.try_recv().ok())
+        .filter(|out| match out {
+            EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(t))
+            | EngineOutput::SendToValidator(_, ConsensusMessage::Timeout(t)) => t.sender == me,
+            EngineOutput::BroadcastMessage(_) | EngineOutput::SendToValidator(..) => true,
+            _ => false,
+        })
+        .count()
+}
+
+/// The halt with its evidence is on disk, nothing was signed or written for a
+/// signature or an entry, and a view request is not answered.
+fn assert_found(m: &mut Member, what: &str) {
+    assert_eq!(m.records.take(), vec![], "{what}: nothing recorded");
+    assert_eq!(m.rig.svc.engine.current_view(), 5, "{what}: no view entered");
+    assert_silent(m, what);
+}
+
+/// As [`assert_found`] of a member halted before: it follows the views, and
+/// writes only that.
+fn assert_silent(m: &mut Member, what: &str) {
+    let written = m.records.take();
+    assert!(written.iter().all(|(kind, _)| *kind == "entry"), "{what}: {written:?}");
+    let halt = crate::safety_halt::load(&m.path);
+    assert!(halt.is_some_and(|halt| halt.evidence().is_some()), "{what}: on disk when the call returns");
+    assert_eq!(m.rig.svc.voting_halted(), Some("commit_conflict"), "{what}");
+    assert_eq!(signed(&mut m.rig), 0, "{what}: nothing signed");
+    let answer = m.rig.svc.answer_view_report(&PeerId::random(), B256::repeat_byte(0x31));
+    assert_eq!(answer, Err(crate::view_reports::NoReply::SafetyHalt), "{what}");
+}
+
+/// Everything that makes a member sign: a proposal, a Prepare QC, votes, its
+/// timer, other members' Timeouts of a past, this and a later view, a view
+/// request, its own turn to lead.
+async fn provoke(rig: &mut Rig) {
+    let view = rig.svc.engine.current_view();
+    let (child, header, _) = block(2, B256::repeat_byte(0x61));
+    rig.svc.remember_block(child, &header);
+    let _ = rig.svc.tell_engine(ConsensusEvent::BlockImported(child));
+    let message = proposal(rig, view, child, QuorumCertificate::genesis());
+    rig.svc.accept_message(message);
+    let qc = engine_qc(&prepare_qc(&rig.svc, &rig.keys, &[0, 1, 2], view, child));
+    rig.svc.accept_message(ConsensusMessage::PrepareQC(PrepareQC { view, block_hash: child, qc }));
+    let profile = rig.svc.engine.signing_profile();
+    for voter in 1..4u32 {
+        let signature = profile.sign(&rig.keys[voter as usize], &profile.commit_message(view, child, B256::ZERO));
+        rig.svc.accept_message(ConsensusMessage::CommitVote(CommitVote { view, block_hash: child, voter, signature }));
+    }
+    rig.svc.accept_message(decide(commit_qc(rig, view, child)));
+    for (view, sender) in [(1, 1), (view, 1), (view, 2), (view, 3), (view + 3, 1), (view + 3, 2), (view + 3, 3)] {
+        let message = timeout(rig, view, sender, QuorumCertificate::genesis());
+        rig.svc.accept_message(message);
+    }
+    let _ = rig.svc.engine.on_timeout();
+    let _ = rig.svc.engine.announce_view();
+    let _ = rig.svc.tell_engine(ConsensusEvent::BlockReady(child, None));
+    within(rig.svc.propose_if_leader(&mut Vec::new())).await.expect("no proposal");
+}
+
+type Road = (&'static str, fn(&mut Member));
+
+const ROADS: [Road; 10] = [
+    ("the Decide of an earlier view", |m| {
+        let qc = commit_qc(&m.rig, 4, m.theirs.0);
+        m.rig.svc.accept_message(decide(qc));
+    }),
+    ("the Decide of a later view", |m| {
+        let qc = commit_qc(&m.rig, 9, m.theirs.0);
+        m.rig.svc.accept_message(decide(qc));
+    }),
+    ("a Timeout", |m| {
+        let message = timeout(&m.rig, 5, 3, commit_qc(&m.rig, 4, m.theirs.0));
+        m.rig.svc.accept_message(message);
+    }),
+    ("a NewView", |m| {
+        let message = new_view(&m.rig, 8, commit_qc(&m.rig, 4, m.theirs.0));
+        m.rig.svc.accept_message(message);
+    }),
+    ("a proposal", |m| {
+        let message = proposal(&m.rig, 5, B256::repeat_byte(0x33), commit_qc(&m.rig, 4, m.theirs.0));
+        m.rig.svc.accept_message(message);
+    }),
+    ("a view certificate", |m| {
+        let (tx, _outputs) = mpsc::channel(64);
+        let mut peer = n42_h2_consensus::ConsensusEngine::new(
+            1,
+            m.rig.keys[1].clone(),
+            m.rig.svc.engine.epoch_manager().current_validator_set().clone(),
+            1_000,
+            4_000,
+            tx,
+        );
+        peer.enable_h2_v4_signing(ID);
+        let qc = commit_qc(&m.rig, 9, m.theirs.0);
+        peer.adopt_verified_qc_and_enter(&qc, Some(QcDomain::Commit(B256::ZERO))).expect("enters 10");
+        let body = peer.view_cert_reply(5).expect("a certificate").encode();
+        let reply = Ok(n42_h2_net::view_cert::ViewCertResponse::Cert(body));
+        let event = TransportEvent::ViewCertFetched { peer: PeerId::random(), view: 5, reply };
+        m.rig.svc.handle_transport_event(event).expect("handled");
+    }),
+    ("the header of a block asked for by hash", |m| {
+        let (hash, header) = header_with(&m.rig, 2, m.theirs.0, 9, m.theirs.0);
+        m.rig.svc.awaiting_bodies.insert(hash);
+        m.rig.svc.remember_block(hash, &header);
+    }),
+    ("a header only checked", |m| {
+        let (_, header) = header_with(&m.rig, 2, m.theirs.0, 4, m.theirs.0);
+        assert!(m.rig.svc.check_header_qc(&header).expect("verifies").is_some());
+        m.rig.svc.halt_on_found_conflict();
+    }),
+    ("a pulled block", |m| {
+        let qc = commit_qc(&m.rig, 9, m.theirs.0);
+        m.rig.svc.note_committed_head_sync(m.theirs.0, &m.theirs.1.clone(), qc);
+    }),
+    ("the TC beside a message", |m| {
+        let tc = tc(&m.rig, 5, commit_qc(&m.rig, 4, m.theirs.0));
+        let _ = m.rig.svc.engine.adopt_embedded_tc(&tc);
+        // As a message in the same drain finds it.
+        let message = timeout(&m.rig, 3, 1, QuorumCertificate::genesis());
+        m.rig.svc.accept_message(message);
+    }),
+];
+
+#[tokio::test]
+async fn the_halt_is_on_disk_when_the_call_that_found_it_returns() {
+    for (at, (road, give)) in ROADS.into_iter().enumerate() {
+        let mut m = member(&format!("road-{at}"), 0).await;
+        assert!(crate::safety_halt::load(&m.path).is_none());
+        give(&mut m);
+        assert_found(&mut m, road);
+        provoke(&mut m.rig).await;
+        assert_silent(&mut m, road);
+        let _ = std::fs::remove_dir_all(&m.dir);
+    }
+}
+
+/// The stop after a finding and the start after it, in every order that can
+/// be: a later commit on this member's own chain before the stop, the first
+/// write of the halt failed. No header is here after the start and no peer
+/// answers. Whatever asks for a signature gets none, and the vote record is
+/// not touched. Once the file is moved away the member signs again.
+#[tokio::test]
+async fn a_member_started_after_a_finding_signs_nothing_until_the_file_is_moved() {
+    fn fails(_: &std::path::Path, _: &crate::safety_halt::SafetyEvidence) -> std::io::Result<()> {
+        Err(std::io::Error::other("injected"))
+    }
+    for me in 0..4 {
+        for (later_commit, first_write_fails) in [(false, false), (true, false), (false, true), (true, true)] {
+            let what = format!("member {me}, later commit {later_commit}, first write fails {first_write_fails}");
+            let mut m = member("restart", me).await;
+            if first_write_fails {
+                m.rig.svc = m
+                    .rig
+                    .svc
+                    .with_safety_halt_persist_for_tests(fails)
+                    .with_halt_persist_retry_for_tests(Duration::ZERO);
+            }
+            let qc = commit_qc(&m.rig, 4, m.theirs.0);
+            m.rig.svc.accept_message(decide(qc));
+            assert!(m.rig.svc.safety_halt().is_some(), "{what}");
+            assert_eq!(crate::safety_halt::load(&m.path).is_none(), first_write_fails, "{what}");
+            if later_commit {
+                let (next, header, _) = block(2, m.ours.0);
+                m.rig.svc.remember_block(next, &header);
+                let qc = commit_qc(&m.rig, 6, next);
+                m.rig.svc.accept_message(decide(qc));
+                within(m.rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+            }
+            if first_write_fails {
+                m.rig.svc = m.rig.svc.with_safety_halt_persist_for_tests(crate::safety_halt::persist);
+                m.rig.svc.retry_halt_persist();
+            }
+            assert_silent(&mut m, &what);
+
+            let keys = m.rig.keys.clone();
+            let set = m.rig.svc.engine.epoch_manager().current_validator_set().clone();
+            let (path, dir) = (m.path.clone(), m.dir.clone());
+            drop(m);
+            let (mut rig, records) = started(&keys, &set, me, &path).await;
+            assert_eq!(rig.svc.voting_halted(), Some("commit_conflict"), "{what}: halted before the first step");
+            within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+            provoke(&mut rig).await;
+            within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+            let written = records.take();
+            assert!(written.iter().all(|(kind, _)| !kind.contains("vote")), "{what}: {written:?}");
+            assert_eq!((rig.svc.engine.last_voted_view(), rig.svc.engine.last_commit_voted_view()), (0, 0), "{what}");
+            assert!(rig.svc.outbox.is_empty(), "{what}");
+            let answer = rig.svc.answer_view_report(&PeerId::random(), B256::repeat_byte(0x32));
+            assert_eq!(answer, Err(crate::view_reports::NoReply::SafetyHalt), "{what}");
+
+            // The operator's step.
+            drop(rig);
+            std::fs::rename(&path, dir.join("kept.json")).expect("moved");
+            let (mut rig, records) = started(&keys, &set, me, &path).await;
+            assert!(rig.svc.safety_halt().is_none(), "{what}");
+            rig.svc.engine.on_timeout().expect("the timer");
+            assert!(signed(&mut rig) > 0 && !records.take().is_empty(), "{what}: it signs again");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// A pull that ends on a contradiction while a certificate above the view is
+/// held and the proposal of the view after it waits: the halt is written
+/// first, no view is entered and nothing replayed.
+#[tokio::test]
+async fn a_pull_that_finds_a_conflict_enters_no_view() {
+    let mut m = member("pull", 0).await;
+    let high = commit_qc(&m.rig, 9, m.ours.0);
+    m.rig.svc.adopt_pulled_qc(&high);
+    let message = proposal(&m.rig, 10, B256::repeat_byte(0x44), high);
+    catching_up(&mut m.rig, PeerId::random(), 2, 5);
+    let ours = crate::sync_safety::Certified {
+        hash: m.ours.0,
+        number: Some(1),
+        qc: commit_qc(&m.rig, 2, m.ours.0),
+        origin: crate::sync_safety::Origin::Committed,
+    };
+    let first = ours.clone();
+    let theirs = crate::sync_safety::Certified { hash: m.theirs.0, qc: commit_qc(&m.rig, 3, m.theirs.0), ..ours };
+    let halt = crate::sync_safety::SyncHalt { kind: crate::sync_safety::HaltKind::Conflict, first, second: theirs };
+    let mut events = Vec::new();
+    m.rig.svc.halt_sync(halt, &mut events);
+    assert_eq!(events, vec![ServiceEvent::Synced { height: 1, complete: false }], "the pull is ended");
+    assert!(m.rig.svc.catch_up.is_none());
+    assert_found(&mut m, "a pull");
+    m.rig.svc.accept_message(message);
+    assert_silent(&mut m, "the proposal after it");
+    let _ = std::fs::remove_dir_all(&m.dir);
+}
+
+/// A view request handled right after the finding, by an engine call the
+/// service has not looked at yet, is not answered, and the halt is written.
+#[tokio::test]
+async fn a_view_request_in_the_same_drain_finds_the_halt() {
+    let mut m = member("report", 0).await;
+    let before = m.rig.svc.answer_view_report(&PeerId::random(), B256::repeat_byte(0x30));
+    assert!(!matches!(before, Err(crate::view_reports::NoReply::SafetyHalt)), "control");
+    let qc = commit_qc(&m.rig, 4, m.theirs.0);
+    let _ = m.rig.svc.engine.process_event(ConsensusEvent::Message(decide(qc)));
+    assert!(m.rig.svc.safety_halt().is_none());
+    assert_found_by_report(&mut m);
+    let _ = std::fs::remove_dir_all(&m.dir);
+}
+
+fn assert_found_by_report(m: &mut Member) {
+    let answer = m.rig.svc.answer_view_report(&PeerId::random(), B256::repeat_byte(0x31));
+    assert_eq!(answer, Err(crate::view_reports::NoReply::SafetyHalt));
+    assert_found(m, "a view request");
+}
+
+/// The execution layer's row at the old head's height names another block,
+/// but the headers from the new head down lead to the old one: votes wait for
+/// the headers and there is no halt.
+#[tokio::test]
+async fn rows_that_contradict_the_headers_never_halt() {
+    let mut m = member("rows", 0).await;
+    let mut parent = m.ours.0;
+    let chain: Vec<_> = (2..=6)
+        .map(|number| {
+            let (hash, header, _) = block(number, parent);
+            parent = hash;
+            (hash, header)
+        })
+        .collect();
+    let hold = |rig: &Rig, header: &Header| {
+        rig.el.hold_block(ChainBlock { header: header.clone(), transactions: Vec::new(), withdrawals: None });
+    };
+    for header in std::iter::once(&m.ours.1).chain(chain.iter().map(|(_, header)| header)).chain([&m.theirs.1]) {
+        hold(&m.rig, header);
+    }
+    let (top, child) = (&chain[3], &chain[4]);
+    m.rig.svc.remember_block(top.0, &top.1);
+    m.rig.svc.remember_block(child.0, &child.1);
+    let qc = commit_qc(&m.rig, 4, top.0);
+    m.rig.svc.engine.note_verified_commit(top.0, qc).expect("commit");
+    assert_eq!(m.rig.svc.engine.committed_head_aside(), vec![(m.ours.0, Some(1))]);
+    m.rig.svc.settle_committed_head_aside().await;
+    assert!(m.rig.svc.engine.committed_head_apart() && m.rig.svc.safety_halt().is_none());
+    assert_ne!(m.rig.svc.engine.committed_head_verdict(child.0), n42_h2_consensus::ChVerdict::Allow, "votes wait");
+    for _ in 0..4 {
+        m.rig.svc.committed_head_link_miss = None;
+        m.rig.svc.fill_committed_head_links().await;
+    }
+    assert!(m.rig.svc.safety_halt().is_none() && crate::safety_halt::load(&m.path).is_none());
+    assert!(m.rig.svc.engine.committed_head_aside().is_empty(), "the headers lead to it");
+    assert_eq!(m.rig.svc.engine.committed_head_verdict(child.0), n42_h2_consensus::ChVerdict::Allow);
+    let _ = std::fs::remove_dir_all(&m.dir);
+}
+
+/// An execution layer whose chain is another one from its second read on.
+#[derive(Debug)]
+struct Moving {
+    first: MockExecutionLayer,
+    then: MockExecutionLayer,
+    reads: std::sync::atomic::AtomicUsize,
+    after: usize,
+}
+
+#[async_trait::async_trait]
+impl ExecutionLayer for Moving {
+    async fn block_by_number(&self, number: u64) -> Result<Option<ChainBlock>, ElError> {
+        let read = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if read < self.after { self.first.block_by_number(number).await } else { self.then.block_by_number(number).await }
+    }
+    async fn new_payload(&self, _: alloy_rpc_types_engine::ExecutionData) -> Result<alloy_rpc_types_engine::PayloadStatus, ElError> {
+        Err(ElError::new("not here"))
+    }
+    async fn fork_choice_updated(
+        &self,
+        _: alloy_rpc_types_engine::ForkchoiceState,
+    ) -> Result<alloy_rpc_types_engine::ForkchoiceUpdated, ElError> {
+        Err(ElError::new("not here"))
+    }
+    async fn fork_choice_updated_with_attrs(
+        &self,
+        _: alloy_rpc_types_engine::ForkchoiceState,
+        _: PayloadAttributes,
+    ) -> Result<alloy_rpc_types_engine::ForkchoiceUpdated, ElError> {
+        Err(ElError::new("not here"))
+    }
+    async fn resolve_payload(
+        &self,
+        _: alloy_rpc_types_engine::PayloadId,
+        _: n42_h2_execution::ResolveKind,
+    ) -> Option<Result<n42_h2_execution::BuiltBlock, ElError>> {
+        None
+    }
+}
+
+/// Two rows of two chains say nothing: neither that a commit is on the
+/// head's chain nor that it is not.
+#[tokio::test]
+async fn rows_read_while_the_chain_moves_say_nothing() {
+    let layer = |blocks: &[&Header]| {
+        let el = MockExecutionLayer::new();
+        for header in blocks {
+            el.hold_block(ChainBlock { header: (*header).clone(), transactions: Vec::new(), withdrawals: None });
+        }
+        el
+    };
+    let (low, low_header, _) = block(1, ID.genesis_hash);
+    let mut other = low_header.clone();
+    other.timestamp += 1;
+    let (top, top_header, _) = block(2, low);
+    let (_, other_top, _) = block(2, other.hash_slow());
+    for (after, expected) in [(usize::MAX, Some(true)), (1, None), (2, None), (0, None)] {
+        let el = Arc::new(Moving {
+            first: layer(&[&low_header, &top_header]),
+            then: layer(&[&other, &other_top]),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            after,
+        });
+        assert_eq!(H2Service::<Moving>::el_joins(&el, (low, 1), (top, 2)).await, expected, "after {after} reads");
+    }
+}
+
+/// Two commits wait for their headers and nobody serves the first one's: the
+/// second one's is looked for all the same, and places it.
+#[tokio::test]
+async fn a_header_nobody_serves_keeps_no_other_back() {
+    let mut m = member("turns", 0).await;
+    let (second, header, _) = block(2, m.ours.0);
+    m.rig.el.hold_block(ChainBlock { header, transactions: Vec::new(), withdrawals: None });
+    let first = B256::repeat_byte(0x99);
+    for (view, hash) in [(4, first), (3, second)] {
+        let qc = commit_qc(&m.rig, view, hash);
+        m.rig.svc.engine.note_verified_commit(hash, qc).expect("commit");
+    }
+    assert_eq!(m.rig.svc.engine.committed_head_missing_links().0, vec![first, second]);
+    m.rig.svc.fill_committed_head_links().await;
+    let head = n42_h2_consensus::CommittedHead::Known { hash: second, height: 2 };
+    assert_eq!(m.rig.svc.committed_head(), head, "the second is placed");
+    // Neither served: one question a second, each in its turn.
+    let third = B256::repeat_byte(0x9A);
+    let qc = commit_qc(&m.rig, 6, third);
+    m.rig.svc.engine.note_verified_commit(third, qc).expect("commit");
+    m.rig.svc.fill_committed_head_links().await;
+    assert_eq!(m.rig.svc.next_missing_link(), None, "within the second");
+    let mut asked = Vec::new();
+    for _ in 0..4 {
+        m.rig.svc.committed_head_link_miss = None;
+        let (hash, again) = m.rig.svc.next_missing_link().expect("a turn");
+        assert!(again);
+        m.rig.svc.link_missed(hash, std::time::Instant::now());
+        asked.push(hash);
+    }
+    assert_eq!(asked, vec![first, third, first, third]);
+    let _ = std::fs::remove_dir_all(&m.dir);
+}

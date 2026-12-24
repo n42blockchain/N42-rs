@@ -2956,16 +2956,17 @@ impl<E: ExecutionLayer> H2Service<E> {
                 second_origin = %e.second.origin,
                 evidence = ?file,
                 "SAFETY HALT: verified commit certificates contradict this node's committed chain (sync standard 3.3). \
-                 This node no longer votes, proposes, imports or commits; it serves what it committed. Operator: decide \
-                 which chain is correct, repair this node if it is on the wrong one, then stop it, move the evidence file \
-                 out of the datadir (keep it) and restart"
+                 This node no longer votes, proposes, imports or commits; it serves what it committed. Operator: stop \
+                 every member, leave the directories as they are (delete nothing, put no older copy back, start this key on \
+                 no other directory) and report; the evidence file is moved out of the datadir (keep it) only once it is \
+                 decided which chain goes on (docs/OPERATOR_FAULTS.md, section 11)"
             ),
             Some(crate::safety_halt::SafetyHalt::Unreadable { path, error }) => error!(
                 target: "n42.h2.node",
                 path = %path.display(),
                 %error,
                 "SAFETY HALT: a safety-halt evidence file is present but cannot be read; this node stays halted \
-                 (fail closed). Operator: inspect it, then move it out of the datadir and restart"
+                 (fail closed). Operator: treat it as the halt it stands for (docs/OPERATOR_FAULTS.md, section 11)"
             ),
             None => {}
         }

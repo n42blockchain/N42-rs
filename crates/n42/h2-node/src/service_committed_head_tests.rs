@@ -2039,3 +2039,29 @@ async fn ch_a_start_whose_lock_contradicts_its_committed_head_halts() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A restored lock whose signatures do not verify proves nothing against the
+/// committed head, whatever its view and block; the same lock, right, does.
+#[tokio::test]
+async fn ch_a_restored_lock_that_does_not_verify_never_halts() {
+    let (keys, set) = keys(4);
+    let probe = ruled_in(&keys, &set).await;
+    let blocks = super::net_tests::chain(2);
+    let other = sibling(3, blocks[0].0);
+    for right in [true, false] {
+        let dir = scratch("false-lock");
+        let marker = committed_head_marker::marker_path(&dir);
+        write_marker(&marker, blocks[1].0, commit_qc(&probe, 5, blocks[1].0).0);
+        let signed_over = if right { other.0 } else { B256::repeat_byte(0x5A) };
+        let lock = QuorumCertificate { block_hash: other.0, ..round1_qc(&probe, &set, 8, signed_over) };
+        let mut rig = restarted_without_a_commit(9, lock, &keys, &set).await;
+        for (_, header, _) in &blocks {
+            hold(&rig, header);
+        }
+        rig.svc.engine.note_header_link(other.0, 3, other.1.parent_hash).expect("link");
+        rig.svc = rig.svc.with_committed_head_file(marker);
+        rig.svc.start_committed_head().await;
+        assert_eq!(rig.svc.safety_halt().is_some(), right, "the lock verifies: {right}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -164,6 +164,7 @@ logs an `error` once a minute until the write lands. An exit would let a
 supervisor restart it unhalted.
 
 Operator: do not restart. Fix the datadir's disk, copy the log, report (R10).
+What the halt itself means and what to do with the member: section 11.
 
 ## 6. The restored lock stays below the bundle anchor (exit 1)
 
@@ -429,6 +430,28 @@ Upgrade and downgrade:
 - Do not upgrade a new chain between its first start and its first signature.
 - A new vote log has 20 bytes, not 0: `[ -s vote-log.bin ]` is true from the first
   start on.
+
+## 11. The member is halted by a found fork
+
+`SAFETY HALT: verified commit certificates contradict this node's committed chain …`
+(an `error`, once a minute), with `safety-halt.json` in the
+consensus directory: the member holds two verified certificates for blocks on two chains.
+It gives no vote, commit vote, Timeout, proposal or view report, imports and commits
+nothing, and goes on serving what it committed. A restart changes nothing of this.
+
+Operator:
+
+1. Stop the member, and every other member you run on this chain. Start none again.
+2. Move, change and delete nothing: the consensus directory and the execution layer's
+   directory stay as they are, and no copy is put back.
+3. Copy the logs and `safety-halt.json`.
+4. Report (R10) the line with both blocks, both heights and both views.
+5. Start this key nowhere else: on no other directory and on no other machine.
+
+Nothing else is to be done until the answer to the report is there.
+
+`SAFETY HALT: a safety-halt evidence file is present but cannot be read …`: the halt all
+the same. The line names the file. The same five steps.
 
 ## Exit codes
 

@@ -2312,6 +2312,13 @@ impl ConsensusEngine {
         if self.offer_verified_commits() {
             return Ok(());
         }
+        let done = self.process_event_inner(event);
+        // A certificate this event only verified.
+        self.offer_verified_commits();
+        done
+    }
+
+    fn process_event_inner(&mut self, event: ConsensusEvent) -> ConsensusResult<()> {
         if self.vote_log_retry.is_some() {
             self.retry_vote_log_work()?;
         }
@@ -9182,3 +9189,7 @@ mod timeout_copy_tests;
 #[cfg(test)]
 #[path = "state_machine_timeout_record_tests.rs"]
 mod timeout_record_tests;
+
+#[cfg(test)]
+#[path = "state_machine_found_conflict_tests.rs"]
+mod found_conflict_tests;

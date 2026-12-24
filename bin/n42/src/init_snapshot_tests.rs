@@ -1745,6 +1745,47 @@ fn a_bundle_init_writes_the_committed_head_marker_from_the_verified_anchor() {
     assert!(consensus.join(CONSENSUS_ANCHOR_FILE).exists());
 }
 
+/// `init --bundle --consensus-datadir` over a consensus directory with a
+/// safety halt, or the temporary file of one, leaves that file byte for byte:
+/// the member that starts on the new state is still halted.
+#[test]
+fn a_bundle_init_leaves_a_safety_halt_where_it_is() {
+    let vector = gov5_bundle_vector();
+    let scratch = Scratch::new();
+    let genesis = scratch.path("genesis.json");
+    fs::write(&genesis, serde_json::to_vec(&vector["genesis"]).unwrap()).unwrap();
+    let gov5 = scratch.path("gov5-bundle");
+    fs::create_dir_all(&gov5).unwrap();
+    for (name, bytes) in vector["bundle_files_hex"].as_object().unwrap() {
+        fs::write(gov5.join(name), vector_bytes(bytes)).unwrap();
+    }
+    let consensus = scratch.path("consensus");
+    fs::create_dir_all(&consensus).unwrap();
+    // `n42_h2_node::safety_halt::EVIDENCE_FILE` and its temporary file.
+    let files = [("safety-halt.json", b"{ a halt }".as_slice()), ("safety-halt.json.tmp", b"{ a ha".as_slice())];
+    for (name, bytes) in files {
+        fs::write(consensus.join(name), bytes).unwrap();
+    }
+    let args = InitArgs::parse_from([
+        "init".to_owned(),
+        "--chain".to_owned(),
+        genesis.display().to_string(),
+        "--datadir".to_owned(),
+        scratch.path("datadir").display().to_string(),
+        "--db.max-size".to_owned(),
+        TEST_DB_MAX_SIZE.to_owned(),
+        "--bundle".to_owned(),
+        gov5.display().to_string(),
+        "--consensus-datadir".to_owned(),
+        consensus.display().to_string(),
+    ]);
+    init(args, reth_tasks::Runtime::test()).expect("the bundle imports");
+    assert!(consensus.join(CONSENSUS_ANCHOR_FILE).exists(), "the directory was written to");
+    for (name, bytes) in files {
+        assert_eq!(fs::read(consensus.join(name)).unwrap(), bytes, "{name}");
+    }
+}
+
 /// Review (b): `init --bundle --consensus-datadir` refuses to overwrite a
 /// committed-head marker that is neither the anchor's block nor one of its
 /// ancestors in the anchor's headers (higher, or another chain), before

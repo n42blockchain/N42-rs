@@ -13,7 +13,12 @@
 //! - what the sync importer's record finds
 //!   ([`crate::sync_safety`]): a verified anchor that does not join the
 //!   committed chain, or two verified anchors for different blocks at one
-//!   height or one view.
+//!   height or one view;
+//! - what the committed-head rule finds
+//!   (`n42_h2_consensus::protocol::committed_head`): two verified commits, or
+//!   a commit and a verified lock of its view or a later one, on two chains by
+//!   hash-checked headers, or two commit certificates of one view for two
+//!   blocks.
 //!
 //! A certificate that does not verify, a prepare-domain one, one of a set
 //! this node does not know, or one whose block's height or ancestry is not
@@ -35,11 +40,13 @@
 //! repeated every [`HALT_LOG_EVERY`]; the gauge [`METRIC_SAFETY_HALTED`]
 //! (`reason` = `conflict` | `equivocation`) at 1; and both certificates,
 //! with the headers held for them, written to
-//! `<datadir>/`[`EVIDENCE_FILE`] before anything else happens. gov5 keeps
+//! `<datadir>/`[`EVIDENCE_FILE`] before anything else happens: in the step
+//! that finds them, before a pull is finished, a view entered, a message sent
+//! or a view report answered (`H2Service::halt_on_found_conflict`). gov5 keeps
 //! its halt in memory and relies on its chain refusing the same commit
 //! again after a restart; here the file is the halt: a node that finds it
-//! at start starts halted, and one whose file cannot be read starts halted
-//! too.
+//! at start starts halted, and one whose file cannot be read, or that finds
+//! only the temporary file of its write, starts halted too.
 //!
 //! **Resume** is the operator's act alone, as in gov5 (decide which chain is
 //! right, repair this node's data if it is the wrong one, restart): stop the
@@ -346,6 +353,47 @@ mod tests {
         assert!(check_writable(&evidence_path(&blocker)).is_err(), "a directory that cannot be created refuses");
         std::fs::create_dir_all(path.with_extension("json.probe")).expect("a directory in the way");
         assert!(check_writable(&path).is_err(), "a file that cannot be written refuses");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whatever stands in the evidence's place is a halt, and so is the
+    /// temporary file of a write alone; the line names the file that is there.
+    #[test]
+    fn whatever_stands_in_the_files_place_is_a_halt() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("in-its-place");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = evidence_path(&dir);
+        let begun = path.with_extension("json.tmp");
+        let evidence = SafetyEvidence::new(&halt(), "test", None, |_| None);
+        for case in ["empty", "half written", "not readable", "a directory", "temporary alone", "an empty temporary alone"] {
+            let named = if case.contains("temporary") { &begun } else { &path };
+            match case {
+                "empty" | "an empty temporary alone" => std::fs::write(named, b"").expect("written"),
+                "a directory" => std::fs::create_dir(named).expect("made"),
+                "half written" => std::fs::write(named, b"{\"reason\": \"conf").expect("written"),
+                _ => persist(&path, &evidence).expect("written"),
+            }
+            if case == "not readable" {
+                std::fs::set_permissions(named, std::fs::Permissions::from_mode(0o000)).expect("mode");
+            }
+            if case == "temporary alone" {
+                std::fs::rename(&path, named).expect("renamed");
+            }
+            match load(&path) {
+                Some(SafetyHalt::Unreadable { path, .. }) => assert_eq!(&path, named, "{case}"),
+                other => panic!("{case}: {other:?}"),
+            }
+            if case == "a directory" { std::fs::remove_dir(named) } else { std::fs::remove_file(named) }.expect("gone");
+            assert_eq!(load(&path), None, "{case}: moved away");
+        }
+        // A finished write leaves no temporary file, the start's probe none
+        // that counts.
+        persist(&path, &evidence).expect("written");
+        assert!(!begun.exists());
+        std::fs::remove_file(&path).expect("gone");
+        check_writable(&path).expect("writable");
+        assert_eq!(load(&path), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

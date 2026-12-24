@@ -199,6 +199,9 @@ impl ConsensusEngine {
             });
         }
         self.verify_embedded_qc(&timeout.high_qc)?;
+        if self.offer_verified_commits() {
+            return Ok(true);
+        }
         // AM38 item 1: a verified Timeout QC raises the lock (never lowers
         // it). AM48 1.2: in place only below the view; one at or above it
         // moves the view -- by the TC this Timeout completes (1.3), or by the
@@ -465,6 +468,9 @@ impl ConsensusEngine {
             return Ok(());
         }
         self.verify_embedded_qc(&timeout.high_qc)?;
+        if self.offer_verified_commits() {
+            return Ok(());
+        }
         let collector = if current {
             self.timeout_collector.as_mut()
         } else {
@@ -970,7 +976,11 @@ impl ConsensusEngine {
                 "rejecting timeout with invalid high_qc: {e}");
             e
         })?;
+        if self.offer_verified_commits() {
+            return Ok(());
+        }
 
+        let view_set = self.validator_set_for_view(view);
         let n_validators = view_set.len();
         let quorum_size = view_set.quorum_size();
         let weak_sync_threshold = view_set.fault_tolerance() as usize + 1;
@@ -1135,6 +1145,9 @@ impl ConsensusEngine {
 
         // Verify TC's high_qc signature to prevent injection of forged QCs.
         self.verify_embedded_qc(&nv.timeout_cert.high_qc)?;
+        if self.offer_verified_commits() {
+            return Ok(());
+        }
         self.note_certificate_signers(nv.timeout_cert.view, &nv.timeout_cert.signers);
         self.note_certificate_signers(nv.timeout_cert.high_qc.view, &nv.timeout_cert.high_qc.signers);
 

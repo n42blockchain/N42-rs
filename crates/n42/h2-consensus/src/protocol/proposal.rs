@@ -658,6 +658,9 @@ impl ConsensusEngine {
                     );
                     e
                 })?;
+            if self.offer_verified_commits() {
+                return Ok(());
+            }
             self.note_certificate_signers(proposal.justify_qc.view, &proposal.justify_qc.signers);
         } else if !crate::wire_bridge::is_engine_genesis_qc(&proposal.justify_qc) {
             return Err(ConsensusError::InvalidQC {

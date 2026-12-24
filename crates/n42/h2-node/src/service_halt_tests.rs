@@ -119,6 +119,25 @@ async fn a_verified_commit_of_another_block_at_a_committed_height_halts_the_node
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Without the committed-head rule, too, the halt is on disk when the call
+/// that brought the commit returns, before the engine's outputs are drained.
+#[tokio::test]
+async fn the_committed_chains_own_check_halts_in_the_step_of_the_commit() {
+    let (mut rig, _) = committed_rig().await;
+    let dir = scratch("same-step");
+    let path = crate::safety_halt::evidence_path(&dir);
+    rig.svc = rig.svc.with_safety_halt_file(path.clone());
+    assert!(!rig.svc.engine.committed_head_rule_active());
+    let (theirs, header, _) = sibling_of_three();
+    rig.svc.remember_block(theirs, &header);
+    let qc = commit_qc(&rig, &[0, 1, 2], 5, theirs, theirs);
+    let decide = Decide { view: 5, block_hash: theirs, commit_qc: qc, validator_changes_hash: B256::ZERO };
+    rig.svc.accept_message(ConsensusMessage::Decide(decide));
+    assert!(crate::safety_halt::load(&path).is_some_and(|halt| halt.evidence().is_some()));
+    assert_eq!(rig.svc.voting_halted(), Some("commit_conflict"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn a_commit_that_extends_the_committed_chain_or_cannot_be_placed_does_not_halt() {
     let (mut rig, blocks) = committed_rig().await;

@@ -171,7 +171,9 @@ fn a_log_that_blocks_holds_no_look() {
     let (go_on, wait) = std::sync::mpsc::channel::<()>();
     let (done, ended) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        aside(move || drop(wait.recv()));
+        aside(move || {
+            let _ = wait.recv();
+        });
         aside(|| unreachable!("one at a time"));
         done.send(()).expect("the test waits");
     });

@@ -157,6 +157,20 @@ fn the_kept_places_have_room_for_two_of_the_largest_blocks() {
     }
 }
 
+/// One member holds two of the kept places at most, fewer when there are not
+/// as many, and the rest stay for the others.
+#[test]
+fn one_member_holds_two_of_the_kept_places_at_most() {
+    for (largest, places, held) in [(LARGEST, 16, 2), (48_131_072, 5, 2), (256 << 20, 1, 1)] {
+        let room = RangeRoom::new(largest);
+        let member = PeerId::random();
+        let taken: Vec<_> = std::iter::from_fn(|| ServeSlot::take(&room.kept, member)).take(100).collect();
+        assert_eq!(taken.len(), held, "{largest}");
+        let others: Vec<_> = std::iter::from_fn(|| ServeSlot::take(&room.kept, PeerId::random())).take(100).collect();
+        assert_eq!(others.len(), places - held, "{largest}: for the others");
+    }
+}
+
 /// A peer's byte rate and the length of the bulk read do not end a reply after
 /// one block; the asker's own `max_bytes` does.
 #[tokio::test]

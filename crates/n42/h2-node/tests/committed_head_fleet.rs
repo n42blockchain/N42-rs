@@ -10,7 +10,10 @@
 //! - upgrade in place: members that ran a binary without the rule (no
 //!   `committed-head.bin`) restart on this one -- all four together, then
 //!   one by one -- take C from their checkpoint's verified
-//!   `last_committed_qc`, and the fleet keeps committing: never all waiting.
+//!   `last_committed_qc`, and the fleet keeps committing: never all waiting;
+//! - three of seven that find no commit at all at the same start: no new
+//!   commit is possible until one of them votes again, and an old commit of
+//!   their peers is enough for that.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,14 +49,14 @@ fn attributes(context: ProposalContext) -> Option<PayloadAttributes> {
     })
 }
 
-fn validator_keys() -> (Vec<BlsSecretKey>, ValidatorSet) {
-    let keys: Vec<BlsSecretKey> = (0..VALIDATORS).map(|_| BlsSecretKey::random().expect("bls keygen")).collect();
+fn validator_keys(count: usize) -> (Vec<BlsSecretKey>, ValidatorSet) {
+    let keys: Vec<BlsSecretKey> = (0..count).map(|_| BlsSecretKey::random().expect("bls keygen")).collect();
     let validators: Vec<ValidatorInfo> = keys
         .iter()
         .enumerate()
         .map(|(i, key)| ValidatorInfo { address: Address::with_last_byte(i as u8 + 1), bls_public_key: key.public_key(), p2p_peer_id: None })
         .collect();
-    let set = ValidatorSet::new(&validators, 1);
+    let set = ValidatorSet::new(&validators, (count as u32 - 1) / 3);
     (keys, set)
 }
 
@@ -115,7 +118,7 @@ async fn member(
     engine.enable_h2_v4_signing(identity);
     let mut driver = ExecutionDriver::new(el, head);
     driver.set_last_committed(head);
-    let service = H2Service::new(transport, engine, driver, output_rx, VALIDATORS)
+    let service = H2Service::new(transport, engine, driver, output_rx, set.len() as usize)
         .with_committed_head_rule_for_tests()
         .with_committed_head_file(marker(dir))
         .with_checkpoint(move |engine| store.save(&n42_h2_node::persistence::checkpoint_from(engine)).map_err(|e| e.to_string()))
@@ -167,11 +170,13 @@ fn spawn(index: usize, mut service: H2Service<MockExecutionLayer>, tx: mpsc::Unb
 
 /// Waits until every member in `who` committed `count` more blocks.
 async fn commits(rx: &mut mpsc::UnboundedReceiver<Seen>, who: &[usize], count: usize, budget: Duration) -> bool {
-    let mut seen = [0usize; VALIDATORS];
+    let mut seen = vec![0usize; who.iter().max().map_or(0, |last| last + 1)];
     tokio::time::timeout(budget, async {
         while let Some((index, event)) = rx.recv().await {
             if matches!(event, ServiceEvent::Committed { .. }) {
-                seen[index] += 1;
+                if let Some(seen) = seen.get_mut(index) {
+                    *seen += 1;
+                }
                 if who.iter().all(|&i| seen[i] >= count) {
                     return true;
                 }
@@ -190,7 +195,7 @@ fn drain(rx: &mut mpsc::UnboundedReceiver<Seen>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_profile1_fleet_commits_under_the_rule_and_upgraded_members_without_a_marker_never_all_wait() {
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
-    let (keys, set) = validator_keys();
+    let (keys, set) = validator_keys(VALIDATORS);
     let root = std::env::temp_dir().join(format!("h2-chrule-fleet-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let dirs: Vec<PathBuf> = (0..VALIDATORS).map(|i| root.join(format!("node{i}"))).collect();
@@ -258,6 +263,45 @@ async fn a_profile1_fleet_commits_under_the_rule_and_upgraded_members_without_a_
     for running in handles.into_iter().flatten() {
         let svc = running.stop().await.expect("stops");
         assert!(matches!(svc.committed_head(), CommittedHead::Known { .. }), "C known after the upgrade");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Three of seven start with an unreadable marker and no other source (the
+/// vote record alone): they ask their peers, take an old commit that agrees
+/// with their lock, and the chain goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_of_seven_without_a_committed_head_take_a_peers_commit() {
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
+    const SEVEN: usize = 7;
+    let (keys, set) = validator_keys(SEVEN);
+    let root = std::env::temp_dir().join(format!("h2-chrule-seven-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dirs: Vec<PathBuf> = (0..SEVEN).map(|i| root.join(format!("node{i}"))).collect();
+    let els: Vec<MockExecutionLayer> = (0..SEVEN).map(|_| MockExecutionLayer::new()).collect();
+    let all: Vec<usize> = (0..SEVEN).collect();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    for life in 0..2 {
+        drain(&mut rx);
+        let mut handles = Vec::new();
+        let mut addrs: Vec<libp2p::Multiaddr> = Vec::new();
+        for index in 0..SEVEN {
+            let (svc, addr) = member(index, keys[index].clone(), &set, &addrs, &dirs[index], els[index].clone()).await;
+            addrs.push(addr);
+            handles.push(spawn(index, svc, tx.clone()));
+        }
+        assert!(commits(&mut rx, &all, 3, Duration::from_secs(120)).await, "life {life}: all seven commit");
+        for running in handles {
+            let svc = running.stop().await.expect("stops");
+            assert!(svc.safety_halt().is_none());
+        }
+        for dir in &dirs[..3] {
+            std::fs::write(marker(dir), b"N42CHD02 of a later version").expect("the marker");
+            std::fs::remove_file(dir.join("consensus-checkpoint.json")).expect("the checkpoint");
+            let left = ConsensusStore::open(dir).expect("store").load().expect("the vote record alone").expect("a record");
+            assert_eq!(left.last_committed_qc.view, 0, "no commit left");
+            assert!(left.locked_qc.view > 0, "but the lock");
+        }
     }
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -273,6 +273,50 @@ fn a_vote_log_without_a_checkpoint_still_binds() {
     assert_eq!(recovered.last_committed_qc, QuorumCertificate::genesis());
 }
 
+/// The lock has to be readable beside a commit vote. With a record of the old form without one, and one whose lock
+/// does not decode under a sound checksum, the member signs nothing;
+/// first-round votes alone are no reason.
+/// Checked with and without a checkpoint beside it.
+#[test]
+fn without_a_readable_lock_beside_a_commit_vote_the_member_signs_nothing() {
+    // Whether a member started on `dir` can sign a vote or a proposal.
+    let signs = |dir: &std::path::Path| {
+        let store = ConsensusStore::open(dir).expect("open");
+        store
+            .load()
+            .and_then(|_| store.floor_start(None, n42_h2_node::start_rules::ElHead::GENESIS))
+            .is_ok_and(|floor| !floor.abstains())
+    };
+    let old_form = |vote: u64, commit: u64| {
+        let mut bytes = [vote.to_le_bytes(), commit.to_le_bytes()].concat();
+        bytes.extend_from_slice(&crc32fast_free(&bytes).to_le_bytes());
+        bytes
+    };
+    let broken_lock = {
+        let lock = [0xffu8; 24];
+        let mut bytes = [7u64.to_le_bytes(), 6u64.to_le_bytes()].concat();
+        bytes.extend_from_slice(&(lock.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&lock);
+        bytes.extend_from_slice(&crc32fast_free(&bytes).to_le_bytes());
+        bytes
+    };
+    for (name, bytes, votes) in
+        [("old-commit", old_form(7, 6), false), ("old-round1", old_form(7, 0), true), ("broken", broken_lock, false)]
+    {
+        for with_checkpoint in [false, true] {
+            let dir = TempDir::new(&format!("lock-{name}-{with_checkpoint}"));
+            if with_checkpoint {
+                let store = ConsensusStore::open(&dir.0).expect("open");
+                store.vote_log().expect("log").record_vote(5, &lock_at(4)).expect("record");
+                // No commit vote the log would lack.
+                store.save(&ConsensusCheckpoint { last_commit_voted_view: 0, ..checkpoint(5, 5) }).expect("save");
+            }
+            std::fs::write(dir.0.join("vote-log.bin"), &bytes).expect("write");
+            assert_eq!(signs(&dir.0), votes, "{name}, checkpoint {with_checkpoint}");
+        }
+    }
+}
+
 /// A log written before the lock was recorded is still read.
 #[test]
 fn a_pre_lock_vote_log_is_still_read() {

@@ -400,12 +400,18 @@ this copy does not know. A pull cut off by a crash can print the same line.
 certified one` (profile 1): a proposer sealed a block with a wrong view. The member
 gives no commit vote for that block; nothing is to be done here.
 
-`no vote or proposal: every endorsement waits on the committed head …` (once a
-minute): the member does not know its last committed block, or cannot place it. One
-cause does not end by itself: `committed-head.bin` is more than 1,281 blocks below the
-checkpoint's last commit, or both are 1,281 or more below the execution layer's head. The
-member then gives no vote and no proposal, also after a restart. Operator: keep the
-directory as it is and report it.
+`votes and proposals wait on the committed head …` (an error, once a minute): the
+member does not know its last committed block, or cannot place its lock or a commit
+against it. The line names what it waits on. It asks its peers and its execution layer
+by itself, and any commit that agrees with its lock ends the wait. Operator: keep the
+directory as it is; report it when the line stays while other members commit.
+
+The genesis block is a member's committed head only when its vote record was never lost:
+at a first start with `--consensus.vote-floor 0`, or at a restart with its own whole
+record. A member that lost the record, abstained, or has a floor above 0, and whose files
+and execution layer name no commit, waits for one: it asks its peers every ten seconds,
+signs Timeouts, and votes above its floor once a peer's commit is there. Report it when
+the line stays. Start a new chain with floor 0 on every member, and with no higher one.
 
 Upgrade and downgrade:
 

@@ -973,7 +973,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("deferred     : depth {deferred_execution_depth} (a header carries the result of its ancestor {deferred_execution_depth} blocks back)");
         }
 
-        let mut service = H2Service::new(transport, engine, driver, output_rx, validator_count);
+        let stored = store.is_some();
+        let mut service = H2Service::new(transport, engine, driver, output_rx, validator_count)
+            .with_start_record(n42_h2_node::StartRecord::at_start(
+                floor_start,
+                journal_present,
+                stored,
+                start.anchor_present || start.anchor_read_error.is_some(),
+            ));
         if let Some((qc, headers)) = start.anchor_commit.clone() {
             service = service.with_start_anchor(qc, headers);
         }

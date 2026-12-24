@@ -122,8 +122,10 @@ pub struct StartDecision {
     /// The view the lock was raised to from the `CommitQC` in the journalled
     /// entry certificate, on a start with a journal.
     pub entry_commit_lock: Option<u64>,
-    /// The anchor's `CommitQC` and headers when it was taken (seeded or
-    /// locked): a committed-head source (`H2Service::with_start_anchor`).
+    /// The anchor's `CommitQC` and headers as a committed-head source
+    /// (`H2Service::with_start_anchor`): when it was taken (seeded or
+    /// locked), and at every later start whose journal names no commit,
+    /// once it is bound to this node's chain again.
     pub anchor_commit: Option<(n42_h2_primitives::consensus::QuorumCertificate, Vec<(B256, n42_h2_consensus::N42Header)>)>,
 }
 
@@ -233,6 +235,7 @@ pub async fn decide_start<E: ExecutionLayer>(
         None => (None, None),
     };
     let mut anchor_present = false;
+    let no_commit = checkpoint.is_none() && engine.last_committed_qc().view == 0;
     let mut anchor_read_error = None;
     let mut seed = None;
     let mut bundle_pivot = None;
@@ -254,6 +257,19 @@ pub async fn decide_start<E: ExecutionLayer>(
         if matches!(outcome, AnchorSeed::Seeded { .. } | AnchorSeed::LockedNotEntered { .. }) {
             bundle_pivot = snapshot_head;
             anchor_commit = anchor.as_deref().and_then(|payload| crate::cp1_anchor::anchor_commit(engine, payload));
+        } else if journal_present && no_commit && matches!(outcome, AnchorSeed::LockRaised { .. } | AnchorSeed::NotNeeded { .. }) {
+            // The journal's own votes say nothing about a commit, and the
+            // anchor is one. The execution layer has moved on from the pivot,
+            // so its chain has to hold it.
+            let commit = anchor.as_deref().and_then(|payload| crate::cp1_anchor::anchor_commit(engine, payload));
+            if let Some((qc, headers)) = commit {
+                if anchor_on_chain(el, &qc, &headers, retry).await? {
+                    anchor_commit = Some((qc, headers));
+                } else {
+                    warn!(target: "n42.h2.node", qc_view = qc.view, block = %qc.block_hash,
+                        "the CP1 anchor is not on the execution layer's chain; not a committed-head source");
+                }
+            }
         }
         seed = Some(outcome);
     }
@@ -275,6 +291,36 @@ pub async fn decide_start<E: ExecutionLayer>(
         entry_commit_lock,
         anchor_commit,
     })
+}
+
+/// Whether the execution layer's chain holds the anchor: the highest block
+/// of the anchor's headers, or the parent of the lowest, that the layer
+/// serves (an anchor may certify a block some way above the pivot, and the
+/// layer may not have come further yet); the anchor's block itself for an
+/// anchor without headers.
+async fn anchor_on_chain<E: ExecutionLayer>(
+    el: &E,
+    qc: &n42_h2_primitives::consensus::QuorumCertificate,
+    headers: &[(B256, n42_h2_consensus::N42Header)],
+    retry: StartRetry,
+) -> Result<bool, ElError> {
+    let mut places: Vec<(u64, B256)> = headers.iter().map(|(hash, header)| (header.number, *hash)).collect();
+    match headers.last() {
+        Some((_, lowest)) if headers[0].0 == qc.block_hash => places.push((lowest.number.saturating_sub(1), lowest.parent_hash)),
+        Some(_) => return Ok(false),
+        None => {
+            let block = retry.run("the anchor's block could not be looked up", || el.block_by_hash(qc.block_hash)).await?;
+            let Some(block) = block else { return Ok(false) };
+            places.push((block.header.number, qc.block_hash));
+        }
+    }
+    for (number, hash) in places {
+        let served = retry.run("the anchor's place in the chain could not be looked up", || el.block_by_number(number)).await?;
+        if let Some(block) = served {
+            return Ok(block.header.hash_slow() == hash);
+        }
+    }
+    Ok(false)
 }
 
 /// The execution driver at `start`: its head the start head, its committed

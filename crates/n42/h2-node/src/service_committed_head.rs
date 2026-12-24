@@ -12,14 +12,26 @@
 //!   `<datadir>/committed-head.bin` here before the checkpoint;
 //! - at start: that marker, the checkpoint's `last_committed_qc`, the CP1
 //!   anchor the node was seeded from (with its hash-chained headers);
-//! - at start, only when none of those exists: the `CommitQC` embedded in the
-//!   execution layer's head header (the block it certifies, reached by
-//!   hash-checked parent links; the head itself is only the transport);
+//! - at start: the first `CommitQC` in the headers of the execution layer's
+//!   chain, from its head down (the block it certifies, reached by
+//!   hash-checked parent links; the head itself is only the transport); the
+//!   layer can be far above the files, and is asked again until it answers;
+//! - at start: the lock when it is a `CommitQC`, and the one in the header of
+//!   the lock's block;
 //! - while pulling: a block authenticated below a verified sync anchor.
 //!
-//! C = genesis only on a truly empty store (no marker, no checkpoint view,
-//! no vote, no anchor) whose execution layer is at block 0; otherwise with
-//! no verified source C is unavailable and every endorsement waits.
+//! The highest source is C; a lower one never makes a vote wait, and one on
+//! another chain is a conflict.
+//!
+//! C = genesis when nothing is committed yet: on a truly empty store (no
+//! marker, no checkpoint view, no vote, no anchor) whose execution layer is
+//! at block 0, and on a restart before the first commit, when the vote
+//! record is intact and names no commit, there is no marker and no anchor,
+//! and the execution layer's head is genesis or its chain leads down to it
+//! with no QC in any header ([`StartRecord`]). Never when the key may have
+//! signed more than the directory shows ([`StartRecord::at_start`]). A file that is missing or
+//! cannot be read never makes it genesis: with no verified source C is
+//! unavailable and every endorsement waits.
 //! Different heights on one chain are normal; two verified commits where
 //! neither is an ancestor of the other are a conflict and halt
 //! (`safety-halt.json` first); an undecidable relation waits.
@@ -35,12 +47,121 @@ use n42_h2_primitives::consensus::QuorumCertificate;
 use tracing::{error, info, warn};
 
 use super::{report_engine_error, H2Service, Header};
+use crate::persistence::FloorStart;
 use crate::sync_safety::{Certified, HaltKind, Origin, SyncHalt};
 
 /// How far start-up walks the execution layer's parent links (from a
 /// source down to a lower one, or from the head to the block its QC
 /// certifies).
 const START_WALK: u64 = 1280;
+
+/// How often the execution layer is asked where a commit stands that links do
+/// not join, and a member without a committed head looks for one.
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often such a member asks its peers for their highest commit.
+const ASK_PEERS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What the consensus directory held at start, for the committed head: set by
+/// whoever restored it ([`H2Service::with_start_record`]). The default (no
+/// record, no anchor file) is a node that never ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StartRecord {
+    /// A vote record was there and was restored whole (a damaged one refuses
+    /// the start). It says nothing of a checkpoint that is missing beside it
+    /// (first written with a commit, so "lost" and "never written" look alike:
+    /// the lock in the record still binds).
+    pub intact: bool,
+    /// This key may have signed more than the directory shows: genesis is not
+    /// taken as the committed head, whatever else the start finds.
+    pub lost: bool,
+    /// An anchor file was there, usable or not.
+    pub anchor_file: bool,
+}
+
+impl StartRecord {
+    /// What a start found: `floor` as decided from the disk and the operator's
+    /// flag, `journal` when a vote record was restored, `stored` when the
+    /// member keeps a consensus directory, `anchor_file` as in the field.
+    ///
+    /// | `floor` | the record |
+    /// |---|---|
+    /// | none | whole: it needs no floor |
+    /// | 0 | whole, or new: the operator says that the key never signed |
+    /// | above 0 | may be lost: a floor covers votes no record here shows |
+    /// | abstaining | may be lost: there was no record and no floor |
+    /// | abstaining after a loss | lost |
+    ///
+    /// Without a directory nothing is known to be lost, and nothing is whole.
+    pub const fn at_start(floor: FloorStart, journal: bool, stored: bool, anchor_file: bool) -> Self {
+        let lost = stored
+            && match floor {
+                FloorStart::None | FloorStart::Floor(0) => false,
+                FloorStart::Floor(_) | FloorStart::Abstain | FloorStart::AbstainAfterLoss(_) => true,
+            };
+        Self { intact: stored && journal && !lost, lost, anchor_file }
+    }
+}
+
+/// What the execution layer's chain says about commits, from its head down.
+enum HeadChain {
+    /// It leads down to the genesis block and no header carries a QC.
+    Genesis,
+    /// Its headers carry verified commit QCs, down to a block one of them names.
+    Commit,
+    /// It leads down to the block of a commit already known.
+    Joined,
+}
+
+/// The execution layer's chain could not be judged at the start (its head was
+/// not read, a block not served, no commit within the walk): asked again until
+/// it is, with a growing pause.
+#[derive(Debug)]
+pub(super) struct LayerLook {
+    why: String,
+    /// What the start's files allow when the chain shows no commit.
+    genesis: GenesisRule,
+    pub(super) next: std::time::Instant,
+    pause: std::time::Duration,
+}
+
+/// A chain read down after a start, from the lock's block or a withheld
+/// certificate's, for the commits its headers name. Each header is taken by
+/// its hash, which the header above it (the first: the certificate) names. A
+/// header may name any committed ancestor, so the walk ends at C, at the first
+/// block a header above named, or once a header names its own parent.
+#[derive(Debug)]
+pub(super) struct HeadWalk {
+    from: B256,
+    /// The view of the certificate on `from`.
+    view: u64,
+    /// The next header to read; none once this chain is done.
+    cursor: Option<B256>,
+    /// How many headers it may still read.
+    pub(super) left: u64,
+    /// The peer asked last for a header.
+    asked: Option<super::PeerId>,
+    /// The committed blocks named so far.
+    named: Vec<B256>,
+}
+
+impl HeadWalk {
+    pub(super) const fn new(from: B256, view: u64) -> Self {
+        Self { from, view, cursor: Some(from), left: START_WALK, asked: None, named: Vec::new() }
+    }
+}
+
+/// What a start's files say about genesis as the committed head.
+#[derive(Debug, Clone, Copy)]
+struct GenesisRule {
+    /// The vote record is whole, no file speaks of a commit.
+    nothing_known: bool,
+    /// Nothing was ever written here.
+    store_empty: bool,
+}
+
+/// The longest pause between two looks at the layer's chain.
+const LAYER_PAUSE_MAX: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// M1: how long every endorsement may wait on the committed head before
 /// it is reported, and how often after that.
@@ -62,6 +183,13 @@ impl<E: ExecutionLayer> H2Service<E> {
     #[must_use]
     pub fn with_start_anchor(mut self, qc: QuorumCertificate, headers: Vec<(B256, Header)>) -> Self {
         self.start_anchor = Some((qc, headers));
+        self
+    }
+
+    /// What the consensus directory held at start ([`StartRecord`]).
+    #[must_use]
+    pub const fn with_start_record(mut self, record: StartRecord) -> Self {
+        self.start_record = record;
         self
     }
 
@@ -102,8 +230,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let Err(err) = self.engine.note_header_link(block_hash, header.number, header.parent_hash) {
             report_engine_error(&err, "committed-head link", &mut self.fatal);
         }
-        if let Err(err) = self.engine.note_verified_commit(block_hash, qc) {
-            report_engine_error(&err, "committed-head sync anchor", &mut self.fatal);
+        // The anchor is a verified commit itself, above this block: until the
+        // pull has reached it, only what extends it or the lock's block goes.
+        for commit in [qc.block_hash, block_hash] {
+            if let Err(err) = self.engine.note_verified_commit(commit, qc.clone()) {
+                report_engine_error(&err, "committed-head sync anchor", &mut self.fatal);
+            }
         }
         self.check_committed_head_conflict();
     }
@@ -205,12 +337,22 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         let head = self.engine.committed_head();
         let pending = self.engine.committed_head_pending_commits();
-        let waiting = head == CommittedHead::Unavailable || !pending.is_empty() || self.engine.committed_head_write_blocked();
+        let layer = self.committed_head_layer.as_ref().map(|look| look.why.as_str());
+        let lock_apart = self.engine.lock_not_joined_to_committed_head();
+        let waiting = head == CommittedHead::Unavailable
+            || lock_apart
+            || !pending.is_empty()
+            || layer.is_some()
+            || self.engine.committed_head_write_blocked();
         if !waiting {
             if self.committed_head_wait.take().is_some() {
                 metrics::gauge!(crate::ops::METRIC_COMMITTED_HEAD_WAIT_SECONDS).set(0.0);
             }
             return false;
+        }
+        // A head that moves (a long pull below its anchor) is no stand.
+        if std::mem::replace(&mut self.committed_head_wait_on, head) != head {
+            self.committed_head_wait = None;
         }
         let (since, reported) = *self.committed_head_wait.get_or_insert((now, None));
         let waited = now.saturating_duration_since(since);
@@ -219,9 +361,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             return false;
         }
         self.committed_head_wait = Some((since, Some(now)));
-        error!(target: "n42.h2.node", waited_s = waited.as_secs(), ?head, ?pending,
+        error!(target: "n42.h2.node", waited_s = waited.as_secs(), ?head, ?pending, layer, lock_apart,
             write_blocked = self.engine.committed_head_write_blocked(),
-            "no vote or proposal: every endorsement waits on the committed head (unavailable, a verified commit whose header links never arrived, or a failed marker write)");
+            "votes and proposals wait on the committed head: none known that agrees with the lock, a verified commit whose header never arrived (only a block not shown to extend it waits), an execution layer above the head whose chain could not be judged, a lock whose block is not shown to stand on it, or a failed marker write");
         true
     }
 
@@ -260,10 +402,31 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Fills the header links the committed-head rule lacks to place a
     /// pending commit or judge a held signature, from the headers held here
     /// and the execution layer (hash-checked); a link neither has is asked
-    /// again after a second.
+    /// again after a second, then of the peers too, by hash.
     pub(super) async fn fill_committed_head_links(&mut self) {
         if !self.engine.committed_head_rule_active() || self.safety_halt.is_some() {
             return;
+        }
+        let now = std::time::Instant::now();
+        if self.committed_head_looked.is_none_or(|at| now.saturating_duration_since(at) >= LOOK_EVERY) {
+            self.committed_head_looked = Some(now);
+            // Boxed: rare, and the step's own future stays small.
+            if self.committed_head_lock.is_some() {
+                Box::pin(self.walk_from_lock(now)).await;
+            }
+            if self.committed_head_withheld.is_some() {
+                Box::pin(self.walk_from_withheld(now)).await;
+            }
+            if self.engine.awaits_first_commit() {
+                Box::pin(self.seek_first_commit(now)).await;
+            }
+            if self.committed_head_layer.as_ref().is_some_and(|look| now >= look.next) {
+                Box::pin(self.look_at_layer_again(now)).await;
+            }
+            if !self.engine.committed_head_aside().is_empty() {
+                Box::pin(self.settle_committed_head_aside()).await;
+            }
+            self.say_committed_head();
         }
         for _ in 0..64 {
             let Some(missing) = self.engine.committed_head_missing_link() else {
@@ -282,7 +445,17 @@ impl<E: ExecutionLayer> H2Service<E> {
             match header {
                 Some(header) => self.note_committed_head_link(missing, &header),
                 None => {
-                    self.committed_head_link_miss = Some((missing, std::time::Instant::now()));
+                    let now = std::time::Instant::now();
+                    // Not on the first miss: the block's own body is usually
+                    // on its way.
+                    if self.committed_head_link_miss.is_some_and(|(hash, _)| hash == missing)
+                        && self.catch_up.is_none()
+                        && !self.imported_or_importing(&missing)
+                        && self.ask_all_peers_by_hash(missing, now)
+                    {
+                        info!(target: "n42.h2.node", block = %missing, "a header the committed-head rule lacks; asking peers by hash");
+                    }
+                    self.committed_head_link_miss = Some((missing, now));
                     return;
                 }
             }
@@ -290,6 +463,388 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.committed_head_link_miss = Some((missing, std::time::Instant::now()));
                 return;
             }
+        }
+    }
+
+    /// Verified commits below C that links do not join to it: the execution
+    /// layer's chain says whether they are on C's. Nothing waits for that.
+    async fn settle_committed_head_aside(&mut self) {
+        let CommittedHead::Known { hash, height } = self.engine.committed_head() else {
+            return;
+        };
+        let el = self.driver.execution_layer_arc();
+        for (aside, known) in self.engine.committed_head_aside() {
+            let Some(at) = known else {
+                if let Some(header) = Self::el_header(std::sync::Arc::clone(&el), aside).await {
+                    self.note_committed_head_link(aside, &header);
+                }
+                continue;
+            };
+            if let Some(on_chain) = Self::el_joins(&el, (aside, at), (hash, height)).await {
+                self.engine.settle_committed_head_aside(aside, on_chain);
+            }
+        }
+        self.check_committed_head_conflict();
+    }
+
+    /// Reads the headers from the lock's block down. Votes go by the lock
+    /// meanwhile.
+    async fn walk_from_lock(&mut self, now: std::time::Instant) {
+        let Some(mut walk) = self.committed_head_lock.take() else {
+            return;
+        };
+        let (lock, view) = (self.engine.locked_qc().block_hash, self.engine.locked_qc().view);
+        if walk.from != lock {
+            walk = HeadWalk::new(lock, view);
+        }
+        self.read_headers_down(&mut walk, None, now).await;
+        // A member that waits for a commit looks at a later lock too.
+        if walk.cursor.is_some() || self.engine.awaits_first_commit() {
+            self.committed_head_lock = Some(walk);
+        }
+    }
+
+    /// Reads the headers from a withheld certificate's block down to C or the
+    /// lock's block. It only learns commit QCs: the certificate stays withheld
+    /// and is no reason to vote or propose.
+    async fn walk_from_withheld(&mut self, now: std::time::Instant) {
+        // A commit decided here at or above the certificate's view leaves
+        // nothing to learn below it.
+        let decided = self.engine.last_committed_qc().view;
+        let Some(mut walk) = self.committed_head_withheld.take().filter(|walk| walk.view > decided) else {
+            return;
+        };
+        let lock = self.engine.locked_qc().block_hash;
+        let stop = (lock != walk.from).then_some(lock);
+        self.read_headers_down(&mut walk, stop, now).await;
+        if walk.cursor.is_some() {
+            self.committed_head_withheld = Some(walk);
+        }
+    }
+
+    /// Takes `walk` on, each verified commit QC a source, to its end (see
+    /// [`HeadWalk`]), `stop` or the bound. A header neither here nor
+    /// on the execution layer is asked of one peer at once, and of the next at
+    /// a later look when it has not come.
+    async fn read_headers_down(&mut self, walk: &mut HeadWalk, stop: Option<B256>, now: std::time::Instant) {
+        for _ in 0..64 {
+            let Some(cursor) = walk
+                .cursor
+                .filter(|cursor| walk.left > 0 && *cursor != B256::ZERO && *cursor != self.engine.genesis_block() && Some(*cursor) != stop)
+            else {
+                walk.cursor = None;
+                return;
+            };
+            let header = match self.block_headers.get(&cursor).filter(|header| header.hash_slow() == cursor).cloned() {
+                Some(header) => Some(header),
+                None => Self::el_header(self.driver.execution_layer_arc(), cursor).await,
+            };
+            let Some(header) = header else {
+                // A withheld certificate's own block has its own asking, less
+                // and less often.
+                let asked_for = self.engine.withheld_entry_qc().is_some_and(|qc| qc.block_hash == cursor);
+                if self.catch_up.is_none() && !asked_for && !self.imported_or_importing(&cursor) && self.ask_next_peer_by_hash(cursor, &mut walk.asked, now) {
+                    info!(target: "n42.h2.node", block = %cursor, from = %walk.from, "a header below a certificate is missing after the start; asking a peer by hash");
+                }
+                return;
+            };
+            walk.left -= 1;
+            self.note_committed_head_link(cursor, &header);
+            let reached = matches!(self.engine.committed_head(), CommittedHead::Known { height, .. } if header.number <= height);
+            let mut done = reached || header.number == 0 || walk.named.contains(&cursor);
+            if let Some(qc) = self.header_commit(&header).filter(|_| !done) {
+                if !walk.named.contains(&qc.block_hash) {
+                    self.learn_commit(&qc, "a header below a certificate");
+                }
+                done = qc.block_hash == header.parent_hash;
+                walk.named.push(qc.block_hash);
+            }
+            walk.cursor = (!done).then_some(header.parent_hash);
+        }
+    }
+
+    /// This member started without a commit: any verified commit QC that
+    /// agrees with its lock ends the wait, old or new. Asks the peers for their highest commit, and lets the
+    /// execution layer's chain join what links do not; the headers from the
+    /// lock's block down are read by [`Self::walk_from_lock`].
+    async fn seek_first_commit(&mut self, now: std::time::Instant) {
+        if let Some((commits, lock)) = self.engine.first_commit_undecided() {
+            let el = self.driver.execution_layer_arc();
+            for (hash, height) in commits {
+                if self.lock_joins(&el, lock, (hash, height)).await
+                    && let Err(err) = self.engine.admit_first_commit(hash)
+                {
+                    report_engine_error(&err, "first commit", &mut self.fatal);
+                }
+            }
+        }
+        let due = self.committed_head_asked.is_none_or(|at| now.saturating_duration_since(at) >= ASK_PEERS_EVERY);
+        if due && self.engine.awaits_first_commit() {
+            for peer in self.transport.connected_peer_ids() {
+                if self.transport.speaks_commit_qc(&peer) {
+                    self.committed_head_asked = Some(now);
+                    self.transport.request_commit_qc(peer, n42_h2_net::sync_v11::commit_qc::CommitQcRequest::HIGHEST);
+                }
+            }
+        }
+        if !self.engine.awaits_first_commit() {
+            info!(target: "n42.h2.node", head = ?self.engine.committed_head(), "a verified commit ended the wait for a committed head");
+        }
+        if !self.check_committed_head_conflict()
+            && let Err(err) = self.engine.recheck_committed_head_hold()
+        {
+            report_engine_error(&err, "committed-head hold", &mut self.fatal);
+        }
+    }
+
+    /// The verified `CommitQC` a header carries.
+    fn header_commit(&self, header: &Header) -> Option<QuorumCertificate> {
+        let extra = n42_h2_consensus::header_rules::decode_profile1_extra(&header.extra_data).ok()?;
+        self.engine.decode_commit_qc_strict(&extra.qc).ok()
+    }
+
+    /// A verified commit found outside consensus messages: the lock first (it
+    /// protects the commit whether or not its header is here), then C.
+    fn learn_commit(&mut self, qc: &QuorumCertificate, road: &'static str) {
+        self.adopt_fetched_qc(qc, road, Some(super::SYNC_ANCHOR_DOMAIN));
+        if let Err(err) = self.engine.note_verified_commit(qc.block_hash, qc.clone()) {
+            report_engine_error(&err, "a learnt commit", &mut self.fatal);
+        }
+        self.check_committed_head_conflict();
+    }
+
+    /// The answer to the question for a peer's highest commit. Its headers
+    /// were checked against the QC and each other.
+    pub(super) fn highest_commit_fetched(&mut self, peer: super::PeerId, reply: Result<Vec<u8>, String>) {
+        if !self.engine.awaits_first_commit() || self.safety_halt.is_some() {
+            return;
+        }
+        let request = n42_h2_net::sync_v11::commit_qc::CommitQcRequest::HIGHEST;
+        let checked = match reply.and_then(|payload| n42_h2_net::sync_v11::commit_qc::check_commit_qc(&request, &payload)) {
+            Ok(checked) => checked,
+            Err(reason) => {
+                info!(target: "n42.h2.node", %peer, reason, "no highest commit from this peer");
+                return;
+            }
+        };
+        let n42_h2_consensus::SyncQcVerdict::Anchor(qc) = self.engine.verify_sync_anchor_qc(&checked.qc) else {
+            warn!(target: "n42.h2.node", %peer, "the highest commit a peer named does not verify");
+            return;
+        };
+        for (hash, header) in &checked.headers {
+            self.note_committed_head_link(*hash, header);
+        }
+        info!(target: "n42.h2.node", %peer, view = qc.view, block = %qc.block_hash, "a peer's highest commit");
+        self.learn_commit(&qc, "a peer's highest commit");
+    }
+
+    /// Whether the lock's block descends from `commit` by the execution
+    /// layer's chain: a block of the lock's chain at or above the commit (the
+    /// first one down that the layer's chain holds) and the commit are both on
+    /// it. No bound but the links held.
+    // Shared, the borrow would make the step's future not `Send`.
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    async fn lock_joins(&mut self, el: &std::sync::Arc<E>, lock: B256, commit: (B256, u64)) -> bool {
+        let mut cursor = lock;
+        while let Some((height, parent)) = self.engine.header_link(&cursor).filter(|(height, _)| *height >= commit.1) {
+            if let Some(joined) = Self::el_joins(el, commit, (cursor, height)).await {
+                return joined;
+            }
+            cursor = parent;
+        }
+        false
+    }
+
+    /// Whether the execution layer's chain holds `top` and `low` (each a hash
+    /// and its height): `None` when it does not hold `top` or cannot say.
+    async fn el_joins(el: &std::sync::Arc<E>, low: (B256, u64), top: (B256, u64)) -> Option<bool> {
+        if !Self::el_canonical(el, top.1, top.0).await {
+            return None;
+        }
+        let block = el.block_by_number(low.1).await.ok().flatten()?;
+        Some(block.header.hash_slow() == low.0)
+    }
+
+    /// Reads the execution layer's chain from `head` down to the first block a
+    /// header above names as committed, a block of `known` or genesis: at most
+    /// [`START_WALK`] headers, their links noted. Adds the verified commit QCs
+    /// of the headers to `found`. `Err`: why the chain is not judged.
+    async fn head_chain(&mut self, head: B256, known: &[B256], found: &mut Vec<QuorumCertificate>) -> Result<HeadChain, String> {
+        let genesis = self.engine.genesis_block();
+        let mut cursor = head;
+        // A header that cannot be read hides a commit from the genesis rule,
+        // not the commits below it.
+        let mut unread: Option<String> = None;
+        for _ in 0..START_WALK {
+            if found.iter().any(|qc| qc.block_hash == cursor) {
+                return Self::commit_chain(unread);
+            }
+            if cursor == genesis && genesis != B256::ZERO {
+                return unread.map_or(Ok(HeadChain::Genesis), Err);
+            }
+            let Some(header) = Self::el_header(self.driver.execution_layer_arc(), cursor).await else {
+                return if known.contains(&cursor) {
+                    Ok(HeadChain::Joined)
+                } else {
+                    Err(format!("the execution layer does not serve block {cursor}"))
+                };
+            };
+            self.note_committed_head_link(cursor, &header);
+            let carried = n42_h2_consensus::header_rules::decode_profile1_extra(&header.extra_data)
+                .map_err(|err| err.to_string())
+                .and_then(|extra| if extra.qc.is_empty() { Ok(None) } else { self.engine.decode_commit_qc_strict(&extra.qc).map(Some) });
+            match carried {
+                Ok(Some(qc)) => {
+                    let parent = qc.block_hash == header.parent_hash;
+                    if found.iter().all(|known| known.block_hash != qc.block_hash) {
+                        found.push(qc);
+                    }
+                    if parent {
+                        // Its own link, too.
+                        self.note_el_links(header.parent_hash, header.number - 1, None).await;
+                        return Self::commit_chain(unread);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    unread.get_or_insert_with(|| format!("the QC in the header of block {}: {err}", header.number));
+                }
+            }
+            if known.contains(&cursor) {
+                return Ok(HeadChain::Joined);
+            }
+            if header.number == 0 {
+                return Err(format!("its chain leads down to {cursor}, not to the genesis block"));
+            }
+            cursor = header.parent_hash;
+        }
+        if found.is_empty() { Err(unread.unwrap_or_else(|| format!("no QC in its last {START_WALK} headers"))) } else { Self::commit_chain(unread) }
+    }
+
+    /// The end of [`Self::head_chain`] when a commit was found.
+    fn commit_chain(unread: Option<String>) -> Result<HeadChain, String> {
+        if let Some(why) = unread {
+            error!(target: "n42.h2.node", why, "an unreadable header above the commit the execution layer's chain gives");
+        }
+        Ok(HeadChain::Commit)
+    }
+
+    /// The execution layer's head and what its chain says about commits.
+    async fn read_layer(
+        &mut self,
+        known: &[B256],
+        found: &mut Vec<QuorumCertificate>,
+    ) -> (Option<u64>, Option<(u64, B256)>, Result<HeadChain, String>) {
+        let el = self.driver.execution_layer_arc();
+        match crate::settlement_start::read_el_head(&*el).await {
+            Ok((0, hash)) => (Some(0), Some((0, hash)), Ok(HeadChain::Genesis)),
+            Ok((number, hash)) => (Some(number), Some((number, hash)), self.head_chain(hash, known, found).await),
+            // The layer's height alone decides "at block 0" (a layer that does
+            // not serve its genesis block still reports its height).
+            Err(err) => match el.latest_block_number().await.ok().flatten() {
+                Some(0) => (Some(0), None, Ok(HeadChain::Genesis)),
+                number => (number, None, Err(format!("its head could not be read: {err}"))),
+            },
+        }
+    }
+
+    /// Whether a chain of the layer that could not be judged is still owed:
+    /// at or below C no vote depends on it.
+    const fn layer_owed(&self, number: Option<u64>) -> bool {
+        match (self.engine.committed_head(), number) {
+            (CommittedHead::Known { height, .. }, Some(number)) => number > height,
+            _ => true,
+        }
+    }
+
+    /// Takes genesis as C when the start's files allow it and the layer, at
+    /// `number`, shows a chain without a commit.
+    fn take_genesis(&mut self, rule: GenesisRule, number: Option<u64>) {
+        if (rule.nothing_known || (rule.store_empty && number == Some(0)))
+            && let Err(err) = self.engine.set_committed_head_genesis()
+        {
+            report_engine_error(&err, "committed-head genesis", &mut self.fatal);
+        }
+    }
+
+    /// The start's look at the execution layer's chain once more.
+    async fn look_at_layer_again(&mut self, now: std::time::Instant) {
+        let Some(look) = self.committed_head_layer.take() else {
+            return;
+        };
+        let known = match self.engine.committed_head() {
+            CommittedHead::Known { hash, .. } => vec![hash],
+            CommittedHead::Genesis | CommittedHead::Unavailable => Vec::new(),
+        };
+        let mut found = Vec::new();
+        let (number, _, chain) = self.read_layer(&known, &mut found).await;
+        for qc in &found {
+            self.learn_commit(qc, "the execution layer's chain");
+        }
+        match chain {
+            Ok(HeadChain::Genesis) => self.take_genesis(look.genesis, number),
+            Err(why) if self.layer_owed(number) => {
+                let pause = (look.pause * 2).min(LAYER_PAUSE_MAX);
+                self.committed_head_layer = Some(LayerLook { why, next: now + pause, pause, ..look });
+                return;
+            }
+            Ok(HeadChain::Commit | HeadChain::Joined) | Err(_) => {}
+        }
+        info!(target: "n42.h2.node", el_head = ?number, first_failure = look.why, "the execution layer's chain is judged now");
+        if !self.check_committed_head_conflict()
+            && let Err(err) = self.engine.recheck_committed_head_hold()
+        {
+            report_engine_error(&err, "committed-head hold", &mut self.fatal);
+        }
+    }
+
+    /// Logs the committed head of the start once: when it is known AND the
+    /// execution layer's chain was judged against it, so `pending=0` in this
+    /// line means that nothing is left to wait for.
+    fn say_committed_head(&mut self) {
+        if self.committed_head_said || self.committed_head_layer.is_some() {
+            return;
+        }
+        let pending = self.engine.committed_head_pending();
+        match self.engine.committed_head() {
+            CommittedHead::Unavailable => return,
+            CommittedHead::Known { hash, height } => info!(target: "n42.h2.node", %hash, height, pending, "committed head at start"),
+            head => info!(target: "n42.h2.node", ?head, pending, "committed head at start"),
+        }
+        self.committed_head_said = true;
+    }
+
+    /// Notes the links between the verified sources of a start and down from
+    /// the lock's block, as far as the walk reaches below the highest one.
+    /// What lies deeper is compared on the execution layer's chain
+    /// ([`Self::settle_committed_head_aside`]).
+    async fn link_sources(&mut self, sources: &[(&'static str, QuorumCertificate)]) {
+        let el = self.driver.execution_layer_arc();
+        let mut held = Vec::new();
+        for (what, qc) in sources {
+            if let Some(header) = Self::el_header(std::sync::Arc::clone(&el), qc.block_hash).await {
+                self.note_committed_head_link(qc.block_hash, &header);
+            }
+            match self.engine.header_link(&qc.block_hash).map(|(height, _)| height) {
+                Some(height) => held.push((qc.block_hash, height)),
+                None => error!(target: "n42.h2.node", source = what, view = qc.view, block = %qc.block_hash,
+                    "a verified committed-head source whose header is not here: the lock covers it, it is fetched, and only a vote for a block not shown to extend it waits"),
+            }
+        }
+        let top = held.iter().map(|(_, height)| *height).max().unwrap_or(0);
+        let near = |height: &u64| top - *height <= START_WALK;
+        let lowest = held.iter().map(|(_, height)| *height).filter(near).min().unwrap_or(0);
+        for (hash, height) in held {
+            if near(&height) {
+                self.note_el_links(hash, lowest, None).await;
+            }
+        }
+        // The lock's block (what a leader builds on and a proposal's parent
+        // usually is): held by the execution layer across a restart, its link
+        // is not in memory yet.
+        let lock = self.engine.locked_qc().block_hash;
+        if lock != B256::ZERO {
+            self.note_el_links(lock, lowest, None).await;
         }
     }
 
@@ -329,7 +884,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         }
         let mut sources: Vec<(&'static str, QuorumCertificate)> = Vec::new();
-        let mut store_empty = self.engine.current_view() <= 1
+        let record = self.start_record;
+        let mut marker_file = false;
+        let mut store_empty = !record.anchor_file
+            && !record.lost
+            && self.engine.current_view() <= 1
             && self.engine.last_committed_qc().view == 0
             && self.engine.last_voted_view() == 0
             && self.engine.last_commit_voted_view() == 0;
@@ -337,7 +896,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             match committed_head_marker::read(&path) {
                 Ok(None) => {}
                 Ok(Some(marker)) => {
-                    store_empty = false;
+                    (store_empty, marker_file) = (false, true);
                     match self.engine.decode_commit_qc_strict(&marker.qc) {
                         Ok(qc) if qc.block_hash == marker.hash => sources.push(("marker", qc)),
                         Ok(qc) => error!(target: "n42.h2.node", path = %path.display(), marker = %marker.hash, names = %qc.block_hash,
@@ -347,13 +906,14 @@ impl<E: ExecutionLayer> H2Service<E> {
                     }
                 }
                 Err(err) => {
-                    store_empty = false;
+                    (store_empty, marker_file) = (false, true);
                     error!(target: "n42.h2.node", %err, "committed-head marker unreadable; not a source");
                 }
             }
         }
         let checkpoint = self.engine.last_committed_qc().clone();
-        if checkpoint.view > 0 {
+        let committed_view = checkpoint.view;
+        if committed_view > 0 {
             // Checked once at load (`check_restored_commit`); a checkpoint
             // QC that failed is no source and never reaches sync safety.
             self.check_restored_commit();
@@ -367,7 +927,15 @@ impl<E: ExecutionLayer> H2Service<E> {
                     "the checkpoint's last committed QC does not verify; not a committed-head source"),
             }
         }
-        if let Some((qc, headers)) = self.start_anchor.take() {
+        // A lock that is a CommitQC: a commit the vote record holds, though it
+        // may never have reached the marker or a checkpoint.
+        let lock = self.engine.locked_qc();
+        if lock.view > 0 && sources.iter().all(|(_, qc)| qc.block_hash != lock.block_hash) && self.engine.verify_commit_qc_strict(lock).is_ok() {
+            sources.push(("vote-record", lock.clone()));
+        }
+        let anchor = self.start_anchor.take();
+        let no_anchor = anchor.is_none() && !record.anchor_file;
+        if let Some((qc, headers)) = anchor {
             store_empty = false;
             for (hash, header) in &headers {
                 if header.hash_slow() == *hash
@@ -381,93 +949,91 @@ impl<E: ExecutionLayer> H2Service<E> {
                 Err(err) => error!(target: "n42.h2.node", %err, "the CP1 anchor QC does not verify; not a committed-head source"),
             }
         }
-        let el = self.driver.execution_layer_arc();
-        let el_head = crate::settlement_start::read_el_head(&*el).await.ok();
-        // The layer's height alone decides "at block 0" (a layer that does
-        // not serve its genesis block still reports its height).
-        let el_number = match el_head {
-            Some((number, _)) => Some(number),
-            None => el.latest_block_number().await.ok().flatten(),
+        // The layer may be far above the files (a stop right after a pull):
+        // the commit its chain carries is a source like them. A commit found
+        // there counts beside an unreadable file; genesis needs every one of
+        // these to be in order. A leader may have built on block 1, so at a
+        // restart before the first commit the layer's head can be above it.
+        let genesis = GenesisRule {
+            nothing_known: record.intact && !record.lost && !marker_file && no_anchor && committed_view == 0,
+            store_empty,
         };
-        if sources.is_empty()
-            && let Some((number, head)) = el_head
-            && number > 0
-            && let Some(header) = Self::el_header(self.driver.execution_layer_arc(), head).await
-        {
-            match n42_h2_consensus::header_rules::decode_profile1_extra(&header.extra_data)
-                .map_err(|err| err.to_string())
-                .and_then(|extra| {
-                    if extra.qc.is_empty() {
-                        Err("the head header carries no QC".to_owned())
-                    } else {
-                        self.engine.decode_commit_qc_strict(&extra.qc)
-                    }
-                }) {
-                Ok(qc) => {
-                    // C is the block the QC certifies, reached from the head
-                    // by hash-checked parent links.
-                    self.note_el_links(head, 0, Some(qc.block_hash)).await;
-                    sources.push(("el-head-qc", qc));
-                }
-                Err(err) => warn!(target: "n42.h2.node", number, %err, "the execution layer's head carries no verified CommitQC"),
-            }
+        let known: Vec<B256> = sources.iter().map(|(_, qc)| qc.block_hash).collect();
+        let mut found = Vec::new();
+        let (el_number, el_head, chain) = self.read_layer(&known, &mut found).await;
+        sources.extend(found.into_iter().map(|qc| ("el-chain-qc", qc)));
+        let (mut no_commit, mut unread) = (false, None);
+        match chain {
+            Ok(HeadChain::Genesis) => no_commit = true,
+            Ok(HeadChain::Commit | HeadChain::Joined) => {}
+            Err(why) => unread = Some(why),
         }
-        // Heights and the links between the sources, from the execution
-        // layer (hash-checked).
-        let mut heights = Vec::new();
-        for (_, qc) in &sources {
-            if let Some(header) = Self::el_header(self.driver.execution_layer_arc(), qc.block_hash).await {
-                heights.push(header.number);
-            }
-        }
-        if let Some(&lowest) = heights.iter().min() {
-            for (_, qc) in sources.clone() {
-                self.note_el_links(qc.block_hash, lowest, None).await;
-            }
-        }
-        // The lock's block (what a leader builds on and a proposal's parent
-        // usually is), down to the lowest source: held by the execution
-        // layer across a restart, its link is not in memory yet.
+        // The lock's block carries the commit of a close ancestor.
         let lock = self.engine.locked_qc().block_hash;
-        if lock != B256::ZERO {
-            let down_to = heights.iter().min().copied().unwrap_or(0);
-            self.note_el_links(lock, down_to, None).await;
+        if lock != B256::ZERO
+            && let Some(header) = Self::el_header(self.driver.execution_layer_arc(), lock).await
+            && let Some(qc) = self.header_commit(&header)
+        {
+            sources.push(("lock-header-qc", qc));
         }
+        self.link_sources(&sources).await;
+        // The highest first: it counts, and the others are judged against it.
+        sources.sort_by_key(|(_, qc)| std::cmp::Reverse(qc.view));
         for (what, qc) in &sources {
             info!(target: "n42.h2.node", source = what, view = qc.view, block = %qc.block_hash, "committed-head source verified");
             if let Err(err) = self.engine.note_verified_commit(qc.block_hash, qc.clone()) {
                 report_engine_error(&err, "committed-head source", &mut self.fatal);
             }
         }
-        if sources.is_empty() {
-            if store_empty && el_number == Some(0) {
-                if let Err(err) = self.engine.set_committed_head_genesis() {
-                    report_engine_error(&err, "committed-head genesis", &mut self.fatal);
-                }
-            } else {
-                warn!(target: "n42.h2.node", el_head = ?el_number, store_empty,
-                    "no verified committed head: this node votes and proposes nothing until a verified commit sets it");
-            }
+        self.settle_committed_head_aside().await;
+        self.engine.check_lock_against_committed_head();
+        if sources.is_empty() && no_commit {
+            self.take_genesis(genesis, el_number);
+        }
+        if let Some(why) = unread.filter(|_| self.layer_owed(el_number)) {
+            error!(target: "n42.h2.node", el_head = ?el_number, why, head = ?self.engine.committed_head(),
+                "the execution layer's chain could not be judged against the committed head: votes on it wait, it is asked again");
+            self.committed_head_layer =
+                Some(LayerLook { why, genesis, next: std::time::Instant::now() + LOOK_EVERY, pause: LOOK_EVERY });
+        }
+        if self.engine.committed_head() == CommittedHead::Unavailable {
+            warn!(target: "n42.h2.node", el_head = ?el_number, store_empty, vote_record = record.intact, record_lost = record.lost, marker_file,
+                anchor_file = record.anchor_file, waiting = self.engine.committed_head_pending(),
+                "no verified committed head: this node votes and proposes nothing until a verified commit, old or new, agrees with its lock; it asks its peers");
         }
         if self.check_committed_head_conflict() {
             return;
         }
-        match self.engine.committed_head() {
-            CommittedHead::Known { hash, height } => {
-                info!(target: "n42.h2.node", %hash, height, pending = self.engine.committed_head_pending(), "committed head at start");
-                // The sync importer's record checks against it too, and a pull
-                // takes it as an anchor: whichever peer serves the block, this
-                // node holds its certificate already.
-                if let Some((_, qc)) = sources.iter().find(|(_, qc)| qc.block_hash == hash) {
-                    let mut events = Vec::new();
-                    self.sync_note_commit(Some(height), qc, &mut events);
-                }
-                let held = Self::el_canonical(&self.driver.execution_layer_arc(), height, hash).await;
-                if let Some(number) = if held { Some(height) } else { self.head_below(hash, height, el_head) } {
-                    self.learn_held_commit(number);
-                }
+        // The lock is never below a commit this node holds the QC of.
+        if let Some((what, qc)) = sources.first().filter(|(_, qc)| qc.view > self.engine.locked_qc().view).cloned() {
+            self.adopt_fetched_qc(&qc, what, Some(super::SYNC_ANCHOR_DOMAIN));
+        }
+        if self.engine.committed_head() == CommittedHead::Unavailable
+            && let Err(lock) = self.engine.await_first_commit()
+        {
+            error!(target: "n42.h2.node", view = lock.view, block = %lock.block_hash,
+                "the restored lock does not verify against the validator set of its view; it still binds, and proves nothing");
+        }
+        let lock = self.engine.locked_qc();
+        self.committed_head_lock = Some(HeadWalk::new(lock.block_hash, lock.view));
+        self.committed_head_withheld = self.engine.withheld_entry_qc().map(|qc| HeadWalk::new(qc.block_hash, qc.view));
+        self.say_committed_head();
+        if let CommittedHead::Known { hash, height } = self.engine.committed_head() {
+            let aside = self.engine.committed_head_aside().len();
+            if aside > 0 {
+                warn!(target: "n42.h2.node", aside, "lower committed-head sources not joined to the highest one: it counts, nothing waits for them");
             }
-            head => info!(target: "n42.h2.node", ?head, pending = self.engine.committed_head_pending(), "committed head at start"),
+            // The sync importer's record checks against it too, and a pull
+            // takes it as an anchor: whichever peer serves the block, this
+            // node holds its certificate already.
+            if let Some((_, qc)) = sources.iter().find(|(_, qc)| qc.block_hash == hash) {
+                let mut events = Vec::new();
+                self.sync_note_commit(Some(height), qc, &mut events);
+            }
+            let held = Self::el_canonical(&self.driver.execution_layer_arc(), height, hash).await;
+            if let Some(number) = if held { Some(height) } else { self.head_below(hash, height, el_head) } {
+                self.learn_held_commit(number);
+            }
         }
     }
 }

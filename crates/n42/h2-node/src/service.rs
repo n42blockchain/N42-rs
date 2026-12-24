@@ -812,6 +812,21 @@ pub struct H2Service<E> {
     /// layer did not serve, and when it was asked (asked again after a
     /// second).
     committed_head_link_miss: Option<(B256, std::time::Instant)>,
+    /// When the execution layer was last asked about commits that links do
+    /// not join, and when the peers were last asked for their highest commit
+    /// (a member that started without one).
+    committed_head_looked: Option<std::time::Instant>,
+    committed_head_asked: Option<std::time::Instant>,
+    /// The walk from the lock's block down that the start still owes.
+    committed_head_lock: Option<committed_head::HeadWalk>,
+    /// The same from the block of a certificate withheld at the start.
+    committed_head_withheld: Option<committed_head::HeadWalk>,
+    /// The look at the execution layer's chain the start still owes.
+    committed_head_layer: Option<committed_head::LayerLook>,
+    /// The start's committed head was logged as settled.
+    committed_head_said: bool,
+    /// The committed head the wait being timed began on.
+    committed_head_wait_on: n42_h2_consensus::CommittedHead,
     /// The block the committed-head marker last named (written this run).
     committed_head_marker_written: Option<B256>,
     /// Since when every endorsement has waited on the committed-head rule
@@ -820,6 +835,8 @@ pub struct H2Service<E> {
     /// The CP1 anchor this node was seeded from at start: verified and bound
     /// to the snapshot; its QC and headers, a committed-head source.
     start_anchor: Option<(QuorumCertificate, Vec<(B256, Header)>)>,
+    /// What the consensus directory held at start.
+    start_record: committed_head::StartRecord,
     /// The restored lock's block while it is not held here (see
     /// `service_lock_fetch.rs`).
     restored_lock_block: Option<lock_fetch::LockBlockWish>,
@@ -2574,9 +2591,17 @@ impl<E: ExecutionLayer> H2Service<E> {
             committed_head_file: None,
             committed_head_started: false,
             committed_head_link_miss: None,
+            committed_head_looked: None,
+            committed_head_asked: None,
+            committed_head_lock: None,
+            committed_head_withheld: None,
+            committed_head_layer: None,
+            committed_head_said: false,
+            committed_head_wait_on: n42_h2_consensus::CommittedHead::Unavailable,
             committed_head_marker_written: None,
             committed_head_wait: None,
             start_anchor: None,
+            start_record: committed_head::StartRecord::default(),
             restored_lock_block: None,
             sync_head: None,
             range_buckets: std::collections::HashMap::new(),
@@ -3861,9 +3886,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         self.retry_halt_persist();
         if !self.committed_head_started {
-            self.start_committed_head().await;
+            Box::pin(self.start_committed_head()).await;
         }
-        self.fill_committed_head_links().await;
+        // Boxed: the step future is near the limit of a test thread's stack.
+        Box::pin(self.fill_committed_head_links()).await;
         self.report_committed_head_wait(std::time::Instant::now());
         self.report_checks(std::time::Instant::now());
         self.hold_view_clock_until_meshed();
@@ -10136,6 +10162,22 @@ impl<E: ExecutionLayer> H2Service<E> {
         true
     }
 
+    /// Asks one connected peer for a body by hash, at most once per
+    /// [`BODY_REQUEST_INTERVAL`]: the one after `last`, which then names it.
+    /// Returns whether one was asked now.
+    fn ask_next_peer_by_hash(&mut self, block_hash: B256, last: &mut Option<PeerId>, now: std::time::Instant) -> bool {
+        let mut peers = self.transport.connected_peer_ids();
+        peers.sort_unstable();
+        let next = peers.iter().find(|peer| last.is_some_and(|last| **peer > last)).or_else(|| peers.first()).copied();
+        let Some(peer) = next.filter(|_| self.body_request_due_at(block_hash, now)) else {
+            return false;
+        };
+        *last = Some(peer);
+        self.await_body(block_hash);
+        self.transport.request_block(peer, block_hash);
+        true
+    }
+
     /// Whether a block is imported or on its way to it.
     fn imported_or_importing(&self, block_hash: &B256) -> bool {
         self.imported.contains(block_hash)
@@ -10550,6 +10592,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         request: n42_h2_net::sync_v11::commit_qc::CommitQcRequest,
         reply: Result<Vec<u8>, String>,
     ) {
+        if request.is_highest() {
+            return self.highest_commit_fetched(peer, reply);
+        }
         let Some(c) = self.catch_up.as_ref() else {
             return;
         };
@@ -12185,6 +12230,7 @@ mod checks;
 
 #[path = "service_committed_head.rs"]
 mod committed_head;
+pub use committed_head::StartRecord;
 
 #[path = "service_entry_lock.rs"]
 mod entry_lock;

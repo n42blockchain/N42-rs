@@ -1140,3 +1140,61 @@ fn the_bundles_own_marker_is_no_trace_of_an_earlier_life() {
         }
     }
 }
+
+/// The anchor may certify a block some way above the pivot. A restart before
+/// the layer has come past the pivot still finds the anchor on its chain.
+#[tokio::test]
+async fn an_anchor_above_the_pivot_stays_a_source_while_the_layer_is_at_the_pivot() {
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let (payload, _) = anchor_at(&probe, &keys, &set, PIVOT, PIVOT + 5, 1);
+    let dir = tempfile::tempdir().expect("a dir");
+    std::fs::write(dir.path().join(ANCHOR_QC_FILE), &payload).expect("the bundle's anchor");
+    for (salt, top, given) in [(1, PIVOT, true), (1, PIVOT + 2, true), (1, PIVOT + 5, true), (2, PIVOT, false)] {
+        let (tx, _rx) = mpsc::channel(1024);
+        let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
+            0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx,
+            V + 2, QuorumCertificate::genesis(), QuorumCertificate::genesis(), 0, V + 1, V + 1, Arc::new(OrderLog::default()),
+        );
+        e.enable_h2_v4_signing(ID);
+        let el = el_holding(anchor_low(PIVOT), top, salt);
+        let start = crate::settlement_start::decide_start(&el, &mut e, None, true, Some(dir.path()), fast_retry())
+            .await
+            .expect("a start");
+        assert_eq!(start.anchor_commit.is_some(), given, "salt {salt}, the layer at {top}");
+    }
+}
+
+/// Import, own votes, no commit seen, restart. The anchor is
+/// handed on as a committed-head source although a journal is there; not
+/// once the journal names a commit, and not when the execution layer's chain
+/// does not hold the anchor's pivot.
+#[tokio::test]
+async fn the_anchor_is_a_committed_head_source_until_the_journal_names_a_commit() {
+    let (keys, set) = keys();
+    let (probe, _rx) = engine(&keys, &set, Arc::new(OrderLog::default()));
+    let (payload, _) = anchor(&probe, &keys, &set);
+    let dir = tempfile::tempdir().expect("a dir");
+    std::fs::write(dir.path().join(ANCHOR_QC_FILE), &payload).expect("the bundle's anchor");
+    let top = chain(anchor_low(PIVOT), PIVOT + 1, 1)[0].0;
+    // The own commit vote on the anchor's child put a Round-1 lock above it.
+    let lock = QuorumCertificate { view: V + 1, block_hash: B256::repeat_byte(0x5a), ..QuorumCertificate::genesis() };
+    let commit = QuorumCertificate { view: V + 1, block_hash: B256::repeat_byte(0x5a), ..QuorumCertificate::genesis() };
+    for (what, el, committed, given) in [
+        ("no commit seen", el_holding(anchor_low(PIVOT), PIVOT, 1), QuorumCertificate::genesis(), true),
+        ("another chain", el_holding(anchor_low(PIVOT), PIVOT, 2), QuorumCertificate::genesis(), false),
+        ("a commit in the journal", el_holding(anchor_low(PIVOT), PIVOT, 1), commit, false),
+    ] {
+        let (tx, _rx) = mpsc::channel(1024);
+        let mut e = ConsensusEngine::with_recovered_state_and_vote_log(
+            0, keys[0].clone(), EpochManager::new(set.clone()), 1_000, 4_000, tx,
+            V + 2, lock.clone(), committed, 0, V + 1, V + 1, Arc::new(OrderLog::default()),
+        );
+        e.enable_h2_v4_signing(ID);
+        let start = crate::settlement_start::decide_start(&el, &mut e, None, true, Some(dir.path()), fast_retry())
+            .await
+            .expect("a start");
+        assert_eq!(start.seed, Some(AnchorSeed::NotNeeded { qc_view: V }), "{what}");
+        assert_eq!(start.anchor_commit.as_ref().map(|(qc, _)| (qc.view, qc.block_hash)), given.then_some((V, top)), "{what}");
+    }
+}

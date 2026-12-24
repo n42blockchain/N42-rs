@@ -52,4 +52,4 @@ pub mod body_channel;
 #[cfg(test)]
 mod view1_restart_tests;
 pub use persistence::{ConsensusCheckpoint, ConsensusStore, FileVoteLog, FloorStart, StartPlan, StoreError, VoteFloorRecord, VoteRecord};
-pub use service::{H2Service, ServiceError, ServiceEvent, ProposalContext};
+pub use service::{H2Service, ServiceError, ServiceEvent, ProposalContext, StartRecord};

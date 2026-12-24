@@ -921,6 +921,15 @@ impl ConsensusStore {
         // A lost vote log is the start check's business (`check_start`); the
         // lock and the commit of a checkpoint beside it still count.
         let logged = self.read_log()?;
+        // The 20-byte form carried no lock. Timeouts raised its commit number
+        // only in later forms, so a number above 0 there is a commit vote,
+        // and the lock it was cast under is not on record.
+        if logged.locked_qc.is_none() && logged.last_commit_vote_view > 0 {
+            return Err(StoreError::PartialJournal {
+                dir: self.dir.clone(),
+                reason: "a vote record naming a commit vote without its lock",
+            });
+        }
         let mut checkpoint: ConsensusCheckpoint = match self.read_checkpoint()? {
             Some(checkpoint) => checkpoint,
             None => {

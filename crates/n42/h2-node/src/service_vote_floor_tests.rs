@@ -1241,6 +1241,43 @@ async fn a_stop_during_the_end_is_safe_while_the_last_block_is_absent() {
     }
 }
 
+/// The journal holds a block of view 33, certified there, and the vote log has
+/// entered no such view: the next start abstains and signs nothing. Without the
+/// block the same record is whole, and the member signs.
+#[tokio::test]
+async fn a_journalled_block_above_the_entered_view_makes_the_next_start_abstain() {
+    use crate::persistence::FloorStart;
+    for journalled in [true, false] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut rig, _) = super::view_report_tests::on_a_store(dir.path()).await;
+        rig.svc.engine.set_vote_floor(0).expect("in force");
+        rig.svc.engine.on_timeout().expect("the timer");
+        assert_eq!(signed_since(&mut rig), ["timeout"], "a member that signs");
+        let up = wire_bridge::tc_to_engine(&tc(&rig, 9), 4).expect("translates");
+        rig.svc.engine.adopt_embedded_tc(&up).expect("TC(9)");
+        let mut header = block(1, ID.genesis_hash).1;
+        header.extra_data = n42_h2_consensus::HeaderExtra::for_view(33).encode();
+        let a = header.hash_slow();
+        rig.svc.remember_block(a, &header);
+        rig.svc.remember_body(a, alloy_primitives::Bytes::from(n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None)));
+        if journalled {
+            rig.svc.make_durable_under(a, 33).await;
+        }
+        assert_eq!(rig.svc.block_journal().expect("journal").contains(&a), journalled);
+        assert_eq!(rig.svc.engine.current_view(), 10, "view 33 is not entered");
+        let keys = rig.keys.clone();
+        drop(rig);
+
+        let (mut rig, plan) = started_again(dir.path(), &keys).await;
+        assert_eq!(plan.evidence.stale.is_some(), journalled);
+        assert_eq!(matches!(plan.floor, FloorStart::AbstainAfterLoss(_)), journalled, "{:?}", plan.floor);
+        signed_since(&mut rig);
+        offer_everything(&mut rig, a);
+        let signed: &[&str] = if journalled { &[] } else { &["vote", "timeout", "new view"] };
+        assert_eq!(signed_since(&mut rig), signed, "journalled: {journalled}");
+    }
+}
+
 /// Member 0 on a new store in `dir`, abstaining under the operator's floor of
 /// 32, with the commit of view 33 here.
 async fn ready_under_a_given_floor(dir: &std::path::Path) -> Rig {

@@ -75,15 +75,28 @@ signature, also with `N42_HALT_ON_COMMIT_INVALID=0`. It prints `ERROR        : <
 the record of a committed block that this member's execution layer refused …`, follows the
 chain and serves its peers. No vote floor is written, and one in the command does nothing. A
 start with a handover file or with `--consensus.first-start-head` is refused, and so is an
-export from the directory.
+export from the directory unless the block is named (below).
+
+While it is halted the node goes on looking at messages signed with its own key. One above
+everything it had on record at the halt goes to `own-key.json`, and a further one raises the
+view there. When the halt is over, the member waits for a commit above that view
+(section 10). Two signatures of one view are the halt of that section, beside this one, and
+moving `execution-halt.json` does not end it.
 
 `execution-halt.json` is moved only on the coordinator's written word, after the cause is
 found; `refused-commit.json` stays where it is. The next start then asks the execution layer
-for that block. If its chain holds the block the start prints `execution    : the halt is
-over …`, keeps the record as `refused-commit.json.settled-<n>` and goes on by the member's
+for that block. If its chain holds the block and the layer has executed it itself since the
+last refusal, the start prints `execution    : the halt is over …`, keeps the record as `refused-commit.json.settled-<n>` and goes on by the member's
 own vote record. If not, it writes `execution-halt.json` again and is halted (`EXECUTION
-HALT: execution-halt.json was moved and is written again`). Without an answer of the
+HALT: execution-halt.json was moved and is written again`, with the reason). A layer that was
+filled from a snapshot above the block never executes it and ends nothing in this directory.
+The layer knows its own executions only while its process runs, and the last 4096 of them: do
+not restart it between the execution and the start of the validator. Without an answer of the
 execution layer there is no start.
+
+The other way is a new directory (section 10): on the coordinator's written word the member is
+exported with `h2_handover export … --execution-halt <block hash>`. The hash has to be the one
+on record. The new directory goes on in the halt (`handover-halt.json`).
 
 A `Syncing` answer is not a fault: the block's body has not arrived yet and the
 commit waits for its import. Transport errors are retried as before.
@@ -596,7 +609,8 @@ the member's logs before you let it run.
    refuses a directory with that mark. If the mark cannot be written there is no file: free
    the disk and export again. A member that stopped voting (`voting halted`) because of its
    vote log may be exported, once its process has ended. One with `execution-halt.json` or
-   `refused-commit.json` may not (section 2). The export and the second look hold the old
+   `refused-commit.json` is exported only on the coordinator's written word, with
+   `--execution-halt <block hash>` (section 2). The export and the second look hold the old
    directory as a member does, and are refused while another process has it. The mark
    holds the file. An export made again gives the same file, byte for byte, or none.
 2. Prepare the new directory from a bundle. `h2_handover check --vote-floor <F>` says what
@@ -615,6 +629,19 @@ the member's logs before you let it run.
    directory. Left in the command, they count again while the member waits for the lock's
    block, and are ignored with a warning once its own record has passed F and holds a lock
    not below the handed one.
+
+**The file of a member that had halted on a refused block** names that block and its height
+(`h2_handover check` prints `halted on    : …`). The new directory notes them in
+`handover-halt.json` before anything else and signs nothing, whatever is committed, until one
+of two things is so:
+
+- its bundle's anchor, with a verified commit certificate, is at or above that block on the
+  same chain. The import has checked the bundle's state root against the anchor's header. The
+  start says so: `handover     : the halt on block … is over`;
+- its own execution layer has executed the block after the file was made. Until then the log
+  names the block once a minute.
+
+`handover-halt.json` then goes on as `handover-halt.json.settled`; nobody moves it by hand.
 
 **One file, one new directory.** The file goes only into a new, empty directory, or into
 what a bundle import left and nobody has started. Any other one is refused with nothing

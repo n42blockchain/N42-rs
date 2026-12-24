@@ -612,6 +612,33 @@ pub enum NodeStateError {
         /// The root of the rebuilt tree.
         restored: B256,
     },
+    /// An import into this datadir did not finish, or was refused.
+    #[error("{0}")]
+    ImportUnusable(String),
+    /// The first start after an import found no usable record of the
+    /// imported head's root, so what it loaded cannot be checked.
+    #[error(
+        "the first start after the import of block {number} ({hash}) cannot check the state it loaded: {reason}; \
+         import again into a new empty directory"
+    )]
+    ImportUnchecked {
+        /// The imported head's number.
+        number: u64,
+        /// Its hash.
+        hash: B256,
+        /// Why there is nothing to compare with.
+        reason: String,
+    },
+    /// What an import wrote does not load back as what it imported.
+    #[error("the import of block {number} ({hash}) does not load back from disk: {reason}")]
+    ImportReload {
+        /// The imported head's number.
+        number: u64,
+        /// Its hash.
+        hash: B256,
+        /// What differs.
+        reason: String,
+    },
     /// QMDB history (`N42_QMDB_HISTORY`) is misconfigured or could not be
     /// opened: refused at start rather than run without it.
     #[error("QMDB history: {0}")]
@@ -871,6 +898,8 @@ struct Inner {
     /// ([`QmdbNodeState::expect_head_root`]): the check a restart falls back
     /// on when `forest.roots` has no record of that head.
     head_header_root: std::sync::OnceLock<((u64, B256), B256)>,
+    /// No sign of an import ([`crate::import_sign`]) is left to remove.
+    import_settled: std::sync::atomic::AtomicBool,
     /// What `N42_QMDB_HISTORY` asked for (an unparsable value is refused at
     /// initialisation); overridable before it ([`QmdbNodeState::set_history_mode`]).
     history_mode: Mutex<Result<crate::history::HistoryMode, String>>,
@@ -1454,6 +1483,7 @@ impl QmdbNodeState {
                 persist_holds: Default::default(),
                 occupancy: Default::default(),
                 unchecked_restart: std::sync::OnceLock::new(),
+                import_settled: Default::default(),
                 head_header_root: std::sync::OnceLock::new(),
                 history_mode: Mutex::new(crate::history::HistoryMode::from_env()),
                 #[cfg(feature = "test-hooks")]
@@ -2177,9 +2207,77 @@ impl QmdbNodeState {
         }
     }
 
+    /// Records an imported head's root, durable before the checkpoint a
+    /// start would load. A failure fails the import.
+    fn record_import(&self, head: (u64, B256), root: B256) -> Result<(), NodeStateError> {
+        let roots = self.head_roots_path();
+        std::fs::create_dir_all(&self.inner.dir)
+            .and_then(|()| HeadRoots::write(&roots, &[(head.0, head.1, root)]))
+            .and_then(|()| HeadRoots::sync(&roots))
+            .and_then(|()| crate::import_sign::sync_dir(&self.inner.dir))
+            .map_err(|source| NodeStateError::Io { path: roots, source })
+    }
+
+    /// Drops an import's sign once `head`, a later block, has its own
+    /// record: from then on a restart is one like any other.
+    fn settle_import(&self, head: (u64, B256)) {
+        use crate::import_sign::{read, ImportSign, SIGN_FILE};
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.inner.import_settled.load(Relaxed) {
+            return;
+        }
+        if let Ok(Some(ImportSign::Imported(number, _))) = read(&self.inner.dir) {
+            if head.0 <= number || !matches!(HeadRoots::read(&self.head_roots_path(), head.0, head.1), Ok(Some(_))) {
+                return;
+            }
+            remove_file_logged(self.inner.dir.join(SIGN_FILE));
+        }
+        self.inner.import_settled.store(true, Relaxed);
+    }
+
+    /// Loads what an import wrote back from disk, as a start does, and
+    /// compares it with what was imported: head, root and append position,
+    /// and the root record the first start checks against. The forest in
+    /// memory is dropped first; this state is of no further use after it.
+    pub fn check_import(&self, head: (u64, B256), root: B256, next_slot: u64) -> Result<(), NodeStateError> {
+        *self.lock_as("check_import") = None;
+        let refuse = |reason: String| NodeStateError::ImportReload { number: head.0, hash: head.1, reason };
+        let missing = || refuse("no checkpoint".to_owned());
+        let (at, loaded, position) = if self.inner.entry_file {
+            let ckpt = read_ckpt(&self.ckpt_path())?.ok_or_else(missing)?;
+            let (tree, _) = n42_twig_core::qmdb_compat::QmdbCompatTree::from_entry_file_readonly(
+                &self.entry_file_path(),
+                ckpt.next_slot,
+                &ckpt.active,
+            )
+            .map_err(|error| refuse(error.to_string()))?;
+            ((ckpt.head_number, ckpt.head_hash), B256::from(tree.root()), tree.next_slot())
+        } else {
+            let snapshot = read_snapshot(&self.snapshot_path())?.ok_or_else(missing)?;
+            let root = QmdbForest::from_snapshot(&snapshot)?.root();
+            ((snapshot.head_number, snapshot.head_hash), root, snapshot.tree.next_slot)
+        };
+        if at != head {
+            return Err(refuse(format!("the checkpoint is at block {} ({})", at.0, at.1)));
+        }
+        if position != next_slot {
+            return Err(refuse(format!("the append position is {position}, not {next_slot}")));
+        }
+        if loaded != root {
+            return Err(refuse(format!("the root is {loaded}, not {root}")));
+        }
+        let roots = self.head_roots_path();
+        match HeadRoots::read(&roots, head.0, head.1) {
+            Ok(Some(recorded)) if recorded == root => Ok(()),
+            Ok(recorded) => Err(refuse(format!("{HEAD_ROOTS_FILE} has {recorded:?} for its root, not {root}"))),
+            Err(source) => Err(NodeStateError::Io { path: roots, source }),
+        }
+    }
+
     /// Compares the root of the tree a restart rebuilt at `head` with the
     /// one recorded when that head was persisted: a mismatch fails the
-    /// initialisation, no record skips the check with a warning.
+    /// initialisation, no record skips the check with a warning, except at
+    /// the first start after an import, which is refused.
     fn check_restored_root(&self, head: (u64, B256), restored: B256) -> Result<(), NodeStateError> {
         let path = self.head_roots_path();
         // The record is a check, not state: a file that cannot be read skips
@@ -2191,18 +2289,18 @@ impl QmdbNodeState {
             // No record of this head, but its header carries its root.
             Ok(None) | Err(_) if header_root.is_some() => header_root,
             Ok(None) if !path.exists() => {
-                self.note_unchecked_restart(head, "no forest.roots file (a datadir from before the root check)");
+                self.note_unchecked_restart(head, "no forest.roots file (a datadir from before the root check)")?;
                 None
             }
             Ok(None) => {
                 self.note_unchecked_restart(
                     head,
                     "no whole record of this head in forest.roots (lost in a crash, or its slot overwritten)",
-                );
+                )?;
                 None
             }
             Err(error) => {
-                self.note_unchecked_restart(head, &format!("forest.roots could not be read: {error}"));
+                self.note_unchecked_restart(head, &format!("forest.roots could not be read: {error}"))?;
                 None
             }
         };
@@ -2220,14 +2318,21 @@ impl QmdbNodeState {
     }
 
     /// Marks this run as restarted unchecked ([`Self::unchecked_restart`])
-    /// and says why.
-    fn note_unchecked_restart(&self, head: (u64, B256), reason: &str) {
+    /// and says why; an error at the first start after an import.
+    fn note_unchecked_restart(&self, head: (u64, B256), reason: &str) -> Result<(), NodeStateError> {
+        if matches!(
+            crate::import_sign::read(&self.inner.dir),
+            Ok(Some(crate::import_sign::ImportSign::Imported(number, hash))) if (number, hash) == head
+        ) {
+            return Err(NodeStateError::ImportUnchecked { number: head.0, hash: head.1, reason: reason.to_owned() });
+        }
         warn!(
             target: "n42.qmdb",
             block = head.0, hash = %head.1, path = %self.head_roots_path().display(), reason,
             "the restored QMDB tree is not checked against a recorded root; the heads persisted from now on are recorded",
         );
         let _ = self.inner.unchecked_restart.set(reason.to_owned());
+        Ok(())
     }
 
     fn cursor(&self) -> MutexGuard<'_, PersistCursor> {
@@ -2985,6 +3090,7 @@ impl QmdbNodeState {
         if guard.is_some() {
             return Ok(());
         }
+        crate::import_sign::check_startable(&self.inner.dir).map_err(NodeStateError::ImportUnusable)?;
         let (head_number, head_hash) = head;
         let history_mode = self.checked_history_mode()?;
         if self.inner.entry_file {
@@ -3369,6 +3475,7 @@ impl QmdbNodeState {
         }
         let mut forest = QmdbForest::from_tree(expected_head.0, expected_head.1, tree);
         let mut cursor = self.cursor();
+        self.record_import(expected_head, root)?;
         if self.inner.entry_file {
             let forest = self.adopt_entry_file(forest, &mut cursor)?;
             info!(target: "n42.qmdb", block = expected_head.0, head = %expected_head.1, %root, "restored the QMDB forest from a portable snapshot");
@@ -3421,6 +3528,7 @@ impl QmdbNodeState {
         Self::check_portable_head_and_root(head, root, head, expected_root)?;
         let forest = QmdbForest::from_tree(head.0, head.1, tree);
         let mut cursor = self.cursor();
+        self.record_import(head, root)?;
         let forest = self.adopt_filed_forest(forest, &mut cursor)?;
         info!(target: "n42.qmdb", block = head.0, head = %head.1, %root, "restored the QMDB forest from a streamed portable snapshot");
         *self.lock_as("initialize_from_imported_tree") = Some(self.configured(forest)?);
@@ -3893,6 +4001,8 @@ impl QmdbNodeState {
                                 // cut, so the restart after one is checked.
                                 if let Err(error) = HeadRoots::sync(&self.head_roots_path()) {
                                     warn!(target: "n42.qmdb", %error, "could not sync the persisted QMDB heads' roots; a restart after a power cut may go unchecked");
+                                } else {
+                                    self.settle_import((head_number, head_hash));
                                 }
                                 return Ok(());
                             }

@@ -2552,3 +2552,103 @@ fn a_head_only_a_refused_run_filed_can_be_built_on() {
         file_from_operations_of(&state, 3, 3).unwrap_or_else(|err| panic!("off-lock {offlock}: the head's child: {err}"));
     }
 }
+
+/// The first start after an import must be able to check what it loads: a
+/// missing or unreadable root record is refused. Once the node has recorded a
+/// head of its own, and in a directory without an import's sign, it is the
+/// warning it was.
+#[test]
+fn a_first_start_after_an_import_needs_the_root_record() {
+    use crate::import_sign;
+    for entry_file in [false, true] {
+        let (source, chain, _, head, root) = node_at(&format!("sign-source-{entry_file}"), entry_file, 3);
+        let bytes = source.portable_export(1143, chain.genesis_hash()).expect("export");
+        let dir = scratch(&format!("sign-target-{entry_file}"));
+        let open = || QmdbNodeState::new_with_entry_file(chain.clone(), &dir, entry_file);
+        open().initialize_from_portable(&bytes, 1143, chain.genesis_hash(), (3, head), root).expect("import");
+        import_sign::finish(&dir, (3, head)).expect("sign");
+        let roots = open().head_roots_path();
+        let record = std::fs::read(&roots).expect("the import recorded its root");
+
+        let refused = |what: &str| {
+            let err = open().initialize((3, head)).expect_err(what);
+            assert!(matches!(err, NodeStateError::ImportUnchecked { number: 3, .. }), "{what}: {err}");
+            assert!(err.to_string().contains("new empty directory"), "{what}: {err}");
+        };
+        std::fs::remove_file(&roots).expect("remove");
+        refused("no record");
+        std::fs::write(&roots, vec![0; record.len()]).expect("write");
+        refused("a record of nothing");
+        std::fs::remove_file(&roots).expect("remove");
+        std::fs::create_dir(&roots).expect("unreadable");
+        refused("an unreadable record");
+        std::fs::remove_dir(&roots).expect("remove");
+
+        // No sign: as before.
+        std::fs::remove_file(dir.join(import_sign::SIGN_FILE)).expect("no sign");
+        let unsigned = open();
+        unsigned.initialize((3, head)).expect("a directory without the sign starts");
+        assert!(unsigned.unchecked_restart().is_some());
+        drop(unsigned);
+
+        // The sign stays while the imported head is the newest one recorded.
+        import_sign::finish(&dir, (3, head)).expect("sign");
+        std::fs::write(&roots, &record).expect("the record");
+        let node = open();
+        node.initialize((3, head)).expect("a first start");
+        assert_eq!(node.unchecked_restart(), None);
+        node.settle_through(3, head, std::time::Duration::ZERO).expect("settle");
+        assert!(import_sign::read(&dir).unwrap().is_some(), "still the imported head");
+        node.settle_import((9, B256::repeat_byte(9)));
+        assert!(import_sign::read(&dir).unwrap().is_some(), "no record of that head");
+        let (head4, _) = advance(&node, 4, head);
+        node.settle_through(4, head4, std::time::Duration::ZERO).expect("settle");
+        assert_eq!(import_sign::read(&dir), Ok(None), "the node has a record of its own");
+        drop(node);
+        std::fs::remove_file(&roots).expect("remove");
+        let later = open();
+        later.initialize((4, head4)).expect("a later start warns");
+        assert!(later.unchecked_restart().is_some());
+        drop(later);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// An import's result is compared with what is on disk: head, position, root.
+#[test]
+fn a_reloaded_import_has_the_imported_head_position_and_root() {
+    for entry_file in [false, true] {
+        let (source, chain, _, head, root) = node_at(&format!("reload-source-{entry_file}"), entry_file, 3);
+        let bytes = source.portable_export(1143, chain.genesis_hash()).expect("export");
+        let position = u64::from_le_bytes(bytes[120..128].try_into().expect("the snapshot's next slot"));
+        let dir = scratch(&format!("reload-target-{entry_file}"));
+        let node = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, entry_file);
+        node.initialize_from_portable(&bytes, 1143, chain.genesis_hash(), (3, head), root).expect("import");
+        node.check_import((3, head), root, position).expect("as imported");
+        for (at, root, position, what) in [
+            ((3, head), root, position + 1, "append position"),
+            ((3, head), B256::repeat_byte(9), position, "the root is"),
+            ((4, head), root, position, "the checkpoint is at"),
+        ] {
+            let err = node.check_import(at, root, position).expect_err(what).to_string();
+            assert!(err.contains(what), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Neither an unfinished nor an unreadable import sign lets a start go on.
+#[test]
+fn an_unfinished_import_starts_nothing() {
+    use crate::import_sign;
+    let chain = qmdb_chain();
+    let dir = scratch("unfinished");
+    let start = || QmdbNodeState::new_with_entry_file(chain.clone(), &dir, true).initialize((0, chain.genesis_hash()));
+    import_sign::begin(&dir).expect("begin");
+    assert!(matches!(start(), Err(NodeStateError::ImportUnusable(_))));
+    std::fs::write(dir.join(import_sign::SIGN_FILE), "imported 3").expect("write");
+    assert!(matches!(start(), Err(NodeStateError::ImportUnusable(_))));
+    std::fs::remove_file(dir.join(import_sign::SIGN_FILE)).expect("remove");
+    start().expect("genesis");
+    let _ = std::fs::remove_dir_all(&dir);
+}

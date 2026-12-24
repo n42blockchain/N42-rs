@@ -29,6 +29,7 @@ pub mod chainspec;
 pub mod changes;
 pub mod history;
 pub mod hotstuff;
+pub mod import_sign;
 pub mod node_state;
 mod recovery_frontier;
 pub mod occupancy;

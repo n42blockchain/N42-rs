@@ -973,6 +973,8 @@ pub struct ExecutionDriver<E> {
     commits_refused: u64,
     /// The first commit forkchoice refused as Invalid, if any.
     first_commit_refusal: Option<CommitRefusal>,
+    /// The last one.
+    last_commit_refusal: Option<CommitRefusal>,
     /// The commit that goes next (see [`PendingCommit`]).
     commit_pending: Option<PendingCommit>,
     /// The order the driver first heard each block's commit in, so a commit
@@ -1231,6 +1233,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             commit_retry: None,
             commits_refused: 0,
             first_commit_refusal: None,
+            last_commit_refusal: None,
             commit_pending: None,
             commit_orders: HashMap::new(),
             commit_order_seen: std::collections::VecDeque::new(),
@@ -3819,13 +3822,13 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                     // about it (stop voting, `N42_HALT_ON_COMMIT_INVALID`) is
                     // the service's decision, not the driver's.
                     self.commits_refused = self.commits_refused.saturating_add(1);
-                    if self.first_commit_refusal.is_none() {
-                        self.first_commit_refusal = Some(CommitRefusal {
-                            block_hash,
-                            number: self.payloads.get(&block_hash).map(|p| p.payload.block_number()),
-                            validation_error: validation_error.to_string(),
-                        });
-                    }
+                    let refusal = CommitRefusal {
+                        block_hash,
+                        number: self.payloads.get(&block_hash).map(|p| p.payload.block_number()),
+                        validation_error: validation_error.to_string(),
+                    };
+                    self.first_commit_refusal.get_or_insert_with(|| refusal.clone());
+                    self.last_commit_refusal = Some(refusal);
                     error!(
                         target: "n42.h2.el",
                         block = ?block_hash,
@@ -3971,6 +3974,11 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// where this node's execution layer diverged from consensus.
     pub const fn first_commit_refusal(&self) -> Option<&CommitRefusal> {
         self.first_commit_refusal.as_ref()
+    }
+
+    /// The last one.
+    pub const fn last_commit_refusal(&self) -> Option<&CommitRefusal> {
+        self.last_commit_refusal.as_ref()
     }
 
     /// Drops what a committed block no longer needs: it will never be

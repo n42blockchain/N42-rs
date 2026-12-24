@@ -9880,6 +9880,17 @@ impl<E: ExecutionLayer> H2Service<E> {
             .is_some_and(|leader| n42_h2_consensus::verify_seal(header, &leader).is_ok())
     }
 
+    /// At an orderly stop: the lock goes to the disk, where the next signature
+    /// would have taken it. A halted node writes what of its halt is not there
+    /// yet and nothing else: its directory stays as the halt found it.
+    pub fn write_lock_at_stop(&mut self) -> Result<(), String> {
+        if self.check_committed_head_conflict() {
+            self.persist_halt();
+            return if self.halt_unpersisted.is_some() { Err("the safety halt's evidence is not on the disk".to_owned()) } else { Ok(()) };
+        }
+        self.engine.write_lock().map_err(|error| error.to_string())
+    }
+
     /// Writes the checkpoint, when the node keeps one. It ends no abstention:
     /// that is for [`Self::secure_collected_floor`] alone.
     fn write_checkpoint(&mut self) -> Result<(), String> {

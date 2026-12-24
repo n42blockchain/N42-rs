@@ -57,7 +57,7 @@ alloy-signer-local.workspace = true
 # recover with. 0.33 (reth v2.11.0's workspace version) rerandomises its global context on every
 # signature, which would change the flood's own supply ceiling between A/B legs.
 secp256k1 = { package = "secp256k1", version = "0.30", default-features = false, features = ["global-context", "recovery", "std"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "test-util"] }
 futures.workspace = true
 hex.workspace = true
 sha2.workspace = true

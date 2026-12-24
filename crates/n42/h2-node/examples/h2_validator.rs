@@ -109,6 +109,49 @@ fn reconcile_profile(frame_blocks: bool) {
     unsafe { n42_env::profile::reconcile_and_report("h2_validator", features) };
 }
 
+/// How long an orderly stop may take.
+const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Ends this process by `signal`, whose action is the default one again: the
+/// parent sees the signal and no exit code. Takes no lock of the standard
+/// output.
+fn end_by(signal: i32) -> ! {
+    // SAFETY: plain calls without pointers; `_exit` is for the case that the
+    // signal is blocked.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+        libc::_exit(128 + signal)
+    }
+}
+
+/// Hands on the first SIGTERM or SIGINT. The second one, or [`STOP_LIMIT`]
+/// after the first, ends the process at once: on a thread of its own, whatever
+/// the others wait for.
+fn watch_for_a_stop() -> std::io::Result<tokio::sync::mpsc::UnboundedReceiver<i32>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (first, seen) = tokio::sync::mpsc::unbounded_channel();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let (mut terminate, mut interrupt) = {
+        let _entered = runtime.enter();
+        (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?)
+    };
+    std::thread::Builder::new().name("stop".to_owned()).spawn(move || {
+        runtime.block_on(async move {
+            let mut next = async || {
+                tokio::select! {
+                    _ = terminate.recv() => libc::SIGTERM,
+                    _ = interrupt.recv() => libc::SIGINT,
+                }
+            };
+            let signal = next().await;
+            let _ = first.send(signal);
+            end_by(tokio::time::timeout(STOP_LIMIT, next()).await.unwrap_or(signal))
+        })
+    })?;
+    Ok(seen)
+}
+
 // The validator's whole service future is built on the main thread once; its
 // ~570 KB frame lives for the process and the main thread's stack holds it.
 #[allow(clippy::large_stack_frames)]
@@ -1267,9 +1310,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        let mut stop = watch_for_a_stop()?;
         println!("running…\n");
         loop {
-            let events = match service.step().await {
+            let stepped = tokio::select! {
+                biased;
+                Some(signal) = stop.recv() => Err(signal),
+                stepped = service.step() => Ok(stepped),
+            };
+            let stepped = match stepped {
+                Ok(stepped) => stepped,
+                // An orderly stop: the process ends by the signal, as it does
+                // without one.
+                Err(signal) => {
+                    match service.write_lock_at_stop() {
+                        Ok(()) => println!("stopping     : what a stop writes is on the disk"),
+                        Err(err) => eprintln!("stopping     : not everything is on the disk: {err}"),
+                    }
+                    end_by(signal);
+                }
+            };
+            let events = match stepped {
                 Ok(events) => events,
                 // A validator that cannot record its votes must not keep
                 // voting. Exit non-zero so the supervisor (systemd,

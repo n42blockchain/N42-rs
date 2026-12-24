@@ -826,3 +826,128 @@ async fn headers_nothing_waits_for_come_after_the_missed_ones() {
 #[path = "service_other_chain_tests.rs"]
 mod other_chain;
 use other_chain::logged;
+
+/// The member 0 on the consensus files of `dir`, in the view they name, block 1
+/// committed in view 2 by its rule, as its marker would have it.
+async fn on_disk(keys: &[BlsSecretKey], set: &ValidatorSet, dir: &std::path::Path) -> Rig {
+    let store = crate::persistence::ConsensusStore::open(dir).expect("store");
+    let log: Arc<dyn VoteLogWriter> = Arc::new(store.vote_log().expect("vote log"));
+    let mut rig = node_in_with_vote_log(keys, set, 0, None, log.clone()).await;
+    if let Some(kept) = store.load().expect("readable") {
+        let (tx, rx) = mpsc::channel(256);
+        let mut engine = n42_h2_consensus::ConsensusEngine::with_recovered_state_and_vote_log(
+            0,
+            keys[0].clone(),
+            n42_h2_consensus::EpochManager::new(set.clone()),
+            1_000,
+            4_000,
+            tx,
+            kept.view,
+            kept.locked_qc,
+            kept.last_committed_qc,
+            kept.consecutive_timeouts,
+            kept.last_voted_view,
+            kept.last_commit_voted_view,
+            log,
+        );
+        engine.enable_h2_v4_signing(ID);
+        engine.set_genesis_block(ID.genesis_hash);
+        rig.svc.engine = engine;
+        rig.svc.outputs = rx;
+    }
+    rig.svc = rig.svc.with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1);
+    let (hash, header, _) = block(1, ID.genesis_hash);
+    rig.svc.engine.note_header_link(hash, 1, header.parent_hash).expect("link");
+    let qc = commit_qc(&rig, 2, hash);
+    rig.svc.engine.note_verified_commit(hash, qc).expect("commit");
+    rig
+}
+
+/// The stop of a halted member whose halt is not on the disk yet: that is tried
+/// once more, and the lock on the disk stays the one of before.
+#[tokio::test]
+async fn a_halted_member_writes_its_halt_and_no_lock_at_a_stop() {
+    fn fails(_: &std::path::Path, _: &crate::safety_halt::SafetyEvidence) -> std::io::Result<()> {
+        Err(std::io::Error::other("injected"))
+    }
+    let (keys, set) = keys(4);
+    let dir = std::env::temp_dir().join(format!("n42-found-stop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let path = crate::safety_halt::evidence_path(&dir);
+    let mut rig = on_disk(&keys, &set, &dir).await;
+    rig.svc = rig
+        .svc
+        .with_safety_halt_file(path.clone())
+        .with_safety_halt_persist_for_tests(fails)
+        .with_halt_persist_retry_for_tests(Duration::from_secs(3_600));
+    let (_, mut header, _) = block(1, ID.genesis_hash);
+    header.timestamp += 1;
+    let theirs = header.hash_slow();
+    rig.svc.remember_block(theirs, &header);
+    let qc = commit_qc(&rig, 4, theirs);
+    rig.svc.accept_message(decide(qc));
+    assert!(rig.svc.safety_halt().is_some() && crate::safety_halt::load(&path).is_none());
+    assert!(rig.svc.write_lock_at_stop().is_err(), "the disk is still sick");
+    rig.svc = rig.svc.with_safety_halt_persist_for_tests(crate::safety_halt::persist);
+    rig.svc.write_lock_at_stop().expect("written");
+    assert!(crate::safety_halt::load(&path).is_some_and(|halt| halt.evidence().is_some()));
+    drop(rig);
+    let kept = crate::persistence::ConsensusStore::open(&dir).expect("store").load().expect("readable");
+    assert!(kept.is_none_or(|kept| kept.locked_qc.view < 2), "no lock is written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A commit learned without its header, and then a kill. What was signed after
+/// it, of whatever kind, went out with the lock on the disk: the member votes for
+/// no block beside that commit. An orderly stop writes the lock too. With
+/// nothing signed the member goes on as if it had never heard of the commit, and
+/// takes it when it comes again.
+#[tokio::test]
+async fn a_lock_learned_is_on_the_disk_before_the_next_signature_and_at_a_stop() {
+    let (keys, set) = keys(4);
+    let known = B256::repeat_byte(0x4b);
+    let beside = B256::repeat_byte(0x2b);
+    let (one, ..) = block(1, ID.genesis_hash);
+    for (last, written) in [("a Timeout", true), ("a view report", true), ("a stop", true), ("nothing", false)] {
+        let dir = std::env::temp_dir().join(format!("n42-found-lock-{}-{}", last.len(), std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let mut rig = on_disk(&keys, &set, &dir).await;
+        let entered = tc(&rig, 4, QuorumCertificate::genesis());
+        rig.svc.engine.adopt_embedded_tc(&entered).expect("view 5");
+        let qc = commit_qc(&rig, 4, known);
+        rig.svc.engine.note_verified_commit(known, qc.clone()).expect("a commit without its header");
+        match last {
+            "a Timeout" => rig.svc.engine.on_timeout().expect("a Timeout"),
+            "a view report" => assert!(rig.svc.engine.view_report(B256::repeat_byte(1)).is_some(), "a report"),
+            "a stop" => rig.svc.write_lock_at_stop().expect("written"),
+            _ => {}
+        }
+        drop(rig);
+
+        let mut rig = on_disk(&keys, &set, &dir).await;
+        assert_eq!(rig.svc.engine.persistable_lock().view, if written { 4 } else { 2 }, "{last}");
+        let view = (6..10).find(|view| rig.svc.engine.leader_of_view(*view) != 0).expect("a view of another leader");
+        let entered = tc(&rig, view - 1, QuorumCertificate::genesis());
+        rig.svc.engine.adopt_embedded_tc(&entered).expect("a later view");
+        assert_eq!(rig.svc.engine.current_view(), view, "{last}");
+        while rig.svc.outputs.try_recv().is_ok() {}
+        rig.svc.engine.note_header_link(beside, 2, one).expect("link");
+        rig.svc.engine.remember_header_view(beside, view);
+        rig.svc.engine.remember_parent(beside, one);
+        let message = proposal(&rig, view, beside, commit_qc(&rig, 2, one));
+        let _ = rig.svc.engine.process_event(ConsensusEvent::Message(message));
+        rig.svc.engine.process_event(ConsensusEvent::BlockImported(beside)).expect("the import");
+        rig.svc.engine.process_event(ConsensusEvent::BlockDurable(beside)).expect("durable");
+        let votes = std::iter::from_fn(|| rig.svc.outputs.try_recv().ok())
+            .filter(|out| matches!(out, EngineOutput::SendToValidator(_, ConsensusMessage::Vote(vote)) if vote.block_hash == beside))
+            .count();
+        assert_eq!(votes, usize::from(!written), "{last}");
+        if !written {
+            rig.svc.engine.note_verified_commit(known, qc).expect("the commit again");
+            assert!(matches!(rig.svc.engine.committed_head_child_verdict(beside), n42_h2_consensus::ChVerdict::Wait(_)), "held");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

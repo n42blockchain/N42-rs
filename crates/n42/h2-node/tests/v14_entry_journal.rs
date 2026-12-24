@@ -151,6 +151,15 @@ impl VoteLogWriter for CrashLog {
     fn record_collected_floor(&self, floor: u64) -> ConsensusResult<()> {
         self.op(|| self.inner.record_collected_floor(floor))
     }
+    fn record_given_floor(&self, floor: u64) -> ConsensusResult<()> {
+        self.op(|| self.inner.record_given_floor(floor))
+    }
+    fn record_own_key(&self, record: &n42_h2_consensus::OwnKeyRecord) -> ConsensusResult<()> {
+        self.op(|| self.inner.record_own_key(record))
+    }
+    fn record_floor_barred(&self) -> ConsensusResult<()> {
+        self.op(|| self.inner.record_floor_barred())
+    }
 }
 
 fn configure(e: &mut ConsensusEngine) {

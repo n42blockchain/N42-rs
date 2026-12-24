@@ -1,8 +1,9 @@
 // Copyright (c) 2017-2025 N42 Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The end of an abstention under a collected vote floor, for the running
-//! node and on the disk in one (`n42_h2_consensus::protocol::vote_floor`).
+//! The end of an abstention under a collected or a given vote floor, for the running
+//! node and on the disk in one (`n42_h2_consensus::protocol::vote_floor`). Under a
+//! handed floor the lock in force takes the place of the commit in all of this.
 //!
 //! 1. A commit is above the floor, its block is durable here and proven so with
 //!    every ancestor. Later commits, whose blocks may be on their way, change
@@ -46,7 +47,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// that is asked for here. Nothing on a member without a collected floor.
     /// Returns whether anything moved: events were taken, or the abstention ended.
     pub(super) async fn secure_collected_floor(&mut self, events: &mut Vec<ServiceEvent>) -> Result<bool, ServiceError> {
-        if self.engine.collected_floor().is_none_or(|floor| self.engine.last_committed_qc().view <= floor) {
+        self.engine.record_floor_bar();
+        let by_lock = self.engine.waits_for_handed_lock();
+        if !by_lock && self.engine.collected_floor().is_none_or(|floor| self.engine.last_committed_qc().view <= floor) {
             self.floor_mark = None;
             return Ok(false);
         }
@@ -68,19 +71,21 @@ impl<E: ExecutionLayer> H2Service<E> {
         // The mark lies behind the commit that the try began with. Later ones
         // take nothing from it, so a chain that goes on does not hold it up. A
         // floor that has risen over that commit needs another, and a new mark.
-        let (mut view, mut block) = self.floor_try.filter(|_| marked).unwrap_or(lowest);
-        let mut marked = marked;
+        // A lock is asked for as it is now: a later one keeps the mark, and none
+        // of its marks counts for a commit.
+        let mut marked = marked && (by_lock || self.floor_try.is_some());
+        let (mut view, mut block) = self.floor_try.filter(|_| marked && !by_lock).unwrap_or(lowest);
         self.floor_mark = None;
         self.floor_tried = Some(now);
         if !self.is_secured(view, block).await {
             // The next one may be proven without it. No mark lies behind that one.
-            let Some(next) = self.commit_to_secure_above(view) else { return Ok(false) };
+            let Some(next) = self.commit_to_secure_above(view).filter(|_| !by_lock) else { return Ok(false) };
             if !self.is_secured(next.0, next.1).await {
                 return Ok(false);
             }
             ((view, block), marked) = (next, false);
         }
-        self.floor_try = Some((view, block));
+        self.floor_try = (!by_lock).then_some((view, block));
         let mut moved = false;
         if !marked {
             let (all, took) = self.take_what_arrived(events).await?;
@@ -99,16 +104,30 @@ impl<E: ExecutionLayer> H2Service<E> {
                 return Ok(moved);
             }
         }
+        // A message of this key from elsewhere: from now on a commit is needed.
+        if self.engine.waits_for_handed_lock() != by_lock {
+            return Ok(moved);
+        }
         Ok(self.end_by(view, block).await || moved)
     }
 
     /// Ends the abstention by the commit of `block` in `view`, once all that had
-    /// arrived is handled. Returns whether it ended.
+    /// arrived is handled, or by the lock in force, which may be a later one than
+    /// that by now. Returns whether it ended.
     pub(super) async fn end_by(&mut self, view: u64, block: B256) -> bool {
         if !self.waiting_blocks_are_covered() {
             warn!(target: "n42.h2.node", view, "too many certificates of waiting blocks do not verify; this member goes on abstaining");
             return false;
         }
+        let (view, block) = if self.engine.waits_for_handed_lock() {
+            let Some(lock) = self.commit_to_secure() else {
+                self.floor_mark = Some(Instant::now());
+                return false;
+            };
+            lock
+        } else {
+            (view, block)
+        };
         // What was taken may have raised the floor over this commit or given it
         // up, and a commit among it prunes the journal.
         if !self.is_secured(view, block).await {
@@ -136,8 +155,9 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// Whether `block`, committed in `view`, is above the floor and durable here
     /// with its ancestors, for the engine and as the journal and the execution
-    /// layer are now. A record that the journal lacks is written once more.
-    /// Takes no message.
+    /// layer are now. A record that the journal lacks is written once more. Of
+    /// the lock beside a handed floor also that its chain contains the commits it
+    /// is compared with. Takes no message.
     async fn is_secured(&mut self, view: u64, block: B256) -> bool {
         if self.engine.collected_floor_secured_by(view, &block).is_none() {
             self.make_durable(block).await;
@@ -154,9 +174,14 @@ impl<E: ExecutionLayer> H2Service<E> {
             proof = self.proven_durable(block).await;
         }
         if let Err(reason) = proof {
-            debug!(target: "n42.h2.node", view, %block, reason, "the commit above the collected vote floor does not end the abstention yet");
+            debug!(target: "n42.h2.node", view, %block, reason, "the certificate that the vote floor waits for does not end the abstention yet");
+            return false;
         }
-        proof.is_ok()
+        if self.engine.waits_for_handed_lock() && !self.lock_contains_the_commit(block).await {
+            self.say_lock_not_compared(view, block);
+            return false;
+        }
+        true
     }
 
     /// `block` or its nearest ancestor without a record in the journal: what is
@@ -253,9 +278,10 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// The lowest commit above the floor whose block is imported, when
     /// [`Self::secure_collected_floor`] has work with it: a later one stands on
-    /// its block. The last commit counts beside the kept ones, whether it found
-    /// a place or not. Not before the last commit's own checkpoint went through,
-    /// and not while blocks of a pull wait that nobody has looked at.
+    /// its block. The last commit counts beside the kept ones
+    /// ([`n42_h2_consensus::ConsensusEngine::on_placed_chain`]). Not before the last commit's own checkpoint went through,
+    /// not while blocks of a pull wait that nobody has looked at, and never on a
+    /// halted member. Beside a handed floor it is the lock in force.
     pub(super) fn commit_to_secure(&self) -> Option<(u64, B256)> {
         self.commit_to_secure_above(0)
     }
@@ -263,14 +289,24 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// The same among the commits above `view`.
     fn commit_to_secure_above(&self, view: u64) -> Option<(u64, B256)> {
         let floor = self.engine.collected_floor()?.max(view);
-        let last = (self.engine.last_committed_qc().view, self.engine.last_committed_qc().block_hash);
-        if self.checkpointed != Some(last) || self.blocks_of_a_pull_wait() || self.safety_halt.is_some() {
+        if self.blocks_of_a_pull_wait() || self.is_halted() {
             return None;
         }
-        // PLACED-CHAIN: each commit noted here is carried out. Where a commit can
-        // be held until its place on the committed chain is known, only one on
-        // that chain may pass this filter.
-        self.floor_commits.iter().copied().chain([last]).find(|(view, block)| *view > floor && self.imported.contains(block))
+        if self.engine.waits_for_handed_lock() {
+            let lock = self.engine.locked_qc();
+            return Some((lock.view, lock.block_hash)).filter(|(at, block)| *at >= view && self.imported.contains(block));
+        }
+        let last = (self.engine.last_committed_qc().view, self.engine.last_committed_qc().block_hash);
+        if self.checkpointed != Some(last) {
+            return None;
+        }
+        // A commit whose place on the committed chain is not shown is not carried
+        // out: it ends nothing until the headers show it there.
+        self.floor_commits
+            .iter()
+            .copied()
+            .chain([last])
+            .find(|(view, block)| *view > floor && self.imported.contains(block) && self.engine.on_placed_chain(*block))
     }
 
     pub(super) fn blocks_of_a_pull_wait(&self) -> bool {

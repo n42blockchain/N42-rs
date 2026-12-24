@@ -817,6 +817,8 @@ pub struct H2Service<E> {
     /// The work on a held-back entry certificate's block
     /// (`Self::recheck_withheld_entry`).
     withheld_entry: entry_lock::WithheldEntry,
+    /// The work on a handed lock's block (`Self::feed_handed_lock`).
+    handed: handover::Handed,
     /// Commits decided before this node held their block's header: checked
     /// against the committed chain once the header arrives (bounded).
     unchecked_commits: std::collections::HashMap<B256, QuorumCertificate>,
@@ -2675,6 +2677,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             durability_retry: None,
             durability_warned: false,
             withheld_entry: Default::default(),
+            handed: Default::default(),
             unchecked_commits: std::collections::HashMap::new(),
             committed_head_file: None,
             committed_head_started: false,
@@ -5598,6 +5601,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.apply_driver_action(action, events)?;
         }
         self.recheck_withheld_entry().await;
+        self.feed_handed_lock().await;
         self.drop_idle_durability();
         for (block_hash, _) in self.durability_pending.clone() {
             self.make_durable(block_hash).await;
@@ -10464,6 +10468,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             .chain(self.next_unnamed_wake())
             .chain(self.floor_wake())
             .chain(self.withheld_wake())
+            .chain(self.handed_wake())
             .min()
     }
 
@@ -12667,6 +12672,9 @@ use committed_head::NOT_ON_PLACED_CHAIN;
 
 #[path = "service_entry_lock.rs"]
 mod entry_lock;
+
+#[path = "service_handover.rs"]
+mod handover;
 
 #[path = "service_lock_fetch.rs"]
 mod lock_fetch;

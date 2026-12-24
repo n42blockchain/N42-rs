@@ -1335,6 +1335,12 @@ mod unnamed_tests;
 #[path = "service_view_report_tests.rs"]
 mod view_report_tests;
 
+#[path = "service_handover_tests.rs"]
+mod handover_tests;
+
+#[path = "service_own_key_tests.rs"]
+mod own_key_tests;
+
 #[path = "service_vote_floor_tests.rs"]
 mod vote_floor_tests;
 

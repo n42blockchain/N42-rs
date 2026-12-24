@@ -627,17 +627,17 @@ async fn a_members_claim_of_a_far_view_changes_nothing() {
 }
 
 /// This member's own Timeouts come back from the network, one after another
-/// and above the commit: the floor covers them, the commit is enough.
+/// and above the commit: the end waits for a commit above the highest.
 #[tokio::test]
-async fn own_timeouts_that_come_back_raise_the_floor_and_need_no_other_commit() {
+async fn own_timeouts_that_come_back_wait_for_a_commit_above_them() {
     let dir = tempfile::tempdir().expect("a dir");
     let mut rig = ready(dir.path()).await;
     let peer = member(&mut rig);
-    for view in [36, 50, 40] {
+    for view in [36, 40, 38] {
         let own = timeout(&rig, 0, 0, view, genesis_qc());
         rig.svc.message_arrived(peer, Road::Direct, own);
     }
-    assert_eq!(end_of(&mut rig).await, VoteFloor::At(50));
+    a_commit_above_40_is_needed(rig).await;
 }
 
 /// A commit vote of this key comes back from a view above the commit: the end
@@ -1017,12 +1017,12 @@ async fn started_again(dir: &std::path::Path, keys: &[BlsSecretKey]) -> (Rig, cr
     let log = Arc::new(store.vote_log().expect("log"));
     let mut rig = super::view_report_tests::recovered_node_from(keys, &set_of(keys), 0, held, log).await;
     let engine = &mut rig.svc.engine;
-    match plan.floor.floor_in_force(None, false) {
-        Some(floor) => engine.set_vote_floor(floor).expect("on the disk already"),
-        None => assert!(plan.floor.abstains()),
-    }
-    if plan.floor.abstains() {
-        engine.abstain_without_floor();
+    match plan.floor {
+        crate::persistence::FloorStart::Floor(floor) => engine.set_vote_floor(floor).expect("on the disk already"),
+        floor => {
+            assert!(floor.abstains(), "{floor:?}");
+            engine.abstain_without_floor();
+        }
     }
     engine.note_disk_view(plan.least_floor());
     engine.restore_entry_certificates_with_domains(store.entry_certificates_with_domains().expect("readable"));
@@ -1185,4 +1185,67 @@ async fn a_stop_during_the_end_is_safe_while_the_last_block_is_absent() {
         assert!(!ended(&rig), "{what}: the old commits end nothing");
         assert_eq!(on_disk(dir.path()), (NoFloor, Some(34)), "{what}");
     }
+}
+
+/// Member 0 on a new store in `dir`, abstaining under the operator's floor of
+/// 32, with the commit of view 33 here.
+async fn ready_under_a_given_floor(dir: &std::path::Path) -> Rig {
+    let (mut rig, _) = super::view_report_tests::on_a_store(dir).await;
+    rig.svc.engine.abstain_under_given_floor(32).expect("recorded");
+    let (a, header, body) = block(1, ID.genesis_hash);
+    rig.svc.remember_block(a, &header);
+    rig.svc.remember_body(a, body);
+    rig.svc.remember_imported(a);
+    commit_in_33(&mut rig, a);
+    rig
+}
+
+/// A given floor ends the abstention the way a collected one does: by the
+/// commit above it, once its block is durable here, and with no report.
+#[tokio::test]
+async fn a_commit_above_a_given_floor_ends_the_abstention() {
+    use crate::persistence::VoteFloorRecord;
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready_under_a_given_floor(dir.path()).await;
+    assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Given(32));
+    assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Given { floor: 32, barred: false });
+    assert_eq!(end_of(&mut rig).await, VoteFloor::At(34));
+    assert_eq!(on_disk(dir.path()), (VoteFloorRecord::Set(34), Some(33)));
+}
+
+/// A message lost unchecked bars a given floor, on the disk too: the commit
+/// above it ends nothing, reports are collected, and their floor is not lower.
+#[tokio::test]
+async fn a_message_lost_unchecked_bars_a_given_floor() {
+    use crate::persistence::VoteFloorRecord;
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready_under_a_given_floor(dir.path()).await;
+    let peer = member(&mut rig);
+    rig.svc.checks.break_next = true;
+    let lost = beside_a_tc(&rig, 2, 47);
+    rig.svc.message_arrived(peer, Road::Direct, lost);
+    steps_for(&mut rig, Duration::from_millis(1_500), ended).await;
+    assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Abstaining);
+    assert!(rig.svc.view_reports.is_collecting());
+    assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Given { floor: 32, barred: true });
+    assert!(rig.svc.engine.take_collected_floor(10).expect("a floor") >= 32);
+}
+
+/// The write that bars a given floor fails: the member abstains without it all
+/// the same, and the next look writes it.
+#[tokio::test]
+async fn a_bar_that_could_not_be_written_is_written_later() {
+    use crate::persistence::VoteFloorRecord;
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = ready_under_a_given_floor(dir.path()).await;
+    let temp = dir.path().join("vote-floor.tmp");
+    std::fs::create_dir(&temp).expect("in the way");
+    rig.svc.collect_floor_anew();
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Abstaining);
+    assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Given { floor: 32, barred: false }, "the write failed");
+    std::fs::remove_dir(&temp).expect("removed");
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+    assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Given { floor: 32, barred: true });
+    assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Abstaining);
 }

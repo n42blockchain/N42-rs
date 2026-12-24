@@ -1,0 +1,486 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Messages of a member's own key that its record does not hold
+//! ([`n42_h2_consensus::protocol::own_key`]), on a member with a store: what
+//! its next start does, and what ends the wait.
+
+use super::checks_tests::{arrives, genesis_qc, member, proposal, qc, timeout, vote};
+use super::view_report_tests::{commit_in, on_a_store, on_disk};
+use super::vote_floor_tests::steps_for;
+use super::*;
+use crate::persistence::{looked_at, write_cut, ConsensusStore, FloorStart, StoreError, VoteFloorRecord};
+use crate::start_rules::ElHead;
+use n42_h2_consensus::{OwnKeyRecord, OwnKeyState, OwnKind, OwnMessage, VoteFloor, VoteLogWriter as _};
+use n42_h2_primitives::consensus::QcDomain;
+use n42_h2_wire::h2_v4::{commit_signing_message, H2V4Envelope};
+use n42_h2_wire::h2_wire::H2Vote;
+
+const BLOCK: B256 = B256::repeat_byte(0x72);
+const HEARD: &str = "own-key.json";
+const HALT: &str = "own-key-halt.json";
+
+/// Member 0 on a new store in `dir`, signing: its floor 0 is in force.
+async fn signing(dir: &std::path::Path) -> Rig {
+    let (mut rig, _) = on_a_store(dir).await;
+    rig.svc.engine.set_vote_floor(0).expect("in force");
+    rig
+}
+
+fn commit_vote(rig: &Rig, view: u64) -> H2V4Envelope {
+    let signature = rig.keys[0].sign_h2_v4(&commit_signing_message(ID, view, BLOCK, B256::ZERO));
+    let message = H2Vote { view, block_hash: BLOCK, voter: 0, signature, high_tc: None };
+    super::checks_tests::envelope(H2Message::CommitVote(message))
+}
+
+async fn hears(rig: &mut Rig, envelope: H2V4Envelope) {
+    let peer = member(rig);
+    arrives(rig, peer, envelope).await;
+}
+
+fn ended(rig: &Rig) -> bool {
+    !rig.svc.engine.vote_floor().is_abstaining()
+}
+
+fn start(dir: &std::path::Path, floor: Option<u64>) -> Result<FloorStart, StoreError> {
+    ConsensusStore::open(dir).expect("open").check_start(floor, ElHead::GENESIS).map(|plan| plan.floor)
+}
+
+fn heard(dir: &std::path::Path) -> Option<(OwnKeyState, u64)> {
+    let evidence = looked_at(dir, |store| store.start_evidence().expect("readable"));
+    evidence.own_key.map(|record| (record.state, record.view))
+}
+
+/// Block `number` on `parent` is here.
+fn here(rig: &mut Rig, number: u64, parent: B256) -> B256 {
+    let (hash, header, body) = block(number, parent);
+    rig.svc.remember_block(hash, &header);
+    rig.svc.remember_body(hash, body);
+    rig.svc.remember_imported(hash);
+    hash
+}
+
+/// Block `number` on `parent` is here, committed in `view`.
+fn committed(rig: &mut Rig, number: u64, parent: B256, view: u64) -> B256 {
+    let hash = here(rig, number, parent);
+    commit_in(rig, view, hash);
+    hash
+}
+
+/// A member that signs hears a message of its key from a view above its record,
+/// of each kind: it waits for a commit above that view, over starts with a floor
+/// and without, and no floor below or above it ends that. The commit does.
+#[tokio::test]
+async fn a_signing_member_waits_for_a_commit_above_what_it_heard() {
+    for kind in [OwnKind::Vote, OwnKind::CommitVote, OwnKind::Timeout, OwnKind::Proposal] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let mut rig = signing(dir.path()).await;
+        let message = match kind {
+            OwnKind::Vote => vote(&rig, 0, 0, 40, BLOCK, None),
+            OwnKind::CommitVote => commit_vote(&rig, 40),
+            OwnKind::Proposal => proposal(&rig, 40, genesis_qc(), None),
+            _ => timeout(&rig, 0, 0, 40, genesis_qc()),
+        };
+        hears(&mut rig, message).await;
+        assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Given(40), "{kind:?}");
+        assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Given { floor: 40, barred: false });
+        assert_eq!(heard(dir.path()), Some((OwnKeyState::Waits, 40)));
+        assert_eq!(start(dir.path(), None).expect("starts"), FloorStart::AbstainUnder(40));
+        for floor in [Some(0), Some(7), Some(60)] {
+            assert_eq!(start(dir.path(), floor).expect("starts"), FloorStart::AbstainUnder(40), "a floor in the command does nothing");
+        }
+        rig.svc.engine.set_vote_floor(60).expect_err("no floor ends the wait");
+
+        let a = committed(&mut rig, 1, ID.genesis_hash, 39);
+        steps_for(&mut rig, Duration::from_millis(1_200), ended).await;
+        assert!(!ended(&rig), "a commit below it");
+        committed(&mut rig, 2, a, 41);
+        steps_for(&mut rig, Duration::from_secs(10), ended).await;
+        assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::At(42), "{kind:?}");
+        assert_eq!(heard(dir.path()), Some((OwnKeyState::CameBack, 40)));
+        assert_eq!(start(dir.path(), None).expect("starts"), FloorStart::Floor(42));
+    }
+}
+
+/// The wait goes on in the engine of the next start, which hears nothing.
+#[tokio::test]
+async fn the_wait_goes_on_after_a_restart() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = signing(dir.path()).await;
+    let message = commit_vote(&rig, 40);
+    hears(&mut rig, message).await;
+    drop(rig);
+    let store = ConsensusStore::open(dir.path()).expect("open");
+    let plan = store.check_start(None, ElHead::GENESIS).expect("starts");
+    assert!(plan.own_key_warning().expect("a warning").contains("look for a second process or a copied directory"));
+    let (mut rig, _) = on_a_store(dir.path()).await;
+    plan.watch_own_key(&mut rig.svc.engine);
+    rig.svc.engine.abstain_under_given_floor(40).expect("recorded");
+    let a = committed(&mut rig, 1, ID.genesis_hash, 40);
+    steps_for(&mut rig, Duration::from_millis(1_200), ended).await;
+    assert!(!ended(&rig), "a commit of that very view");
+    committed(&mut rig, 2, a, 41);
+    steps_for(&mut rig, Duration::from_secs(10), ended).await;
+    assert!(ended(&rig));
+    assert_eq!(heard(dir.path()), Some((OwnKeyState::CameBack, 40)));
+}
+
+/// A second time after it came back: the member halts, and no start takes the
+/// directory. More of them while it waits are not a second time.
+#[tokio::test]
+async fn a_second_time_halts_the_member() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = signing(dir.path()).await;
+    for view in [40, 44, 42] {
+        let message = commit_vote(&rig, view);
+        hears(&mut rig, message).await;
+    }
+    assert_eq!(heard(dir.path()), Some((OwnKeyState::Waits, 44)));
+    let a = committed(&mut rig, 1, ID.genesis_hash, 45);
+    steps_for(&mut rig, Duration::from_secs(10), ended).await;
+    assert!(ended(&rig));
+    let old = commit_vote(&rig, 43);
+    hears(&mut rig, old).await;
+    assert!(ended(&rig), "one of a view that is over");
+
+    let again = timeout(&rig, 0, 0, 50, genesis_qc());
+    hears(&mut rig, again).await;
+    assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Abstaining);
+    assert_eq!(rig.svc.engine.own_key_record().map(|record| record.state), Some(OwnKeyState::SecondSigner));
+    let b = committed(&mut rig, 2, a, 51);
+    steps_for(&mut rig, Duration::from_millis(1_500), ended).await;
+    assert!(!ended(&rig), "no commit ends it");
+    let said = rig.svc.own_key_halt_logged.expect("said by the service, too");
+    rig.svc.own_key_halt_logged = said.checked_sub(crate::safety_halt::HALT_LOG_EVERY);
+    steps_for(&mut rig, Duration::from_millis(300), ended).await;
+    assert!(rig.svc.own_key_halt_logged.is_some_and(|at| at > said), "and again after a minute");
+    for floor in [None, Some(60)] {
+        let err = start(dir.path(), floor).expect_err("refused").to_string();
+        for part in [n42_h2_consensus::LINE_OWN_KEY_HALT, "a second signer", HALT, "found first", "above view 50"] {
+            assert!(err.contains(part), "{part:?} is not in {err:?}");
+        }
+    }
+    looked_at(dir.path(), |store| store.observer_start().expect("an observer signs nothing"));
+
+    // People have looked, and the halt file is gone: it waits, above the highest
+    // view heard. One more message raises that, and the first one after the
+    // return halts it.
+    drop(rig);
+    std::fs::rename(dir.path().join(HALT), dir.path().join("looked-at.json")).expect("moved");
+    let plan = ConsensusStore::open(dir.path()).expect("open").check_start(None, ElHead::GENESIS).expect("starts");
+    assert_eq!(plan.floor, FloorStart::AbstainUnder(50));
+    let (mut rig, _) = on_a_store(dir.path()).await;
+    plan.watch_own_key(&mut rig.svc.engine);
+    rig.svc.engine.abstain_under_given_floor(50).expect("recorded");
+    // Its execution layer is a new one.
+    for (number, parent) in [(1, ID.genesis_hash), (2, a)] {
+        here(&mut rig, number, parent);
+    }
+    let c = committed(&mut rig, 3, b, 50);
+    steps_for(&mut rig, Duration::from_millis(1_200), ended).await;
+    assert!(!ended(&rig), "it waits first");
+    let more = commit_vote(&rig, 60);
+    hears(&mut rig, more).await;
+    assert!(!dir.path().join(HALT).exists(), "none halts it while it waits");
+    assert_eq!((heard(dir.path()), start(dir.path(), None).expect("starts")), (Some((OwnKeyState::Waits, 60)), FloorStart::AbstainUnder(60)));
+    committed(&mut rig, 4, c, 61);
+    steps_for(&mut rig, Duration::from_secs(10), ended).await;
+    assert!(ended(&rig));
+    let more = commit_vote(&rig, 70);
+    hears(&mut rig, more).await;
+    assert!(dir.path().join(HALT).exists());
+    assert!(matches!(start(dir.path(), None), Err(StoreError::SecondSigner { view: 70, .. })));
+}
+
+fn counted(dir: &std::path::Path) -> Option<bool> {
+    looked_at(dir, |store| store.start_evidence().expect("readable")).own_key.map(|record| record.counted)
+}
+
+/// What a member hears while it waits is counted by its floor. Under a collected
+/// one it is of the life before the loss: after the return the first message
+/// sends it back to wait, and the next one halts it. Above a given one it is the
+/// first already.
+#[tokio::test]
+async fn a_message_under_a_collected_floor_is_not_counted() {
+    for given in [false, true] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut rig, _) = on_a_store(dir.path()).await;
+        if given {
+            rig.svc.engine.abstain_under_given_floor(32).expect("recorded");
+        } else {
+            rig.svc.engine.take_collected_floor(32).expect("recorded");
+        }
+        for view in [38, 40] {
+            let message = commit_vote(&rig, view);
+            hears(&mut rig, message).await;
+        }
+        assert_eq!((heard(dir.path()), counted(dir.path())), (Some((OwnKeyState::Waits, 40)), Some(given)));
+        let a = committed(&mut rig, 1, ID.genesis_hash, 40);
+        steps_for(&mut rig, Duration::from_millis(1_200), ended).await;
+        assert!(!ended(&rig), "given {given}: a commit of that very view");
+        let b = committed(&mut rig, 2, a, 43);
+        steps_for(&mut rig, Duration::from_secs(10), ended).await;
+        assert_eq!((ended(&rig), counted(dir.path())), (true, Some(given)));
+        for old in [41, 43] {
+            let message = timeout(&rig, 0, 0, old, genesis_qc());
+            hears(&mut rig, message).await;
+            assert!(ended(&rig), "given {given}: view {old} is not above the commit that ended the wait");
+        }
+        let next = commit_vote(&rig, 50);
+        hears(&mut rig, next).await;
+        if !given {
+            assert_eq!((heard(dir.path()), counted(dir.path())), (Some((OwnKeyState::Waits, 50)), Some(true)));
+            committed(&mut rig, 3, b, 51);
+            steps_for(&mut rig, Duration::from_secs(10), ended).await;
+            assert!(ended(&rig));
+            let next = commit_vote(&rig, 60);
+            hears(&mut rig, next).await;
+        }
+        assert_eq!(rig.svc.engine.own_key_record().map(|record| record.state), Some(OwnKeyState::SecondSigner), "given {given}");
+    }
+}
+
+/// Two blocks of one view: moving the halt file changes nothing, also where the
+/// member had halted for a second signer before.
+#[tokio::test]
+async fn two_signatures_of_one_view_are_never_freed() {
+    let dir = tempfile::tempdir().expect("a dir");
+    drop(signing(dir.path()).await);
+    let named = |hash: u8, message| OwnMessage { kind: OwnKind::Vote, view: 7, block_hash: Some(B256::repeat_byte(hash)), message };
+    let messages = vec![named(1, None), named(2, Some(alloy_primitives::Bytes::from_static(b"x")))];
+    let record = OwnKeyRecord { state: OwnKeyState::DoubleSigned, view: 7, counted: true, messages };
+    let log = ConsensusStore::open(dir.path()).expect("open").vote_log().expect("log");
+    log.record_own_key(&OwnKeyRecord { state: OwnKeyState::SecondSigner, ..record.clone() }).expect("written");
+    log.record_own_key(&record).expect("written");
+    drop(log);
+    for _ in 0..2 {
+        let err = start(dir.path(), None).expect_err("refused").to_string();
+        assert!(err.contains(n42_h2_consensus::LINE_OWN_KEY_HALT) && err.contains("two signatures") && err.contains("the owner's decision"), "{err}");
+        std::fs::remove_file(dir.path().join(HALT)).expect("the halt file is there again");
+    }
+    assert_eq!(ConsensusStore::open(dir.path()).expect("open").start_evidence().expect("read").own_key, Some(record));
+}
+
+/// Cut off between any two writes of a halt: no start signs, and the next one
+/// writes what is missing.
+#[tokio::test]
+async fn a_halt_that_is_cut_off_is_finished_by_the_next_start() {
+    for writes in 1..4 {
+        let dir = tempfile::tempdir().expect("a dir");
+        signing(dir.path()).await.svc.engine.on_timeout().expect("a signature of its own");
+        let log = ConsensusStore::open(dir.path()).expect("open").vote_log().expect("log");
+        write_cut::after(Some(writes));
+        let record = OwnKeyRecord { state: OwnKeyState::SecondSigner, view: 50, counted: true, messages: Vec::new() };
+        log.record_own_key(&record).expect_err("cut off");
+        write_cut::after(None);
+        drop(log);
+        assert!(matches!(start(dir.path(), Some(60)), Err(StoreError::SecondSigner { view: 50, .. })), "after {writes}");
+        std::fs::remove_file(dir.path().join(HALT)).expect("the halt file");
+        assert_eq!(start(dir.path(), Some(60)).expect("waits"), FloorStart::AbstainUnder(50), "after {writes}");
+    }
+}
+
+/// A member without a floor yet: old messages of its key raise the least floor
+/// on the disk and are not counted.
+#[tokio::test]
+async fn without_a_floor_old_messages_raise_the_least_one() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let (mut rig, _) = on_a_store(dir.path()).await;
+    for message in [timeout(&rig, 0, 0, 40, genesis_qc()), commit_vote(&rig, 36), vote(&rig, 0, 0, 44, BLOCK, None)] {
+        hears(&mut rig, message).await;
+    }
+    assert_eq!((heard(dir.path()), rig.svc.engine.vote_floor()), (None, &VoteFloor::Abstaining));
+    let plan = ConsensusStore::open(dir.path()).expect("open").check_start(None, ElHead::GENESIS).expect("starts");
+    assert_eq!((plan.floor, plan.least_floor()), (FloorStart::Abstain, 44));
+    assert_eq!(rig.svc.engine.take_collected_floor(10).expect("a floor"), 44);
+}
+
+/// Under a given or a handed floor a message above it counts, a Timeout too,
+/// and the handed lock ends nothing any more. One at or below it does not: the
+/// key's earlier life is what the floor covers.
+#[tokio::test]
+async fn a_message_above_a_given_or_handed_floor_counts() {
+    for handed in [false, true] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut rig, _) = on_a_store(dir.path()).await;
+        rig.svc.engine.abstain_under_given_floor(32).expect("recorded");
+        let (a, header, body) = block(1, ID.genesis_hash);
+        if handed {
+            let lock = wire_bridge::qc_to_engine(&qc(&rig, 20, a), 4, "a lock").expect("a certificate");
+            rig.svc.engine.take_handed_lock(&lock, QcDomain::Vote).expect("taken");
+        }
+        for old in [vote(&rig, 0, 0, 32, BLOCK, None), timeout(&rig, 0, 0, 30, genesis_qc())] {
+            hears(&mut rig, old).await;
+        }
+        assert_eq!((heard(dir.path()), rig.svc.engine.waits_for_handed_lock()), (None, handed));
+        let above = timeout(&rig, 0, 0, 40, genesis_qc());
+        hears(&mut rig, above).await;
+        assert_eq!(heard(dir.path()), Some((OwnKeyState::Waits, 40)));
+        assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Given(40));
+        assert_eq!(start(dir.path(), Some(32)).expect("starts"), FloorStart::AbstainUnder(40), "handed {handed}");
+        rig.svc.remember_block(a, &header);
+        rig.svc.remember_body(a, body);
+        rig.svc.remember_imported(a);
+        steps_for(&mut rig, Duration::from_millis(1_200), ended).await;
+        assert!(!ended(&rig), "the lock's block ends nothing now");
+    }
+}
+
+/// A handed lock beside such a message is taken only under a floor above it. It
+/// ends nothing: with its block durable the member waits on, for a commit above
+/// that floor, and what was counted stays counted.
+#[tokio::test]
+async fn a_handed_lock_beside_a_heard_message_waits_for_a_commit() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let (mut rig, _) = on_a_store(dir.path()).await;
+    rig.svc.engine.abstain_under_given_floor(32).expect("recorded");
+    let heard_40 = commit_vote(&rig, 40);
+    hears(&mut rig, heard_40).await;
+    let (a, header, body) = block(1, ID.genesis_hash);
+    let lock = wire_bridge::qc_to_engine(&qc(&rig, 20, a), 4, "a lock").expect("a certificate");
+    rig.svc.engine.take_handed_lock(&lock, QcDomain::Vote).expect_err("the floor is not above it");
+    rig.svc.engine.abstain_under_given_floor(42).expect("raised");
+    rig.svc.engine.take_handed_lock(&lock, QcDomain::Vote).expect("taken");
+    assert_eq!((rig.svc.engine.vote_floor(), rig.svc.engine.locked_qc().view), (&VoteFloor::Given(42), 20));
+    assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Given { floor: 42, barred: false });
+    rig.svc.remember_block(a, &header);
+    rig.svc.remember_body(a, body);
+    rig.svc.remember_imported(a);
+    steps_for(&mut rig, Duration::from_millis(1_200), ended).await;
+    assert!(!ended(&rig), "the lock's block ends nothing");
+    let b = committed(&mut rig, 2, a, 42);
+    steps_for(&mut rig, Duration::from_millis(1_200), ended).await;
+    assert!(!ended(&rig), "above what was heard, not above the floor");
+    committed(&mut rig, 3, b, 43);
+    steps_for(&mut rig, Duration::from_secs(10), ended).await;
+    assert!(ended(&rig));
+    assert_eq!((heard(dir.path()), counted(dir.path())), (Some((OwnKeyState::CameBack, 40)), Some(true)));
+    let again = commit_vote(&rig, 60);
+    hears(&mut rig, again).await;
+    assert!(dir.path().join(HALT).exists(), "the next one after the return halts it");
+}
+
+/// Nobody without the key can bring it about: a signature of another key, one
+/// for another chain, a false certificate beside a true signature.
+#[tokio::test]
+async fn only_the_key_itself_can_show_it() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = signing(dir.path()).await;
+    let other = H2V4ChainIdentity { chain_id: ID.chain_id + 1, ..ID };
+    let elsewhere = rig.keys[0].sign_h2_v4(&commit_signing_message(other, 40, BLOCK, B256::ZERO));
+    let mut foreign = commit_vote(&rig, 40);
+    let H2Message::CommitVote(message) = &mut foreign.message else { unreachable!("a commit vote") };
+    message.signature = elsewhere;
+    let mut false_qc = qc(&rig, 5, BLOCK);
+    false_qc.block_hash = B256::repeat_byte(0x73);
+    for message in [vote(&rig, 0, 1, 40, BLOCK, None), timeout(&rig, 0, 1, 41, genesis_qc()), foreign, timeout(&rig, 0, 0, 42, false_qc)] {
+        hears(&mut rig, message).await;
+        assert_eq!((heard(dir.path()), rig.svc.engine.vote_floor()), (None, &VoteFloor::At(0)));
+    }
+}
+
+/// A stop between the record and the floor beside it: the record decides.
+#[tokio::test]
+async fn a_stop_after_the_record_still_waits() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = signing(dir.path()).await;
+    rig.svc.engine.on_timeout().expect("a signature of its own");
+    let message = commit_vote(&rig, 40);
+    write_cut::after(Some(1));
+    hears(&mut rig, message).await;
+    write_cut::after(None);
+    assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Set(0), "the floor was not written");
+    assert_eq!(start(dir.path(), None).expect("starts"), FloorStart::AbstainUnder(40));
+    // The engine tries it again.
+    rig.svc.engine.record_floor_bar();
+    assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Given { floor: 40, barred: false });
+    // Cut off before anything: nothing on the disk, and nothing signed.
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = signing(dir.path()).await;
+    let message = commit_vote(&rig, 40);
+    write_cut::after(Some(0));
+    hears(&mut rig, message).await;
+    write_cut::after(None);
+    assert_eq!(heard(dir.path()), None);
+    committed(&mut rig, 1, ID.genesis_hash, 41);
+    assert!(!ended(&rig) && rig.svc.engine.collected_floor_secured().is_none());
+}
+
+/// A record that cannot be read refuses the start.
+#[tokio::test]
+async fn a_damaged_record_refuses_the_start() {
+    let dir = tempfile::tempdir().expect("a dir");
+    drop(signing(dir.path()).await);
+    std::fs::write(dir.path().join(HEARD), b"{").expect("write");
+    assert!(matches!(start(dir.path(), None), Err(StoreError::CorruptOwnKey { .. })));
+}
+
+/// The floor of the wait is barred by a lost message: the member collects a new
+/// one, and the commit still has to be above what was heard.
+#[tokio::test]
+async fn a_barred_wait_still_needs_a_commit_above_the_view() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = signing(dir.path()).await;
+    let message = commit_vote(&rig, 40);
+    hears(&mut rig, message).await;
+    assert!(rig.svc.engine.drop_collected_floor());
+    assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Given { floor: 40, barred: true });
+    drop(rig);
+    let plan = ConsensusStore::open(dir.path()).expect("open").check_start(Some(60), ElHead::GENESIS).expect("starts");
+    assert_eq!(plan.floor, FloorStart::Abstain);
+    let (mut rig, _) = on_a_store(dir.path()).await;
+    rig.svc.engine.note_disk_view(plan.least_floor());
+    plan.watch_own_key(&mut rig.svc.engine);
+    assert_eq!(rig.svc.engine.take_collected_floor(10).expect("a floor"), 40);
+    let a = committed(&mut rig, 1, ID.genesis_hash, 40);
+    steps_for(&mut rig, Duration::from_millis(1_200), ended).await;
+    assert!(!ended(&rig), "a commit of that very view");
+    committed(&mut rig, 2, a, 41);
+    steps_for(&mut rig, Duration::from_secs(10), ended).await;
+    assert!(ended(&rig));
+}
+
+/// The member's own true view report handed back, and a block whose header names
+/// a far view of the own tenure under the own seal: nothing, while it signs,
+/// while it waits and after it has come back.
+#[tokio::test]
+async fn a_view_report_and_a_far_header_of_the_own_key_show_nothing() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = signing(dir.path()).await;
+    rig.svc = rig.svc.with_view_reports(true, true);
+    let a = committed(&mut rig, 1, ID.genesis_hash, 39);
+    steps_for(&mut rig, Duration::from_millis(300), |_| false).await;
+    let nonce = B256::repeat_byte(0x33);
+    let report = rig.svc.engine.view_report(nonce).expect("a member that signs reports");
+    let far = (1_000_000..).find(|view| rig.svc.engine.leader_of_view(*view) == 0).expect("a view it leads");
+    let far_block = {
+        let mut header = block(9, B256::repeat_byte(0x99)).1;
+        header.extra_data = n42_h2_consensus::HeaderExtra::for_view(far).encode();
+        n42_h2_consensus::seal_header(&mut header, &rig.keys[0]).expect("sealed");
+        let rlp = alloy_primitives::Bytes::from(n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None));
+        n42_h2_net::compress_block_rlp(&rlp).expect("snappy")
+    };
+    let peer = member(&mut rig);
+    for expected in [None, Some((OwnKeyState::Waits, 60)), Some((OwnKeyState::CameBack, 60))] {
+        match expected {
+            Some((OwnKeyState::Waits, view)) => {
+                let message = commit_vote(&rig, view);
+                hears(&mut rig, message).await;
+            }
+            Some(_) => {
+                committed(&mut rig, 2, a, 61);
+                steps_for(&mut rig, Duration::from_secs(10), ended).await;
+            }
+            None => {}
+        }
+        assert_eq!(heard(dir.path()), expected);
+        let before = (rig.svc.engine.own_key_record().cloned(), *rig.svc.engine.vote_floor(), on_disk(dir.path()));
+        let fetched = TransportEvent::ViewReportFetched { peer, nonce, reply: Ok(report.clone()) };
+        rig.svc.handle_transport_event(fetched).expect("handled");
+        let gossiped = TransportEvent::Block { from: None, data: far_block.clone() };
+        rig.svc.handle_transport_event(gossiped).expect("handled");
+        steps_for(&mut rig, Duration::from_millis(300), |_| false).await;
+        let after = (rig.svc.engine.own_key_record().cloned(), *rig.svc.engine.vote_floor(), on_disk(dir.path()));
+        assert_eq!(after, before, "{expected:?}");
+    }
+}

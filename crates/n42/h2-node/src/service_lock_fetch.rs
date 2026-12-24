@@ -61,6 +61,11 @@ impl LockBlockWish {
         self.next.is_none_or(|next| now >= next)
     }
 
+    /// When it may be asked for again, once it was.
+    pub(super) const fn due_at(&self) -> Option<Instant> {
+        self.next
+    }
+
     pub(super) fn asked(&mut self, now: Instant) {
         self.asks += 1;
         self.next = Some(now + self.pause);
@@ -78,7 +83,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// service nor the execution layer has it.
     pub(super) async fn want_restored_lock_block(&mut self) {
         let hash = self.engine.locked_qc().block_hash;
-        if hash == B256::ZERO || hash == self.identity.genesis_hash || self.lock_block_is_here(&hash) {
+        if hash == B256::ZERO || hash == self.identity.genesis_hash || self.handed.has(&hash) || self.lock_block_is_here(&hash) {
             return;
         }
         if !matches!(self.driver.execution_layer().block_by_hash(hash).await, Ok(Some(_))) {
@@ -158,6 +163,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let Some(wish) = self.withheld_entry.wish.as_mut() {
             wish.start_again();
         }
+        self.handed.peer_up();
     }
 
     /// Asks every connected peer for the wanted block when it is due.

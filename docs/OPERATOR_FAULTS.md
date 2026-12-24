@@ -39,8 +39,11 @@ default) the node:
 - logs at `error` the block hash, its number when known, and the execution
   layer's validation error (the first refusal is kept by the driver as
   `CommitRefusal`);
-- stops voting, proposing and broadcasting timeouts for the rest of the
-  process (`n42_h2_voting_halted{reason="commit_invalid"} = 1`);
+- stops voting, proposing and broadcasting timeouts for good
+  (`n42_h2_voting_halted{reason="commit_invalid"} = 1`), and gives no view report;
+- writes the block, its height and what the execution layer said into
+  `refused-commit.json` and `execution-halt.json` in the consensus directory, tried again
+  every 5 s when the disk refuses it, and says `EXECUTION HALT: …` once a minute;
 - keeps running: it still imports, processes certificates and commits, and
   sends the forkchoices, so its logs and RPC show where it diverged.
 
@@ -66,22 +69,31 @@ stay silent on descendants of the committed, refused block until it learns of
 the next commit: its votes and proposals on them wait for an INVALID that no
 longer matters.
 
-A halt on an own block stays until a restart, also when a later execution says
-VALID. Operator, for this case only:
+The halt stays, also when a later execution says VALID, and a restart does not clear it:
+a start that finds either file, or a begun write of one, is halted before its first
+signature, also with `N42_HALT_ON_COMMIT_INVALID=0`. It prints `ERROR        : <dir> holds
+the record of a committed block that this member's execution layer refused …`, follows the
+chain and serves its peers. No vote floor is written, and one in the command does nothing. A
+start with a handover file or with `--consensus.first-start-head` is refused, and so is an
+export from the directory.
 
-1. Copy the logs and restart the node **once**. The start executes the block
-   again.
-2. VALID this time: the node votes and proposes as before. Report the two
-   answers all the same; one of them was wrong.
-3. INVALID again: it halts again on the same block, before or right after the
-   block arrives. Do **not** keep restarting it: report the block, then resync
-   as below.
+`execution-halt.json` is moved only on the coordinator's written word, after the cause is
+found; `refused-commit.json` stays where it is. The next start then asks the execution layer
+for that block. If its chain holds the block the start prints `execution    : the halt is
+over …`, keeps the record as `refused-commit.json.settled-<n>` and goes on by the member's
+own vote record. If not, it writes `execution-halt.json` again and is halted (`EXECUTION
+HALT: execution-halt.json was moved and is written again`). Without an answer of the
+execution layer there is no start.
 
 A `Syncing` answer is not a fault: the block's body has not arrived yet and the
 commit waits for its import. Transport errors are retried as before.
 
-Operator, for every other commit refusal and for step 3 above: keep the logs
-(they name the first refused block) and resync the node
+Operator, validator of a profile 1 chain: keep the logs (they name the first
+refused block) and both data directories as they are, and report the block. Do
+not restart the validator for it, do not rebuild its execution layer and do not
+resync it: what is done with it is said by the coordinator.
+
+Operator, every other node: keep the logs and resync the node
 with a fresh execution layer — on the fleet `scripts/fleet7.sh roll <i> --fresh`
 (keeps the consensus state, re-initialises the execution layer from the genesis
 and pulls the chain by range); on the devnet the `LATE_VALIDATOR=<i>` path of
@@ -153,8 +165,12 @@ the log and report.
 At start, with no `safety-halt.json` in the datadir, `h2_validator` probes that
 one could be written there (a file written, synced, renamed, removed, the
 directory synced). If it cannot, the validator logs an `error`, prints
-`FATAL safety halt: ...` and exits with code **5**. An evidence file already
-there still blocks the node (only the operator moves it away, R10).
+`FATAL safety halt: ...` and exits with code **5**. A validator with an evidence
+file already there, or the begun write of one, starts **halted**: it prints `ERROR        :
+<dir> holds the record of a safety halt`, signs nothing, serves its peers and can be asked. No
+vote floor is written, and one in the command does nothing (a warning): remove it. A start
+with a handover file or with `--consensus.first-start-head` is refused instead, exit code 1,
+and so is an export from the directory. Keep the directory and report it (R10).
 
 At runtime, when proof of a conflicting commit halts the node and its evidence
 cannot be written (the write, the file sync, the rename or the directory sync
@@ -307,10 +323,10 @@ the first cannot be proven durable: a member whose imports always end after the 
 commit leaves the window too. It keeps the lowest 64 commits above the floor until
 their blocks are imported.
 
-**Known price: more than f members in the window stop the chain, also while
-they run; the way out is an operator's floor.** A member in the window does not vote, signs
-no Timeout and answers no other member's collection. A commit needs n - f votes; a collection needs
-2f+1 answers from OTHER members.
+**Known price: more than f members in the window stop the chain, also while they run, and
+no floor brings it back.** A member in the window does not vote, signs no Timeout and
+answers no other member's collection. A commit needs n - f votes; a collection needs 2f+1
+answers from OTHER members.
 
 | Set | In the window | Also down | The chain | Their collection |
 |---|---|---|---|---|
@@ -324,19 +340,59 @@ no Timeout and answers no other member's collection. A commit needs n - f votes;
 | n = 7 | 1 | 2 | stops | completes once one of the two that are down is back and answers |
 
 At n = 4 two members in the window are enough to stop the chain, at n = 7 three.
-A timeout certificate needs 2f+1 members too. No waiting ends the two rows in bold: those members
-abstain until an operator acts, and a directory with a lost record takes no operator's
-floor. So never restart a second member (n = 7: a third) before the first one's window
-has ended. What the operator does:
+A timeout certificate needs 2f+1 members too. No waiting ends the two rows in bold. So
+never restart a second member (n = 7: a third) before the first one's window has ended.
 
-- Do not start the old directory again, and put back no copy of its vote records.
-- One member at a time, and only on the coordinator's written word: a
-  new data directory WITH `--consensus.vote-floor` above everything its key has
-  ever signed, Timeouts included. A new directory alone does not help: it has no record
-  either, and abstains.
-- The floor alone is not enough. The new directory also needs a bundle whose anchor
-  `CommitQC` is at or above the last block this key may have commit-voted, and the
-  member is not restarted before its first own commit vote in it.
+**Up to f such members**, while the others commit. Do not start the old directory again,
+and put back no copy of its vote records. If the collection does not complete: a new data
+directory from a bundle WITH `--consensus.vote-floor`; one member at a time, on the
+coordinator's written word. The member signs again after a commit above that floor.
+
+**Working out the floor** for a key whose record is lost, in this order:
+
+1. Stop the old process for good, and see that no copy of it runs, on any host. Only then
+   read the numbers. The same goes for a start without a floor, which collects one from the
+   other members: the program sees neither a process on another host nor a copied directory.
+2. Read at least 2f+1 OTHER members (n = 4: three, n = 7: five); of each the higher one of
+   its present view and the view its highest certificate enters. N = the HIGHEST SINGLE value
+   among ALL that were read (never the view that five have reached). Not the committed view,
+   and not only of those that happen to answer: with fewer than 2f+1 others there is no
+   floor: wait, or ask.
+3. The floor is at or above ALL of these:
+   - the view after a timeout of N;
+   - N + 8 (one tenure);
+   - one above every view found for this key in any record, log or message;
+   - every floor ever given to this key;
+   - a view that the member entered without a certificate, if there is one.
+
+Higher is always safe and costs only waiting. **Never take the present views of the others
+alone.** Example with a tenure of 8: five others show 10, 10, 10, 10 and 20, so N = 20. The
+view after a timeout of 20 is 24 and one tenure above 20 is 28: the floor is 28 or higher.
+18, worked out from the 10 that four of them show, is WRONG. So is 11 where all show 10:
+there it is 18 or higher.
+
+**A set below four members, n = 1 too**, is refused by profile 1. Off profile 1 the program
+cannot see that a NEW directory belongs to a key that has signed before: a floor above 0 is
+taken there and the member signs at once, so nothing but this procedure keeps the key from
+signing a view twice. A single member has no others to read N from: there is no floor for it,
+ask. A true first start needs `--consensus.vote-floor 0`; without a floor the member abstains
+for good.
+
+**More than f such members at once: STOP and ask.** A floor does not bring them back, and
+neither does the head of a replay: a member under a floor waits for a commit above it, and
+too few are left to make one. A member that is given a new directory all the same also
+answers no reports any more. There are two ways out, both on the coordinator's written
+word (on chain 94 the owner's as well):
+
+1. Every member starts new, from NEW data directories, by the procedure for a first start of
+   all members below: one replay output, whose head is not below the highest block that any
+   member's old directory shows as committed; every F above every view that any of these
+   keys may have signed in; and `--consensus.first-start-head`. If the output ends lower:
+   stop and ask.
+2. Where the chain's state may be given up (test chains): a new genesis with another genesis
+   hash and new directories. Never the old genesis with empty directories, whatever F is.
+
+The old directories are kept and never started again.
 
 A start reads `vote-log.bin`, `vote-floor.bin`, `vote-abstain.bin`, the
 checkpoint, `committed-head.bin`, the block journal and the execution layer's
@@ -346,8 +402,8 @@ in `crates/n42/h2-node/src/start_rules.rs`.
 
 | Line (after `FATAL vote floor: `) | Meaning | Operator |
 |---|---|---|
-| `vote floor <F> refused: this directory has lost its vote record …` | The vote log is missing, cut to 0 bytes or empty while another file shows an earlier life. No floor is taken here. | (1) Start without the flag: on profile 1 the member abstains until the view reports of 2f+1 other members give its floor. (2) If too few answer: a new data directory with a floor AND a bundle, on the coordinator's written word, as under "Known price" above. The floor: highest view in this member's own logs and the current view of every running member, plus 24, rounded up to a tenure start. One member at a time. |
-| `vote floor <F> refused: <file or head> names view <V> at least …` | There is no whole record here, or the member abstained, and the disk or the execution layer's head shows a view from F on. V is a least view: the key may have signed later ones. | A floor above every view the key may have signed in, Timeouts included. |
+| `vote floor <F> refused: this directory has lost its vote record …` | The vote log is missing, cut to 0 bytes or empty while another file shows an earlier life. No floor is taken here. | (1) Start without the flag: on profile 1 the member abstains until the view reports of 2f+1 other members give its floor. (2) If too few answer: a new data directory with a floor AND a bundle, on the coordinator's written word, as for up to f members above; with more than f, stop and ask. The floor: "Working out the floor" above. One member at a time. |
+| `vote floor <F> refused: <file or head> names view <V> at least …` | There is no whole record here, or the member abstained, and the disk or the execution layer's head shows a view from F on. V is a least view: the key may have signed later ones. | Work the floor out again: "Working out the floor" above. |
 | `vote floor <F> refused: this member's vote record is whole and …` | Nothing is lost; the flag gives a floor below what the record names, mostly one left in a script. | Take the flag out. |
 | `… The vote log is an older one: <why>` (in the first line above, or as `vote record  : …` at a start without the flag) | The vote log lacks what is written to it before the checkpoint or the block journal: an older copy was put back. It counts as lost. | As in the first line. |
 | `vote floor <F> refused: there is no whole vote record here, and …` | The head names no view, or a journalled block cannot be read. | Start without the flag, or repair what is named. |
@@ -357,8 +413,19 @@ reports are collected and no floor is taken in such a directory: only way (2) is
 left there.
 
 `a message was lost unchecked: the vote floor is collected anew` (while the member
-abstains): the abstention goes on until a commit above the new floor. Nothing is to
-be done; report it with the line before it if it comes again and again.
+abstains): the abstention goes on until a commit above the new floor. With a collected
+floor nothing is to be done; report it with the line before it if it comes again and again.
+A floor that was GIVEN, or came with a handover file, is barred by it, on the disk too:
+- While a quorum of others commits, the member collects reports and comes back by itself.
+- Where so many members moved together that the others make no quorum, nobody commits or
+  answers. **A floor is no way out for them:** each would wait for a commit above it that
+  nobody makes. Only a handover file is, whose lock ends the wait: start each member again
+  with the same file, the same old directory and F. Work F out again before, as in "Working
+  out the floor" above, and never below the old one: the member may have followed the chain
+  past the old F, which is then refused as too low. Without a handover file, and with more than f such members:
+  STOP and ask, as above.
+- A floor flag that was LEFT in the command counts as given again at the next start. So take
+  it out after the start that needed it.
 
 A validator takes its consensus directory for itself: it locks the directory and
 `consensus.lock` in it for as long as it runs, and a kill ends that too. A second one on the
@@ -382,17 +449,49 @@ What a start cannot tell:
 
 - Every older `vote-log.bin`. Never put back a copy of it, not even one of a moment
   ago: rebuild under R5.
-- A crash in view 1 before the member's first vote, with the block of view 1 already
-  journalled, reads as a loss: view 1 is entered without a write. The member
-  abstains and collects a floor; nothing is lost.
-- A new member stopped during its first catch-up, before its first Timeout or the end
-  of the pull. The pulled blocks are the execution layer's head, from its floor on,
-  and the vote log is still empty, which reads as a loss although the key signed
-  nothing. On profile 1 start it again without the flag: it collects a floor (at n = 4
-  all three others must answer). Off profile 1 it abstains for good. If the key has
-  never signed on this chain, and only then, it may start over as a new member with new
-  data directories for both layers and the same floor, on the coordinator's word. Better:
-  do not stop a new member before its first `Timeout` or vote.
+- Only in a directory whose floor an earlier version wrote (this one marks its own): a new
+  member with the floor 0 that is stopped before its first `Timeout` or vote, while blocks
+  have come, reads as a loss although the key signed nothing. On profile 1 start it again
+  without the flag: it collects a floor (at n = 4 all three others must answer). Off profile 1
+  it abstains for good. If the key has never signed on this chain, and only then, it may start
+  over as a new member with new data directories for both layers and the same floor, on the
+  coordinator's word.
+- A floor above 0 that an earlier version put in force, in a directory that shows no
+  signature of this member's key: it counts as a lost record on profile 1.
+
+**`this key has signed elsewhere; look for a second process or a copied directory`**: a
+message of this member's own key came from a view that its record does not hold (for a new
+member: a view above its floor). Look for the other signer first. The member signs
+nothing, over restarts too, until a commit above that view is durable here. No new floor is
+needed, and a floor or a handover file still in the command does nothing (a warning). One case
+differs: a start with a handover file that is not finished goes on with the same file and an F
+above that view (below, "A move with a handover file").
+`own-key.json` in the consensus directory holds the messages: keep it. After that commit
+the member signs again. It stays in this directory from then on: an export from it is refused,
+because a new directory would not know of this case and would count the next one as the first;
+it moves to another host only as a member whose record is lost.
+
+A member that waits above a collected floor says `a message of this key from above the
+collected vote floor` (a warning) instead: it can be from the time before its record was lost.
+It waits in the same way, and this one is not counted: an export after the return is not
+refused for it. A waiting member names further messages once a minute at most; each of them
+raises the view in `own-key.json`, and none halts it.
+
+**`OWN KEY HALT …`**: the member signs nothing. A start without a handover file and without
+`--consensus.first-start-head` goes on halted and serves its peers; those two, and an export
+from the directory, are refused. The line says which of two it is:
+- `a second signer`: such a message came after the member had come back, and one was counted
+  before. The other process or the copied directory has to be found. When the member is let go
+  on after that, it waits for a commit above the highest view heard before it signs, and the
+  first message after that commit halts it.
+- `two signatures`: the key has signed two blocks of one view. No file that is moved changes
+  this. What becomes of the key is the owner's decision.
+
+In both, and in a `SAFETY HALT`: keep everything as it is and report it. Nobody moves, edits
+or deletes a file of the directory without the coordinator's written word.
+
+`an old message of this key, of a view that nothing is kept of here` and `a message of this
+key from before the loss of its record` are warnings alone.
 
 `WARNING      : this consensus directory is older than the execution layer's head …`:
 the start goes on. If an older copy of the consensus directory was put back, stop
@@ -423,15 +522,161 @@ Upgrade and downgrade:
   that this one has used, not even for a moment, unless that text allows it. A floor
   file in a state that a version does not know is refused (`CorruptVoteFloor`): do not
   delete it.
-- Take `--consensus.vote-floor` out of every script and unit file before the upgrade:
-  a floor below the member's own record stops the start.
+- **No older version on a directory whose member waits, abstains or has halted.** The older one
+  does not know the records of it and would sign, Timeouts at least.
+- Take `--consensus.vote-floor` out of every script and unit file before the upgrade. A
+  floor that the member's own record has passed is left out with a warning; one above it
+  binds; one that a file here names a view above, without the member having left it, stops
+  the start.
 - Way (1) is for a set in which every member runs the same release. Otherwise: way (2).
 - `vote-abstain.bin` stays after an abstention has ended and holds the floor a second
   time. A member that never abstained gets it too, at its first start with a floor: the
   file is no sign of a loss. Do not remove it.
-- Do not upgrade a new chain between its first start and its first signature.
+- **There is no way back for this directory** once this version has started on it: the start
+  marks it before anything else, and an earlier version refuses it from then on
+  (`CorruptVoteFloor`). Do not delete or edit a file to make one start.
+- Do not upgrade a member before its record shows a signature above its floor. One member at
+  a time: the next one only after this one has voted through one full round of leaders
+  (n = 7 with a tenure of 8: 56 views) without an alarm.
+- If this version fails on the directory, the member stays stopped; the chain runs on without
+  it. Keep the directory as it is and report it. Then, on the coordinator's written word
+  only, a new directory: by the road of a lost record, or with a handover file.
 - A new vote log has 20 bytes, not 0: `[ -s vote-log.bin ]` is true from the first
   start on.
+
+### New directories: a given floor, a first start of all members, a handover file
+
+Profile 1. `--consensus.vote-floor <F>` says where signing may begin, not when. With it
+alone a member in a new directory signs nothing until a commit above F is durable there
+with its blocks (`vote floor   : <F> given, abstaining …`). It needs a quorum of others
+that make this commit. The floor is recorded: a later start needs no flag and waits on.
+Three cases:
+
+| Case | Flags of the first start | The member signs |
+|---|---|---|
+| It joins a running set | `--consensus.vote-floor` | after a commit above F |
+| Every member starts new from one bundle | the same, and `--consensus.first-start-head <number>:<hash>` | above F, from this start on |
+| It moves to a new directory, its old one whole and sealed | the same, and `--consensus.handover <handover.json>` | above F, once its lock's block is durable here |
+
+**Every member new.** `<number>:<hash>` is the block after the bundle's pivot, the same
+for all. The bundle has to bring that block's body (`next-block.rlp`): import it with
+`n42-init-snapshot init --all-members-new`, which refuses a bundle without it. F is the
+same rule for all members: above every view any of these keys signed in. The start is
+refused with nothing written (`--consensus.first-start-head refused …`) when the
+directory is not as the import left it, or the head, the certificate or the body does not
+fit. The flag counts once. The same command may be given again after a crash: once this
+start has written its floor, `--consensus.first-start-head is ignored` (a warning) and the
+member goes on by its own record, as without the flag. A floor above that record binds: no
+vote and no proposal at or below it, Timeouts yes, and above it the member votes under its
+own lock. A member that abstains goes on abstaining. The warning names the highest view
+signed on the record and F: if the directory is an older copy, or the key has signed
+elsewhere since, stop the member, because its record counts as LOST. Take the flag out all
+the same. A record that is lost, or that moved without a signature, refuses the start; the
+program does not start without the flag instead. Never use it where a member goes on in its
+old directory.
+
+The flag works once for each DIRECTORY, not once for each key. Never put a copy of the
+unused replay output back for a key that has started. After ALL members have
+started delete every copy of that output, or name it as unused output that is not to be started.
+
+**A floor is for a member's own, latest record, or for the common start state of all
+members** (one stopped state that all of them start from). An older copy of a record is a lost
+record: its lock is stale, and the program cannot see that. Declare it lost and go the way
+for lost records above; never just give it a floor. A key that has moved is started with
+its handover file, never with F alone on a directory that was there before. Where F binds
+beside a member's own record the start says so (`--consensus.vote-floor <F> binds beside
+this member's own record`) and names the highest view signed on it: compare that view with
+the member's logs before you let it run.
+
+**A move with a handover file.**
+
+1. Stop the member for good. `h2_handover export` with all logs of the old directory from
+   its first start on. The old directory is never started again: the export writes
+   `handed-over` into it before it gives the file out, and every start of this version
+   refuses a directory with that mark. If the mark cannot be written there is no file: free
+   the disk and export again. A member that stopped voting (`voting halted`) because of its
+   vote log may be exported, once its process has ended. One with `execution-halt.json` or
+   `refused-commit.json` may not (section 2). The export and the second look hold the old
+   directory as a member does, and are refused while another process has it. The mark
+   holds the file. An export made again gives the same file, byte for byte, or none.
+2. Prepare the new directory from a bundle. `h2_handover check --vote-floor <F>` says what
+   the start will say, and the least F: the view after a timeout of the highest view
+   signed in, and of the lock's.
+3. Start with `--consensus.vote-floor <F> --consensus.handover <path>
+   --consensus.handover-sealed <old directory>`. The file stays outside the new directory.
+   The start looks at the old directory by itself (`h2_handover second-look` says the same
+   beforehand): a refusal means that it is in use, or was used since, and there is no start
+   with this file. Both see the processes of their own host only: where the old directory is
+   on a network mount, look on the host that ran the member as well. The old directory has to be readable and writable from there; where it is
+   not, there is no start with a handover file. With `--consensus.handover-qc <hex>` a
+   certificate of the lock's view or a later one takes the place of the file's lock.
+4. Take the flags out after this start. A start that was cut off before the line
+   `lock         : view …, written` is made again with the same flags in the same new
+   directory. Left in the command, they count again while the member waits for the lock's
+   block, and are ignored with a warning once its own record has passed F and holds a lock
+   not below the handed one.
+
+**One file, one new directory.** The file goes only into a new, empty directory, or into
+what a bundle import left and nobody has started. Any other one is refused with nothing
+written. The start writes, each step durable before the next: a random token, the file's
+SHA-256 and F into the new directory (`handover-start.bin`), and that the member waits under
+F; a note with the token into the old one (`handover-used`); into the new one that the note
+is there; and only then blocks and lock. From the note on there is no further export, and no
+other directory takes the file; neither does one made anew at the same path.
+
+A start that was cut off before the note was seen says `began to take a handover file and was
+stopped …`: nothing is signed there, whatever is committed, and only the same start, with the
+same file and F or a higher one, goes on. Where a message of this member's key was heard there
+since (the warning names its view), look for the other signer first; then the same start goes on
+with a higher F, above that view: the warning and the refusal of a lower one name the least that
+is taken. The handed lock ends nothing then, a commit above the new F does. If the key is heard
+above the new F as well, the same again.
+If the start says that the file is dead, another
+directory took it. If it never can be made again, because the old directory is gone, report it.
+Once the note is confirmed a start without the flags waits as well, and a commit above F ends
+that wait too.
+
+While the member waits F may be given higher, never lower. Once its part of the start is
+finished neither the old directory nor its note is needed any more. A file that is named in the
+command and cannot be read refuses the start: take the three handover flags out if the start with
+it is over.
+
+If the new
+directory is lost after that, the file is dead: do not look for a way to use it again. The
+key goes the way of a lost record above. Never copy either directory: no program can see
+that a copy was made. Delete neither until every member of the move has started and signs.
+
+`waiting for the block of the handed lock …` (once a minute): the file did not bring the
+block, or not all blocks below it, and no connected member has served it yet. The member
+is silent until it comes; start the members whose files hold it. If nobody has it, report
+it: the member does not sign without it, and no flag changes that.
+
+`the handed lock's chain is not shown to contain the commit it is compared with` (once a
+minute): the blocks between the two are not all here, so the member stays silent. Report it
+if it does not end once the member has caught up; no flag changes it.
+
+`FATAL handover: …` refuses the start with nothing written: the file is for another member
+or chain, its lock or a block does not verify, F is too low, or the directory has a vote
+record of its own that does not cover the file, also one that waits above a view below F. Such
+a record is an older one, and the key
+may have signed elsewhere since: do not start that directory with F alone, or without
+flags, instead. Where the line names two locks, the record has passed F and its lock is
+below the handed one, or of the same view and another block. That member may have signed
+under a stale lock: its record counts as LOST. Keep the directory, report it, and wait for
+the coordinator's written word. Do not start it again, with these flags, others or none: a
+start without the handover file is not refused there, and the member would sign.
+
+`SAFETY HALT` with the source `handed-lock`: a committed block is not on the chain of the
+lock. Both certificates are in the log and in the evidence file. Keep everything as it is.
+
+**No other version on such a directory before its abstention has ended.** An older build
+refuses a floor file it does not know, but not every build can see what it would have to
+refuse. The abstention has ended when the log says so (`vote floor   : <F> (no vote at or
+below it)` at a later start).
+
+`h2_handover export` refuses while `first-commit.bin` is there (`the member's first commit is
+still compared with a lock`, section 11): start the member again and let it run until it has removed the
+file by itself, then stop it and export.
 
 ## 11. The member is halted by a found fork
 
@@ -515,7 +760,7 @@ ever while the disk stays broken: bound the retries (`StartLimitIntervalSec=` an
 |---|---|---|
 | `n42_h2_vote_log_failures_total` | counter | Vote-log write/fsync failures since start. |
 | `n42_h2_fatal{reason}` | gauge | 1 once a fatal fault stopped the validator (`reason="vote_log"`). |
-| `n42_h2_voting_halted{reason}` | gauge | 1 once the node stopped voting and keeps following (`reason="commit_invalid"`). |
+| `n42_h2_voting_halted{reason}` | gauge | 1 once the node stopped voting and keeps following (`reason="commit_invalid"`), after a restart too. |
 
 They go through the `metrics` facade; a process without an installed recorder
 (`h2_validator` today installs none) exports nothing, and the log lines and the

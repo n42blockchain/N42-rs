@@ -167,6 +167,9 @@ below `W0 + 2`, Timeouts allowed, and the floor persisted with the first journal
 - **v1.4 source: V14-1** (`/rpc/view_report/1`, `docs/V14_SPEC_DRAFT.md` on `docs/v14-spec-draft`). It needs
   2f+1 fresh nonce-signed reports, and W0 is their highest verified certificate. **[new: v1.4]** It replaces the
   transitional rule below.
+- **For which keys.** The transitional rule below is for a first start from a bundle with a key whose own last view
+  is known. It is not for a key whose record is lost: how that floor is worked out is in `docs/OPERATOR_FAULTS.md`,
+  section 10, "Working out the floor".
 - **v1.3 transitional rule (ruling 4), until V14-1 ships. The split is agreed (n42-58, n42-26, gov5):**
   - *Runbook:* the operator reads the fleet view from the RPCs of at least 2f+1 members at start, takes the
     highest, and passes `--consensus.vote-floor` >= max(VAT(q + 1), VAT(L) + 1, VAT(F) + 1) together with an evidence string

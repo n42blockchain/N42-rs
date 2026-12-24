@@ -65,6 +65,12 @@ impl QuorumCertificate {
     /// Creates a genesis QC (no signatures, view 0) with a deterministic dummy signature.
     /// The signature is never verified; the genesis QC is a sentinel value.
     pub fn genesis() -> Self {
+        // Made once: it takes a signature, and every message that names it asks.
+        static GENESIS: std::sync::LazyLock<QuorumCertificate> = std::sync::LazyLock::new(QuorumCertificate::make_genesis);
+        GENESIS.clone()
+    }
+
+    fn make_genesis() -> Self {
         use crate::bls::BlsSecretKey;
 
         let ikm = [1u8; 32];
@@ -300,6 +306,14 @@ mod tests {
 
     fn dummy_signature() -> BlsSignature {
         BlsSecretKey::random().unwrap().sign(b"dummy")
+    }
+
+    /// The one kept is the one made each time.
+    #[test]
+    fn the_genesis_qc_kept_is_the_one_made() {
+        let (kept, made) = (QuorumCertificate::genesis(), QuorumCertificate::make_genesis());
+        assert_eq!((kept.view, kept.block_hash, &kept.signers), (made.view, made.block_hash, &made.signers));
+        assert_eq!(kept.aggregate_signature.to_bytes(), made.aggregate_signature.to_bytes());
     }
 
     #[test]

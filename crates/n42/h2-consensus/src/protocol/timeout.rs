@@ -819,6 +819,9 @@ impl ConsensusEngine {
         if self.sender_is_false(timeout.view, self.timeout_sender(timeout), "late timeout signature") {
             return Ok(());
         }
+        // The lock may have become durable since this node's Timeout was
+        // recorded: it is on the disk before it is named in another one.
+        self.write_lock()?;
         self.stale_timeout_answered.insert((timeout.sender, current));
         tracing::info!(target: "n42::cl::timeout", sender = timeout.sender, sender_view = timeout.view, own_timeout_view = own,
             current_view = current, "AM42: a member behind this node; answering its stale timeout with ours");

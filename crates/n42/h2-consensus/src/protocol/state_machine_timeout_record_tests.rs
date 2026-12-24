@@ -18,6 +18,7 @@ const BLOCK: B256 = B256::repeat_byte(0xB6);
 struct Log {
     fails: AtomicBool,
     timeout: AtomicU64,
+    lock: AtomicU64,
 }
 
 impl crate::vote_log::VoteLogWriter for Log {
@@ -34,6 +35,14 @@ impl crate::vote_log::VoteLogWriter for Log {
             return Err(ConsensusError::VoteLogFsync("injected".into()));
         }
         self.timeout.fetch_max(view, SeqCst);
+        Ok(())
+    }
+
+    fn record_lock(&self, lock: &QuorumCertificate) -> ConsensusResult<()> {
+        if self.fails.load(SeqCst) {
+            return Err(ConsensusError::VoteLogFsync("injected".into()));
+        }
+        self.lock.fetch_max(lock.view, SeqCst);
         Ok(())
     }
 }
@@ -186,6 +195,26 @@ fn a_timed_out_view_takes_no_proposal_reservation() {
     m.join_unrecorded();
     assert!(!m.e.reserve_proposal().expect("nothing to write"));
     assert_eq!(m.e.last_voted_view(), 0);
+}
+
+/// The answer to a Timeout of a view left goes out once the lock is on the disk;
+/// where that write fails it is not used up.
+#[test]
+fn a_stale_timeout_is_answered_after_the_lock_is_written() {
+    let me = follower_of(&[VIEW]);
+    let mut m = member(me);
+    m.e.on_timeout().expect("the record holds");
+    assert_eq!(m.commit_votes(), 0, "timed out; the block of the lock is durable");
+    m.log.lock.store(0, SeqCst);
+    let peer = (0..4).find(|i| *i != me).expect("a peer");
+    for fails in [true, false] {
+        m.log.fails.store(fails, SeqCst);
+        let answered = m.e.process_event(timeout(&m.e, &m.sks, VIEW - 1, peer, QuorumCertificate::genesis()));
+        assert_eq!(answered.is_err(), fails);
+        let sent = |o: &&EngineOutput| matches!(o, EngineOutput::SendToValidator(to, ConsensusMessage::Timeout(t)) if *to == peer && t.high_qc.view == VIEW);
+        assert_eq!(outputs(&mut m.rx).iter().filter(sent).count(), usize::from(!fails), "fails: {fails}");
+        assert_eq!(m.log.lock.load(SeqCst), if fails { 0 } else { VIEW });
+    }
 }
 
 /// A halt after the reservation: the block of the view is not sealed.

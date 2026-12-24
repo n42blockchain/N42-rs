@@ -1621,6 +1621,31 @@ fn remove_durably(path: &Path) -> Result<(), StoreError> {
     }
 }
 
+/// What `look` finds in the store of `dir`: of the directory itself, or of a copy
+/// of it while a member has it.
+#[cfg(test)]
+pub(crate) fn looked_at<T>(dir: &Path, look: impl FnOnce(ConsensusStore) -> T) -> T {
+    fn copy(from: &Path, to: &Path) {
+        for entry in std::fs::read_dir(from).expect("read") {
+            let (path, name) = entry.map(|entry| (entry.path(), entry.file_name())).expect("an entry");
+            if path.is_dir() {
+                std::fs::create_dir(to.join(&name)).expect("a dir");
+                copy(&path, &to.join(&name));
+            } else {
+                std::fs::copy(&path, to.join(&name)).expect("copied");
+            }
+        }
+    }
+    match ConsensusStore::open(dir) {
+        Err(StoreError::InUse { .. }) => {
+            let there = tempfile::tempdir().expect("a dir");
+            copy(dir, there.path());
+            look(ConsensusStore::open(there.path()).expect("open"))
+        }
+        store => look(store.expect("open")),
+    }
+}
+
 /// Cuts a start off after a number of its durable writes, for the tests of
 /// their order: every later one fails and changes nothing.
 #[cfg(test)]

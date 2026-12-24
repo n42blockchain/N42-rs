@@ -637,3 +637,50 @@ async fn a_block_above_the_view_it_is_certified_in_is_not_journalled() {
         assert_eq!(rig.svc.block_journal().expect("journal").contains(&hash), journalled, "view {view} in view 9");
     }
 }
+
+/// A member that is behind takes the commit of a far view with its block: the
+/// journal names no view that the vote log has not entered, wherever the member
+/// is stopped on that road. The next start takes the record for whole each time.
+#[tokio::test]
+async fn a_stop_on_the_road_of_a_far_commit_leaves_a_whole_record() {
+    use crate::persistence::ConsensusStore;
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = on_a_store(dir.path()).await.0;
+    rig.svc.engine.set_vote_floor(0).expect("in force");
+    rig.svc.header_rules.profile1 = true;
+    let mut header = block(1, ID.genesis_hash).1;
+    header.extra_data = n42_h2_consensus::HeaderExtra::for_view(33).encode();
+    let hash = header.hash_slow();
+    let body = alloy_primitives::Bytes::from(n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None));
+    rig.svc.remember_block(hash, &header);
+    rig.svc.remember_body(hash, body);
+    rig.svc.remember_imported(hash);
+    // As a kill leaves the directory: what the vote log and the journal hold, and
+    // whether the next start calls the log an older one.
+    let killed = || {
+        let copy = tempfile::tempdir().expect("a dir");
+        for entry in std::fs::read_dir(dir.path()).expect("read").map(|entry| entry.expect("an entry").path()) {
+            let to = copy.path().join(entry.file_name().expect("a name"));
+            if entry.is_file() {
+                std::fs::copy(&entry, to).expect("copy");
+                continue;
+            }
+            std::fs::create_dir(&to).expect("created");
+            for file in std::fs::read_dir(&entry).expect("read").map(|file| file.expect("an entry").path()) {
+                std::fs::copy(&file, to.join(file.file_name().expect("a name"))).expect("copy");
+            }
+        }
+        let evidence = ConsensusStore::open(copy.path()).expect("open").start_evidence().expect("readable");
+        let named = |what: &str| evidence.views.iter().find(|(file, _)| *file == what).map(|(_, view)| *view);
+        (named("the vote log").is_some_and(|view| view > 33), named("the block journal"), evidence.stale)
+    };
+
+    // Asked for before the view is entered: nothing is journalled.
+    rig.svc.make_durable(hash).await;
+    assert_eq!(killed(), (false, None, None), "before the entry");
+    // The commit: its view entry is on the disk first.
+    commit_in(&mut rig, 33, hash);
+    assert_eq!(killed(), (true, None, None), "between the two writes");
+    rig.svc.make_durable(hash).await;
+    assert_eq!(killed(), (true, Some(33), None), "after both");
+}

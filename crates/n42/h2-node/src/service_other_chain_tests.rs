@@ -63,10 +63,23 @@ fn hold(rig: &Rig, header: &Header) {
     rig.el.hold_block(ChainBlock { header: header.clone(), transactions: Vec::new(), withdrawals: None });
 }
 
+/// Drains, and once more after each answer of the execution layer.
 async fn drained(rig: &mut Rig) -> Vec<ServiceEvent> {
     let mut events = Vec::new();
     within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
+    while answered(rig).await {
+        within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
+    }
     events
+}
+
+/// Waits as the loop does for the question to the execution layer that is
+/// open. Whether there was one.
+async fn answered(rig: &mut Rig) -> bool {
+    let Some(asked) = rig.svc.layer_asked.as_mut() else { return false };
+    let answer = within(&mut asked.task).await.ok().flatten();
+    rig.svc.settle_layer_answer(answer);
+    true
 }
 
 fn committed_events(events: &[ServiceEvent]) -> Vec<u64> {
@@ -1877,7 +1890,8 @@ async fn votes_after(rig: &mut Rig, comes: &[Comes<'_>], block: B256) -> Vec<u64
                 }
                 within(rig.svc.handle_output(out, &mut Vec::new())).await.expect("handled");
             }
-            rig.svc.look_below_held().await;
+            rig.svc.look_below_held();
+            answered(rig).await;
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
@@ -2510,51 +2524,189 @@ fn propose(rig: &mut Rig, top: B256, child: B256) {
 }
 
 /// A later commit above blocks whose headers are not here, and a layer that has
-/// executed them: the vote for its child leaves in the step in which that is
-/// executed, in the view of the proposal, whether the commit was known before
-/// its block came, before that was executed or after. The layer's chain answers,
-/// however long the gap is, not the headers one by one.
+/// executed them: the vote for its child leaves in the view of the proposal,
+/// whether the commit was known before its block came, before that was executed
+/// or after. Where these blocks are on the layer's chain, one answer is enough
+/// however many they are, and none of their headers is read. Where they are not,
+/// as none is before its commit is carried out, the headers are read by hash
+/// down to the chain.
 #[tokio::test]
-async fn a_vote_above_a_gap_the_layer_has_executed_leaves_in_the_same_step() {
-    for between in [1, 64, 5_000] {
+async fn a_vote_above_a_gap_the_layer_has_executed_leaves_in_the_same_view() {
+    for (between, on_chain) in [(1, true), (64, true), (5_000, true), (1, false), (64, false), (5_000, false)] {
         for order in ["before its body", "before its execution", "after it"] {
-            let what = format!("{between} blocks between, the commit comes {order}");
-            let Gap { mut rig, dir, three, between, top, child } = gap("gap-same-step", between).await;
-            for (_, header) in std::iter::once(&three).chain(&between) {
-                hold(&rig, header);
-            }
+            let what = format!("{between} blocks between, on the layer's chain {on_chain}, the commit comes {order}");
+            let Gap { mut rig, dir, three, between, top, child } = gap("gap-same-view", between).await;
+            hold(&rig, &three.1);
             let executed = |rig: &mut Rig, block: &(B256, Header)| {
-                hold(rig, &block.1);
+                hold_as(rig, &block.1, on_chain);
                 executed(rig, block);
             };
+            for (_, header) in &between {
+                hold_as(&rig, header, on_chain);
+            }
             let qc = commit_qc(&rig, 9, top.0);
+            let (mut asked, from) = (0, std::time::Instant::now());
             if order == "before its execution" {
                 rig.svc.remember_block(top.0, &top.1);
             }
             if order == "after it" {
                 executed(&mut rig, &top);
-                drained(&mut rig).await;
+                asked += drained_asking(&mut rig).await;
             }
             rig.svc.accept_message(decide(qc));
-            drained(&mut rig).await;
+            asked += drained_asking(&mut rig).await;
             if order != "after it" {
                 executed(&mut rig, &top);
-                drained(&mut rig).await;
+                asked += drained_asking(&mut rig).await;
             }
             assert_eq!(rig.svc.engine.current_view(), 10, "{what}");
-            assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(three.0), "{what}");
             // A leader builds on it in this view.
             assert_eq!(rig.svc.engine.committed_head_child_verdict(top.0), n42_h2_consensus::ChVerdict::Allow, "{what}");
+            let took = from.elapsed();
             propose(&mut rig, top.0, child.0);
-            drained(&mut rig).await;
+            drained_asking(&mut rig).await;
             assert!(rig.svc.engine.last_voted_view() < 10, "{what}: not executed yet");
             executed(&mut rig, &child);
-            drained(&mut rig).await;
+            asked += drained_asking(&mut rig).await;
             assert_eq!((rig.svc.engine.last_voted_view(), rig.svc.engine.current_view()), (10, 10), "{what}");
-            assert!(rig.svc.engine.header_link(&between[0].0).is_none(), "{what}: not by the headers");
+            println!("{what}: {asked} questions, {} ms", took.as_millis());
+            // One while the commit's block is not here, and those that bring it.
+            let answers = if on_chain { 1 } else { between.len().div_ceil(512) + 1 };
+            assert!(asked <= answers + 1, "{what}: {asked} questions");
+            if on_chain {
+                assert!(rig.svc.engine.header_link(&between[0].0).is_none(), "{what}: not by the headers");
+                assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(three.0), "{what}");
+            }
             assert!(rig.svc.safety_halt().is_none(), "{what}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+}
+
+/// Holds `header`'s block, on the layer's chain or only executed.
+fn hold_as(rig: &Rig, header: &Header, on_chain: bool) {
+    let block = ChainBlock { header: header.clone(), transactions: Vec::new(), withdrawals: None };
+    if on_chain {
+        rig.el.hold_block(block);
+    } else {
+        rig.el.hold_block_aside(block);
+    }
+}
+
+/// [`drained`], and how many questions the execution layer answered.
+async fn drained_asking(rig: &mut Rig) -> usize {
+    let mut asked = 0;
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+    while answered(rig).await {
+        asked += 1;
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+    }
+    asked
+}
+
+/// A member whose vote for the child of a later commit waits for the way down,
+/// the question to the execution layer open; that answers after `delay`.
+async fn asking(name: &str, delay: Duration) -> Gap {
+    let mut g = gap(name, 1).await;
+    for (_, header) in [&g.three, &g.between[0], &g.top, &g.child] {
+        hold(&g.rig, header);
+    }
+    g.rig.el.delay_reads(delay);
+    let qc = commit_qc(&g.rig, 9, g.top.0);
+    executed(&mut g.rig, &g.top);
+    g.rig.svc.accept_message(decide(qc));
+    propose(&mut g.rig, g.top.0, g.child.0);
+    executed(&mut g.rig, &g.child);
+    let from = std::time::Instant::now();
+    within(g.rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+    assert!(from.elapsed() < Duration::from_millis(100), "the loop does not wait for the layer: {:?}", from.elapsed());
+    assert!(g.rig.svc.layer_asked.is_some() && g.rig.svc.engine.last_voted_view() < 10);
+    g
+}
+
+/// The layer answers late: the vote leaves with the answer, in its view. While
+/// it is open there is no other question.
+#[tokio::test]
+async fn a_late_answer_of_the_layer_lets_the_vote_go() {
+    let Gap { mut rig, dir, .. } = asking("late-answer", Duration::from_millis(20)).await;
+    let reads = rig.el.block_reads();
+    within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+    assert!(rig.svc.engine.last_voted_view() < 10 && rig.el.block_reads() <= reads + 1, "one question at a time");
+    drained(&mut rig).await;
+    assert_eq!((rig.svc.engine.last_voted_view(), rig.svc.engine.current_view()), (10, 10));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The layer never answers: the vote stays held, this member's Timeout leaves
+/// all the same, and the layer is asked again after a pause and not more. Once
+/// it answers the votes go on.
+#[tokio::test]
+async fn a_silent_layer_holds_the_vote_and_nothing_else() {
+    let Gap { mut rig, dir, top, .. } = asking("silent-layer", Duration::MAX).await;
+    let (from, reads) = (std::time::Instant::now(), rig.el.block_reads());
+    // The view timer of this member is a second long.
+    let timed_out = async {
+        while !rig.svc.engine.pacemaker().is_timed_out() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    within(timed_out).await;
+    while rig.svc.engine.current_view() == 10 && from.elapsed() < Duration::from_millis(3_500) {
+        let _ = tokio::time::timeout(Duration::from_millis(200), rig.svc.step()).await.map(|step| step.expect("a step"));
+        assert!(rig.svc.engine.last_voted_view() < 10, "no answer lets nothing go");
+    }
+    assert_eq!(rig.svc.engine.current_phase(), n42_h2_consensus::Phase::TimedOut, "the Timeout left");
+    let asked = rig.el.block_reads() - reads;
+    assert!((1..=4).contains(&asked), "{asked} more reads in {:?}", from.elapsed());
+    rig.el.delay_reads(Duration::ZERO);
+    within(async {
+        while rig.svc.engine.commits_to_join().is_some() {
+            let _ = tokio::time::timeout(Duration::from_millis(50), rig.svc.step()).await;
+        }
+    })
+    .await;
+    assert_eq!(rig.svc.engine.committed_head_child_verdict(top.0), n42_h2_consensus::ChVerdict::Allow);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An answer to a question of before lets nothing go: another commit came, the
+/// member halted, or the task was lost. It is asked again, but not after a halt.
+#[tokio::test]
+async fn an_answer_counts_only_for_what_was_asked() {
+    for change in ["another commit", "a halt", "a lost task"] {
+        let Gap { mut rig, dir, top, .. } = asking("stale-answer", Duration::from_millis(30)).await;
+        let answer = {
+            let asked = rig.svc.layer_asked.as_mut().expect("asked");
+            if change == "a lost task" {
+                asked.task.abort();
+            }
+            within(&mut asked.task).await.ok().flatten()
+        };
+        assert_eq!(answer.is_none(), change == "a lost task");
+        match change {
+            "another commit" => {
+                let unknown = block_with_qc(9, B256::repeat_byte(0x77), 11, Vec::new());
+                let qc = commit_qc(&rig, 11, unknown.0);
+                rig.svc.engine.note_verified_commit(unknown.0, qc).expect("noted");
+            }
+            "a halt" => {
+                let (ours, theirs) = (commit_qc(&rig, 12, B256::repeat_byte(1)), commit_qc(&rig, 12, B256::repeat_byte(2)));
+                for qc in [ours, theirs] {
+                    let _ = rig.svc.engine.note_verified_commit(qc.block_hash, qc);
+                }
+                rig.svc.halt_on_found_conflict();
+                assert!(rig.svc.safety_halt().is_some());
+            }
+            _ => {}
+        }
+        assert!(!rig.svc.settle_layer_answer(answer), "{change}");
+        assert!(rig.svc.layer_asked.is_none(), "{change}");
+        assert!(matches!(rig.svc.engine.committed_head_child_verdict(top.0), n42_h2_consensus::ChVerdict::Wait(_)) || change == "a halt", "{change}");
+        rig.svc.layer_unanswered = None;
+        rig.svc.look_below_held();
+        assert_eq!(rig.svc.layer_asked.is_some(), change != "a halt", "{change}: asked anew");
+        assert!(rig.svc.engine.last_voted_view() < 10, "{change}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

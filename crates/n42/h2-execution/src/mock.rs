@@ -172,6 +172,9 @@ struct MockState {
     /// height in `blocks` does not make it unknown (a real execution layer
     /// keeps side blocks by hash).
     by_hash: std::collections::HashMap<B256, ChainBlock>,
+    /// How long a read of a block takes, and how many were asked for.
+    read_delay: std::time::Duration,
+    block_reads: usize,
     /// The head the last build was asked to extend, so the block built for it
     /// says so: the driver refuses a build on another parent.
     next_parent: B256,
@@ -311,6 +314,34 @@ impl MockExecutionLayer {
     pub fn hold_block(&self, block: ChainBlock) {
         let number = block.header.number;
         self.state.lock().expect("mock state lock").keep(number, block);
+    }
+
+    /// Holds `block` as one that was executed and is not on the canonical
+    /// chain: served by hash only.
+    pub fn hold_block_aside(&self, block: ChainBlock) {
+        self.state.lock().expect("mock state lock").by_hash.insert(block.header.hash_slow(), block);
+    }
+
+    /// Lets each read of a block take `delay`; [`std::time::Duration::MAX`]:
+    /// it is never answered.
+    pub fn delay_reads(&self, delay: std::time::Duration) {
+        self.state.lock().expect("mock state lock").read_delay = delay;
+    }
+
+    /// The blocks asked for by hash or number, answered or not.
+    pub fn block_reads(&self) -> usize {
+        self.state.lock().expect("mock state lock").block_reads
+    }
+
+    async fn read(&self) {
+        let delay = {
+            let mut state = self.state.lock().expect("mock state lock");
+            state.block_reads += 1;
+            state.read_delay
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
     }
 
     /// Builds an [`ExecutionData`] whose block hash is `hash`.
@@ -632,6 +663,7 @@ impl ExecutionLayer for MockExecutionLayer {
     }
 
     async fn block_by_hash(&self, hash: B256) -> Result<Option<ChainBlock>, ElError> {
+        self.read().await;
         let mut state = self.state.lock().expect("mock state lock");
         if state.missing_block_reads > 0 {
             state.missing_block_reads -= 1;
@@ -641,6 +673,7 @@ impl ExecutionLayer for MockExecutionLayer {
     }
 
     async fn block_by_number(&self, number: u64) -> Result<Option<ChainBlock>, ElError> {
+        self.read().await;
         Ok(self.state.lock().expect("mock state lock").blocks.get(&number).cloned())
     }
 

@@ -869,6 +869,10 @@ pub struct H2Service<E> {
     /// The block to sign for and the commits that held it back when the
     /// execution layer was last asked ([`Self::look_below_held`]).
     committed_head_held: Option<n42_h2_consensus::HeldBack>,
+    /// The question to the execution layer that is open, and when the last one
+    /// went without an answer.
+    layer_asked: Option<committed_head::LayerAsked>,
+    layer_unanswered: Option<std::time::Instant>,
     committed_head_asked: Option<std::time::Instant>,
     /// The walk from the lock's block down that the start still owes.
     committed_head_lock: Option<committed_head::HeadWalk>,
@@ -2711,6 +2715,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             judged_commit: None,
             committed_head_looked: None,
             committed_head_held: None,
+            layer_asked: None,
+            layer_unanswered: None,
             committed_head_asked: None,
             committed_head_lock: None,
             committed_head_withheld: None,
@@ -4242,6 +4248,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // An unpersisted halt's next write: retried at the top of the step.
         let halt_retry_at = self.halt_unpersisted.as_ref().map(|pending| pending.next_try);
         let halt_retry_at = halt_retry_at.into_iter().chain(self.execution_halt_retry_at()).min().map(tokio::time::Instant::from_std);
+        let layer_again_at = self.layer_again_at().map(tokio::time::Instant::from_std);
         let outbound = self.outbound_transactions.as_mut();
         let mobile_outbound = self.mobile_outbound.as_mut();
         let body_rx = self.body_rx.as_mut();
@@ -4250,6 +4257,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let foreign_imports = self.foreign_imports.as_mut();
         let commit_reports = self.commit_reports.as_mut();
         let pulled_reports = self.pulled_reports.as_mut();
+        let layer_asked = self.layer_asked.as_mut();
         let pull_ticks = !self.in_import.is_empty()
             || self.catch_up.as_ref().is_some_and(|c| c.sched.is_some() || c.again_at.is_some());
         // Any view change cancels the pending asks, also one that reached
@@ -4394,6 +4402,17 @@ impl<E: ExecutionLayer> H2Service<E> {
                 if let Some(served) = served {
                     self.respond_served(served);
                 }
+            }
+            answer = async {
+                match layer_asked {
+                    Some(asked) => (&mut asked.task).await.ok().flatten(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                self.settle_layer_answer(answer);
+            }
+            () = tokio::time::sleep_until(layer_again_at.unwrap_or_else(tokio::time::Instant::now)), if layer_again_at.is_some() => {
+                // The next drain asks the execution layer again.
             }
             checked = self.checks.back.1.recv() => {
                 if let Some(checked) = checked {
@@ -5766,7 +5785,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             moved = true;
             self.handle_output(output, events).await?;
         }
-        moved |= Box::pin(self.look_below_held()).await;
+        moved |= self.drain_layer_answer().await;
+        self.look_below_held();
         moved |= Box::pin(self.return_head_to_placed(events)).await;
         // A commit whose headers have come since.
         if let Some(commit_qc) = self.placed_held_commit() {

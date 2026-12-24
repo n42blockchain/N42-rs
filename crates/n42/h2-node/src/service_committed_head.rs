@@ -77,6 +77,102 @@ const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 /// How often such a member asks its peers for their highest commit.
 const ASK_PEERS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long an answer of the execution layer about its chain is waited for at
+/// most; a quarter of the view timeout where that is shorter.
+const LAYER_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// The most links one question to the layer carries.
+const LAYER_LINKS: usize = 16_384;
+/// The most headers one answer of the layer brings.
+const LAYER_HEADERS: usize = 512;
+
+/// What the execution layer is asked: which of `commits` it holds below
+/// `block`. `links`: the blocks from there down whose headers are here, each
+/// with its height; `below` is the one under them.
+struct LayerQuestion {
+    block: B256,
+    commits: Vec<(B256, Option<u64>)>,
+    links: Vec<(B256, u64)>,
+    below: B256,
+}
+
+/// Headers that were not here, and each commit the layer's chain holds below a
+/// block of the question's links or of these headers.
+#[derive(Debug, Default)]
+pub(super) struct LayerAnswer {
+    headers: Vec<(B256, Header)>,
+    rows: Vec<(B256, B256)>,
+}
+
+/// The question that is open. Dropped, its task ends.
+#[derive(Debug)]
+pub(super) struct LayerAsked {
+    block: B256,
+    commits: Vec<B256>,
+    pub(super) task: tokio::task::JoinHandle<Option<LayerAnswer>>,
+}
+
+impl Drop for LayerAsked {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl LayerQuestion {
+    /// The layer's chain by number answers for a gap of any length. A block it
+    /// has executed is on that chain only once its head was moved there: from
+    /// the lowest link on, the headers are read by hash down to one that is.
+    async fn ask<E: ExecutionLayer>(self, el: std::sync::Arc<E>, answer: &mut LayerAnswer) {
+        let mut top = self.highest_held(&el).await;
+        let mut below = self.below;
+        while top.is_none() && answer.headers.len() < LAYER_HEADERS && !self.commits.iter().any(|(hash, height)| *hash == below && height.is_some()) {
+            let Some(header) = H2Service::el_header(std::sync::Arc::clone(&el), below).await else { break };
+            let (hash, number) = (below, header.number);
+            below = header.parent_hash;
+            answer.headers.push((hash, header));
+            top = H2Service::el_canonical(&el, number, hash).await.then_some((hash, number));
+        }
+        for (commit, height) in &self.commits {
+            let known = height.or_else(|| answer.headers.iter().find(|(hash, _)| hash == commit).map(|(_, header)| header.number));
+            let height = match known {
+                Some(height) => height,
+                None => {
+                    let Some(header) = H2Service::el_header(std::sync::Arc::clone(&el), *commit).await else { continue };
+                    let height = header.number;
+                    answer.headers.push((*commit, header));
+                    height
+                }
+            };
+            if let Some(top) = top.filter(|(_, at)| *at >= height)
+                && H2Service::el_joins(&el, (*commit, height), top).await == Some(true)
+            {
+                answer.rows.push((top.0, *commit));
+            }
+        }
+    }
+
+    /// The highest of the links the layer's chain holds. It holds whatever is
+    /// below that one too, so a few requests find it.
+    async fn highest_held<E: ExecutionLayer>(&self, el: &std::sync::Arc<E>) -> Option<(B256, u64)> {
+        let last = self.links.len().checked_sub(1)?;
+        let (mut above, mut held) = (0, last);
+        if H2Service::el_canonical(el, self.links[0].1, self.links[0].0).await {
+            return Some(self.links[0]);
+        }
+        if !H2Service::el_canonical(el, self.links[last].1, self.links[last].0).await {
+            return None;
+        }
+        while held - above > 1 {
+            let middle = above + (held - above) / 2;
+            if H2Service::el_canonical(el, self.links[middle].1, self.links[middle].0).await {
+                held = middle;
+            } else {
+                above = middle;
+            }
+        }
+        Some(self.links[held])
+    }
+}
+
 /// What the consensus directory held at start, for the committed head: set by
 /// whoever restored it ([`H2Service::with_start_record`]). The default (no
 /// record, no anchor file) is a node that never ran.
@@ -253,6 +349,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         if header.hash_slow() != block_hash {
             return;
         }
+        // The way down is a header longer: the layer's chain may join it now.
+        self.committed_head_held = None;
         if let Err(err) = self.engine.note_wanted_header(block_hash, header.number, header.parent_hash) {
             report_engine_error(&err, "committed-head link", &mut self.fatal);
         }
@@ -764,14 +862,13 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// The header of `hash` from the execution layer, when it hashes to it.
     async fn el_header(el: std::sync::Arc<E>, hash: B256) -> Option<Header> {
-        let block = el.block_by_hash(hash).await.ok().flatten()?;
-        (block.header.hash_slow() == hash).then_some(block.header)
+        el.header_by_hash(hash).await.ok().flatten().filter(|header| header.hash_slow() == hash)
     }
 
     /// Whether the execution layer's chain has `hash` at `number`: what it
     /// serves by number, not only by hash.
     pub(super) async fn el_canonical(el: &std::sync::Arc<E>, number: u64, hash: B256) -> bool {
-        matches!(el.block_by_number(number).await, Ok(Some(block)) if block.header.hash_slow() == hash)
+        matches!(el.header_by_number(number).await, Ok(Some(header)) if header.hash_slow() == hash)
     }
 
     /// Notes the hash-checked links from `from` down to height `down_to` or
@@ -822,7 +919,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                 Box::pin(self.settle_committed_head_aside()).await;
             }
             if self.engine.commit_not_on_the_locks_chain().is_some() {
-                Box::pin(self.join_passed_commits()).await;
+                // Asked again in this step's drain, also when nothing changed.
+                self.committed_head_held = None;
             }
             if self.committed_head_marker_owed {
                 self.write_start_marker();
@@ -1118,52 +1216,141 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     /// Asks the execution layer's chain about the commits that hold back the
-    /// votes, above the committed head as well as below it.
+    /// votes, above the committed head as well as below it, and waits for the
+    /// answer: at a start only, before anything is signed.
     async fn join_passed_commits(&mut self) {
-        let Some((block, commits)) = self.engine.commits_to_join() else {
+        if let Some(question) = self.layer_question() {
+            let mut answer = LayerAnswer::default();
+            question.ask(self.driver.execution_layer_arc(), &mut answer).await;
+            self.take_layer_answer(&answer);
+        }
+    }
+
+    /// What the execution layer is asked about what holds back the votes now.
+    fn layer_question(&self) -> Option<LayerQuestion> {
+        let (block, commits) = self.engine.commits_to_join()?;
+        let mut links = Vec::new();
+        let mut below = block;
+        while let Some((height, parent)) = self.engine.header_link(&below).filter(|_| links.len() < LAYER_LINKS) {
+            links.push((below, height));
+            below = parent;
+        }
+        Some(LayerQuestion { block, commits, links, below })
+    }
+
+    /// Asks the execution layer about what holds back the votes in the step in
+    /// which it begins to, and again when that changes or a header came. The
+    /// question runs on a task, one at a time and with a deadline: this loop
+    /// goes on, and the votes stay held until an answer shows the way down
+    /// ([`Self::settle_layer_answer`]).
+    pub(super) fn look_below_held(&mut self) {
+        if self.safety_halt.is_some() || self.fatal.is_some() {
+            (self.layer_asked, self.layer_unanswered) = (None, None);
+            return;
+        }
+        // A pull brings the headers itself, and nothing is voted for then.
+        if !self.engine.committed_head_rule_active() || self.catch_up.is_some() || self.layer_asked.is_some() {
+            return;
+        }
+        let held = self.engine.commits_to_join();
+        if held.is_none() {
+            self.layer_unanswered = None;
+        }
+        if held == self.committed_head_held || self.layer_again_at().is_some_and(|at| std::time::Instant::now() < at) {
+            return;
+        }
+        self.committed_head_held = held;
+        let Some(question) = self.layer_question() else {
             return;
         };
+        let (block, commits) = (question.block, question.commits.iter().map(|(hash, _)| *hash).collect());
         let el = self.driver.execution_layer_arc();
-        for (commit, height) in commits.into_iter().filter_map(|(commit, height)| Some((commit, height?))) {
-            if let Some(top) = self.row_above(&el, block, (commit, height)).await
-                && let Err(err) = self.engine.join_passed_commit(top, commit)
-            {
+        let limit = (self.engine.pacemaker().timeout_duration(0) / 4).min(LAYER_ANSWER_LIMIT);
+        let task = tokio::spawn(async move {
+            let mut answer = LayerAnswer::default();
+            let whole = tokio::time::timeout(limit, question.ask(el, &mut answer)).await.is_ok();
+            // What came before the deadline counts, and the next question goes
+            // on below it.
+            (whole || !answer.headers.is_empty()).then_some(answer)
+        });
+        self.layer_asked = Some(LayerAsked { block, commits, task });
+    }
+
+    /// When the layer may be asked again after a question without an answer.
+    pub(super) fn layer_again_at(&self) -> Option<std::time::Instant> {
+        self.layer_unanswered.filter(|_| self.layer_asked.is_none()).map(|at| at + LOOK_EVERY)
+    }
+
+    /// Takes an answer that is here already, without waiting for one. `true`
+    /// when it brought something.
+    pub(super) async fn drain_layer_answer(&mut self) -> bool {
+        let Some(asked) = self.layer_asked.as_mut().filter(|asked| asked.task.is_finished()) else {
+            return false;
+        };
+        let answer = (&mut asked.task).await.ok().flatten();
+        self.settle_layer_answer(answer)
+    }
+
+    /// Settles the question that is open. Its answer counts only while the
+    /// same commits hold back the same block, or one on top of it; else, and
+    /// where none came, everything stays held and the layer is asked anew.
+    pub(super) fn settle_layer_answer(&mut self, answer: Option<LayerAnswer>) -> bool {
+        let Some(asked) = self.layer_asked.take() else {
+            return false;
+        };
+        if self.safety_halt.is_some() || self.fatal.is_some() {
+            return false;
+        }
+        let Some(answer) = answer else {
+            self.layer_unanswered = Some(std::time::Instant::now());
+            self.committed_head_held = None;
+            debug!(target: "n42.h2.node", block = %asked.block, commits = ?asked.commits, "the execution layer did not answer about its chain in time; votes stay held, asked again");
+            return false;
+        };
+        self.layer_unanswered = None;
+        let same = self.engine.commits_to_join().is_some_and(|(block, commits)| {
+            commits.iter().map(|(hash, _)| hash).eq(&asked.commits) && self.stands_on(block, asked.block)
+        });
+        if !same {
+            self.committed_head_held = None;
+            return false;
+        }
+        let brought = !answer.rows.is_empty() || !answer.headers.is_empty();
+        let more = !answer.headers.is_empty() && answer.rows.is_empty();
+        self.take_layer_answer(&answer);
+        self.committed_head_held = if more { None } else { self.engine.commits_to_join() };
+        brought
+    }
+
+    fn take_layer_answer(&mut self, answer: &LayerAnswer) {
+        for (hash, header) in &answer.headers {
+            self.note_wanted_header(*hash, header);
+        }
+        for (top, commit) in &answer.rows {
+            if self.safety_halt.is_some() || self.fatal.is_some() {
+                return;
+            }
+            if let Err(err) = self.engine.join_passed_commit(*top, *commit) {
                 report_engine_error(&err, "committed-head rows", &mut self.fatal);
             }
         }
         self.check_committed_head_conflict();
     }
 
-    /// Asks the execution layer about what holds back the votes in the step in
-    /// which it begins to, and again when that changes; the looks once a second
-    /// ([`Self::fill_committed_head_links`]) go on beside it. First its chain, a
-    /// few requests however far the last placed commit is below; then the own
-    /// headers of the commits that hold, and the chain once more. `true` when
-    /// nothing is held back any more.
-    pub(super) async fn look_below_held(&mut self) -> bool {
-        // A pull brings the headers itself, and nothing is voted for then.
-        if !self.engine.committed_head_rule_active() || self.safety_halt.is_some() || self.catch_up.is_some() {
-            return false;
-        }
-        let held = self.engine.commits_to_join();
-        if held == self.committed_head_held {
-            return false;
-        }
-        self.committed_head_held.clone_from(&held);
-        let Some((_, commits)) = held else {
-            return false;
-        };
-        self.join_passed_commits().await;
-        if self.engine.commits_to_join().is_some() {
-            for (commit, _) in commits.into_iter().filter(|(_, height)| height.is_none()) {
-                if let Some(header) = Self::el_header(self.driver.execution_layer_arc(), commit).await {
-                    self.note_wanted_header(commit, &header);
-                }
+    /// Whether the links lead from `block` down to `below`, a few blocks at
+    /// most.
+    fn stands_on(&self, block: B256, below: B256) -> bool {
+        let mut cursor = block;
+        for _ in 0..64 {
+            if cursor == below {
+                return true;
             }
-            self.join_passed_commits().await;
+            let Some((_, parent)) = self.engine.header_link(&cursor) else {
+                return false;
+            };
+            cursor = parent;
         }
-        self.committed_head_held = self.engine.commits_to_join();
-        self.committed_head_held.is_none()
+        false
     }
 
     /// The commit a start without a marker measures the others from: the
@@ -1230,8 +1417,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if !Self::el_canonical(el, top.1, top.0).await {
             return None;
         }
-        let block = el.block_by_number(low.1).await.ok().flatten()?;
-        let row = block.header.hash_slow();
+        let row = el.header_by_number(low.1).await.ok().flatten()?.hash_slow();
         (Self::el_canonical(el, top.1, top.0).await && Self::el_canonical(el, low.1, row).await).then_some(row == low.0)
     }
 

@@ -1515,6 +1515,24 @@ impl<T: JsonRpcTransport> ExecutionLayer for EngineApiClient<T> {
         Ok(block.map(block_parts))
     }
 
+    // The endpoint has no request for a header alone; without the transactions
+    // the answer carries their hashes only.
+    async fn header_by_hash(&self, hash: B256) -> Result<Option<n42_header::N42Header>, ElError> {
+        let block: Option<RpcBlock> = self
+            .call("eth_getBlockByHash", vec![json!(hash), json!(false)])
+            .await
+            .map_err(|e| ElError::new(e.to_string()))?;
+        Ok(block.map(|block| block.header.inner))
+    }
+
+    async fn header_by_number(&self, number: u64) -> Result<Option<n42_header::N42Header>, ElError> {
+        let block: Option<RpcBlock> = self
+            .call("eth_getBlockByNumber", vec![json!(format!("0x{number:x}")), json!(false)])
+            .await
+            .map_err(|e| ElError::new(e.to_string()))?;
+        Ok(block.map(|block| block.header.inner))
+    }
+
     async fn held_settlement_tags(&self) -> Result<n42_h2_execution::HeldTags, ElError> {
         Ok(n42_h2_execution::HeldTags {
             safe: self.held_tag("safe").await?,

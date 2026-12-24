@@ -388,6 +388,17 @@ pub trait ExecutionLayer: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The header of [`Self::block_by_hash`], for a caller that needs no
+    /// transactions. The default reads the block.
+    async fn header_by_hash(&self, hash: B256) -> Result<Option<n42_h2_consensus::N42Header>, ElError> {
+        Ok(self.block_by_hash(hash).await?.map(|block| block.header))
+    }
+
+    /// The header of [`Self::block_by_number`], as [`Self::header_by_hash`].
+    async fn header_by_number(&self, number: u64) -> Result<Option<n42_h2_consensus::N42Header>, ElError> {
+        Ok(self.block_by_number(number).await?.map(|block| block.header))
+    }
+
     /// The safe and finalized blocks the execution layer holds now, read once
     /// at start-up: the driver never sends a tag below them
     /// ([`crate::ExecutionDriver::set_settlement_held`]). The default holds

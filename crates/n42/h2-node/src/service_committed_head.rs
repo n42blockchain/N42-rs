@@ -82,8 +82,8 @@ const ASK_PEERS_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 const LAYER_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// The most links one question to the layer carries.
 const LAYER_LINKS: usize = 16_384;
-/// The most headers one answer of the layer brings.
-const LAYER_HEADERS: usize = 512;
+/// The most headers one answer of the layer brings: as many as a look takes.
+const LAYER_HEADERS: usize = 64;
 
 /// How long this loop waits for one answer of the execution layer in the looks
 /// below, and how long it goes without them after one that did not come.
@@ -1387,8 +1387,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     fn take_layer_answer(&mut self, answer: &LayerAnswer) {
-        for (hash, header) in &answer.headers {
-            self.note_wanted_header(*hash, header);
+        let headers: Vec<_> = answer.headers.iter().map(|(hash, header)| (*hash, header.number, header.parent_hash)).collect();
+        if let Err(err) = self.engine.note_wanted_headers(&headers) {
+            report_engine_error(&err, "committed-head links", &mut self.fatal);
         }
         for (top, commit) in &answer.rows {
             if self.safety_halt.is_some() || self.fatal.is_some() {

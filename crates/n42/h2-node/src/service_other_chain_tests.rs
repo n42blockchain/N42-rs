@@ -2577,7 +2577,7 @@ async fn a_vote_above_a_gap_the_layer_has_executed_leaves_in_the_same_view() {
             assert_eq!((rig.svc.engine.last_voted_view(), rig.svc.engine.current_view()), (10, 10), "{what}");
             println!("{what}: {asked} questions, {} ms", took.as_millis());
             // One while the commit's block is not here, and those that bring it.
-            let answers = if on_chain { 1 } else { between.len().div_ceil(512) + 1 };
+            let answers = if on_chain { 1 } else { between.len().div_ceil(64) + 1 };
             assert!(asked <= answers + 1, "{what}: {asked} questions");
             if on_chain {
                 let read = between.iter().filter(|(hash, _)| rig.svc.engine.header_link(hash).is_some()).count();

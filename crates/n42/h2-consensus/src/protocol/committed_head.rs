@@ -436,6 +436,35 @@ impl CommittedHeadRule {
 
     /// A header link whose hash the caller checked.
     pub(super) fn note_link(&mut self, hash: B256, height: u64, parent: B256) {
+        self.note_links(&[(hash, height, parent)]);
+    }
+
+    /// Header links whose hashes the caller checked. They are compared once
+    /// all of them are kept: the way down is walked once for a whole answer.
+    /// Before a commit is placed the first of several depends on what came
+    /// first, and they are taken one by one.
+    pub(super) fn note_links(&mut self, links: &[(B256, u64, B256)]) {
+        if self.placed.is_none() && links.len() > 1 {
+            links.iter().for_each(|link| self.note_links(std::slice::from_ref(link)));
+            return;
+        }
+        for &(hash, height, parent) in links {
+            self.keep_link(hash, height, parent);
+        }
+        self.judge(None);
+        // A commit that waited for one of them may stand on the placed one
+        // whatever its place against C.
+        for &(hash, ..) in links {
+            let waiting = self.pending.iter().chain(&self.aside).find(|(commit, _)| *commit == hash).map(|(_, qc)| qc.clone());
+            if let Some(qc) = waiting {
+                self.place_shown(hash, &qc);
+            }
+        }
+        self.resolve();
+        self.follow_ways(None);
+    }
+
+    fn keep_link(&mut self, hash: B256, height: u64, parent: B256) {
         if self.links.insert(hash, (height, parent)).is_none() {
             self.changes += 1;
             if self.base.as_ref().is_some_and(|base| base.stops.contains(&hash) || self.certified_up_to(base.view, hash)) {
@@ -449,15 +478,12 @@ impl CommittedHeadRule {
             }
         }
         self.stale |= self.concerns(hash);
-        self.judge(None);
-        // A commit that waited for this header may stand on the placed one
-        // whatever its place against C.
-        let waiting = self.pending.iter().chain(&self.aside).find(|(commit, _)| *commit == hash).map(|(_, qc)| qc.clone());
-        if let Some(qc) = waiting {
-            self.place_shown(hash, &qc);
-        }
-        self.resolve();
-        self.follow_ways(None);
+    }
+
+    /// Whether a lock is compared over a long way, of which not every header is
+    /// kept ([`Self::only_followed`]).
+    pub(super) fn follows_a_long_way(&self) -> bool {
+        self.ways.iter().any(|way| !way.done && way.long)
     }
 
     /// The placed commit (module docs).
@@ -2232,7 +2258,7 @@ mod tests {
 
     /// The rule of [`CommittedHeadRule::fork`], each way to show it alone and
     /// what shows nothing. Every case in every order of the certificates, the
-    /// headers before, between and after them.
+    /// headers before, between and after them, one by one and all in one call.
     ///
     /// The chain is 0x01 (genesis) <- 0x11 <- 0x12 <- 0x13 <- 0x14 <- 0x15, the other one
     /// 0x11 <- 0x22 <- 0x23 <- 0x24; 0x21 is beside 0x11. 0x99 has no header.
@@ -2307,19 +2333,26 @@ mod tests {
         for (what, links, certs, found) in cases {
             for order in orders(certs.len()) {
                 for headers in 0..=certs.len() {
-                    let mut rule = CommittedHeadRule { active: true, genesis: h(0x01), ..Default::default() };
-                    for at in 0..=certs.len() {
-                        if at == headers {
-                            links.iter().for_each(|(block, height, parent)| rule.note_link(h(*block), *height, h(*parent)));
+                    let links: Vec<_> = links.iter().map(|(block, height, parent)| (h(*block), *height, h(*parent))).collect();
+                    let [single, whole] = [false, true].map(|at_once| {
+                        let mut rule = CommittedHeadRule { active: true, genesis: h(0x01), ..Default::default() };
+                        for at in 0..=certs.len() {
+                            if at == headers {
+                                links.chunks(if at_once { links.len().max(1) } else { 1 }).for_each(|links| rule.note_links(links));
+                            }
+                            match order.get(at).map(|at| certs[*at]) {
+                                Some(Commit(view, block)) => rule.note_commit(h(block), qc(view, h(block))),
+                                Some(Prepared(view, block)) => rule.judge_view(&qc(view, h(block)), false),
+                                Some(Covers(view, above, block)) => rule.note_commit(h(block), qc(view, h(above))),
+                                None => {}
+                            }
                         }
-                        match order.get(at).map(|at| certs[*at]) {
-                            Some(Commit(view, block)) => rule.note_commit(h(block), qc(view, h(block))),
-                            Some(Prepared(view, block)) => rule.judge_view(&qc(view, h(block)), false),
-                            Some(Covers(view, above, block)) => rule.note_commit(h(block), qc(view, h(above))),
-                            None => {}
-                        }
-                    }
-                    assert_eq!(rule.conflict().is_some(), *found, "{what}: order {order:?}, the headers at {headers}");
+                        let waits = |(hash, qc): &(B256, QuorumCertificate)| (*hash, qc.view);
+                        let (pending, aside): (HashSet<_>, HashSet<_>) = (rule.pending.iter().map(waits).collect(), rule.aside.iter().map(waits).collect());
+                        (rule.conflict().is_some(), rule.head(), rule.placed().map(|(hash, ..)| *hash), pending, aside)
+                    });
+                    assert_eq!(single.0, *found, "{what}: order {order:?}, the headers at {headers}");
+                    assert_eq!(single, whole, "{what}: order {order:?}, the headers at {headers}: in one call");
                 }
             }
         }
@@ -2417,6 +2450,15 @@ mod tests {
             block == 0 || self.tell("the header", &[block], |rule| rule.note_link(hash, height, parent))
         }
 
+        /// The headers of `blocks`, to the first rule in one call.
+        fn headers(&mut self, blocks: &[usize]) -> bool {
+            self.late.retain(|late| !blocks.contains(late));
+            let links: Vec<_> = blocks.iter().map(|at| (self.tree[*at].0, self.tree[*at].1, self.tree[self.tree[*at].2].0)).collect();
+            self.tell("the headers", blocks, |rule| {
+                links.chunks(if rule.compare_all { 1 } else { links.len() }).for_each(|links| rule.note_links(links));
+            })
+        }
+
         fn prepared(&mut self, view: u64, block: usize) -> bool {
             let qc = qc(view, self.tree[block].0);
             self.tell(&format!("round 1 in view {view}"), &[block], |rule| rule.judge_view(&qc, false))
@@ -2500,6 +2542,10 @@ mod tests {
                 if let Some(block) = missing.pop_if(|_| self.dice.one_in(2)) {
                     ok(self.header(block))?;
                 }
+            }
+            if self.dice.one_in(2) && !missing.is_empty() {
+                ok(self.headers(&missing))?;
+                missing.clear();
             }
             while let Some(block) = missing.pop() {
                 ok(self.header(block))?;

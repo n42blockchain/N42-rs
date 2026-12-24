@@ -1548,6 +1548,20 @@ impl ConsensusEngine {
         self.note_header_link(hash, height, parent)
     }
 
+    /// As [`Self::note_wanted_header`], for the headers of one answer, each
+    /// with its height and parent.
+    pub fn note_wanted_headers(&mut self, headers: &[(B256, u64, B256)]) -> ConsensusResult<()> {
+        if self.committed_head.follows_a_long_way() {
+            return headers.iter().try_for_each(|&(hash, height, parent)| self.note_wanted_header(hash, height, parent));
+        }
+        if !self.committed_head.active || headers.is_empty() {
+            return Ok(());
+        }
+        self.committed_head.note_links(headers);
+        self.judge_lock_against_committed_head();
+        self.recheck_committed_head_hold()
+    }
+
     /// A commit of `hash` verified on the commit domain by the caller
     /// (`qc` names `hash`, or a descendant hash-linked down to it).
     pub fn note_verified_commit(&mut self, hash: B256, qc: QuorumCertificate) -> ConsensusResult<()> {

@@ -1,0 +1,42 @@
+{
+ "schema": "n42-v14-own-messages-2",
+ "adds_to": ["n42-v14-own-messages-1", "n42-v14-start-commands-3"],
+ "changes": [
+  "The base of the sixth rule of n42-v14-start-commands-3 covers every view of the record at the return. For a view that the member entered later and signed nothing in, a client may do either: count it in the base, or not.",
+  "What that rule says about never halting in a wait is about messages above the floor. Two blocks for one view and kind halt the member at any time, as far as it knows its own one."
+ ],
+ "rules": [
+  "An own proposal, vote, commit vote or Timeout of a view that the member only entered after its return may be taken for a message signed elsewhere, or for nothing. A NewView is measured against the entered view.",
+  "An own proposal, vote or commit vote for another block than the member's own one for that view and kind halts the member at any time, during a wait too, while it knows its own one. A client may keep the blocks in memory only, and then not know them after a restart."
+ ],
+ "vectors": [
+  {
+   "name": "own_message_of_a_view_that_was_only_entered",
+   "messages": ["proposal", "vote", "commit_vote", "timeout"],
+   "of": "a view that the member entered after its return and signed nothing in",
+   "handed_back": ["after_the_return", "after_a_restart"],
+   "follows_one_of": ["waits", "nothing"]
+  },
+  {
+   "name": "own_new_view_of_a_view_that_was_only_entered",
+   "messages": ["new_view"],
+   "of": "a view that the member entered after its return and signed nothing in",
+   "handed_back": ["after_the_return", "after_a_restart"],
+   "follows_one_of": ["nothing"]
+  },
+  {
+   "name": "own_message_for_another_block",
+   "messages": ["proposal", "vote", "commit_vote"],
+   "of": "a view that the member signed in, with the same kind, for another block; its record has that block",
+   "handed_back": ["after_the_return", "during_the_wait"],
+   "follows_one_of": ["halts"]
+  },
+  {
+   "name": "own_message_for_another_block_after_a_restart",
+   "messages": ["proposal", "vote", "commit_vote"],
+   "of": "a view that the member signed in before the restart, with the same kind, for another block. A client that has the block on disk halts. One that had it in memory only gives a warning, and nothing follows",
+   "handed_back": ["after_a_restart"],
+   "follows_one_of": ["halts", "nothing"]
+  }
+ ]
+}

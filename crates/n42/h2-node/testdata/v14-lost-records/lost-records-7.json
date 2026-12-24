@@ -1,14 +1,12 @@
 {
- "schema": "n42-v14-lost-records-6",
- "replaces": "n42-v14-lost-records-5",
+ "schema": "n42-v14-lost-records-7",
+ "replaces": "n42-v14-lost-records-6",
  "changes": [
-  "A floor above 0 from the operator does not end an abstention by itself.",
-  "The seventh vector is now a_floor_of_the_operator_needs_a_commit_too.",
-  "In the first vector member 0 goes on abstaining with the floor from its operator. The later certificates and reports follow from that.",
-  "New: the last two vectors, on two floors of which the higher one counts."
+  "A floor that a client may refuse has 'may_be_refused': true. Nothing else is new."
  ],
  "rule": "S = max(highest view of a vote, second vote, Timeout or released block of its own, vote floor), taken anew at every answer. E = the highest enter() of the verified certificates held. A member with E < S sends no report. An abstaining member sends no report.",
  "rule_for_the_end": "A floor above 0, collected or from the operator, ends an abstention once the member holds durably a CommitQC of a view above the floor, with the block and all blocks before it. That QC, or a later one, is then its lock. A floor from the operator needs no reports and stays given over a restart. Floor 0 from the operator ends it at the start. A restart before the end begins anew. 'collected_floor' gives the result of a round of reports; 'abstains' is what holds after the step.",
+ "rule_for_may_be_refused": "A step or start with 'may_be_refused': true gives a floor that a client may refuse: on a directory that lost its record, with the way out, a new and empty directory with that floor, in the refusal; or equal to a view that the directory names, with the least floor that the client takes in the refusal. A refused start signs nothing. What a vector says after such a step holds for a client that takes the floor, and for one that goes on with the way out.",
  "setup": {
   "members": 4,
   "f": 1,
@@ -71,6 +69,7 @@
     {
      "member": 0,
      "operator_floor": 17,
+     "may_be_refused": true,
      "abstains": true
     },
     {
@@ -262,6 +261,7 @@
     {
      "member": 1,
      "operator_floor": 25,
+     "may_be_refused": true,
      "abstains": true
     },
     {
@@ -359,17 +359,20 @@
       },
       {
        "floor": 17,
-       "accepted": true
+       "accepted": true,
+       "may_be_refused": true
       },
       {
        "floor": 25,
-       "accepted": true
+       "accepted": true,
+       "may_be_refused": true
       }
      ]
     },
     {
      "member": 1,
      "operator_floor": 17,
+     "may_be_refused": true,
      "abstains": true
     },
     {
@@ -491,6 +494,7 @@
     {
      "member": 1,
      "operator_floor": 33,
+     "may_be_refused": true,
      "abstains": true
     },
     {
@@ -754,6 +758,7 @@
     {
      "member": 1,
      "operator_floor": 17,
+     "may_be_refused": true,
      "abstains": true
     },
     {
@@ -812,6 +817,7 @@
     {
      "member": 1,
      "operator_floor": 33,
+     "may_be_refused": true,
      "abstains": true
     },
     {

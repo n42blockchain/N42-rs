@@ -630,7 +630,7 @@ mod tests {
     }
 
     fn v6() -> Value {
-        serde_json::from_str(include_str!("../../h2-consensus/testdata/profile1/gov5/V6/consensus_messages_v6.json"))
+        serde_json::from_str(include_str!("../../h2-consensus/testdata/profile1/gov5/V6/consensus_messages_v6_2.json"))
             .expect("V6")
     }
 

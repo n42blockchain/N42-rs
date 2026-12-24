@@ -1,0 +1,41 @@
+{
+ "schema": "n42-v14-own-messages-1",
+ "rules": [
+  "A message with the member's own signature shows that its key has signed elsewhere only if the client writes that kind into its record before the message leaves: proposal, vote, commit vote and Timeout, and a NewView where the entry into its view is written before.",
+  "A view report is signed without a record. It shows nothing, whoever hands it back and whenever.",
+  "The view that the member then waits above is that of a verified message of its own key, never one that only a header names.",
+  "A header that was received or fetched, and that nothing of the member's own certifies, is no evidence beside a complete record: it is not counted, it raises nothing, and it never makes the record count as lost, also not at a restart. Only the floor of a member with a LOST record has to cover its view. Not meant is a block that the member itself has journalled with a certificate that enters a higher view than its vote record ever entered: there a client may take the record for an older copy that was put back, and abstain. gov5 does not."
+ ],
+ "vectors": [
+  {
+   "name": "own_view_report_handed_back",
+   "message": "view_report",
+   "of": "a view that the member has entered and signed nothing in",
+   "handed_back": ["after_the_return", "after_a_restart", "during_the_wait"],
+   "follows": "nothing"
+  },
+  {
+   "name": "own_new_view_handed_back",
+   "message": "new_view",
+   "of": "a view that the member has entered",
+   "handed_back": ["after_the_return", "after_a_restart", "during_the_wait"],
+   "follows": "nothing"
+  },
+  {
+   "name": "stored_header_of_a_far_view",
+   "message": "header",
+   "of": "a view far above the chain, certified by nothing of the member's own",
+   "lies_in": "the block store, received or fetched",
+   "record": "complete",
+   "handed_back": ["after_the_return", "after_a_restart", "during_the_wait"],
+   "follows": "nothing"
+  },
+  {
+   "name": "own_timeout_above_the_record",
+   "message": "timeout",
+   "of": "a view above everything in the record",
+   "handed_back": ["after_the_return", "after_a_restart"],
+   "follows": "waits"
+  }
+ ]
+}

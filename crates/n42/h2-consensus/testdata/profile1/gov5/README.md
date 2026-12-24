@@ -9,7 +9,7 @@ Byte-exact contracts: compare by SHA-256 of the raw bytes, never edit. Checked b
 
 | SHA-256 | File |
 | --- | --- |
-| `9267eb25ba6c8123a3b7825cb00fe9cc5c828da21f0b5ad725c3c60aa502504a` | `V6/consensus_messages_v6.json` |
+| `2f987bb9561c324667c4c5d8b35357452804cee0bb12b4b776b2629cab75ea94` | `V6/consensus_messages_v6_2.json` |
 | `5d558cb00fafb82be0854d339d1d0a19de3f6bc15afada705b8ab180c075af38` | `V6/README.md` |
 
 # gov5 profile-1 vectors V2, V7 and AM33 (byte-exact copies)

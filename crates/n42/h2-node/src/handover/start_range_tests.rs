@@ -627,3 +627,6 @@ fn a_second_handover_names_no_lower_view() {
     let err = export(&run.moved.new, &run.moved.whole.sealed.root.path().join("again"), &profile1(), &run.moved.whole.sealed.logs(), 1);
     assert!(err.is_err(), "{err:?}");
 }
+
+#[path = "start_vector_tests.rs"]
+mod start_vector_tests;

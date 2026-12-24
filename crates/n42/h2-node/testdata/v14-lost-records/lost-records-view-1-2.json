@@ -1,6 +1,11 @@
 {
- "schema": "n42-v14-lost-records-view-1",
+ "schema": "n42-v14-lost-records-view-1-2",
+ "replaces": "n42-v14-lost-records-view-1",
+ "changes": [
+  "A floor that a client may refuse has 'may_be_refused': true. Nothing else is new."
+ ],
  "rule": "Every record that a client writes only when it signs, or later, is a trace of its view, whatever the view. A start is refused if its floor is not above the highest view of a trace. A record that every start writes before any signature is no trace by itself.",
+ "rule_for_may_be_refused": "A step or start with 'may_be_refused': true gives a floor that a client may refuse: on a directory that lost its record, with the way out, a new and empty directory with that floor, in the refusal; or equal to a view that the directory names, with the least floor that the client takes in the refusal. A refused start signs nothing. What a vector says after such a step holds for a client that takes the floor, and for one that goes on with the way out.",
  "setup": {
   "members": 4,
   "leader_tenure": 8,
@@ -36,11 +41,13 @@
       },
       {
        "floor": 2,
-       "accepted": true
+       "accepted": true,
+       "may_be_refused": true
       },
       {
        "floor": 9,
-       "accepted": true
+       "accepted": true,
+       "may_be_refused": true
       }
      ],
      "after_an_accepted_start": "member 1 casts no vote in view 1"
@@ -71,11 +78,13 @@
       },
       {
        "floor": 2,
-       "accepted": true
+       "accepted": true,
+       "may_be_refused": true
       },
       {
        "floor": 9,
-       "accepted": true
+       "accepted": true,
+       "may_be_refused": true
       }
      ],
      "after_an_accepted_start": "member 1 casts no vote in view 1"

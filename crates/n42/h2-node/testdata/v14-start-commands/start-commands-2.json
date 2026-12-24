@@ -1,0 +1,218 @@
+{
+ "schema": "n42-v14-start-commands-2",
+ "adds_to": "n42-v14-start-commands-1",
+ "changes": [
+  "This file replaces the one of the same name with the sha256 3f1cfcbd2d7690f1cee08825f6cee5f07d3731a692a249c56ef8f5c1ab67d73c.",
+  "New: the words 'or with another block at the same view' in the rule for a handover that is still in the command. All cases are as they were. That file had replaced the one with the sha256 38e9ceaf405bcfbbe70409ab3fe7a4c7caa4aac8b29c5db9928b7c24c2b4d3c5, and had two new cases, the last one of a_handover_start_that_was_interrupted and the last one of a_lock_below_that_of_the_handover, and a new first rule."
+ ],
+ "rules": [
+  "Read the first file together with this one. Its rule for a floor that is still in the command is for a member that does not abstain, and its rule for a handover that is still in the command does not name the lock. The rules here say the rest, and where they are narrower, they count.",
+  "The start with a handover writes two signs into the directory. The first one says that this handover was begun here, and is durable before anything of it is taken over. The second one says that it is finished, and is written after everything of it is durable. Between the two nothing is signed, and every step may be done again.",
+  "The same handover is the same file: the hash of the whole file is the same, besides key, chain and floor. The first sign holds that hash.",
+  "The first sign goes only onto a record that could take the handover. It does not make another record a fitting one.",
+  "A start with the command of a handover that was begun here and is not finished goes on with it. With another file it is refused. Once it is finished, the command has no effect, with a warning.",
+  "The rule of the first file for a handover that is still in the command is narrower: the command has no effect, with a warning, only if the record has passed the floor of the handover and its lock is not below that of the handover, by view, and at the same view for the same block. Otherwise the start is refused and names both locks. A record that has passed the floor with a lower lock, or with another block at the same view, counts as lost.",
+  "The flag of a first start that is still in the command of a member with a record of its own has no effect, with a warning. A floor beside it has the effect that it has without the flag.",
+  "A floor that is still in the command of a member that abstains ends nothing, also in a view above that floor. The abstention goes on until a commit above the floor is held durably, with the block and all blocks before it.",
+  "The flag of a first start at a member that abstains has no effect, with a warning: it ends nothing and takes no floor away. A client may refuse that start instead ('may_be_refused': true). Then nothing is signed, the directory stays as it was, and the numbers hold for the next start, without the flag."
+ ],
+ "setup": {
+  "blocks": {
+   "A": "of view 16, on P",
+   "C": "of view 24, on P",
+   "E": "of view 41, on P",
+   "F": "of view 48, on P",
+   "L": "of view 32, on P",
+   "P": "of view 8, on genesis"
+  },
+  "leader_of_view_16": 2,
+  "leader_of_view_24": 3,
+  "leader_of_view_32": 0,
+  "leader_of_view_40": 1,
+  "leader_of_view_48": 2,
+  "leader_tenure": 8,
+  "members": 4,
+  "note": "Every proposal carries PrepareQC(8). TC(9) enters view 16, TC(16) view 24, TC(24) view 32, TC(32) view 40, TC(40) view 48, and CommitQC(41) view 42. All votes are of the first round. A client without handovers has no command of the vectors a_handover_start_that_was_interrupted and a_lock_below_that_of_the_handover. gov5 is one: its reader checks those cases against the rules only."
+ },
+ "vectors": [
+  {
+   "name": "a_handover_start_that_was_interrupted",
+   "what": "A record that could take the handover. The start with it was stopped, and the member starts again with a handover in the command. 'taken_over' is what of the handover was durable at the stop.",
+   "cases": [
+    {
+     "first_sign_is_there": true,
+     "taken_over": "nothing",
+     "second_sign_is_there": false,
+     "command_names_the_same_file": true,
+     "starts": true,
+     "takes_over_again": true,
+     "left_out_with_a_warning": false,
+     "signed_between_the_two_signs": 0
+    },
+    {
+     "first_sign_is_there": true,
+     "taken_over": "half",
+     "second_sign_is_there": false,
+     "command_names_the_same_file": true,
+     "starts": true,
+     "takes_over_again": true,
+     "left_out_with_a_warning": false,
+     "signed_between_the_two_signs": 0
+    },
+    {
+     "first_sign_is_there": true,
+     "taken_over": "half",
+     "second_sign_is_there": false,
+     "command_names_the_same_file": false,
+     "starts": false,
+     "takes_over_again": false,
+     "left_out_with_a_warning": false,
+     "signed_between_the_two_signs": 0
+    },
+    {
+     "first_sign_is_there": true,
+     "taken_over": "all",
+     "second_sign_is_there": true,
+     "command_names_the_same_file": true,
+     "starts": true,
+     "takes_over_again": false,
+     "left_out_with_a_warning": true,
+     "signed_between_the_two_signs": 0
+    },
+    {
+     "first_sign_is_there": true,
+     "taken_over": "all",
+     "second_sign_is_there": false,
+     "command_names_the_same_file": true,
+     "starts": true,
+     "takes_over_again": true,
+     "left_out_with_a_warning": false,
+     "signed_between_the_two_signs": 0
+    }
+   ],
+   "then": "In the first two cases and in the last one the start ends as one that was never stopped. In the third one the other file has the same key, chain and floor, and the refused start leaves the directory as it was. In the fourth one the member starts by its own record. In the last one the second sign is missing, so the handover is not finished, although everything of it is there."
+  },
+  {
+   "name": "a_floor_left_in_the_command_of_an_abstaining_member",
+   "what": "Member 1 lost its record and started with floor 17 from its operator. It abstains. TC(9) and then TC(24) brought it to view 32, above the floor, and it stops there. Each start is a case of its own, from the same record; null is a start without the floor.",
+   "cases": [
+    {
+     "operator_floor": 17,
+     "may_be_refused": false,
+     "left_out_with_a_warning": true,
+     "abstains": true,
+     "votes_in_view_32": 0,
+     "timeout_in_view_32": false,
+     "new_view_40": false,
+     "abstains_after_the_commit": false,
+     "timeout_in_view_42": true
+    },
+    {
+     "operator_floor": null,
+     "may_be_refused": false,
+     "left_out_with_a_warning": false,
+     "abstains": true,
+     "votes_in_view_32": 0,
+     "timeout_in_view_32": false,
+     "new_view_40": false,
+     "abstains_after_the_commit": false,
+     "timeout_in_view_42": true
+    }
+   ],
+   "then": "The member restarts. L is offered in view 32, the timer of view 32 ends, and the Timeouts of view 32 of the members 0, 2 and 3 come, with which member 1 can form TC(32). It leads view 40. Then P and E come, and CommitQC(41) for E, and the timer of view 42 ends. This is done again from the same record with two starts by the same command, one after the other, and the numbers are the same."
+  },
+  {
+   "name": "a_first_start_flag_left_beside_a_floor",
+   "what": "Member 1 has the complete record of a_floor_left_in_the_command in the first file: it started with floor 0, entered view 16 by TC(9), voted for A there, and stopped in view 16. The floor is above the record. The command has the flag of a first start from a head, or not. Each case is of its own, from the same record.",
+   "cases": [
+    {
+     "first_start_flag": true,
+     "first_start_flag_left_out_with_a_warning": true,
+     "operator_floor": 33,
+     "may_be_refused": false,
+     "left_out_with_a_warning": false,
+     "votes_in_view_24": 0,
+     "timeout_in_view_24": true,
+     "votes_in_view_48": 1
+    },
+    {
+     "first_start_flag": false,
+     "first_start_flag_left_out_with_a_warning": false,
+     "operator_floor": 33,
+     "may_be_refused": false,
+     "left_out_with_a_warning": false,
+     "votes_in_view_24": 0,
+     "timeout_in_view_24": true,
+     "votes_in_view_48": 1
+    }
+   ],
+   "then": "The steps are those of the first file. The member restarts with the command. TC(16) comes, C is offered in view 24, and the timer of view 24 ends. Then TC(40) comes, and F is offered in view 48. This is done again from the same record with two starts by the same command, one after the other, and the numbers are the same."
+  },
+  {
+   "name": "a_lock_below_that_of_the_handover",
+   "what": "A member has an ordinary record that has passed the floor of the handover in its command. Key and chain are the same. The locks are given by view.",
+   "cases": [
+    {
+     "record_in_view": 100,
+     "handover_floor": 50,
+     "lock_of_the_record": 30,
+     "lock_of_the_handover": 40,
+     "same_block": false,
+     "starts": false,
+     "left_out_with_a_warning": false,
+     "record_counts_as_lost": true
+    },
+    {
+     "record_in_view": 100,
+     "handover_floor": 50,
+     "lock_of_the_record": 40,
+     "lock_of_the_handover": 40,
+     "same_block": true,
+     "starts": true,
+     "left_out_with_a_warning": true,
+     "record_counts_as_lost": false
+    },
+    {
+     "record_in_view": 100,
+     "handover_floor": 50,
+     "lock_of_the_record": 90,
+     "lock_of_the_handover": 40,
+     "same_block": false,
+     "starts": true,
+     "left_out_with_a_warning": true,
+     "record_counts_as_lost": false
+    },
+    {
+     "record_in_view": 100,
+     "handover_floor": 50,
+     "lock_of_the_record": 40,
+     "lock_of_the_handover": 40,
+     "same_block": false,
+     "starts": false,
+     "left_out_with_a_warning": false,
+     "record_counts_as_lost": true
+    }
+   ],
+   "then": "The refused start signs nothing, leaves the directory as it was, and names both locks. No other command mends that record."
+  },
+  {
+   "name": "a_first_start_flag_at_an_abstaining_member",
+   "what": "Member 1 is where a_floor_left_in_the_command_of_an_abstaining_member has it: abstaining, with floor 17 given, in view 32. Its command has the flag of a first start from a head beside the floor.",
+   "cases": [
+    {
+     "first_start_flag_left_out_with_a_warning": true,
+     "operator_floor": 17,
+     "may_be_refused": true,
+     "left_out_with_a_warning": true,
+     "abstains": true,
+     "votes_in_view_32": 0,
+     "timeout_in_view_32": false,
+     "new_view_40": false,
+     "abstains_after_the_commit": false,
+     "timeout_in_view_42": true
+    }
+   ],
+   "then": "The steps are those of that vector."
+  }
+ ]
+}

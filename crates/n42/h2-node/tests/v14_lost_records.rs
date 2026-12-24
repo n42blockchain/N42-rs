@@ -10,8 +10,8 @@
 //! note too. The test fails with all notes together, so one run shows the
 //! whole picture. Checkpoints are written where the service writes them.
 //!
-//! No step is skipped or answered in another way, but for the floors that
-//! [`REFUSED_BY_5D`] names. What the disk holds after a step is checked too.
+//! No step is skipped or answered in another way, but for a floor that a vector
+//! marks as one that may be refused. What the disk holds after a step is checked too.
 //!
 //! What "loses its record" is in this client: the watermarks, the lock, the
 //! view and the entry certificates are one file, `vote-log.bin`. A vector's
@@ -42,22 +42,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
-const LOST_RECORDS: &[u8] = include_bytes!("../testdata/v14-lost-records/lost-records-6.json");
-const LOST_RECORDS_SHA: &str = "ef0d6e8bf69637849dc87a03944de839e91d85c18142db64d5a22beecbf5eda4";
-const VIEW_1: &[u8] = include_bytes!("../testdata/v14-lost-records/lost-records-view-1.json");
-const VIEW_1_SHA: &str = "9398e30d15c7e93bcc7f64a3b4a672b27a32e30a690e501ae7d3ffaa23ac9204";
+#[path = "v14_start_commands/mod.rs"]
+mod start_commands;
 
-/// Rule 5d: a client may refuse every operator floor in a directory that lost
-/// its vote record and shows another trace. The floors that this client
-/// refuses under it; any other difference from the vectors fails.
-const REFUSED_BY_5D: [(&str, u64); 6] = [
-    ("a_start_refuses_a_floor_that_its_disk_contradicts", 17),
-    ("a_start_refuses_a_floor_that_its_disk_contradicts", 25),
-    ("a_vote_in_view_1_is_a_trace", 2),
-    ("a_vote_in_view_1_is_a_trace", 9),
-    ("a_timeout_in_view_1_is_a_trace", 2),
-    ("a_timeout_in_view_1_is_a_trace", 9),
-];
+const LOST_RECORDS: &[u8] = include_bytes!("../testdata/v14-lost-records/lost-records-7.json");
+const LOST_RECORDS_SHA: &str = "f1964ea84b107506414637eb70cf71d387bc7d618f84f9eafc22a0e0706a41d3";
+const VIEW_1: &[u8] = include_bytes!("../testdata/v14-lost-records/lost-records-view-1-2.json");
+const VIEW_1_SHA: &str = "fa693fd06c3d841d2d664fc8d8edd12c195fd3cf9f94ac48e3baf9215cea1b03";
 
 const IDENTITY: H2V4ChainIdentity = H2V4ChainIdentity { chain_id: 1144, genesis_hash: B256::repeat_byte(0x44) };
 const TENURE: u64 = 8;
@@ -384,10 +375,10 @@ impl Fleet {
         timeouts.build_tc_with_profile(&self.set, profile).expect("a TC")
     }
 
-    /// Whether refusing `floor` with `err` is one of the listed 5d cases, or
-    /// one that the vector itself allows in `at`.
+    /// Whether the vector allows in `at` that `floor` is refused, and `err` is the
+    /// refusal of rule 5d.
     fn is_5d(&self, floor: u64, at: &Value, err: &StoreError) -> bool {
-        let listed = at["may_be_refused"] == true || REFUSED_BY_5D.contains(&(self.name.as_str(), floor));
+        let listed = at["may_be_refused"] == true;
         let by_rule = matches!(err, StoreError::FloorAfterLoss { .. });
         if listed && by_rule {
             println!("{}: floor {floor} refused under 5d ({:?})", self.name, self.loss);
@@ -905,8 +896,8 @@ fn an_emptied_vote_log_is_a_lost_record_too() {
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
-const LATE_FLOOR: &[u8] = include_bytes!("../testdata/v14-lost-records/lost-records-late-floor-5.json");
-const LATE_FLOOR_SHA: &str = "e83ef9926ff40c60166e66545857803f07b2add8d94beea51de87c045551e9ba";
+const LATE_FLOOR: &[u8] = include_bytes!("../testdata/v14-lost-records/lost-records-late-floor-6.json");
+const LATE_FLOOR_SHA: &str = "285d32cb4ef851e2dbdbf563f9f601b3237c1cea509f4614f9d75cd567ebf342";
 
 /// The road a late floor takes: from the operator, which here is a restart,
 /// or from a completed round of view reports in the running member.

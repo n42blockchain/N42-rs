@@ -1,0 +1,1021 @@
+{
+ "schema": "n42-v14-start-commands-3",
+ "adds_to": [
+  "n42-v14-start-commands-1",
+  "n42-v14-start-commands-2"
+ ],
+ "changes": [
+  "The third rule of the second file, on the same handover, names the floor beside file, key and chain. The first rule here replaces it: the floor may be higher at a later start. The cases of the second file stay as they are.",
+  "New: the vectors of this file."
+ ],
+ "rules": [
+  "The same handover is the same file, by the hash of the whole file, with the same key and chain. The floor in the command may be higher at a later start before the end: it goes to disk first and counts from then on. A lower floor and another file are refused.",
+  "The first write into the new directory says that the member waits with the given floor and that the handover of this file was begun. Then the note of use goes into the sealed directory, then 'note written' into the new one, and only then blocks, lock and the rest.",
+  "Between 'begun' and 'note written' nothing ends the wait, no commit above the floor either. Only the same command goes on. After 'note written' a plain start waits with the floor; a commit above it ends the wait, and the same write says that the handover is finished, by a commit.",
+  "Once 'finished' is on disk, neither the note nor the sealed directory is needed. If the end of the wait is not written yet, the start goes on to it, without a further commit. A file that is named in the command and cannot be read refuses the start, with the text to take it out of the command.",
+  "A collected floor is the view after a timeout of N, and N is the highest of the views that the certificates in the reports enter. 2f+1 distinct other members are counted. A member gives no report while its certificate enters below a view that it has signed in or below a floor that it holds, or while it waits. The wait ends with a commit above the floor.",
+  "During a wait an own message above the floor raises the view that the commit must be above, on disk first, and never halts. Above a given floor the first one is a counted case, above a collected floor none is. After the return only an own message above the base is evidence: above every view in the record, the floor, the last such view and the commit that ended the wait. The first one sends the member back to wait and is counted; if the directory has a counted case already, it halts.",
+  "A floor for a lost record is worked out after the old process has stopped for good and no copy of it runs. At least 2f+1 other members are read, of each the higher one of its present view and the view that its highest certificate enters. N is the highest single value of all that were read. The floor is at or above the view after a timeout of N, N plus one tenure, one above every view found for the key, every floor ever given to the key, and a view that the member entered without a certificate. With fewer members read there is no floor. A higher floor is always allowed.",
+  "The only validator of a chain with a lost record does not wait: with a floor above 0, or beside a trace of the chain, the start is refused with the reason. The way out is a new genesis. A complete record with a floor is as with more validators."
+ ],
+ "setup": {
+  "faulty": 2,
+  "leader_tenure": 8,
+  "lost_member": 1,
+  "members": 7,
+  "note": "The view after a timeout of 9 is 16, of 12 is 16, of 17 and of 23 is 24, of 41 is 48. A report_enters of null is a member that gives no report, a collected_floor of null a round that does not complete. Members that are not listed do not answer. A client without handovers has no command of the first two vectors. gov5 is one: its reader checks them against the rules only."
+ },
+ "vectors": [
+  {
+   "name": "the_floor_of_a_handover_that_was_begun",
+   "what": "The handover was begun here with a floor and is not finished. The member starts again with a handover in the command.",
+   "cases": [
+    {
+     "floor_of_the_handover": 50,
+     "floor_in_the_command": 50,
+     "command_names_the_same_file": true,
+     "starts": true,
+     "floor_on_disk_afterwards": 50
+    },
+    {
+     "floor_of_the_handover": 50,
+     "floor_in_the_command": 60,
+     "command_names_the_same_file": true,
+     "starts": true,
+     "floor_on_disk_afterwards": 60
+    },
+    {
+     "floor_of_the_handover": 50,
+     "floor_in_the_command": 40,
+     "command_names_the_same_file": true,
+     "starts": false,
+     "floor_on_disk_afterwards": 50
+    },
+    {
+     "floor_of_the_handover": 50,
+     "floor_in_the_command": 60,
+     "command_names_the_same_file": false,
+     "starts": false,
+     "floor_on_disk_afterwards": 50
+    }
+   ],
+   "then": "A refused start signs nothing and leaves the directory as it was."
+  },
+  {
+   "name": "the_stages_of_a_handover",
+   "what": "The process stopped at a stage, and the member starts again. Then a commit above the floor comes, with its block and all blocks before it.",
+   "cases": [
+    {
+     "on_disk": "begun",
+     "command": "plain",
+     "file_is_readable": true,
+     "sealed_directory_is_readable": true,
+     "starts": true,
+     "the_start_ends_the_wait": false,
+     "a_commit_above_the_floor_ends_the_wait": false,
+     "on_disk_afterwards": "begun",
+     "command_left_out_with_a_warning": false
+    },
+    {
+     "on_disk": "begun",
+     "command": "plain",
+     "file_is_readable": false,
+     "sealed_directory_is_readable": false,
+     "starts": true,
+     "the_start_ends_the_wait": false,
+     "a_commit_above_the_floor_ends_the_wait": false,
+     "on_disk_afterwards": "begun",
+     "command_left_out_with_a_warning": false
+    },
+    {
+     "on_disk": "begun, note written",
+     "command": "plain",
+     "file_is_readable": true,
+     "sealed_directory_is_readable": true,
+     "starts": true,
+     "the_start_ends_the_wait": false,
+     "a_commit_above_the_floor_ends_the_wait": true,
+     "on_disk_afterwards": "finished, by a commit",
+     "command_left_out_with_a_warning": false
+    },
+    {
+     "on_disk": "begun, note written",
+     "command": "plain",
+     "file_is_readable": false,
+     "sealed_directory_is_readable": false,
+     "starts": true,
+     "the_start_ends_the_wait": false,
+     "a_commit_above_the_floor_ends_the_wait": true,
+     "on_disk_afterwards": "finished, by a commit",
+     "command_left_out_with_a_warning": false
+    },
+    {
+     "on_disk": "finished, the end of the wait not written",
+     "command": "plain",
+     "file_is_readable": false,
+     "sealed_directory_is_readable": false,
+     "starts": true,
+     "the_start_ends_the_wait": true,
+     "a_commit_above_the_floor_ends_the_wait": false,
+     "on_disk_afterwards": "finished, the end of the wait written",
+     "command_left_out_with_a_warning": false
+    },
+    {
+     "on_disk": "finished, the end of the wait not written",
+     "command": "the handover",
+     "file_is_readable": true,
+     "sealed_directory_is_readable": false,
+     "starts": true,
+     "the_start_ends_the_wait": true,
+     "a_commit_above_the_floor_ends_the_wait": false,
+     "on_disk_afterwards": "finished, the end of the wait written",
+     "command_left_out_with_a_warning": false
+    },
+    {
+     "on_disk": "finished, the end of the wait not written",
+     "command": "the handover",
+     "file_is_readable": false,
+     "sealed_directory_is_readable": true,
+     "starts": false,
+     "the_start_ends_the_wait": false,
+     "a_commit_above_the_floor_ends_the_wait": false,
+     "on_disk_afterwards": "finished, the end of the wait not written",
+     "command_left_out_with_a_warning": false
+    },
+    {
+     "on_disk": "finished, the end of the wait written",
+     "command": "the handover",
+     "file_is_readable": true,
+     "sealed_directory_is_readable": true,
+     "starts": true,
+     "the_start_ends_the_wait": false,
+     "a_commit_above_the_floor_ends_the_wait": false,
+     "on_disk_afterwards": "finished, the end of the wait written",
+     "command_left_out_with_a_warning": true
+    },
+    {
+     "on_disk": "finished, the end of the wait written",
+     "command": "the handover",
+     "file_is_readable": true,
+     "sealed_directory_is_readable": false,
+     "starts": true,
+     "the_start_ends_the_wait": false,
+     "a_commit_above_the_floor_ends_the_wait": false,
+     "on_disk_afterwards": "finished, the end of the wait written",
+     "command_left_out_with_a_warning": true
+    },
+    {
+     "on_disk": "finished, the end of the wait written",
+     "command": "the handover",
+     "file_is_readable": false,
+     "sealed_directory_is_readable": true,
+     "starts": false,
+     "the_start_ends_the_wait": false,
+     "a_commit_above_the_floor_ends_the_wait": false,
+     "on_disk_afterwards": "finished, the end of the wait written",
+     "command_left_out_with_a_warning": false
+    }
+   ],
+   "then": "In the first two cases the member goes on waiting after the commit. At 'finished, the end of the wait not written' the start writes the end and needs no further commit; while the block of the handover's lock is not here, nothing is signed. At 'the end of the wait written' the member does not wait: the record has passed the floor, and its lock is not below that of the handover. A refusal says to take the file out of the command."
+  },
+  {
+   "name": "a_collected_floor_covers_the_key",
+   "what": "Member 1 signed in a view, lost its record, and collects a floor from the others.",
+   "cases": [
+    {
+     "name": "a_timeout_certificate_over_a_tenure",
+     "what": "TC(9) brought member 1 to view 16. The others had signed Timeout(9).",
+     "lost_member_signed": "Timeout",
+     "in_view": 16,
+     "others_that_are_asked": [
+      {
+       "member": 0,
+       "entered_by": "PrepareQC",
+       "of_view": 8,
+       "signed_in_view": 9,
+       "report_enters": 9
+      },
+      {
+       "member": 2,
+       "entered_by": "PrepareQC",
+       "of_view": 8,
+       "signed_in_view": 9,
+       "report_enters": 9
+      },
+      {
+       "member": 3,
+       "entered_by": "PrepareQC",
+       "of_view": 8,
+       "signed_in_view": 9,
+       "report_enters": 9
+      },
+      {
+       "member": 4,
+       "entered_by": "PrepareQC",
+       "of_view": 8,
+       "signed_in_view": 9,
+       "report_enters": 9
+      },
+      {
+       "member": 5,
+       "entered_by": "PrepareQC",
+       "of_view": 8,
+       "signed_in_view": 9,
+       "report_enters": 9
+      }
+     ],
+     "collected_floor": 16,
+     "old_message_heard_after_the_return": "nothing"
+    },
+    {
+     "name": "a_join",
+     "what": "Member 1 joined view 16 by the Timeouts of three others and signed there.",
+     "lost_member_signed": "Timeout",
+     "in_view": 16,
+     "joined_from_the_view_before_the_reports_by_timeouts_of": [
+      16,
+      16,
+      16
+     ],
+     "was_in_view_before_it_joined": 9,
+     "others_that_are_asked": [
+      {
+       "member": 0,
+       "entered_by": "TC",
+       "of_view": 9,
+       "signed_in_view": 16,
+       "report_enters": 16
+      },
+      {
+       "member": 2,
+       "entered_by": "TC",
+       "of_view": 9,
+       "signed_in_view": 16,
+       "report_enters": 16
+      },
+      {
+       "member": 3,
+       "entered_by": "TC",
+       "of_view": 9,
+       "signed_in_view": 16,
+       "report_enters": 16
+      },
+      {
+       "member": 4,
+       "entered_by": "PrepareQC",
+       "of_view": 8,
+       "signed_in_view": 9,
+       "report_enters": 9
+      },
+      {
+       "member": 5,
+       "entered_by": "PrepareQC",
+       "of_view": 8,
+       "signed_in_view": 9,
+       "report_enters": 9
+      }
+     ],
+     "collected_floor": 24,
+     "old_message_heard_after_the_return": "nothing"
+    },
+    {
+     "name": "two_false_reports",
+     "what": "PrepareQC(17) of the members 0, 1, 2, 5 and 6 brought member 1 to view 18. The reports of 5 and 6 are false, and member 0 does not answer.",
+     "lost_member_signed": "Vote",
+     "in_view": 18,
+     "others_that_are_asked": [
+      {
+       "member": 2,
+       "entered_by": "PrepareQC",
+       "of_view": 16,
+       "signed_in_view": 17,
+       "report_enters": 17
+      },
+      {
+       "member": 3,
+       "entered_by": "PrepareQC",
+       "of_view": 11,
+       "signed_in_view": 12,
+       "report_enters": 12
+      },
+      {
+       "member": 4,
+       "entered_by": "PrepareQC",
+       "of_view": 11,
+       "signed_in_view": 12,
+       "report_enters": 12
+      },
+      {
+       "member": 5,
+       "reports_genesis_falsely": true,
+       "report_enters": 1
+      },
+      {
+       "member": 6,
+       "reports_genesis_falsely": true,
+       "report_enters": 1
+      }
+     ],
+     "collected_floor": 24,
+     "old_message_heard_after_the_return": "nothing"
+    },
+    {
+     "name": "a_reporter_that_restarted",
+     "what": "As before, and member 2 restarted right after it signed in view 17. It has the block of PrepareQC(16); without it, it may give no report.",
+     "lost_member_signed": "Vote",
+     "in_view": 18,
+     "others_that_are_asked": [
+      {
+       "member": 2,
+       "entered_by": "PrepareQC",
+       "of_view": 16,
+       "signed_in_view": 17,
+       "restarted_right_after": true,
+       "report_enters": 17
+      },
+      {
+       "member": 3,
+       "entered_by": "PrepareQC",
+       "of_view": 11,
+       "signed_in_view": 12,
+       "report_enters": 12
+      },
+      {
+       "member": 4,
+       "entered_by": "PrepareQC",
+       "of_view": 11,
+       "signed_in_view": 12,
+       "report_enters": 12
+      },
+      {
+       "member": 5,
+       "reports_genesis_falsely": true,
+       "report_enters": 1
+      },
+      {
+       "member": 6,
+       "reports_genesis_falsely": true,
+       "report_enters": 1
+      }
+     ],
+     "collected_floor": 24,
+     "old_message_heard_after_the_return": "nothing"
+    },
+    {
+     "name": "a_join_below_every_other_member",
+     "what": "Member 0 is in view 48 by TC(41). Member 1 joined view 44 by its Timeout(48) and two of view 44, and signed there. Member 0 does not answer.",
+     "lost_member_signed": "Timeout",
+     "in_view": 44,
+     "joined_from_the_view_before_the_reports_by_timeouts_of": [
+      48,
+      44,
+      44
+     ],
+     "was_in_view_before_it_joined": 41,
+     "others_that_are_asked": [
+      {
+       "member": 2,
+       "entered_by": "PrepareQC",
+       "of_view": 40,
+       "signed_in_view": 41,
+       "report_enters": 41
+      },
+      {
+       "member": 3,
+       "entered_by": "PrepareQC",
+       "of_view": 40,
+       "signed_in_view": 41,
+       "report_enters": 41
+      },
+      {
+       "member": 4,
+       "entered_by": "PrepareQC",
+       "of_view": 40,
+       "signed_in_view": 41,
+       "report_enters": 41
+      },
+      {
+       "member": 5,
+       "reports_genesis_falsely": true,
+       "report_enters": 1
+      },
+      {
+       "member": 6,
+       "reports_genesis_falsely": true,
+       "report_enters": 1
+      }
+     ],
+     "collected_floor": 48,
+     "old_message_heard_after_the_return": "nothing"
+    },
+    {
+     "name": "a_reporter_with_a_floor",
+     "what": "PrepareQC(23) brought member 1 to view 24. Member 6 holds a floor that its certificate does not reach.",
+     "lost_member_signed": "Vote",
+     "in_view": 24,
+     "others_that_are_asked": [
+      {
+       "member": 0,
+       "entered_by": "PrepareQC",
+       "of_view": 22,
+       "signed_in_view": 23,
+       "report_enters": 23
+      },
+      {
+       "member": 2,
+       "entered_by": "PrepareQC",
+       "of_view": 11,
+       "signed_in_view": 12,
+       "report_enters": 12
+      },
+      {
+       "member": 3,
+       "entered_by": "PrepareQC",
+       "of_view": 11,
+       "signed_in_view": 12,
+       "report_enters": 12
+      },
+      {
+       "member": 4,
+       "reports_genesis_falsely": true,
+       "report_enters": 1
+      },
+      {
+       "member": 5,
+       "reports_genesis_falsely": true,
+       "report_enters": 1
+      },
+      {
+       "member": 6,
+       "entered_by": "PrepareQC",
+       "of_view": 11,
+       "holds_floor": 1000,
+       "report_enters": null
+      }
+     ],
+     "collected_floor": 24,
+     "old_message_heard_after_the_return": "nothing"
+    },
+    {
+     "name": "a_reporter_with_a_floor_does_not_fill_a_round",
+     "what": "The same, and member 0 does not answer.",
+     "lost_member_signed": "Vote",
+     "in_view": 24,
+     "others_that_are_asked": [
+      {
+       "member": 2,
+       "entered_by": "PrepareQC",
+       "of_view": 11,
+       "signed_in_view": 12,
+       "report_enters": 12
+      },
+      {
+       "member": 3,
+       "entered_by": "PrepareQC",
+       "of_view": 11,
+       "signed_in_view": 12,
+       "report_enters": 12
+      },
+      {
+       "member": 4,
+       "reports_genesis_falsely": true,
+       "report_enters": 1
+      },
+      {
+       "member": 5,
+       "reports_genesis_falsely": true,
+       "report_enters": 1
+      },
+      {
+       "member": 6,
+       "entered_by": "PrepareQC",
+       "of_view": 11,
+       "holds_floor": 1000,
+       "report_enters": null
+      }
+     ],
+     "collected_floor": null,
+     "old_message_heard_after_the_return": "it still waits"
+    },
+    {
+     "name": "all_new_from_one_head",
+     "what": "All members made their first start from one head of view 8, with floor 1000. Member 1 lost its record then.",
+     "lost_member_signed": "Timeout",
+     "in_view": 9,
+     "others_that_are_asked": [
+      {
+       "member": 0,
+       "entered_by": "head",
+       "of_view": 8,
+       "holds_floor": 1000,
+       "report_enters": null
+      },
+      {
+       "member": 2,
+       "entered_by": "head",
+       "of_view": 8,
+       "holds_floor": 1000,
+       "report_enters": null
+      },
+      {
+       "member": 3,
+       "entered_by": "head",
+       "of_view": 8,
+       "holds_floor": 1000,
+       "report_enters": null
+      },
+      {
+       "member": 4,
+       "entered_by": "head",
+       "of_view": 8,
+       "holds_floor": 1000,
+       "report_enters": null
+      },
+      {
+       "member": 5,
+       "entered_by": "head",
+       "of_view": 8,
+       "holds_floor": 1000,
+       "report_enters": null
+      },
+      {
+       "member": 6,
+       "entered_by": "head",
+       "of_view": 8,
+       "holds_floor": 1000,
+       "report_enters": null
+      }
+     ],
+     "collected_floor": null,
+     "old_message_heard_after_the_return": "it still waits"
+    }
+   ],
+   "then": "A commit of the view after the floor comes, with its block and all blocks before it, and ends the wait. Then the old message of member 1 is handed to it, and it goes on signing. A higher floor is right too."
+  },
+  {
+   "name": "own_messages_and_the_count",
+   "what": "A member hears messages with its own signature, each one of a higher view than all before.",
+   "cases": [
+    {
+     "start": "lost record, collected floor",
+     "own_messages_above_the_floor_in_the_wait": 0,
+     "first_one_above_the_base_after_the_return": "waits",
+     "first_one_after_the_next_return": "halts"
+    },
+    {
+     "start": "lost record, collected floor",
+     "own_messages_above_the_floor_in_the_wait": 4,
+     "first_one_above_the_base_after_the_return": "waits",
+     "first_one_after_the_next_return": "halts"
+    },
+    {
+     "start": "lost record, given floor",
+     "own_messages_above_the_floor_in_the_wait": 0,
+     "first_one_above_the_base_after_the_return": "waits",
+     "first_one_after_the_next_return": "halts"
+    },
+    {
+     "start": "lost record, given floor",
+     "own_messages_above_the_floor_in_the_wait": 1,
+     "first_one_above_the_base_after_the_return": "halts",
+     "first_one_after_the_next_return": ""
+    },
+    {
+     "start": "lost record, given floor",
+     "own_messages_above_the_floor_in_the_wait": 4,
+     "first_one_above_the_base_after_the_return": "halts",
+     "first_one_after_the_next_return": ""
+    },
+    {
+     "start": "complete record",
+     "own_messages_above_the_floor_in_the_wait": 0,
+     "first_one_above_the_base_after_the_return": "waits",
+     "first_one_after_the_next_return": "halts"
+    },
+    {
+     "start": "second signer halt that people have ended",
+     "own_messages_above_the_floor_in_the_wait": 0,
+     "first_one_above_the_base_after_the_return": "halts",
+     "first_one_after_the_next_return": ""
+    },
+    {
+     "start": "second signer halt that people have ended",
+     "own_messages_above_the_floor_in_the_wait": 4,
+     "first_one_above_the_base_after_the_return": "halts",
+     "first_one_after_the_next_return": ""
+    }
+   ],
+   "then": "None of the messages in the wait halts the member. Each return is a commit above every view heard. A restart after any step changes nothing."
+  },
+  {
+   "name": "a_loss_while_it_waits_above_an_own_message",
+   "what": "A member hears a message with its own signature that is not in its record and waits for a commit above its view. Then, where the case says so, a message is lost unchecked. The member starts again with a floor from its operator, and later collects one where the case has one.",
+   "cases": [
+    {
+     "member_before": "complete record",
+     "own_message_heard_of_view": 90,
+     "then_a_message_is_lost_unchecked": true,
+     "floor_in_the_command_of_the_next_start": 95,
+     "that_start_may_be_refused": true,
+     "floor_collected_after_that": 104,
+     "commit_must_be_above": 104
+    },
+    {
+     "member_before": "lost record, given floor",
+     "own_message_heard_of_view": 90,
+     "then_a_message_is_lost_unchecked": true,
+     "floor_in_the_command_of_the_next_start": 95,
+     "that_start_may_be_refused": true,
+     "floor_collected_after_that": 104,
+     "commit_must_be_above": 104
+    },
+    {
+     "member_before": "lost record, collected floor",
+     "own_message_heard_of_view": 90,
+     "then_a_message_is_lost_unchecked": true,
+     "floor_in_the_command_of_the_next_start": 95,
+     "that_start_may_be_refused": true,
+     "floor_collected_after_that": 104,
+     "commit_must_be_above": 104
+    },
+    {
+     "member_before": "complete record",
+     "own_message_heard_of_view": 90,
+     "then_a_message_is_lost_unchecked": true,
+     "floor_in_the_command_of_the_next_start": null,
+     "that_start_may_be_refused": false,
+     "floor_collected_after_that": 24,
+     "commit_must_be_above": 90
+    },
+    {
+     "member_before": "lost record, given floor",
+     "own_message_heard_of_view": 90,
+     "then_a_message_is_lost_unchecked": true,
+     "floor_in_the_command_of_the_next_start": null,
+     "that_start_may_be_refused": false,
+     "floor_collected_after_that": 24,
+     "commit_must_be_above": 90
+    },
+    {
+     "member_before": "complete record",
+     "own_message_heard_of_view": 90,
+     "then_a_message_is_lost_unchecked": false,
+     "floor_in_the_command_of_the_next_start": 95,
+     "that_start_may_be_refused": true,
+     "floor_collected_after_that": null,
+     "commit_must_be_above": 90
+    }
+   ],
+   "then": "The view of the own message stands in the place of any floor: one in the command does nothing, and the start goes on with a warning or is refused. After the loss only a floor from reports that were collected since lifts the bar; the commit must be above the own message and above that floor."
+  },
+  {
+   "name": "a_floor_that_an_operator_works_out",
+   "what": "The numbers are read after the old process has stopped for good. A 0 is: none found, none given, none entered.",
+   "cases": [
+    {
+     "what": "the others are in about the same view",
+     "other_members_read": [
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 9,
+       "highest_certificate_enters": 9
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 9
+      },
+      {
+       "present_view": 9,
+       "highest_certificate_enters": 9
+      }
+     ],
+     "highest_view_found_for_the_key": 0,
+     "highest_floor_ever_given_to_the_key": 0,
+     "view_entered_without_a_certificate": 0,
+     "least_floor": 18,
+     "too_low": [
+      11,
+      17
+     ]
+    },
+    {
+     "what": "one member is ahead of the others",
+     "other_members_read": [
+      {
+       "present_view": 9,
+       "highest_certificate_enters": 9
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 16,
+       "highest_certificate_enters": 16
+      },
+      {
+       "present_view": 12,
+       "highest_certificate_enters": 12
+      }
+     ],
+     "highest_view_found_for_the_key": 0,
+     "highest_floor_ever_given_to_the_key": 0,
+     "view_entered_without_a_certificate": 0,
+     "least_floor": 24,
+     "too_low": [
+      17,
+      23
+     ]
+    },
+    {
+     "what": "the views of the others are not equal",
+     "other_members_read": [
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 20,
+       "highest_certificate_enters": 20
+      }
+     ],
+     "highest_view_found_for_the_key": 0,
+     "highest_floor_ever_given_to_the_key": 0,
+     "view_entered_without_a_certificate": 0,
+     "least_floor": 28,
+     "too_low": [
+      11,
+      18,
+      24,
+      27
+     ]
+    },
+    {
+     "what": "a certificate leads further than the present view",
+     "other_members_read": [
+      {
+       "present_view": 9,
+       "highest_certificate_enters": 9
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 48
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 16,
+       "highest_certificate_enters": 16
+      },
+      {
+       "present_view": 12,
+       "highest_certificate_enters": 12
+      },
+      {
+       "present_view": 9,
+       "highest_certificate_enters": 9
+      }
+     ],
+     "highest_view_found_for_the_key": 0,
+     "highest_floor_ever_given_to_the_key": 0,
+     "view_entered_without_a_certificate": 0,
+     "least_floor": 56,
+     "too_low": [
+      24,
+      55
+     ]
+    },
+    {
+     "what": "the log of the lost member shows a view",
+     "other_members_read": [
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 9,
+       "highest_certificate_enters": 9
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 9
+      },
+      {
+       "present_view": 9,
+       "highest_certificate_enters": 9
+      }
+     ],
+     "highest_view_found_for_the_key": 30,
+     "highest_floor_ever_given_to_the_key": 0,
+     "view_entered_without_a_certificate": 0,
+     "least_floor": 31,
+     "too_low": [
+      18,
+      30
+     ],
+     "lost_member_signed_in_view": 30
+    },
+    {
+     "what": "an earlier floor",
+     "other_members_read": [
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 9,
+       "highest_certificate_enters": 9
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 9
+      },
+      {
+       "present_view": 9,
+       "highest_certificate_enters": 9
+      }
+     ],
+     "highest_view_found_for_the_key": 30,
+     "highest_floor_ever_given_to_the_key": 40,
+     "view_entered_without_a_certificate": 0,
+     "least_floor": 40,
+     "too_low": [
+      31,
+      39
+     ]
+    },
+    {
+     "what": "a view entered without a certificate",
+     "other_members_read": [
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 9,
+       "highest_certificate_enters": 9
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 9
+      },
+      {
+       "present_view": 9,
+       "highest_certificate_enters": 9
+      }
+     ],
+     "highest_view_found_for_the_key": 30,
+     "highest_floor_ever_given_to_the_key": 40,
+     "view_entered_without_a_certificate": 1000,
+     "least_floor": 1000,
+     "too_low": [
+      40,
+      999
+     ],
+     "lost_member_signed_in_view": 1000
+    },
+    {
+     "what": "four others only",
+     "other_members_read": [
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 9,
+       "highest_certificate_enters": 9
+      },
+      {
+       "present_view": 10,
+       "highest_certificate_enters": 10
+      },
+      {
+       "present_view": 16,
+       "highest_certificate_enters": 16
+      }
+     ],
+     "highest_view_found_for_the_key": 0,
+     "highest_floor_ever_given_to_the_key": 0,
+     "view_entered_without_a_certificate": 0,
+     "least_floor": null
+    }
+   ],
+   "then": "Every floor from least_floor on is right. Those of too_low are not. A least_floor of null is: no floor, wait or ask."
+  },
+  {
+   "name": "the_only_validator",
+   "what": "The chain has one validator.",
+   "cases": [
+    {
+     "record": "lost",
+     "beside_it": "nothing",
+     "operator_floor": null,
+     "starts": true,
+     "signs_at_once": true,
+     "may_wait_for_floor_0": true
+    },
+    {
+     "record": "lost",
+     "beside_it": "nothing",
+     "operator_floor": 0,
+     "starts": true,
+     "signs_at_once": true
+    },
+    {
+     "record": "lost",
+     "beside_it": "nothing",
+     "operator_floor": 20,
+     "starts": false,
+     "signs_at_once": false
+    },
+    {
+     "record": "lost",
+     "beside_it": "a block of view 16",
+     "operator_floor": null,
+     "starts": false,
+     "signs_at_once": false
+    },
+    {
+     "record": "lost",
+     "beside_it": "a block of view 16",
+     "operator_floor": 17,
+     "starts": false,
+     "signs_at_once": false
+    },
+    {
+     "record": "lost",
+     "beside_it": "a snapshot",
+     "operator_floor": null,
+     "starts": false,
+     "signs_at_once": false
+    },
+    {
+     "record": "moved, without a signature and without an own mark",
+     "beside_it": "nothing",
+     "operator_floor": null,
+     "starts": false,
+     "signs_at_once": false
+    },
+    {
+     "record": "after a first start with its own mark, stopped before the first signature",
+     "beside_it": "nothing",
+     "operator_floor": null,
+     "starts": true,
+     "signs_at_once": true
+    },
+    {
+     "record": "complete",
+     "beside_it": "nothing",
+     "operator_floor": null,
+     "starts": true,
+     "signs_at_once": true
+    },
+    {
+     "record": "complete",
+     "beside_it": "nothing",
+     "operator_floor": 20,
+     "starts": true,
+     "signs_at_once": true
+    }
+   ],
+   "then": "A refused start signs nothing and leaves the directory as it was. With floor 20 on the complete record the member votes above it only, and its Timeouts are as without. A client may let the first case wait until it is started with floor 0 ('may_wait_for_floor_0'); its first start writes the own mark with floor 0 only."
+  }
+ ]
+}

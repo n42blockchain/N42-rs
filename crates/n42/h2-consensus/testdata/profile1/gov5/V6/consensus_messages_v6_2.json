@@ -1,5 +1,11 @@
 {
   "standard": "N42 mixed production standard, profile 1 (v0.3 + AM1-AM23)",
+  "replaces": "consensus_messages_v6.json",
+  "changes": [
+    "tc_leader_proposes_on_high_qc: the leader enters the view by the TC before its own NewView comes back to it. The first file has it take the NewView without having entered the view.",
+    "leader_takes_own_newview_of_a_view_not_entered is new: that order as a case of its own. Its verdict 'evidence' says that the key has signed elsewhere. It holds for a client that records the NewView, or the entry into its view, before the NewView leaves; for another one the message shows nothing.",
+    "All messages, sizes and other verdicts are those of the first file."
+  ],
   "generator": "gov5 internal/consensus/hotstuff/profile1_v6_vectors_test.go (TestProfile1ConsensusVectorV6)",
   "chainId": 1144,
   "genesisHash": "0x188e9d930cfd43317416b0f65e8f98240ae686407ba806b854e98428c3b490dc",
@@ -280,10 +286,18 @@
     {
       "case": "tc_leader_proposes_on_high_qc",
       "rules": "AM19, E6, F5",
-      "input": "newview_tc_epoch_boundary to the leader of the boundary view, then a block is ready",
-      "steps": "deliver; EventBlockReady",
+      "input": "the leader of view 10801 enters it by the TC of newview_tc_epoch_boundary; newview_tc_epoch_boundary, its own, comes back to it; then a block is ready",
+      "steps": "enter by the TC; deliver; EventBlockReady",
       "verdict": "accepted",
       "outcome": "proposal_after_tc justified by the highest QC the TC carries"
+    },
+    {
+      "case": "leader_takes_own_newview_of_a_view_not_entered",
+      "rules": "own messages",
+      "input": "newview_tc_epoch_boundary to the leader of view 10801 at view 1, whose record has neither the entry into view 10801 nor a signature there; then a block is ready",
+      "steps": "deliver; EventBlockReady",
+      "verdict": "evidence",
+      "outcome": "the key has signed elsewhere: the leader proposes nothing and signs nothing until it holds a commit above view 10801. Only for a client that records the NewView, or the entry into its view, before it leaves. Whether it takes the valid TC in the message is free; gov5 does, view 10801 and lock 2. In both cases the wait begins, nothing is signed, view and lock only go up, and the TC neither ends the wait nor counts as an answer to it"
     },
     {
       "case": "tc_foreign_set",

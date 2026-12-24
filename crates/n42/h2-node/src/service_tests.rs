@@ -2204,7 +2204,7 @@ async fn a_non_leaders_evidence_reaches_the_log_and_the_rpc() {
 #[tokio::test]
 async fn a_journalled_parent_has_a_lower_view_than_its_child() {
     let vectors: serde_json::Value =
-        serde_json::from_str(include_str!("../testdata/v14-lost-records/lost-records-late-floor-5.json")).expect("vectors");
+        serde_json::from_str(include_str!("../testdata/v14-lost-records/lost-records-late-floor-6.json")).expect("vectors");
     let vector = vectors["vectors"].as_array().expect("vectors").iter().find(|v| v["name"] == "a_child_without_a_view_lifts_no_bound");
     let steps = vector.expect("the vector")["steps"].as_array().expect("steps");
     let pulls = steps.iter().find_map(|step| step["pulls"].as_array()).expect("pulls");

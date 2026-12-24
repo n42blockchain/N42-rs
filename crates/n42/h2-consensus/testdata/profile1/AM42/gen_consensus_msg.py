@@ -4,7 +4,7 @@
 Python 3, standard library only. Writes consensus_msg.json next to this file.
 
 Chain identity: chain 94 (`mainnet_qmdb_staggered`, genesis 0xa2d2ff5d...be99), the H2-v4 domain every chain-94
-member signs in. Validators: the four TEST keys of vector V1 / V6 (`../gov5/V6/consensus_messages_v6.json`,
+member signs in. Validators: the four TEST keys of vector V1 / V6 (`../gov5/V6/consensus_messages_v6_2.json`,
 derived from a public test seed); they are not chain 94's keys and sign nothing outside tests.
 
 The envelope is a Timeout of validator 1 with the genesis HighQC and no HighTC:

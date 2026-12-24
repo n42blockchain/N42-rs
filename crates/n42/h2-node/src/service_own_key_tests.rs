@@ -6,7 +6,7 @@
 //! its next start does, and what ends the wait.
 
 use super::checks_tests::{arrives, genesis_qc, member, proposal, qc, timeout, vote};
-use super::view_report_tests::{commit_in, on_a_store, on_disk};
+use super::view_report_tests::{commit_in, on_a_store, on_disk, shared_keys};
 use super::vote_floor_tests::steps_for;
 use super::*;
 use crate::persistence::{looked_at, write_cut, write_handover_mark, ConsensusStore, FloorStart, HandoverMark, HandoverStep, StoreError, VoteFloorRecord};
@@ -552,5 +552,73 @@ async fn a_view_report_and_a_far_header_of_the_own_key_show_nothing() {
         steps_for(&mut rig, Duration::from_millis(300), |_| false).await;
         let after = (rig.svc.engine.own_key_record().cloned(), *rig.svc.engine.vote_floor(), on_disk(dir.path()));
         assert_eq!(after, before, "{expected:?}");
+    }
+}
+
+/// The shared vectors `own_view_report_handed_back` and
+/// `stored_header_of_a_far_view` (`testdata/v14-start-commands`): nothing follows
+/// from either, after the return, after a restart and in a wait.
+#[tokio::test]
+async fn the_shared_vectors_on_reports_and_headers() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../testdata/v14-start-commands/own-messages-1.json")).expect("vectors");
+    let nonce = B256::repeat_byte(0x33);
+    for name in ["own_view_report_handed_back", "stored_header_of_a_far_view"] {
+        let vector = vectors["vectors"].as_array().expect("vectors").iter().find(|vector| vector["name"] == name).expect("the vector");
+        assert_eq!(vector["follows"], "nothing");
+        for moment in vector["handed_back"].as_array().expect("moments") {
+            let (dir, next) = (tempfile::tempdir().expect("a dir"), tempfile::tempdir().expect("a dir"));
+            let mut rig = signing(dir.path()).await;
+            rig.svc = rig.svc.with_view_reports(true, true);
+            let a = committed(&mut rig, 1, ID.genesis_hash, 39);
+            steps_for(&mut rig, Duration::from_millis(300), |_| false).await;
+            let mut report = rig.svc.engine.view_report(nonce).expect("a member that signs reports");
+            let message = commit_vote(&rig, 60);
+            hears(&mut rig, message).await;
+            assert!(!ended(&rig));
+            if moment != "during_the_wait" {
+                committed(&mut rig, 2, a, 61);
+                steps_for(&mut rig, Duration::from_secs(10), ended).await;
+                assert!(ended(&rig));
+                report = rig.svc.engine.view_report(nonce).expect("it signs again");
+            }
+            let read = || looked_at(dir.path(), |store| store.check_start_rules(None, ElHead::GENESIS).expect("starts"));
+            if name == "stored_header_of_a_far_view" {
+                // It comes to the member as any block does; what the next start
+                // reads is what the member has put on the disk by then.
+                let far = (1_000_000..).find(|view| rig.svc.engine.leader_of_view(*view) == 0).expect("a view it leads");
+                let mut header = block(9, B256::repeat_byte(0x99)).1;
+                header.extra_data = n42_h2_consensus::HeaderExtra::for_view(far).encode();
+                n42_h2_consensus::seal_header(&mut header, &rig.keys[0]).expect("sealed");
+                let rlp = alloy_primitives::Bytes::from(n42_h2_net::encode_block_rlp_raw(&header, &[], &[], None));
+                let data = n42_h2_net::compress_block_rlp(&rlp).expect("snappy");
+                let record = (rig.svc.engine.own_key_record().cloned(), *rig.svc.engine.vote_floor());
+                let files = on_disk(dir.path());
+                rig.svc.handle_transport_event(TransportEvent::Block { from: None, data }).expect("handled");
+                steps_for(&mut rig, Duration::from_millis(300), |_| false).await;
+                assert_eq!((rig.svc.engine.own_key_record().cloned(), *rig.svc.engine.vote_floor()), record, "{name}, {moment}");
+                assert_eq!(on_disk(dir.path()), files, "{name}, {moment}");
+                drop(rig);
+                let plan = read();
+                assert_eq!((plan.evidence.stale.clone(), plan.evidence.own_key.clone()), (None, record.0), "{name}, {moment}");
+                assert!(plan.least_floor() < far, "{name}, {moment}");
+                continue;
+            }
+            if moment == "after_a_restart" {
+                drop(rig);
+                // The record of the one directory, in an engine that writes to another.
+                let plan = read();
+                (rig, _) = on_a_store(next.path()).await;
+                plan.watch_own_key(&mut rig.svc.engine);
+                let FloorStart::Floor(floor) = plan.floor else { panic!("{:?}", plan.floor) };
+                rig.svc.engine.set_vote_floor(floor).expect("in force");
+            }
+            let peer = member(&mut rig);
+            let before = (rig.svc.engine.own_key_record().cloned(), *rig.svc.engine.vote_floor());
+            let fetched = TransportEvent::ViewReportFetched { peer, nonce, reply: Ok(report) };
+            rig.svc.handle_transport_event(fetched).expect("handled");
+            steps_for(&mut rig, Duration::from_millis(300), |_| false).await;
+            assert_eq!((rig.svc.engine.own_key_record().cloned(), *rig.svc.engine.vote_floor()), before, "{name}, {moment}");
+        }
     }
 }

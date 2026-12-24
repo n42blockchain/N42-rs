@@ -10,7 +10,7 @@
 //!   form equal gov5's; every certificate verifies against the genesis set.
 //! - Sizes: QC, Decide, NewView at n = 4, 100 (gov5's full Decide and
 //!   NewView verified against its 100 keys) and 512.
-//! - Verdicts: each of gov5's 19 cases replayed on a profile-1 engine
+//! - Verdicts: each of gov5's 20 cases replayed on a profile-1 engine
 //!   (`VoteRules::PROFILE1`, H2-v4 signing, tenure 1) built from the
 //!   vector's four validators, with the refused inputs built as the case
 //!   describes them.
@@ -33,7 +33,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 fn vector() -> Value {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/profile1/gov5/V6/consensus_messages_v6.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/profile1/gov5/V6/consensus_messages_v6_2.json");
     serde_json::from_slice(&std::fs::read(path).expect("V6")).expect("json")
 }
 
@@ -651,7 +651,15 @@ fn v6_timeout_certificate_verdicts() {
     let H2Message::Proposal(after) = v6.wire("proposal_after_tc") else { panic!("a proposal") };
     let (mut engine, mut rx) = v6.engine(after.proposer);
     assert_eq!((nv.view % 4) as u32, after.proposer);
-    engine.process_event(ConsensusEvent::Message(new_view_with(&v6, |_| {}))).expect("the NewView");
+    // It enters by the TC before its own NewView comes back to it.
+    engine.watch_own_key(None, None);
+    let ConsensusMessage::NewView(own) = new_view_with(&v6, |_| {}) else { panic!("a NewView") };
+    engine.adopt_embedded_tc(&own.timeout_cert).expect("the TC");
+    assert_eq!(engine.current_view(), nv.view);
+    let back = ConsensusMessage::NewView(own);
+    engine.note_shown(&back, None);
+    engine.process_event(ConsensusEvent::Message(back)).expect("the NewView");
+    assert_eq!(engine.own_key_record(), None, "its own message shows nothing");
     // The service records the built block's parent, the block it was asked
     // on, before `BlockReady`; the engine checks it extends the justify.
     engine.remember_parent(after.block_hash, engine.proposal_parent());
@@ -670,6 +678,33 @@ fn v6_timeout_certificate_verdicts() {
         hex(&v6.message("proposal_after_tc")["wire"]),
         "proposal_after_tc byte for byte"
     );
+}
+
+/// `leader_takes_own_newview_of_a_view_not_entered`: this client records the
+/// entry into a view before the NewView leaves, so the message shows that the key
+/// has signed elsewhere. Nothing is proposed or signed after it.
+#[test]
+fn v6_own_new_view_of_a_view_not_entered() {
+    let v6 = load();
+    let H2Message::Proposal(after) = v6.wire("proposal_after_tc") else { panic!("a proposal") };
+    let (mut engine, mut rx) = v6.engine(after.proposer);
+    engine.watch_own_key(None, None);
+    let message = new_view_with(&v6, |_| {});
+    let ConsensusMessage::NewView(own) = &message else { panic!("a NewView") };
+    let view = own.view;
+    assert_eq!((engine.current_view(), own.leader), (1, after.proposer));
+    engine.note_shown(&message, None);
+    // The service hands the message on, whatever the look at it has shown.
+    let _ = engine.process_event(ConsensusEvent::Message(message));
+    let heard = engine.own_key_record().expect("on record");
+    assert_eq!((heard.view, heard.counted), (view, true));
+    assert_eq!(engine.collected_floor(), Some(view), "a commit above that view ends it");
+    engine.remember_parent(after.block_hash, engine.proposal_parent());
+    let _ = engine.process_event(ConsensusEvent::BlockReady(after.block_hash, None));
+    engine.on_timeout().expect("the timer");
+    let signed = |out: &EngineOutput| matches!(out, EngineOutput::BroadcastMessage(_) | EngineOutput::SendToValidator(..));
+    let sent = outputs(&mut rx);
+    assert!(!sent.iter().any(signed), "{sent:?}");
 }
 
 /// Every verdict case of the file is one of the tests above.
@@ -693,6 +728,7 @@ fn v6_every_verdict_case_is_covered() {
         "decide_valid",
         "tc_epoch_boundary_follower",
         "tc_leader_proposes_on_high_qc",
+        "leader_takes_own_newview_of_a_view_not_entered",
         "tc_foreign_set",
         "tc_wrong_next_view",
     ];

@@ -1,14 +1,11 @@
 {
- "schema": "n42-v14-lost-records-late-floor-5",
- "replaces": "n42-v14-lost-records-late-floor-4",
+ "schema": "n42-v14-lost-records-late-floor-6",
+ "replaces": "n42-v14-lost-records-late-floor-5",
  "changes": [
-  "A floor above 0 from the operator does not end an abstention by itself, so the first two vectors have no vote in view 24.",
-  "Their votes are counted by round, once for a member that keeps running after PrepareQC(16) and once for one that restarts there.",
-  "The fifth vector: a floor of the operator is taken at a start only, so it comes with a restart.",
-  "The seventh vector is new: a member that does not abstain and keeps running after PrepareQC(16).",
-  "The other three are as they were."
+  "A floor that a client may refuse has 'may_be_refused': true. Nothing else is new."
  ],
  "rule": "A floor that is given while a member abstains must cover: the view that the member is in or is entering; every view that it can enter by a certificate it holds, also one in a message not handled yet, and by the certificate of its own view; and the view in the header of every block on its disk. A lower floor is refused or raised to the highest of them. The member casts no vote in that view or an earlier one, also after a restart. For a member that abstains when the floor comes, a floor above 0, given or raised to, does not end the abstention: that ends once the member holds durably a CommitQC of a view above the floor, with the block and all blocks before it. A member with a complete record does not abstain; a floor only raises the one it has. A floor that rises later counts from the start that brings it, also for a vote or proposal that is recorded and not sent yet.",
+ "rule_for_may_be_refused": "A step or start with 'may_be_refused': true gives a floor that a client may refuse: on a directory that lost its record, with the way out, a new and empty directory with that floor, in the refusal; or equal to a view that the directory names, with the least floor that the client takes in the refusal. A refused start signs nothing. What a vector says after such a step holds for a client that takes the floor, and for one that goes on with the way out.",
  "setup": {
   "members": 4,
   "leader_tenure": 8,
@@ -115,7 +112,7 @@
       },
       {
        "operator_floor": 17,
-       "may_be_refused": false,
+       "may_be_refused": true,
        "abstains": true,
        "votes_in_view_16": {
         "first_round": 0,
@@ -225,7 +222,7 @@
       },
       {
        "operator_floor": 17,
-       "may_be_refused": false,
+       "may_be_refused": true,
        "abstains": true,
        "votes_in_view_16": {
         "first_round": 0,
@@ -353,7 +350,7 @@
      "floors": [
       {
        "operator_floor": 16,
-       "may_be_refused": false,
+       "may_be_refused": true,
        "abstains": false,
        "votes_in_view_16": {
         "first_round": 0,
@@ -425,6 +422,7 @@
     {
      "member": 1,
      "operator_floor": 17,
+     "may_be_refused": true,
      "floor_below": 1000000
     }
    ],

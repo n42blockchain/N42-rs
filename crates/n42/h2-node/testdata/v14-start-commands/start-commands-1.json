@@ -1,0 +1,176 @@
+{
+ "schema": "n42-v14-start-commands-1",
+ "rules": [
+  "A floor that is still in the command at a later start has no effect, with a warning, only if the record has passed it: the member is in a view above it, or the record holds a floor at or above it. A floor above that binds: no vote and no proposal at or below it.",
+  "A handover that is still in the command has no effect, with a warning, only if the record covers it: the same key, the same chain, and the floor of the handover passed. Otherwise the start is refused, and nothing is signed.",
+  "A floor bars votes of both rounds and proposals at or below it. Timeouts and NewViews there are allowed for a member whose abstention is over or never began.",
+  "A member that abstains, or that waits for the block of its lock, signs nothing: no vote, no proposal, no Timeout, no NewView."
+ ],
+ "rule_for_may_be_refused": "A step or start with 'may_be_refused': true gives a floor that a client may refuse: on a directory that lost its record, with the way out, a new and empty directory with that floor, in the refusal; or equal to a view that the directory names, with the least floor that the client takes in the refusal. A refused start signs nothing. What a vector says after such a step holds for a client that takes the floor, and for one that goes on with the way out.",
+ "setup": {
+  "blocks": {
+   "A": "of view 16, on P",
+   "C": "of view 24, on P",
+   "D": "of view 33, on L",
+   "F": "of view 48, on P",
+   "L": "of view 32, on P",
+   "P": "of view 8, on genesis; the head of the first start, with its CommitQC(8)"
+  },
+  "leader_of_view_16": 2,
+  "leader_of_view_24": 3,
+  "leader_of_view_33": 0,
+  "leader_of_view_40": 1,
+  "leader_of_view_48": 2,
+  "leader_tenure": 8,
+  "members": 4,
+  "note": "Every proposal carries PrepareQC(8), but D, which carries PrepareQC(32). TC(9) enters view 16, TC(16) view 24, TC(33) view 40 and TC(40) view 48. All votes are of the first round."
+ },
+ "vectors": [
+  {
+   "name": "a_floor_left_in_the_command",
+   "what": "Member 1 started with floor 0, entered view 16 by TC(9) and voted for A there. Its record is complete, and it stops in view 16. Each floor is a case of its own, from the same record.",
+   "cases": [
+    {
+     "operator_floor": 15,
+     "may_be_refused": false,
+     "left_out_with_a_warning": true,
+     "votes_in_view_24": 1,
+     "timeout_in_view_24": true,
+     "votes_in_view_48": 1
+    },
+    {
+     "operator_floor": 16,
+     "may_be_refused": true,
+     "left_out_with_a_warning": false,
+     "votes_in_view_24": 1,
+     "timeout_in_view_24": true,
+     "votes_in_view_48": 1
+    },
+    {
+     "operator_floor": 33,
+     "may_be_refused": false,
+     "left_out_with_a_warning": false,
+     "votes_in_view_24": 0,
+     "timeout_in_view_24": true,
+     "votes_in_view_48": 1
+    }
+   ],
+   "then": "The member restarts with the floor. TC(16) comes, C is offered in view 24, and the timer of view 24 ends. Then TC(40) comes, and F is offered in view 48. This is done again from the same record with two starts by the same command, one after the other, and the numbers are the same."
+  },
+  {
+   "name": "a_handover_left_in_the_command",
+   "what": "A member has an ordinary record, and its command names a handover.",
+   "cases": [
+    {
+     "record_in_view": 100,
+     "floor_in_the_record": 0,
+     "handover_floor": 50,
+     "same_key": true,
+     "same_chain": true,
+     "starts": true,
+     "left_out_with_a_warning": true
+    },
+    {
+     "record_in_view": 100,
+     "floor_in_the_record": 0,
+     "handover_floor": 500,
+     "same_key": true,
+     "same_chain": true,
+     "starts": false,
+     "left_out_with_a_warning": false
+    },
+    {
+     "record_in_view": 100,
+     "floor_in_the_record": 0,
+     "handover_floor": 100,
+     "same_key": true,
+     "same_chain": true,
+     "starts": false,
+     "left_out_with_a_warning": false
+    },
+    {
+     "record_in_view": 100,
+     "floor_in_the_record": 500,
+     "handover_floor": 500,
+     "same_key": true,
+     "same_chain": true,
+     "starts": true,
+     "left_out_with_a_warning": true
+    },
+    {
+     "record_in_view": 100,
+     "floor_in_the_record": 0,
+     "handover_floor": 50,
+     "same_key": false,
+     "same_chain": true,
+     "starts": false,
+     "left_out_with_a_warning": false
+    },
+    {
+     "record_in_view": 100,
+     "floor_in_the_record": 0,
+     "handover_floor": 50,
+     "same_key": true,
+     "same_chain": false,
+     "starts": false,
+     "left_out_with_a_warning": false
+    }
+   ],
+   "then": "A refused start signs nothing and leaves the directory as it was. A client without handovers has no such command."
+  },
+  {
+   "name": "timeouts_below_the_floor",
+   "what": "Member 3 has a new directory with P as its head and no record of its own. Each start is a case of its own, from the same directory.",
+   "cases": [
+    {
+     "start": "first start from the head P with its flag",
+     "operator_floor": 33,
+     "may_be_refused": false,
+     "abstains": false,
+     "votes_in_view_16": 0,
+     "timeout_in_view_16": true,
+     "new_view_24": true
+    },
+    {
+     "start": "the same directory, with the floor alone",
+     "operator_floor": 33,
+     "may_be_refused": true,
+     "abstains": true,
+     "votes_in_view_16": 0,
+     "timeout_in_view_16": false,
+     "new_view_24": false
+    },
+    {
+     "start": "the same directory, without a floor",
+     "may_be_refused": false,
+     "abstains": true,
+     "votes_in_view_16": 0,
+     "timeout_in_view_16": false,
+     "new_view_24": false
+    }
+   ],
+   "then": "TC(9) comes, A is offered in view 16, and the timer of view 16 ends. Then the Timeouts of view 16 of the members 0, 1 and 2 come. With them member 3 can form TC(16), and it leads view 24."
+  },
+  {
+   "name": "nothing_before_the_block_of_the_lock",
+   "what": "Member 1 lost its record and starts with floor 17 from its operator ('may_be_refused': true). It gets CommitQC(32) for L, whose block is not here. The same holds for a start with a handover whose lock is L.",
+   "cases": [
+    {
+     "block_of_the_lock_is_here": false,
+     "abstains": true,
+     "votes": 0,
+     "timeout": false,
+     "new_view": false
+    },
+    {
+     "block_of_the_lock_is_here": true,
+     "abstains": false,
+     "votes": 0,
+     "timeout": true,
+     "new_view": false
+    }
+   ],
+   "then": "First case: D is offered in view 33, the timer of view 33 ends, and the Timeouts of view 33 of the members 0, 2 and 3 come, with which member 1 can form TC(33). It leads view 40. Second case: P and L come, and the timer of view 40 ends."
+  }
+ ]
+}

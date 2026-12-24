@@ -302,7 +302,10 @@ impl Nodes {
 
     /// Whether the stopped layer of `member` has `hash` in its database.
     fn layer_has(&self, member: usize, hash: B256) -> bool {
+        // No knob of this test's own: the chain's profile refuses it.
         let out = Command::new(n42())
+            .env_remove("N42_GATE_PORT_BASE")
+            .env_remove("N42_BIN")
             .args(["db", "--datadir"])
             .arg(self.home(member).join("el"))
             .arg("--chain")
@@ -332,28 +335,29 @@ fn a_commit_that_only_the_journals_hold_is_carried_on_after_all_were_killed() {
     // Between two blocks: the next one is built on a head the layers have.
     std::thread::sleep(Duration::from_secs(1));
     nodes.heads.lock().expect("the heads").refuse_new = true;
+    let mut last = None;
     let x = nodes.wait("a commit the layers do not make canonical", "v0", 60, |n| {
         let qcs: Option<Vec<_>> = (0..MEMBERS).map(|m| n.record(m).map(|r| r.last_committed_qc)).collect();
-        let qcs = qcs.filter(|qcs| qcs.iter().all(|qc| qc.view > before && qc.block_hash == qcs[0].block_hash))?;
-        Some((qcs[0].view, qcs[0].block_hash))
+        let qc = qcs.filter(|qcs| qcs.iter().all(|qc| qc.view >= before && qc.block_hash == qcs[0].block_hash))?.swap_remove(0);
+        // The first one after the last whose forkchoice the layers have.
+        let below = *last.get_or_insert((qc.view, qc.block_hash));
+        (qc.view > below.0).then_some((qc.view, qc.block_hash))
     });
     nodes.kill_all();
+    let below = last.expect("a commit below");
 
     // From the disks: the certificate and the journalled block on every member,
-    // the block in no layer, its parent in all.
-    let mut signed = Vec::new();
+    // the block in no layer, the commit below it in all.
     for member in 0..MEMBERS {
         let record = nodes.record(member).expect("a record");
         let journal = nodes.journal(member);
         let (number, _) = *journal.iter().find(|(_, hash)| *hash == x.1).expect("in the journal");
-        let parent = journal.iter().find(|(at, _)| *at + 1 == number).map(|(_, hash)| *hash);
-        let has = (nodes.layer_has(member, x.1), parent.map(|parent| nodes.layer_has(member, parent)));
-        println!("member {member}: commit of view {} on {number} {}, journal {:?}, the layer has it: {}, its parent: {:?}",
-            record.last_committed_qc.view, x.1, journal.iter().map(|(at, _)| *at).collect::<Vec<_>>(), has.0, has.1);
+        let has = (nodes.layer_has(member, x.1), nodes.layer_has(member, below.1));
+        println!("member {member}: commit of view {} on {number} {}, journal {:?}, the layer has it: {}, the commit of view {}: {}",
+            record.last_committed_qc.view, x.1, journal.iter().map(|(at, _)| *at).collect::<Vec<_>>(), has.0, below.0, has.1);
         assert_eq!((record.last_committed_qc.view, record.last_committed_qc.block_hash), x, "member {member}");
         assert!(!has.0, "member {member}'s layer has the block");
-        assert_ne!(has.1, Some(false), "member {member}'s layer lacks the parent too");
-        signed.push(record.last_voted_view);
+        assert!(has.1, "member {member}'s layer lacks the commit below too");
     }
     println!("{} forkchoices refused; all killed", nodes.heads.lock().expect("the heads").refused);
 
@@ -362,7 +366,9 @@ fn a_commit_that_only_the_journals_hold_is_carried_on_after_all_were_killed() {
     let mut first = [None; MEMBERS];
     let above = nodes.wait("commits again", "v0-again", 400, |n| {
         for member in 0..MEMBERS {
-            if first[member].is_none() && n.record(member).is_some_and(|r| r.last_voted_view > signed[member]) {
+            // By its own line: the record's watermark rises with a Timeout too,
+            // and a leader's vote goes with its proposal.
+            if first[member].is_none() && n.log(&format!("v{member}-again")).contains("sending vote to leader") {
                 first[member] = Some(start.elapsed());
             }
         }
@@ -372,7 +378,7 @@ fn a_commit_that_only_the_journals_hold_is_carried_on_after_all_were_killed() {
     println!("commit of view {} was in the journals only; first vote after the start {first:?}; commits of {above:?} on all after {:?}", x.0, start.elapsed());
     for member in 0..MEMBERS {
         let log = nodes.log(&format!("v{member}-again"));
-        for line in log.lines().filter(|line| line.contains("re-imported") || line.contains("wait on the committed head") || line.contains("view timed out")) {
+        for line in log.lines().filter(|line| line.contains("re-imported") || line.contains("sending vote to leader") || line.contains("wait on the committed head") || line.contains("view timed out")) {
             println!("v{member}: {}", &line[..line.len().min(220)]);
         }
         assert!(!nodes.consensus(member).join("safety-halt.json").exists(), "member {member} halted");

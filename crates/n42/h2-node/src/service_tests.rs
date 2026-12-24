@@ -32,6 +32,12 @@ struct Rig {
 
 fn keys(count: usize) -> (Vec<BlsSecretKey>, ValidatorSet) {
     let keys: Vec<BlsSecretKey> = (0..count).map(|_| BlsSecretKey::random().expect("bls keygen")).collect();
+    let set = set_of(&keys);
+    (keys, set)
+}
+
+/// The validator set of `keys`.
+fn set_of(keys: &[BlsSecretKey]) -> ValidatorSet {
     let infos: Vec<ValidatorInfo> = keys
         .iter()
         .enumerate()
@@ -41,8 +47,7 @@ fn keys(count: usize) -> (Vec<BlsSecretKey>, ValidatorSet) {
             p2p_peer_id: None,
         })
         .collect();
-    let faults = u32::from(count >= 4);
-    (keys, ValidatorSet::new(&infos, faults))
+    ValidatorSet::new(&infos, u32::from(keys.len() >= 4))
 }
 
 /// One member of `count` validators, optionally dialing `dial`.

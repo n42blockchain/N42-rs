@@ -23,6 +23,25 @@ async fn recovered_node_with(
     signed: u64,
     log: Arc<dyn n42_h2_consensus::VoteLogWriter>,
 ) -> Rig {
+    let held = crate::persistence::ConsensusCheckpoint {
+        view: signed,
+        locked_qc: QuorumCertificate::genesis(),
+        last_committed_qc: QuorumCertificate::genesis(),
+        consecutive_timeouts: 0,
+        last_voted_view: signed,
+        last_commit_voted_view: signed,
+    };
+    recovered_node_from(keys, set, index, held, log).await
+}
+
+/// A rig whose engine starts on what a disk held.
+pub(super) async fn recovered_node_from(
+    keys: &[BlsSecretKey],
+    set: &ValidatorSet,
+    index: usize,
+    held: crate::persistence::ConsensusCheckpoint,
+    log: Arc<dyn n42_h2_consensus::VoteLogWriter>,
+) -> Rig {
     let mut transport =
         H2V4Transport::new(TransportConfig::new(ID).with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().expect("addr")))
             .expect("transport");
@@ -45,12 +64,12 @@ async fn recovered_node_with(
         1_000,
         4_000,
         tx,
-        signed,
-        QuorumCertificate::genesis(),
-        QuorumCertificate::genesis(),
-        0,
-        signed,
-        signed,
+        held.view,
+        held.locked_qc,
+        held.last_committed_qc,
+        held.consecutive_timeouts,
+        held.last_voted_view,
+        held.last_commit_voted_view,
         log,
     );
     engine.enable_h2_v4_signing(ID);

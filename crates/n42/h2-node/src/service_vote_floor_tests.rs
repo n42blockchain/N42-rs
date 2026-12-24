@@ -614,3 +614,135 @@ async fn a_later_round_does_not_end_below_an_earlier_one() {
         assert_eq!(rig.svc.engine.take_collected_floor(10).expect("a floor"), 11, "restart {restart}");
     }
 }
+
+/// Member 0 starts on `dir` as `h2_validator` does, its execution layer empty.
+async fn started_again(dir: &std::path::Path, keys: &[BlsSecretKey]) -> (Rig, crate::persistence::StartPlan) {
+    use crate::persistence::{checkpoint_from, ConsensusStore};
+    let store = ConsensusStore::open(dir).expect("open");
+    let plan = store.check_start(None, crate::start_rules::ElHead::GENESIS).expect("not refused");
+    let held = store.load().expect("load").expect("the vote log at least");
+    store.begin_start(&plan).expect("starts");
+    let log = Arc::new(store.vote_log().expect("log"));
+    let mut rig = super::view_report_tests::recovered_node_from(keys, &set_of(keys), 0, held, log).await;
+    let engine = &mut rig.svc.engine;
+    match plan.floor.floor_in_force(None, false) {
+        Some(floor) => engine.set_vote_floor(floor).expect("on the disk already"),
+        None => assert!(plan.floor.abstains()),
+    }
+    if plan.floor.abstains() {
+        engine.abstain_without_floor();
+    }
+    engine.note_disk_view(plan.least_floor());
+    engine.restore_entry_certificates_with_domains(store.entry_certificates_with_domains().expect("readable"));
+    let journal = crate::block_journal::BlockJournal::open(dir.join("block-journal")).expect("journal");
+    rig.svc = rig.svc.with_block_journal(journal).with_checkpoint(move |engine| store.save(&checkpoint_from(engine)).map_err(|err| err.to_string()));
+    rig.svc.restore_block_journal().await.expect("replayed");
+    (rig, plan)
+}
+
+/// The kinds of message member 0 signed since the last look.
+fn signed_since(rig: &mut Rig) -> Vec<&'static str> {
+    use n42_h2_primitives::consensus::ConsensusMessage as M;
+    let mut kinds = Vec::new();
+    while let Ok(output) = rig.svc.outputs.try_recv() {
+        let (EngineOutput::BroadcastMessage(message) | EngineOutput::SendToValidator(_, message)) = output else { continue };
+        kinds.extend(match message {
+            M::Vote(m) if m.voter == 0 => Some("vote"),
+            M::CommitVote(m) if m.voter == 0 => Some("commit vote"),
+            M::Proposal(m) if m.proposer == 0 => Some("proposal"),
+            M::Timeout(m) if m.sender == 0 => Some("timeout"),
+            M::NewView(m) if m.leader == 0 => Some("new view"),
+            _ => None,
+        });
+    }
+    kinds.dedup();
+    kinds
+}
+
+/// The member is offered all it could sign in views 35 and 36: a proposal
+/// whose block is here, the end of its timer, a view of its own to announce.
+fn offer_everything(rig: &mut Rig, a: B256) {
+    let to_engine = |envelope| ConsensusEvent::Message(wire_bridge::to_engine(&envelope, 4).expect("translates"));
+    let up = wire_bridge::tc_to_engine(&tc(rig, 34), 4).expect("translates");
+    rig.svc.engine.adopt_embedded_tc(&up).expect("TC(34)");
+    assert_eq!(rig.svc.engine.current_view(), 35);
+    let offered = proposal(rig, 35, qc(rig, 33, a), None);
+    let H2Message::Proposal(message) = &offered.message else { unreachable!("a Proposal") };
+    let block = message.block_hash;
+    rig.svc.engine.remember_parent(block, a);
+    rig.svc.engine.process_event(to_engine(offered)).expect("the proposal");
+    rig.svc.engine.process_event(ConsensusEvent::BlockImported(block)).expect("its block");
+    rig.svc.engine.on_timeout().expect("the timer");
+    for sender in 1..4 {
+        let late = timeout(rig, sender, sender as usize, 35, genesis_qc());
+        rig.svc.engine.process_event(to_engine(late)).expect("a Timeout");
+    }
+    assert_eq!(rig.svc.engine.current_view(), 36, "its own view to lead");
+}
+
+/// The process ends after each of the writes between the commit above the
+/// floor and the end of the abstention on the disk: the commit's checkpoint,
+/// the one that secures the floor, the floor file, the mark. Started again
+/// before the last one the member abstains, signs nothing, has its floor, and
+/// ends the abstention with another commit; after it the floor is in force.
+#[tokio::test]
+async fn a_member_stopped_before_the_end_is_on_the_disk_abstains_when_it_starts_again() {
+    use crate::persistence::{read_vote_floor, write_cut, VoteFloorRecord::{Collected, NoFloor, Set}};
+    for writes in 0..=4 {
+        let what = format!("stopped after {writes} writes");
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut rig, _) = with_a_collected_floor(dir.path()).await;
+        let (a, header, body) = block(1, ID.genesis_hash);
+        rig.svc.remember_block(a, &header);
+        rig.svc.remember_body(a, body);
+        rig.svc.remember_imported(a);
+        rig.svc.make_durable(a).await;
+        commit_in_33(&mut rig, a);
+        let keys = rig.keys.clone();
+        write_cut::after(Some(writes));
+        let drained = within(rig.svc.drain_outputs(&mut Vec::new())).await;
+        drop(rig);
+        write_cut::after(None);
+        drained.expect("drain");
+        let committed = (writes > 0).then_some(33);
+        assert_eq!(on_disk(dir.path()), (if writes < 4 { NoFloor } else { Set(34) }, committed), "{what}");
+        let file = |name: &str| read_vote_floor(&dir.path().join(name)).expect("readable");
+        let floor = if writes < 3 { Collected { floor: 32, lost: false } } else { Set(34) };
+        let mark = if writes < 4 { NoFloor } else { Set(34) };
+        assert_eq!((file("vote-floor.bin"), file("vote-abstain.bin")), (floor, mark), "{what}");
+
+        let (mut rig, plan) = started_again(dir.path(), &keys).await;
+        assert_eq!(plan.evidence.floor, Some(if writes < 3 { 32 } else { 34 }), "{what}: the floor is kept");
+        assert_eq!(rig.svc.engine.last_committed_qc().view, committed.unwrap_or(0), "{what}");
+        assert!(rig.svc.imported.contains(&a), "{what}: from the journal");
+        signed_since(&mut rig);
+        if writes == 4 {
+            assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::At(34), "{what}");
+            offer_everything(&mut rig, a);
+            assert_eq!(signed_since(&mut rig), ["vote", "timeout", "new view"], "{what}: the floor is in force");
+            continue;
+        }
+        assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Abstaining, "{what}");
+        offer_everything(&mut rig, a);
+        assert_eq!(signed_since(&mut rig), [""; 0], "{what}: nothing is signed");
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+        assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Abstaining, "{what}: the old commit ends nothing");
+        assert_eq!(on_disk(dir.path()), (NoFloor, committed), "{what}");
+
+        let floor = rig.svc.engine.take_collected_floor(10).expect("a floor");
+        assert_eq!(floor, 36, "{what}: not below its view");
+        let (b, header, body) = block(2, a);
+        rig.svc.remember_block(b, &header);
+        rig.svc.remember_body(b, body);
+        rig.svc.engine.remember_parent(b, a);
+        rig.svc.remember_imported(b);
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+        assert!(rig.svc.engine.vote_floor().is_abstaining(), "{what}: no commit above the new floor yet");
+        commit_in(&mut rig, 37, b);
+        within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+        assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::At(38), "{what}: ended");
+        assert_eq!(on_disk(dir.path()), (Set(38), Some(37)), "{what}: and on the disk");
+        rig.svc.engine.on_timeout().expect("the timer");
+        assert_eq!(signed_since(&mut rig), ["timeout"], "{what}: it signs again");
+    }
+}

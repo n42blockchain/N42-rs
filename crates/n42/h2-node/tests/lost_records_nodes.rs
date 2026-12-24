@@ -280,6 +280,7 @@ fn an_abstention_ends_only_with_its_lock_on_nodes_whose_entry_writes_failed() {
     // floor of an ended one covers the view that the commit enters.
     let killed = nodes.record(LOST).expect("a record").check(collected.floor);
     assert!(killed.state == 3 || killed.floor > killed.committed, "{killed:?}");
+    println!("killed {}: {killed:?}", if killed.state == 3 { "while it abstained" } else { "after the abstention had ended" });
     std::fs::remove_file(&switch).expect("the switch");
     nodes.start_validator(LOST, "-back", None);
     let back = nodes.wait("commits again", "v3-back", 400, |n| {

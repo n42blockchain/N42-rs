@@ -117,7 +117,21 @@ operator-supplied number, the v1.3 transitional vote floor, is bounded from belo
    A refusal names the field, its value and the files' value. In `state.jsonl` a slot key is `0x` and 64 hex
    digits, and no slot stands twice in one account. The genesis allocation that opening the datadir wrote is
    cleared before the dump's rows go in, and the state tables' own row counts must then be the dump's.
-6. Both files come from one frozen copy of the node at H. An exporter writes the bundle only after its own
+6. **`n42-cp1-bundle/2`.** The format's name alone decides how a bundle is read. Under `/2` every field of the
+   manifest is required, in its type and once, and `files_sha256` lists exactly eight files: `next-block.rlp` and
+   `codes.bin` are new, `block.rlp` no longer optional. Both blocks must have the header's bytes and the
+   transactions and rewards its roots name. `codes.bin` holds the code of every live account with code, once each
+   (`u32 LE length ‖ code`, ascending by keccak), and no other; `init` compares it with the code hashes in the
+   live leaves of `qmdb.bin`. State rows are read to the letter: five known names, each at most once, every value
+   in its written form, no empty line, a newline at the end. All of it but the rows is checked before the datadir
+   is opened. `next_state_root` is checked for its form only, and the output says so. Under `/1` these parts are
+   ignored and named in the output; a `next-block.rlp` that is listed must be block P+1. `anchor` writes `/1`.
+7. **On disk.** `init` marks the datadir (`qmdb/IMPORT-STATE`) before its first write and clears the mark as its
+   last step; the node refuses a datadir whose import did not finish or was refused (`qmdb/INIT-REFUSED`), at
+   genesis too: import again into a new empty directory. Before the last step `init` loads the tree again from
+   disk and compares its root and append position with what it imported. The first start after an import must find
+   the recorded root (`qmdb/forest.roots`) and is refused without it.
+8. Both files come from one frozen copy of the node at H. An exporter writes the bundle only after its own
    forest root equals the header's: gov5 `n42-qmdb-export`, `n42-init-snapshot export` `:821`.
 
 ## 5. Accepted export forms (finding 2; ruling 2: FMT_03_TOMBSTONE only)

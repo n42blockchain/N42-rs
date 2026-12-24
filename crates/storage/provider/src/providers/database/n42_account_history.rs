@@ -266,6 +266,7 @@ impl<TX: DbTxMut + DbTx, N: NodeTypes> DatabaseProvider<TX, N> {
             }
         }
         let indexed_through = if lag.write_with_batch { tip } else { lag.indexed_through };
+        reth_storage_api::n42_state::note_history_index(indexed_through);
         tracing::info!(
             target: "providers::db",
             tip,

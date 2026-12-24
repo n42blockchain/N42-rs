@@ -545,6 +545,30 @@ impl QmdbReadView {
         }
     }
 
+    /// Where the view stands against a read asked at block `at`, for the log
+    /// line of a declined one: its head, the blocks its journals reach back,
+    /// and the version the running batch holds them for.
+    pub fn describe(&self, at: u64) -> String {
+        let versions = self.versions.read().unwrap_or_else(PoisonError::into_inner);
+        let head = versions.head.0;
+        let journals = versions.journals.len() as u64;
+        let why = if !versions.valid {
+            "the view is invalid"
+        } else if at > head {
+            "above the head"
+        } else if head - at > journals {
+            "below the journals"
+        } else {
+            "within reach by now, or a record that does not decode"
+        };
+        format!(
+            "{why}: asked {at}, head {head}, oldest answerable {}, held from {:?}, a block being applied: {}",
+            head - journals.min(head),
+            versions.held_from,
+            versions.pending.is_some(),
+        )
+    }
+
     /// A hint that the account at `address` will be read soon: its key
     /// derived as [`Self::account`] derives it and the index's bucket line
     /// for it prefetched (`SharedOffsetIndex::prefetch`, only when the
@@ -1126,7 +1150,13 @@ mod tests {
                 }];
                 let raised = view.raise_floor(&changes);
                 view.advance(batch + 2, B256::with_last_byte(0xEE), &changes, raised);
+                // A reader that opened before the first batch's commit and still
+                // reads when the next one advances is declined: the two together
+                // are more than the journals' depth.
                 assert_eq!(nonce_at(&view, 1), None, "trimmed to the depth once the batch is behind");
+                let said = view.describe(1);
+                assert!(said.starts_with("below the journals: asked 1, head "), "{said}");
+                assert!(said.contains(&format!("held from Some({})", batch + 1)), "{said}");
                 assert_eq!(nonce_at(&view, batch + 1), Some(Some(batch + 1)));
             } else {
                 assert_eq!(nonce_at(&view, 1), None, "without the hold the start is past the journals");

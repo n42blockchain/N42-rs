@@ -592,7 +592,7 @@ where
                         );
                         return Ok(database)
                     }
-                    None => reth_storage_api::n42_state::record_decline(),
+                    None => reth_storage_api::n42_state::record_decline(version),
                 }
             }
             if reth_storage_api::n42_state::hashed_tables_off() {
@@ -1049,7 +1049,7 @@ where
                         );
                         return Ok(database)
                     }
-                    None => reth_storage_api::n42_state::record_decline(),
+                    None => reth_storage_api::n42_state::record_decline(version),
                 }
             }
             if reth_storage_api::n42_state::hashed_tables_off() {

@@ -57,6 +57,11 @@ pub trait N42StateReader: Send + Sync + 'static {
     /// a read would wait on. The default does nothing.
     fn prefetch_account(&self, _address: &Address) {}
 
+    /// Where the reader stands against `version`, for the log line of a read it declined.
+    fn describe(&self, _version: BlockNumber) -> alloc::string::String {
+        alloc::string::String::new()
+    }
+
     /// The hashed state of `blocks` (ascending) was written, ahead of its commit.
     fn on_state_persisted(&self, blocks: &[BlockNumHash]);
 
@@ -243,13 +248,30 @@ pub fn stats() -> (u64, u64, u64, u64) {
 /// Counts a read the reader declined. Said at the first and at every power of two: with the
 /// hashed tables no longer written a decline would read stale state, so `on` legs must show
 /// how many there were (loop163 O14 logged none either way).
+///
+/// `version` is the block the read was asked at. The line also says where the reader stood and
+/// how far the account-history index reached ([`note_history_index`]).
 #[inline]
-pub fn record_decline() {
+pub fn record_decline(version: BlockNumber) {
     let declines = DECLINES.fetch_add(1, Ordering::Relaxed) + 1;
     if declines.is_power_of_two() {
         let answers = total_answers();
-        tracing::warn!(target: "n42::qmdb_reads", declines, answers, "QMDB reader declined a read; the database answered");
+        let stands = registered().map(|reader| reader.describe(version)).unwrap_or_default();
+        let indexed_through = HISTORY_INDEX.load(Ordering::Relaxed);
+        tracing::warn!(
+            target: "n42::qmdb_reads",
+            declines, answers, version, stands, indexed_through, tables_off = hashed_tables_off(),
+            "QMDB reader declined a read; without the hashed tables it is an error"
+        );
     }
+}
+
+/// The last block the account-history index reached, as the last batch recorded it (`0`: not told).
+static HISTORY_INDEX: AtomicU64 = AtomicU64::new(0);
+
+/// Notes how far the account-history index reaches, for [`record_decline`]'s line.
+pub fn note_history_index(indexed_through: BlockNumber) {
+    HISTORY_INDEX.store(indexed_through, Ordering::Relaxed);
 }
 
 /// Counts a read the reader answered. Said once the total passes each power of

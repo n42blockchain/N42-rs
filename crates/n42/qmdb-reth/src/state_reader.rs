@@ -93,6 +93,10 @@ impl N42StateReader for QmdbStateReader {
         }
     }
 
+    fn describe(&self, version: BlockNumber) -> String {
+        self.state.read_view_ref().map_or_else(|| "no read view".to_owned(), |view| view.describe(version))
+    }
+
     fn on_state_persisted(&self, blocks: &[BlockNumHash]) {
         // Persistence calls the checked hook; a refusal here is already logged.
         let _ = self.on_state_persisted_checked(blocks);

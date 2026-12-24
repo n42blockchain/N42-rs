@@ -117,7 +117,7 @@ impl<Provider: DBProvider + StorageSettingsCache> AccountReader
                             reth_storage_api::n42_state::verify_account(address, version, &answer, &database);
                             return Ok(database)
                         }
-                        None => reth_storage_api::n42_state::record_decline(),
+                        None => reth_storage_api::n42_state::record_decline(version),
                     }
                 }
             }
@@ -417,7 +417,7 @@ impl<Provider: DBProvider + BlockHashReader + StorageSettingsCache> StateProvide
                             );
                             return Ok(database)
                         }
-                        None => reth_storage_api::n42_state::record_decline(),
+                        None => reth_storage_api::n42_state::record_decline(version),
                     }
                 }
             }

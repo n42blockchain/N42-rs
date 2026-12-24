@@ -1286,6 +1286,32 @@ fn a_collected_floor_needs_a_commit_above_it_before_any_vote() {
     assert_eq!(both_rounds(&fleet, &mut node, next, "E", fleet.prepare_qc(floor, block("D"))), (1, 1), "the next one");
 }
 
+/// A collected floor that is on the disk is after a restart only the least value
+/// of the next one. A commit above it, durable here with its lock, ends nothing
+/// until a floor was collected again; then a commit above that one does.
+#[test]
+fn a_commit_above_the_floor_of_an_earlier_life_ends_nothing() {
+    let fleet = Fleet::new("earlier-life", Loss::Deleted);
+    let dir = fleet.dir(1);
+    let mut node = lost_and_in_view_24(&fleet, &dir);
+    assert_eq!(node.engine.take_collected_floor(30).expect("a floor"), 30);
+    drop(node);
+
+    let mut node = fleet.start_on(&dir, 1, None).expect("starts");
+    assert_eq!(node.engine.vote_floor(), &n42_h2_consensus::VoteFloor::Abstaining);
+    node.take_block("P");
+    node.take_block("C");
+    node.engine.process_event(decide(&fleet, 41, "C")).expect("the Decide");
+    node.save_as_the_node();
+    assert_eq!(node.engine.vote_floor(), &n42_h2_consensus::VoteFloor::Abstaining);
+    assert_eq!(both_rounds(&fleet, &mut node, 42, "D", fleet.prepare_qc(41, block("C"))), (0, 0));
+
+    let least = node.engine.take_collected_floor(1).expect("a floor");
+    assert!(least >= 42, "{least}: not below the view entered");
+    node.save_as_the_node();
+    assert!(node.engine.vote_floor().is_abstaining(), "the commit of view 41 is not above {least}");
+}
+
 /// A commit whose block, or a block before it, is not here does not end the
 /// abstention on the disk; the block alone does then, without a later commit.
 #[test]

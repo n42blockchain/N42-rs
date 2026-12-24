@@ -1414,6 +1414,27 @@ mod tests {
         assert!(!config.exists());
     }
 
+    /// With its data file there, the `.conf` is never away, not even for a moment: an open that
+    /// ends early leaves it.
+    #[test]
+    fn an_open_that_ends_early_leaves_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jar");
+        let mut writer = NippyJarWriter::new(NippyJar::new_without_header(1, &path)).unwrap();
+        writer.append_column(Some(Ok(b"row"))).unwrap();
+        writer.commit().unwrap();
+        let jar = writer.into_jar();
+        let before = std::fs::read(jar.config_path()).unwrap();
+
+        // Offsets of another size than the writer's: the open is refused.
+        let mut offsets = std::fs::read(jar.offsets_path()).unwrap();
+        offsets[0] = 4;
+        std::fs::write(jar.offsets_path(), offsets).unwrap();
+        let config = jar.config_path();
+        assert!(matches!(NippyJarWriter::new(jar), Err(NippyJarError::FrozenJar)));
+        assert_eq!(std::fs::read(config).unwrap(), before);
+    }
+
     /// A data file that cannot be looked at is not an absent one: nothing beside it is touched.
     #[test]
     #[cfg(unix)]

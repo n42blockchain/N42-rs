@@ -610,10 +610,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.engine.restore_placed_commit(marker.hash, height, qc);
         // A checkpoint names a commit that still waited for its place; the lock
         // is then the last one.
-        let kept = self.engine.trusted_last_committed_qc().filter(|kept| kept.view > view).cloned();
+        let kept = self.engine.trusted_last_committed_qc().filter(|kept| kept.view != view).cloned();
         if let Some(kept) = kept.filter(|_| self.engine.take_lock_as_last_commit()) {
             self.note_el_links(kept.block_hash, height, Some(marker.hash)).await;
-            if !self.engine.on_placed_chain(kept.block_hash) {
+            if kept.view > view && !self.engine.on_placed_chain(kept.block_hash) {
                 self.hold_commit(kept);
             }
         }
@@ -622,6 +622,13 @@ impl<E: ExecutionLayer> H2Service<E> {
         if last != B256::ZERO && last != marker.hash {
             self.restored_waiting = later;
             self.note_el_links(last, height, Some(marker.hash)).await;
+            // A halted start compares nothing further, and what it serves goes
+            // by the placed commit.
+            if self.safety_halt.is_some()
+                && let Some(qc) = self.engine.trusted_last_committed_qc().cloned()
+            {
+                self.engine.place_commit(last, &qc);
+            }
         }
     }
 
@@ -712,6 +719,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let waiting = head == CommittedHead::Unavailable
             || self.engine.committed_head_apart()
             || lock_apart
+            || self.engine.commit_passed_over().is_some()
             || !pending.is_empty()
             || layer.is_some()
             || self.engine.committed_head_write_blocked();
@@ -732,7 +740,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             return false;
         }
         self.committed_head_wait = Some((since, Some(now)));
-        error!(target: "n42.h2.node", waited_s = waited.as_secs(), ?head, ?pending, layer, lock_apart,
+        error!(target: "n42.h2.node", waited_s = waited.as_secs(), ?head, ?pending, layer, lock_apart, passed = ?self.engine.commit_passed_over(),
             write_blocked = self.engine.committed_head_write_blocked(),
             "votes and proposals wait on the committed head: none known that agrees with the lock, a verified commit whose header never arrived (only a block not shown to extend it waits), an execution layer above the head whose chain could not be judged, a lock whose block is not shown to stand on it, or a failed marker write");
         true
@@ -819,7 +827,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                     let now = std::time::Instant::now();
                     // Not on the first miss: the block's own body is usually
                     // on its way.
-                    if again
+                    // Nothing else brings those a passed commit waits for.
+                    let at_once = again || self.engine.commit_passed_over().is_some();
+                    if at_once
                         && self.catch_up.is_none()
                         && !self.imported_or_importing(&missing)
                         && self.ask_all_peers_by_hash(missing, now)
@@ -848,7 +858,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let Some((block, view)) = unmet.filter(|_| unmet != self.committed_head_unmet) {
             error!(target: "n42.h2.node", %block, commit_view = view, head = ?self.engine.committed_head(),
                 lock = %self.engine.locked_qc().block_hash, lock_view = self.engine.locked_qc().view,
-                "a verified commit whose header is missing is not on the chain this node votes for, down to the committed head: no vote, commit vote or proposal on that chain until its header decides; asking for it");
+                "a verified commit is not shown on the chain this node votes for: no vote, commit vote or proposal on that chain until the headers decide; asking for them");
         }
         self.committed_head_unmet = unmet;
     }
@@ -1257,7 +1267,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             match self.engine.header_link(&qc.block_hash).map(|(height, _)| height) {
                 Some(height) => held.push((qc.block_hash, height)),
                 None => error!(target: "n42.h2.node", source = what, view = qc.view, block = %qc.block_hash,
-                    "a verified committed-head source whose header is not here: the lock covers it, it is fetched, and only a vote for a block not shown to extend it waits"),
+                    "a verified committed-head source whose header is not here: the lock covers it, it is fetched, and votes for blocks not shown to stand on it wait"),
             }
         }
         let top = held.iter().map(|(_, height)| *height).max().unwrap_or(0);
@@ -1427,8 +1437,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             sources.push(("lock-header-qc", qc));
         }
         self.link_sources(&sources).await;
-        // The highest first: it counts, and the others are judged against it.
-        sources.sort_by_key(|(_, qc)| std::cmp::Reverse(qc.view));
+        // The lowest first, as they were certified: a higher one is placed only
+        // where its headers hold the lower ones.
+        sources.sort_by_key(|(_, qc)| qc.view);
         for (what, qc) in &sources {
             info!(target: "n42.h2.node", source = what, view = qc.view, block = %qc.block_hash, "committed-head source verified");
             if let Err(err) = self.engine.note_verified_commit(qc.block_hash, qc.clone()) {
@@ -1467,7 +1478,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         }
         // The lock is never below a commit this node holds the QC of.
-        if let Some((what, qc)) = sources.first().filter(|(_, qc)| qc.view > self.engine.locked_qc().view).cloned() {
+        if let Some((what, qc)) = sources.last().filter(|(_, qc)| qc.view > self.engine.locked_qc().view).cloned() {
             self.adopt_fetched_qc(&qc, what, Some(super::SYNC_ANCHOR_DOMAIN));
         }
         if self.engine.committed_head() == CommittedHead::Unavailable
@@ -1480,10 +1491,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.committed_head_lock = Some(HeadWalk::new(lock.block_hash, lock.view));
         self.committed_head_withheld = self.engine.withheld_entry_qc().map(|qc| HeadWalk::new(qc.block_hash, qc.view));
         self.say_committed_head();
+        self.say_unmet_commit();
         if let CommittedHead::Known { hash, height } = self.engine.committed_head() {
             let aside = self.engine.committed_head_aside().len();
             if aside > 0 {
-                warn!(target: "n42.h2.node", aside, "lower committed-head sources not joined to the highest one: it counts, nothing waits for them");
+                warn!(target: "n42.h2.node", aside, "lower committed-head sources not joined to the highest one: only one above the last commit placed holds votes, until the headers decide");
             }
             // The sync importer's record checks against it too, and a pull
             // takes it as an anchor: whichever peer serves the block, this

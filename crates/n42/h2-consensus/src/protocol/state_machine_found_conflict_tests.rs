@@ -10,7 +10,8 @@ use super::profile1_tests::{engine, follower_of, outputs, prepare_qc, proposal, 
 use super::v14_wire_tests::{commit_qc, tc};
 use super::*;
 use crate::protocol::committed_head::ChVerdict;
-use crate::VoteRules;
+use crate::{ValidatorInfo, VoteRules};
+use alloy_primitives::Address;
 use n42_h2_primitives::consensus::{Decide, NewView, QcDomain};
 
 const fn b(byte: u8) -> B256 {
@@ -1023,4 +1024,165 @@ fn a_commit_above_a_lock_joined_by_rows_is_placed() {
         m.e.note_header_link(five, 5, A4).expect("link");
         assert!(m.e.on_placed_chain(five), "no commit itself");
     }
+}
+
+/// Gives `m` the links and then the commits, each with its own certificate.
+fn learn(m: &mut Member, links: &[(B256, u64, B256)], commits: &[(u64, B256)]) {
+    for (hash, height, parent) in links {
+        m.e.note_header_link(*hash, *height, *parent).expect("link");
+    }
+    for (view, block) in commits {
+        let qc = m.commit(*view, *block);
+        m.e.note_verified_commit(*block, qc).expect("the commit");
+    }
+}
+
+fn placed(m: &Member) -> Option<B256> {
+    m.e.placed_commit().map(|(hash, ..)| hash)
+}
+
+const FIVE: B256 = b(0x15);
+
+/// A commit without its header, a later one with its header and a link
+/// missing below that: nothing on the later one is signed for and it is not
+/// placed. Both ways down are asked for, and the first that is whole decides:
+/// met, the votes go on; not met, the conflict. The view moves meanwhile.
+#[test]
+fn a_commit_the_later_one_does_not_show_yet_holds_the_votes_until_the_headers_decide() {
+    let gap = [(FIVE, 5, A4), (A4, 4, A3)];
+    for (known, order) in [(A2, [0, 1]), (A2, [1, 0]), (X, [0, 1]), (X, [1, 0])] {
+        let mut m = member(1);
+        learn(&mut m, &gap, &[(3, known), (4, A4)]);
+        assert_eq!(m.e.committed_head(), crate::CommittedHead::Known { hash: A4, height: 4 });
+        assert!(matches!(m.e.committed_head_verdict(FIVE), ChVerdict::Wait(_)), "a vote");
+        assert!(matches!(m.e.committed_head_child_verdict(A4), ChVerdict::Wait(_)), "a proposal");
+        assert_eq!((m.e.commit_passed_over(), placed(&m)), (Some((known, 3)), Some(C)));
+        let (wanted, _) = m.e.committed_head_missing_links();
+        assert!(wanted.contains(&known) && wanted.contains(&A3), "{wanted:?}");
+        m.e.advance_to_view(7).expect("the view moves");
+        for step in order {
+            m.e.note_header_link([A3, A2][step], [3, 2][step], [A2, C][step]).expect("link");
+        }
+        if known == A2 {
+            assert_eq!(m.e.committed_head_verdict(FIVE), ChVerdict::Allow, "{order:?}");
+            assert_eq!((m.e.commit_passed_over(), placed(&m)), (None, Some(A4)), "{order:?}");
+        } else {
+            let found = m.e.committed_head_conflict().expect("not on the way down");
+            assert_eq!((found.head.0, found.other.0, placed(&m)), (A4, X, Some(C)), "{order:?}");
+        }
+    }
+}
+
+/// What holds no vote: a commit at or below the last one placed, one the
+/// links meet before they are whole, and a lock that is no commit.
+#[test]
+fn a_commit_below_the_placed_one_or_met_by_the_links_holds_nothing() {
+    for (links, commits) in [
+        (&[(FIVE, 5, A4), (A4, 4, A3)][..], &[(1, X), (4, A4)][..]),
+        (&[(FIVE, 5, A4), (A4, 4, A3)][..], &[(3, A3), (4, A4)][..]),
+    ] {
+        let mut m = member(1);
+        learn(&mut m, links, commits);
+        assert_eq!(m.e.committed_head_verdict(FIVE), ChVerdict::Allow, "{commits:?}");
+        assert_eq!(m.e.commit_passed_over(), None, "{commits:?}");
+    }
+    let mut m = member(1);
+    let prepared = prepare_qc(&m.e, &m.sks, &m.vs, 3, X);
+    m.e.round_state.update_locked_qc(&prepared);
+    learn(&mut m, &[(FIVE, 5, A4), (A4, 4, A3)], &[(4, A4)]);
+    assert_eq!(m.e.committed_head_verdict(FIVE), ChVerdict::Allow, "a PrepareQC is no commit");
+}
+
+/// A block placed under a later one's certificate and then certified itself
+/// is placed with its own only where the headers hold the earlier commits.
+#[test]
+fn a_placed_blocks_own_certificate_is_compared_with_the_commits_before_it() {
+    let whole = [(A4, 4, A3), (A3, 3, A2), (A2, 2, C)];
+    for (known, by) in [(X, A4), (X, FIVE), (A2, A4)] {
+        let mut m = member(1);
+        learn(&mut m, &whole, &[(3, known)]);
+        let anchor = m.commit(9, b(0x5a));
+        m.e.note_verified_commit(A4, anchor).expect("a pulled block");
+        assert_eq!((placed(&m), m.e.committed_head_conflict().is_some()), (Some(A4), false));
+        learn(&mut m, &[(FIVE, 5, A4)], &[(4, A4), (5, by)][..if by == A4 { 1 } else { 2 }]);
+        assert_eq!(m.e.committed_head_conflict().map(|found| found.other.0), (known == X).then_some(X), "{known} {by}");
+    }
+}
+
+/// A link missing between the placed commit and the last one placed with its
+/// own certificate shows nothing: no conflict, and nothing is placed past the
+/// commit whose header is missing.
+#[test]
+fn a_commit_is_not_left_out_across_a_missing_header() {
+    let six = b(0x56);
+    for known in [X, A3] {
+        let mut m = joined_by_rows(1, true);
+        learn(&mut m, &[(FIVE, 5, A4)], &[]);
+        let anchor = m.commit(9, b(0x5a));
+        m.e.note_verified_commit(FIVE, anchor).expect("a pulled block");
+        assert_eq!(placed(&m), Some(FIVE), "by the rows");
+        learn(&mut m, &[(six, 6, FIVE)], &[(3, known), (6, six)]);
+        assert!(m.e.committed_head_conflict().is_none(), "{known}: nothing is shown");
+        assert_eq!(placed(&m), Some(if known == X { FIVE } else { six }), "{known}");
+    }
+}
+
+/// What a checkpoint names: the lowest of the commits that wait, while the
+/// lock is the last commit or a verified commit above it. Under a lock that is
+/// a `PrepareQC` the last commit stays, and a start doesn't take such a lock
+/// for a commit.
+#[test]
+fn a_checkpoint_names_the_lowest_waiting_commit_only_beside_a_lock_that_is_one() {
+    let mut m = member(1);
+    for (view, block) in [(5, A4), (3, X), (4, A3)] {
+        learn(&mut m, &[], &[(view, block)]);
+    }
+    let last = m.commit(5, A4);
+    m.e.round_state.update_locked_qc(&last);
+    m.e.round_state.restore_last_commit(last.clone());
+    assert_eq!(m.e.checkpoint_commit().block_hash, X, "the lowest of three");
+    let commit = m.commit(2, C);
+    m.e.round_state.restore_last_commit(commit.clone());
+    m.e.note_verified_commit(A4, last).expect("noted");
+    assert_eq!(m.e.checkpoint_commit().block_hash, X, "the lock is a commit above the last one");
+
+    let mut m = member(1);
+    let prepared = prepare_qc(&m.e, &m.sks, &m.vs, 5, A4);
+    m.e.round_state.update_locked_qc(&prepared);
+    m.e.round_state.restore_last_commit(commit.clone());
+    learn(&mut m, &[], &[(3, X)]);
+    assert_eq!(m.e.checkpoint_commit().block_hash, C, "the lock is no commit");
+    assert!(!m.e.take_lock_as_last_commit());
+    assert_eq!(m.e.last_committed_qc(), &commit);
+}
+
+/// A commit counts by the committee of its own epoch: one the committee of
+/// that time signed holds the votes, one signed by today's for that view is
+/// refused before it gets to the rule.
+#[test]
+fn a_commit_of_an_earlier_epoch_is_verified_against_its_own_committee() {
+    let mut m = member(1);
+    let old: Keys = m.sks.iter().rev().cloned().collect();
+    let infos: Vec<_> = (0..4)
+        .map(|i| ValidatorInfo { address: Address::with_last_byte(i as u8), bls_public_key: old[i].public_key(), p2p_peer_id: None })
+        .collect();
+    let old_set = ValidatorSet::new(&infos, 1);
+    let today: Vec<_> = (0..4)
+        .map(|i| ValidatorInfo { address: Address::with_last_byte(i as u8), bls_public_key: m.sks[i].public_key(), p2p_peer_id: None })
+        .collect();
+    let mut epochs = EpochManager::with_epoch_length(old_set.clone(), 10);
+    epochs.stage_next_epoch(&today, 1).expect("staged");
+    assert!(epochs.advance_epoch());
+    m.e.epoch_manager = epochs;
+    let theirs = commit_qc(&m.e, &old, &old_set, 4, X, B256::ZERO);
+    let wrong = m.commit(4, X);
+    let later = m.commit(12, A4);
+    assert!(m.e.verify_commit_qc_strict(&wrong).is_err(), "today's committee did not sit in view 4");
+    for qc in [theirs, later] {
+        m.e.verify_commit_qc_strict(&qc).expect("by the set of its view");
+        m.e.note_header_link(A4, 4, A3).expect("link");
+        m.e.note_verified_commit(qc.block_hash, qc).expect("noted");
+    }
+    assert!(matches!(m.e.committed_head_child_verdict(A4), ChVerdict::Wait(_)));
+    assert_eq!(m.e.commit_passed_over(), Some((X, 4)));
 }

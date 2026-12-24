@@ -461,6 +461,11 @@ names the lowest and the highest of them: send it too.
 `SAFETY HALT: a safety-halt evidence file is present but cannot be read …`: the halt all
 the same. The line names the file. The same five steps.
 
+`a verified commit is not shown on the chain this node votes for …` (an `error`): no halt.
+The member has the certificate of a commit and asks its peers for headers; the line names
+the commit. It goes on by itself when they are there. When the line is still repeated after
+a minute, stop the member, leave its directories as they are and report.
+
 `first-commit.bin` lies beside the marker while the member still compares the first
 commit after a start with its lock: it checks that the execution layer's chain holds both
 blocks, and the headers between them decide. The member votes meanwhile, goes on with the

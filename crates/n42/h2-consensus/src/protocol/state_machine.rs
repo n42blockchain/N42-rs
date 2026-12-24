@@ -1636,11 +1636,21 @@ impl ConsensusEngine {
     /// commit's header decides.
     pub fn commit_not_on_the_locks_chain(&self) -> Option<(B256, ViewNumber)> {
         let block = self.committed_head_wanted_block()?;
-        self.committed_head.unmet_commit(block, self.genesis_block, &self.imported_parents)
+        self.committed_head
+            .unmet_commit(block, self.genesis_block, &self.imported_parents)
+            .or_else(|| self.committed_head.holds_votes(block, &self.imported_parents))
+    }
+
+    /// A verified commit between the last placed one and the committed head
+    /// that the headers do not show on the head's chain yet, with its view:
+    /// votes wait until they decide.
+    pub fn commit_passed_over(&self) -> Option<(B256, ViewNumber)> {
+        let super::committed_head::CommittedHead::Known { hash, .. } = self.committed_head.head() else { return None };
+        self.committed_head.holds_votes(hash, &self.imported_parents)
     }
 
     /// Verified commits below the committed head that are not joined to it,
-    /// each with its height when known: they make nothing wait.
+    /// each with its height when known.
     pub fn committed_head_aside(&self) -> Vec<(B256, Option<u64>)> {
         self.committed_head.aside_commits()
     }
@@ -2305,15 +2315,17 @@ impl ConsensusEngine {
     }
 
     /// The commit a checkpoint names: the last one, or while the lock is that
-    /// last one, the lowest that still waits for its place below it. So both
-    /// are there after a restart, which takes the lock as the last commit again
-    /// ([`Self::take_lock_as_last_commit`]).
+    /// last one or a verified commit above it, the lowest that still waits for
+    /// its place below the lock. So both are there after a restart, which takes
+    /// the lock as the last commit again ([`Self::take_lock_as_last_commit`]).
+    /// Never one below the last commit unless the lock is that.
     pub fn checkpoint_commit(&self) -> &QuorumCertificate {
         let (last, lock) = (self.round_state.last_committed_qc(), self.persistable_lock());
-        if !self.committed_head.active || (lock.view, lock.block_hash) != (last.view, last.block_hash) {
+        let is_last = (lock.view, lock.block_hash) == (last.view, last.block_hash);
+        if !self.committed_head.active || !(is_last || (lock.view > last.view && self.committed_head.is_commit(lock))) {
             return last;
         }
-        self.committed_head.waiting_before(last.view).unwrap_or(last)
+        self.committed_head.waiting_before(lock.view).filter(|waits| is_last || waits.view > last.view).unwrap_or(last)
     }
 
     /// After a restart: a lock that verifies as a commit above the restored one

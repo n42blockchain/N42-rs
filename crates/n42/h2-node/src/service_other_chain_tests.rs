@@ -241,13 +241,36 @@ async fn again_with(
     held: &[&Header],
     more: impl FnOnce(H2Service<MockExecutionLayer>) -> H2Service<MockExecutionLayer>,
 ) -> (Rig, std::path::PathBuf, std::path::PathBuf) {
+    again_beside(m, held, None, more).await
+}
+
+/// [`again_with`], connected to `peer` before the start.
+async fn again_beside(
+    m: Member,
+    held: &[&Header],
+    peer: Option<&mut Rig>,
+    more: impl FnOnce(H2Service<MockExecutionLayer>) -> H2Service<MockExecutionLayer>,
+) -> (Rig, std::path::PathBuf, std::path::PathBuf) {
     let set = m.rig.svc.engine.epoch_manager().current_validator_set().clone();
     let (keys, engine) = (m.rig.keys.clone(), &m.rig.svc.engine);
     let kept = crate::persistence::checkpoint_from(engine);
     let state = (kept.view, kept.locked_qc, kept.last_committed_qc);
     let (path, dir) = (m.path.clone(), m.dir.clone());
     drop(m);
-    let mut rig = node_in_with_vote_log(&keys, &set, 0, None, Arc::new(Records::default())).await;
+    let dial = peer.as_ref().map(|peer| peer.addr.clone());
+    let mut rig = node_in_with_vote_log(&keys, &set, 0, dial, Arc::new(Records::default())).await;
+    if let Some(peer) = peer {
+        within(async {
+            while rig.svc.transport.connected_peer_ids().is_empty() {
+                tokio::select! {
+                    step = rig.svc.step() => { step.expect("a step"); }
+                    step = peer.svc.step() => { step.expect("a step"); }
+                }
+            }
+        })
+        .await;
+        rig.svc.catch_up = None;
+    }
     for header in held {
         hold(&rig, header);
     }
@@ -1510,6 +1533,221 @@ async fn two_commits_without_headers_are_both_there_after_a_restart() {
         assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(if fits { five.0 } else { three.0 }));
         if fits {
             assert_eq!(crate::persistence::checkpoint_from(&rig.svc.engine).last_committed_qc.block_hash, five.0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The certificate `qc` in a file the start reads, one of [`SOURCES`]; the
+/// checkpoint's was brought before the stop.
+fn keep_in(
+    source: &str,
+    svc: H2Service<MockExecutionLayer>,
+    dir: &std::path::Path,
+    qc: QuorumCertificate,
+    highest: &QuorumCertificate,
+) -> H2Service<MockExecutionLayer> {
+    let wire = |qc: &QuorumCertificate| {
+        let wire = n42_h2_consensus::wire_bridge::qc_to_wire(qc).expect("wire");
+        n42_h2_wire::h2_wire::encode_h2_qc(&wire).expect("bytes")
+    };
+    match source {
+        "a lock" => svc.with_recorded_locks(vec![qc]),
+        "the anchor" => svc.with_start_anchor(qc, Vec::new()),
+        "the first commit" => {
+            let path = n42_h2_consensus::first_commit_file::first_commit_path(&marker_file(dir));
+            let record = n42_h2_consensus::first_commit_file::FirstCommitRecord { height: 4, commit: wire(&qc), locks: vec![(false, wire(highest))] };
+            n42_h2_consensus::first_commit_file::write(&path, &record).expect("written");
+            svc
+        }
+        "the entry record" => {
+            let mut svc = svc;
+            let domain = n42_h2_primitives::consensus::QcDomain::Commit(B256::ZERO);
+            let entry = n42_h2_primitives::consensus::EntryCertificate::Qc(qc);
+            svc.engine.restore_entry_certificates_with_domains([(entry, domain)]);
+            svc
+        }
+        _ => svc,
+    }
+}
+
+const SOURCES: [&str; 5] = ["the checkpoint", "a lock", "the anchor", "the first commit", "the entry record"];
+
+/// A commit on disk without its header, below the highest one, which has its
+/// own: whichever file names it, the start votes for nothing on the highest,
+/// names the commit, asks for its header and for those between, and goes on
+/// or halts by the first way down that is whole. Where that one is whole at the
+/// start already, the answer is there before anything is signed.
+#[tokio::test]
+async fn a_start_holds_the_votes_for_a_commit_below_the_highest_one_without_its_header() {
+    for source in SOURCES {
+        for (fits, whole) in [(true, false), (false, false), (true, true), (false, true)] {
+            let what = format!("{source}, fits {fits}, whole {whole}");
+            let Chain { mut m, two, three, .. } = chain("below-highest").await;
+            let four = block_with_qc(4, three.0, 8, Vec::new());
+            let five = block_with_qc(5, four.0, 9, Vec::new());
+            let six = block_with_qc(6, five.0, 10, Vec::new());
+            let known = if fits { four.0 } else { block_with_qc(4, three.0, 7, Vec::new()).0 };
+            let low = commit_qc(&m.rig, 8, known);
+            if source == "the checkpoint" {
+                m.rig.svc.accept_message(decide(low.clone()));
+                drained(&mut m.rig).await;
+            }
+            let high = commit_qc(&m.rig, 10, six.0);
+            m.rig.svc.accept_message(decide(high.clone()));
+            drained(&mut m.rig).await;
+            let marker = std::fs::read(marker_file(&m.dir)).expect("a marker");
+            let (ours, dir) = (m.ours.1.clone(), m.dir.clone());
+            let mut held = vec![&ours, &two.1, &three.1, &six.1];
+            if whole {
+                held.extend([&four.1, &five.1]);
+            }
+            let lines = Lines::default();
+            let writer = lines.clone();
+            let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            let (mut rig, path, dir) = again_with(m, &held, |svc| keep_in(source, svc, &dir, low, &high)).await;
+            drop(guard);
+            let said = String::from_utf8(lines.0.lock().expect("the lines").clone()).expect("utf-8");
+            assert_eq!(rig.svc.safety_halt().is_some(), whole && !fits, "{what}");
+            let child = block_with_qc(7, six.0, 11, Vec::new());
+            rig.svc.remember_block(child.0, &child.1);
+            let placed = |rig: &Rig| rig.svc.engine.placed_commit().map(|(hash, ..)| hash);
+            if !whole {
+                assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: six.0, height: 6 }, "{what}");
+                assert!(matches!(rig.svc.engine.committed_head_verdict(child.0), n42_h2_consensus::ChVerdict::Wait(_)), "{what}");
+                assert!(matches!(rig.svc.engine.committed_head_child_verdict(six.0), n42_h2_consensus::ChVerdict::Wait(_)), "{what}");
+                let line = said.lines().find(|line| line.contains("is not shown on the chain this node votes for")).expect("the line");
+                assert!(line.contains(&format!("block={known}")), "{what}: {line}");
+                let (wanted, _) = rig.svc.engine.committed_head_missing_links();
+                assert!(wanted.contains(&known) && wanted.contains(&five.0), "{what}: {wanted:?}");
+                assert_eq!(placed(&rig), Some(three.0), "{what}");
+                assert_eq!(std::fs::read(marker_file(&dir)).expect("a marker"), marker, "{what}");
+                rig.svc.engine.on_timeout().expect("a timeout");
+                let out: Vec<_> = std::iter::from_fn(|| rig.svc.outputs.try_recv().ok()).collect();
+                let timed_out = |out: &EngineOutput| matches!(out, EngineOutput::BroadcastMessage(ConsensusMessage::Timeout(_)));
+                assert!(out.iter().any(timed_out), "{what}: a Timeout goes on");
+                for block in [&five, &four] {
+                    rig.svc.remember_block(block.0, &block.1);
+                }
+            }
+            assert_eq!(crate::safety_halt::load(&path).is_some(), !fits, "{what}");
+            assert_eq!(placed(&rig), Some(if fits { six.0 } else { three.0 }), "{what}");
+            if fits {
+                assert_eq!(rig.svc.engine.committed_head_verdict(child.0), n42_h2_consensus::ChVerdict::Allow, "{what}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// A certificate on disk that does not verify, and a lock that is no commit,
+/// hold nothing.
+#[tokio::test]
+async fn a_source_that_is_no_verified_commit_holds_no_vote_at_a_start() {
+    for source in &SOURCES[1..] {
+        for prepared in [false, true] {
+            let Chain { mut m, two, three, .. } = chain("no-commit").await;
+            let four = block_with_qc(4, three.0, 8, Vec::new());
+            let five = block_with_qc(5, four.0, 10, Vec::new());
+            let set = m.rig.svc.engine.epoch_manager().current_validator_set().clone();
+            let low = if prepared {
+                round1_qc(&m.rig, &set, 8, B256::repeat_byte(0x77))
+            } else {
+                QuorumCertificate { block_hash: B256::repeat_byte(0x77), ..commit_qc(&m.rig, 8, four.0) }
+            };
+            let high = commit_qc(&m.rig, 10, five.0);
+            m.rig.svc.accept_message(decide(high.clone()));
+            drained(&mut m.rig).await;
+            let (ours, dir) = (m.ours.1.clone(), m.dir.clone());
+            let held = [&ours, &two.1, &three.1, &five.1];
+            let (rig, _, dir) = again_with(m, &held, |svc| keep_in(source, svc, &dir, low, &high)).await;
+            assert_eq!(rig.svc.engine.commit_passed_over(), None, "{source}, prepared {prepared}");
+            let verdict = rig.svc.engine.committed_head_child_verdict(five.0);
+            assert_eq!(verdict, n42_h2_consensus::ChVerdict::Allow, "{source}, prepared {prepared}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// A healthy member stopped with such a commit: its peer is asked for both
+/// ways down at the first look, not a second later, and the votes go on
+/// without any message about a commit and in the view it started in.
+#[tokio::test]
+async fn a_member_that_waits_for_a_passed_commit_votes_after_one_exchange() {
+    let Chain { mut m, two, three, .. } = chain("one-exchange").await;
+    let four = block_with_qc(4, three.0, 7, Vec::new());
+    let five = block_with_qc(5, four.0, 8, Vec::new());
+    let six = block_with_qc(6, five.0, 10, Vec::new());
+    for (view, block) in [(7, &four), (10, &six)] {
+        let qc = commit_qc(&m.rig, view, block.0);
+        m.rig.svc.accept_message(decide(qc));
+        drained(&mut m.rig).await;
+    }
+    let set = m.rig.svc.engine.epoch_manager().current_validator_set().clone();
+    let mut peer = node_in(&m.rig.keys, &set, 1, None).await;
+    let ours = m.ours.1.clone();
+    for header in [&ours, &two.1, &three.1, &four.1, &five.1, &six.1] {
+        hold(&peer, header);
+    }
+    let (mut rig, path, dir) = again_beside(m, &[&ours, &two.1, &three.1, &six.1], Some(&mut peer), |svc| svc).await;
+    let view = rig.svc.engine.current_view();
+    assert_eq!(rig.svc.engine.commit_passed_over(), Some((four.0, 7)));
+    rig.svc.fill_committed_head_links().await;
+    let asked = |block: &(B256, Header)| rig.svc.body_requested_at.contains_key(&block.0);
+    assert!(asked(&four) && asked(&five), "asked for at the first look");
+    let started = std::time::Instant::now();
+    within(async {
+        while rig.svc.engine.committed_head_child_verdict(six.0) != n42_h2_consensus::ChVerdict::Allow {
+            tokio::select! {
+                step = rig.svc.step() => { step.expect("a step"); }
+                step = peer.svc.step() => { step.expect("a step"); }
+            }
+        }
+    })
+    .await;
+    assert!(crate::safety_halt::load(&path).is_none());
+    assert_eq!(rig.svc.engine.current_view(), view, "after {:?}", started.elapsed());
+    assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(six.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stop between the marker's write and the checkpoint's: the last commit is
+/// the marker's, not the lower one the checkpoint still names. And a member
+/// halted by two commits serves no more after a second start than before.
+#[tokio::test]
+async fn a_start_between_two_writes_or_after_a_halt_takes_nothing_for_more_than_it_was() {
+    for halted in [false, true] {
+        let Chain { mut m, two, three, .. } = chain(&format!("two-writes-{halted}")).await;
+        let four = block_with_qc(4, three.0, 8, Vec::new());
+        let five = block_with_qc(5, four.0, 10, Vec::new());
+        let low = if halted { block_with_qc(4, three.0, 7, Vec::new()).0 } else { four.0 };
+        for (view, block) in [(8, low), (10, five.0)] {
+            let qc = commit_qc(&m.rig, view, block);
+            m.rig.svc.accept_message(decide(qc));
+            drained(&mut m.rig).await;
+        }
+        let ours = m.ours.1.clone();
+        if halted {
+            for block in [&five, &four] {
+                m.rig.svc.remember_block(block.0, &block.1);
+            }
+            assert!(crate::safety_halt::load(&m.path).is_some());
+        } else {
+            let qc = commit_qc(&m.rig, 10, five.0);
+            let wire = n42_h2_wire::h2_wire::encode_h2_qc(&n42_h2_consensus::wire_bridge::qc_to_wire(&qc).expect("wire")).expect("bytes");
+            let marker = committed_head_marker::Marker { hash: five.0, height: Some(5), qc: wire };
+            committed_head_marker::write(&marker_file(&m.dir), &marker).expect("written");
+        }
+        let held = [&ours, &two.1, &three.1, &four.1, &five.1];
+        let (rig, _, dir) = again(m, &held).await;
+        assert_eq!(rig.svc.safety_halt().is_some(), halted);
+        if halted {
+            assert_eq!(rig.svc.engine.placed_commit().map(|(hash, ..)| hash), Some(three.0));
+            assert!(rig.svc.committed_height.is_none_or(|height| height <= 3), "{:?}", rig.svc.committed_height);
+        } else {
+            assert_eq!(rig.svc.engine.last_committed_qc().block_hash, five.0);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

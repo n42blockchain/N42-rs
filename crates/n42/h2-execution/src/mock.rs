@@ -316,8 +316,8 @@ impl MockExecutionLayer {
         self.state.lock().expect("mock state lock").keep(number, block);
     }
 
-    /// Holds `block` as one that was executed and is not on the canonical
-    /// chain: served by hash only.
+    /// Holds `block` beside the canonical chain: served by hash only. A layer
+    /// of this node serves none of the blocks it only executed.
     pub fn hold_block_aside(&self, block: ChainBlock) {
         self.state.lock().expect("mock state lock").by_hash.insert(block.header.hash_slow(), block);
     }

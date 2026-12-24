@@ -226,8 +226,9 @@ impl Drop for LayerAsked {
 
 impl LayerQuestion {
     /// The layer's chain by number answers for a gap of any length. A block it
-    /// has executed is on that chain only once its head was moved there: from
-    /// the lowest link on, the headers are read by hash down to one that is.
+    /// has executed is on that chain, and served, only once its head was moved
+    /// there: where the lowest link is not, the headers below it are read by
+    /// hash down to one that is.
     async fn ask<E: ExecutionLayer>(self, el: std::sync::Arc<E>, answer: &mut LayerAnswer) {
         let layer = Layer { el, pace: None };
         let mut top = None;

@@ -69,10 +69,12 @@ fn private(path: &Path, text: &str) {
     file.write_all(text.as_bytes()).expect("key file");
 }
 
-/// The heads the layers were given, and whether a new one is refused.
+/// The heads the layers were given, and whether a new one is refused; the
+/// blocks they were given to execute, each call once.
 #[derive(Default)]
 struct Heads {
     given: HashSet<String>,
+    executed: Vec<serde_json::Value>,
     refuse_new: bool,
     refused: usize,
 }
@@ -112,9 +114,15 @@ fn one_request(mut client: TcpStream, layer: usize, heads: &Mutex<Heads>) -> std
         }
         break (head, request[end + 4..].to_vec());
     };
-    if let Ok(call) = serde_json::from_slice::<serde_json::Value>(&body)
-        && call["method"].as_str().is_some_and(|method| method.starts_with("engine_forkchoiceUpdated"))
-    {
+    let call = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+    let method = call["method"].as_str().unwrap_or_default();
+    if method.starts_with("engine_newPayload") {
+        let executed = &mut heads.lock().expect("the heads").executed;
+        if executed.iter().all(|known| known["params"] != call["params"]) {
+            executed.push(call.clone());
+        }
+    }
+    if method.starts_with("engine_forkchoiceUpdated") {
         let to = call["params"][0]["headBlockHash"].as_str().unwrap_or_default().to_ascii_lowercase();
         let mut heads = heads.lock().expect("the heads");
         if heads.refuse_new && !heads.given.contains(&to) {
@@ -197,8 +205,8 @@ impl Nodes {
         self.children.push((label, child));
     }
 
-    fn start(&mut self, run: &str) -> Instant {
-        for member in 0..MEMBERS {
+    fn start_layers(&mut self, members: std::ops::Range<usize>, run: &str) {
+        for member in members.clone() {
             let mut el = Command::new(n42());
             el.args(["node", "--datadir"]).arg(self.home(member).join("el")).arg("--chain").arg(self.dir.join("genesis.json"));
             el.args(["--authrpc.addr", "127.0.0.1", "--authrpc.port", &port(member, 2).to_string(), "--authrpc.jwtsecret"]);
@@ -210,10 +218,14 @@ impl Nodes {
             el.args(["--log.file.max-files", "0", "--color", "never"]);
             self.spawn(format!("el{member}{run}"), el);
         }
-        for member in 0..MEMBERS {
+        for member in members {
             let label = format!("el{member}{run}");
             self.wait("execution layer", &label, 120, |n| n.log(&label).contains("RPC auth server started").then_some(()));
         }
+    }
+
+    fn start(&mut self, run: &str) -> Instant {
+        self.start_layers(0..MEMBERS, run);
         let from = Instant::now();
         for member in 0..MEMBERS {
             let home = self.home(member);
@@ -318,6 +330,55 @@ impl Nodes {
         assert!(out.status.success() || none, "n42 db: {text}");
         !none
     }
+}
+
+/// An execution layer serves no block by hash that it has executed and that is
+/// not on its chain. All are served once its head is on them.
+#[test]
+#[ignore = "starts four n42 nodes and four validators, some minutes"]
+fn a_layer_serves_by_hash_only_what_is_on_its_chain() {
+    use n42_h2_el_rpc::{EngineApiClient, HttpTransport, JsonRpcTransport as _};
+    use n42_h2_execution::ExecutionLayer as _;
+    let mut nodes = Nodes::new();
+    nodes.start("");
+    nodes.wait("commits", "v0", 180, |n| n.record(0).filter(|r| r.last_committed_qc.view >= 5));
+    nodes.kill_all();
+    // A new layer is given the same blocks, and no head.
+    std::fs::remove_dir_all(nodes.home(0).join("el")).expect("the layer's directory");
+    nodes.start_layers(0..1, "-new");
+    let calls = nodes.heads.lock().expect("the heads").executed.clone();
+    let jwt = alloy_rpc_types_engine::JwtSecret::from_hex(JWT).expect("jwt");
+    let url: url::Url = format!("http://127.0.0.1:{}", port(0, 2)).parse().expect("url");
+    let transport = || HttpTransport::new(url.clone(), jwt, Duration::from_secs(8)).expect("transport");
+    let (raw, layer) = (transport(), EngineApiClient::new(transport()));
+    tokio::runtime::Runtime::new().expect("runtime").block_on(async {
+        let mut blocks: Vec<(u64, B256)> = Vec::new();
+        for call in &calls {
+            let params = call["params"].as_array().expect("params").clone();
+            let status = raw.call(call["method"].as_str().expect("method"), params).await.expect("newPayload");
+            assert_eq!(status["status"], "VALID", "{status}");
+            let text = |field: &str| call["params"][0][field].as_str().expect("a field").to_owned();
+            let number = u64::from_str_radix(text("blockNumber").trim_start_matches("0x"), 16).expect("a number");
+            blocks.push((number, text("blockHash").parse().expect("a hash")));
+        }
+        assert!(blocks.len() >= 3, "{blocks:?}");
+        let mut by_hash = Vec::new();
+        for (number, hash) in &blocks {
+            by_hash.push((*number, layer.header_by_hash(*hash).await.expect("an answer").is_some()));
+        }
+        println!("executed, no head given: by hash {by_hash:?}");
+        let last = blocks.iter().max().expect("a block").1;
+        let state = serde_json::json!({ "headBlockHash": last, "safeBlockHash": B256::ZERO, "finalizedBlockHash": B256::ZERO });
+        let status = raw.call("engine_forkchoiceUpdatedV3", vec![state, serde_json::Value::Null]).await.expect("forkchoice");
+        println!("the head on the last one: {status}");
+        let mut after = Vec::new();
+        for (number, hash) in &blocks {
+            after.push((*number, layer.header_by_hash(*hash).await.expect("an answer").is_some()));
+        }
+        println!("then: by hash {after:?}");
+        assert!(after.iter().all(|(_, served)| *served), "{after:?}");
+        assert!(by_hash.iter().all(|(_, served)| !served), "{by_hash:?}");
+    });
 }
 
 #[test]

@@ -73,6 +73,8 @@ use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, QuorumCertificate
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
+use crate::sync_stats::{Call, SyncedFile};
+
 /// The pre-lock record: `[vote u64 LE][commit u64 LE][crc32 u32 LE]`. Still
 /// read, so a log written by an older build does not stop the node.
 const LEGACY_RECORD_LEN: usize = 8 + 8 + 4;
@@ -523,10 +525,13 @@ impl ConsensusStore {
                 source,
             }
         })?;
+        let mut call = Call::start();
         {
             let mut file = File::create(&temp).map_err(io(&temp))?;
             file.write_all(&encoded).map_err(io(&temp))?;
+            call.written();
             file.sync_all().map_err(io(&temp))?;
+            call.synced();
         }
         std::fs::rename(&temp, &path).map_err(io(&path))?;
         // The rename itself needs to reach the disk, or a crash can leave the
@@ -534,6 +539,7 @@ impl ConsensusStore {
         if let Ok(dir) = File::open(&self.dir) {
             let _ = dir.sync_all();
         }
+        call.end(SyncedFile::Checkpoint, checkpoint.view);
         Ok(())
     }
 }
@@ -827,7 +833,7 @@ impl FileVoteLog {
             .file
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let at = std::time::Instant::now();
+        let mut call = Call::start();
         let written = file
             .seek(SeekFrom::Start(0))
             .and_then(|_| file.write_all(&buf))
@@ -843,10 +849,14 @@ impl FileVoteLog {
             // `N42_VOTE_LOG_NOSYNC=1` skips the sync: a bench knob that gives
             // up crash-safety of the vote log for a measurement of what the
             // sync costs on a disk seven execution layers are committing to.
-            .and_then(|()| if vote_log_nosync() { Ok(()) } else { file.sync_data() })
+            .and_then(|()| {
+                call.written();
+                if vote_log_nosync() { Ok(()) } else { file.sync_data() }
+            })
             .map_err(n42_h2_consensus::vote_log::map_io_err);
-        let took = at.elapsed();
-        if took.as_millis() >= 3 {
+        call.synced();
+        let took = call.end(SyncedFile::VoteLog, record.current_view.max(vote).max(commit));
+        if took >= crate::sync_stats::SLOW {
             tracing::info!(target: "n42.h2.store", vote, commit, sync_ms = took.as_millis() as u64, "vote log sync was slow");
         }
         written

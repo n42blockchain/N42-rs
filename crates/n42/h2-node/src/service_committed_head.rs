@@ -36,6 +36,7 @@ use tracing::{error, info, warn};
 
 use super::{report_engine_error, H2Service, Header};
 use crate::sync_safety::{Certified, HaltKind, Origin, SyncHalt};
+use crate::sync_stats::{Call, SyncedFile};
 
 /// How far start-up walks the execution layer's parent links (from a
 /// source down to a lower one, or from the head to the block its QC
@@ -176,7 +177,10 @@ impl<E: ExecutionLayer> H2Service<E> {
             .and_then(|wire| n42_h2_wire::h2_wire::encode_h2_qc(&wire).map_err(|err| err.to_string()))
             .and_then(|qc| {
                 let marker = Marker { hash, height: Some(height), qc };
-                committed_head_marker::write(&path, &marker).map_err(|err| err.to_string())
+                let call = Call::start();
+                let written = committed_head_marker::write(&path, &marker);
+                call.end(SyncedFile::Marker, commit_qc.view);
+                written.map_err(|err| err.to_string())
             });
         let blocked = written.is_err();
         match &written {

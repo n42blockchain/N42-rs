@@ -158,7 +158,7 @@ where
         // Profile 1's body shape (stage H) on this chain's rules, whatever
         // the process-wide switch says.
         let profile1 = self.profile1_body();
-        let body = n42_h2_consensus::decode_raw_block_body_ref_with(rlp, profile, profile1)
+        let body = n42_h2_consensus::decode_raw_block_body_ref_within(rlp, profile, profile1, self.header_rules.body_limits())
             .map_err(|err| other(err.to_string()))?;
         if body.block_hash != announced {
             return Err(other(format!(

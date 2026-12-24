@@ -52,6 +52,20 @@ pub enum BlockBodyError {
         /// The header's gas limit.
         gas_limit: u64,
     },
+    /// The body is longer than the chain's `maxBlockBytes`.
+    #[error("block body of {len} bytes, the chain's bound is {max}")]
+    TooLong {
+        /// The body's decoded length.
+        len: u64,
+        /// The bound.
+        max: u64,
+    },
+    /// More rewards than [`MAX_BODY_REWARDS`].
+    #[error("more than {0} block rewards")]
+    TooManyRewards(usize),
+    /// The transactions do not hash to the header's transactions root.
+    #[error("block transactions root mismatch")]
+    TransactionsRootMismatch,
     /// Profile 1 (`docs/P1_INCLUDABILITY_DRAFT.md` stage H, `body_verifiers`):
     /// the verifiers list must be empty.
     #[error("body_verifiers: a profile-1 block carries {0} verifier entries; the list must be empty")]
@@ -65,6 +79,32 @@ pub enum BlockBodyError {
     /// be checked on them; they do not exist on a profile-1 chain.
     #[error("body_zkproof: a compact body on a profile-1 chain; profile 1 takes the four-item gov5 block only")]
     Profile1Compact,
+}
+
+/// The most rewards read from a body under [`BodyLimits`]. A block pays its
+/// proposer and the faucet; this leaves room for a committee of 512 twice.
+pub const MAX_BODY_REWARDS: usize = 1024;
+
+/// The most verifier entries counted for [`BlockBodyError::Profile1Verifiers`].
+const MAX_COUNTED_VERIFIERS: usize = 16;
+
+/// The bounds a body is read within, from the chain's configuration and never
+/// from the header that came with the body. They bound what reading costs;
+/// they are not validity rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyLimits {
+    /// The chain's constant gas limit (A23).
+    pub gas_limit: u64,
+    /// The chain's `maxBlockBytes` (B15), on the decoded length.
+    pub max_bytes: u64,
+}
+
+impl BodyLimits {
+    /// The most transactions a body may list: what the gas limit holds of the
+    /// cheapest one.
+    pub const fn max_transactions(&self) -> u64 {
+        self.gas_limit / MIN_TX_GAS
+    }
 }
 
 /// Whether this process runs profile 1's body rules (stage H's
@@ -86,7 +126,8 @@ pub fn profile1_body_rules() -> bool {
 }
 
 /// Profile 1's body shape (stage H, `body_verifiers` and `body_zkproof`):
-/// the verifiers list (third item) is empty and there is no fifth item --
+/// the verifiers list (third item) is empty (entries are counted up to a
+/// fixed bound for the error) and there is no fifth item --
 /// by presence, not by length, so an explicit `0x80` is refused too. Reads
 /// only the list structure; whatever else is wrong with the bytes is the
 /// decoder's to say. The same function at intake and in every decode, so
@@ -112,6 +153,9 @@ pub fn check_profile1_body_shape(encoded: &[u8]) -> Result<(), BlockBodyError> {
                 break;
             }
             count += 1;
+            if count >= MAX_COUNTED_VERIFIERS {
+                break;
+            }
         }
         return Err(BlockBodyError::Profile1Verifiers(count));
     }
@@ -322,7 +366,19 @@ pub fn decode_raw_block_body_with(
     profile: N42HeaderProfile,
     profile1: bool,
 ) -> Result<RawBlockBody, BlockBodyError> {
-    let body = decode_raw_block_body_ref_with(encoded, profile, profile1)?;
+    decode_raw_block_body_within(encoded, shared, profile, profile1, None)
+}
+
+/// [`decode_raw_block_body_with`] within `limits` (see
+/// [`decode_raw_block_body_ref_within`]).
+pub fn decode_raw_block_body_within(
+    encoded: &[u8],
+    shared: Option<&Bytes>,
+    profile: N42HeaderProfile,
+    profile1: bool,
+    limits: Option<BodyLimits>,
+) -> Result<RawBlockBody, BlockBodyError> {
+    let body = decode_raw_block_body_ref_within(encoded, profile, profile1, limits)?;
     let own = |part: &[u8]| match shared {
         Some(whole) => shared_slice(whole, part),
         None => Bytes::copy_from_slice(part),
@@ -382,6 +438,24 @@ pub fn decode_raw_block_body_ref_with(
     profile: N42HeaderProfile,
     profile1: bool,
 ) -> Result<RawBlockBodyRef<'_>, BlockBodyError> {
+    decode_raw_block_body_ref_within(encoded, profile, profile1, None)
+}
+
+/// [`decode_raw_block_body_ref_with`] within the chain's `limits`: the length
+/// is checked first, the transactions and the rewards are counted while their
+/// lists are read. Without limits (a chain whose gas limit is no constant)
+/// the count is bounded by the header's own gas limit, as before.
+pub fn decode_raw_block_body_ref_within(
+    encoded: &[u8],
+    profile: N42HeaderProfile,
+    profile1: bool,
+    limits: Option<BodyLimits>,
+) -> Result<RawBlockBodyRef<'_>, BlockBodyError> {
+    if let Some(limits) = limits
+        && encoded.len() as u64 > limits.max_bytes
+    {
+        return Err(BlockBodyError::TooLong { len: encoded.len() as u64, max: limits.max_bytes });
+    }
     if profile1 && profile == N42HeaderProfile::Gov5H2 {
         check_profile1_body_shape(encoded)?;
     }
@@ -407,7 +481,8 @@ pub fn decode_raw_block_body_ref_with(
     // No transaction costs less than MIN_TX_GAS, so a block holds at most
     // its gas limit over that; one-byte "transactions" without number made
     // a 64 MiB body tens of millions of slices (audit 2026-10 round 3, R3-N3).
-    let most = header.gas_limit / MIN_TX_GAS;
+    let gas_limit = limits.map_or(header.gas_limit, |limits| limits.gas_limit);
+    let most = gas_limit / MIN_TX_GAS;
     let mut transactions = Vec::with_capacity((cursor.len() / 100).min(most as usize));
     while !cursor.is_empty() {
         let bytes = take_rlp_bytes(&mut cursor).ok_or(BlockBodyError::InvalidRlp)?;
@@ -415,14 +490,14 @@ pub fn decode_raw_block_body_ref_with(
             return Err(BlockBodyError::InvalidRlp);
         }
         if transactions.len() as u64 >= most {
-            return Err(BlockBodyError::TooManyTransactions { gas_limit: header.gas_limit });
+            return Err(BlockBodyError::TooManyTransactions { gas_limit });
         }
         transactions.push(bytes);
     }
 
     take_rlp_list_item(&mut payload).ok_or(BlockBodyError::InvalidRlp)?;
     let rewards_rlp = take_rlp_list_item(&mut payload).ok_or(BlockBodyError::InvalidRlp)?;
-    let rewards = decode_rewards(rewards_rlp)?;
+    let rewards = decode_rewards_within(rewards_rlp, if limits.is_some() { MAX_BODY_REWARDS } else { usize::MAX })?;
     let bal = if payload.is_empty() {
         None
     } else {
@@ -461,9 +536,24 @@ pub fn decode_raw_block_body_ref_with(
 /// alone and says nothing of the body. For the ordered trie root, the only one
 /// profile 1 has.
 pub fn body_fits_header(encoded: &[u8], profile: N42HeaderProfile, profile1: bool) -> bool {
-    decode_raw_block_body_ref_with(encoded, profile, profile1).is_ok_and(|body| {
-        alloy_consensus::proofs::ordered_trie_root_encoded(&body.transactions) == body.header.transactions_root
-    })
+    decode_bound_block_body(encoded, profile, profile1, None).is_ok()
+}
+
+/// The body when it is the one its header names: every list it carries is
+/// checked against the header. The transactions hash to the transactions root
+/// and the rewards to the withdrawals root; profile 1's shape leaves no other
+/// list. An error is the body's and says nothing of the block hash.
+pub fn decode_bound_block_body(
+    encoded: &[u8],
+    profile: N42HeaderProfile,
+    profile1: bool,
+    limits: Option<BodyLimits>,
+) -> Result<RawBlockBodyRef<'_>, BlockBodyError> {
+    let body = decode_raw_block_body_ref_within(encoded, profile, profile1, limits)?;
+    if alloy_consensus::proofs::ordered_trie_root_encoded(&body.transactions) != body.header.transactions_root {
+        return Err(BlockBodyError::TransactionsRootMismatch);
+    }
+    Ok(body)
 }
 
 /// A slice of `whole` for `part`, which must lie inside it.
@@ -474,6 +564,11 @@ pub fn shared_slice(whole: &Bytes, part: &[u8]) -> Bytes {
 
 /// The rewards list: `[[address, amount], ...]`.
 pub fn decode_rewards(encoded: &[u8]) -> Result<Vec<(Address, U256)>, BlockBodyError> {
+    decode_rewards_within(encoded, usize::MAX)
+}
+
+/// [`decode_rewards`], reading at most `most` of them.
+fn decode_rewards_within(encoded: &[u8], most: usize) -> Result<Vec<(Address, U256)>, BlockBodyError> {
     let mut cursor = encoded;
     let list = RlpHeader::decode(&mut cursor).map_err(|_| BlockBodyError::InvalidRlp)?;
     if !list.list || list.payload_length != cursor.len() {
@@ -481,6 +576,9 @@ pub fn decode_rewards(encoded: &[u8]) -> Result<Vec<(Address, U256)>, BlockBodyE
     }
     let mut rewards = Vec::new();
     while !cursor.is_empty() {
+        if rewards.len() >= most {
+            return Err(BlockBodyError::TooManyRewards(most));
+        }
         let reward = RewardRlp::decode(&mut cursor)
             .map_err(|error| BlockBodyError::InvalidRewards(error.to_string()))?;
         rewards.push((reward.address, reward.amount));
@@ -585,6 +683,80 @@ mod txcount_tests {
         let body = body_with(gas_limit, new_cap + 1);
         let err = decode_raw_block_body_ref(&body, N42HeaderProfile::Ethereum).unwrap_err();
         assert!(matches!(err, BlockBodyError::TooManyTransactions { .. }));
+    }
+
+    const LIMITS: BodyLimits = BodyLimits { gas_limit: 30_000_000, max_bytes: 1 << 20 };
+
+    fn read(body: &[u8]) -> Result<usize, BlockBodyError> {
+        decode_raw_block_body_ref_within(body, N42HeaderProfile::Ethereum, false, Some(LIMITS)).map(|body| body.transactions.len())
+    }
+
+    /// 30M gas of the cheapest transactions there are fits, one more does not.
+    #[test]
+    fn the_count_is_bounded_by_the_chains_gas_limit() {
+        let most = LIMITS.max_transactions() as usize;
+        assert_eq!(most, 2_500);
+        assert_eq!(read(&body_with(LIMITS.gas_limit, most)), Ok(most));
+        assert_eq!(
+            read(&body_with(LIMITS.gas_limit, most + 1)),
+            Err(BlockBodyError::TooManyTransactions { gas_limit: LIMITS.gas_limit })
+        );
+    }
+
+    /// What the header says of its gas limit moves the bound neither way.
+    #[test]
+    fn the_headers_gas_limit_does_not_move_the_bound() {
+        let most = LIMITS.max_transactions() as usize;
+        for claimed in [0, 21_000, u64::MAX] {
+            assert_eq!(read(&body_with(claimed, most)), Ok(most));
+            assert!(matches!(read(&body_with(claimed, most + 1)), Err(BlockBodyError::TooManyTransactions { .. })));
+        }
+    }
+
+    #[test]
+    fn the_length_is_bounded_before_anything_is_read() {
+        let body = body_with(LIMITS.gas_limit, 3);
+        let read = |max_bytes: usize| {
+            let limits = BodyLimits { max_bytes: max_bytes as u64, ..LIMITS };
+            decode_raw_block_body_ref_within(&body, N42HeaderProfile::Ethereum, false, Some(limits)).map(|_| ())
+        };
+        assert_eq!(read(body.len()), Ok(()));
+        let (len, max) = (body.len() as u64, body.len() as u64 - 1);
+        assert_eq!(read(body.len() - 1), Err(BlockBodyError::TooLong { len, max }));
+        let junk = vec![0xff; LIMITS.max_bytes as usize + 1];
+        assert!(matches!(
+            decode_raw_block_body_ref_within(&junk, N42HeaderProfile::Ethereum, false, Some(LIMITS)),
+            Err(BlockBodyError::TooLong { .. })
+        ));
+    }
+
+    #[test]
+    fn the_rewards_are_bounded_while_they_are_read() {
+        let header: Header = alloy_consensus::Header { gas_limit: LIMITS.gas_limit, ..Default::default() }.into();
+        let read = |count: usize| {
+            let rewards = vec![(Address::repeat_byte(1), U256::from(1_000_000_000u64)); count];
+            let body = encode_block_rlp_raw(&header, &[], &rewards, None);
+            decode_raw_block_body_ref_within(&body, N42HeaderProfile::Ethereum, false, Some(LIMITS)).map(|body| body.rewards.len())
+        };
+        assert_eq!(read(MAX_BODY_REWARDS), Ok(MAX_BODY_REWARDS));
+        assert_eq!(read(MAX_BODY_REWARDS + 1), Err(BlockBodyError::TooManyRewards(MAX_BODY_REWARDS)));
+    }
+
+    #[test]
+    fn a_body_that_is_not_its_headers_is_told_apart() {
+        let txs = [Bytes::from_static(&[1]), Bytes::from_static(&[2])];
+        let header: Header = alloy_consensus::Header {
+            gas_limit: LIMITS.gas_limit,
+            transactions_root: alloy_consensus::proofs::ordered_trie_root_encoded(&txs),
+            ..Default::default()
+        }
+        .into();
+        let read = |txs: &[Bytes]| {
+            let body = encode_block_rlp_raw(&header, txs, &[], None);
+            decode_bound_block_body(&body, N42HeaderProfile::Ethereum, false, Some(LIMITS)).map(|body| body.transactions.len())
+        };
+        assert_eq!(read(&txs), Ok(2));
+        assert_eq!(read(&txs[..1]), Err(BlockBodyError::TransactionsRootMismatch));
     }
 }
 

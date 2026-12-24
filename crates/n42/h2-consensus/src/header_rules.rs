@@ -302,6 +302,12 @@ impl HeaderRules {
         }
     }
 
+    /// The bounds a block body is read within on every road (A23, B15).
+    /// `None` on a chain that is not profile 1: its gas limit is no constant.
+    pub fn body_limits(&self) -> Option<crate::BodyLimits> {
+        self.profile1.then_some(crate::BodyLimits { gas_limit: self.gas_limit, max_bytes: self.max_block_bytes })
+    }
+
     /// B15: a block whose decoded RLP is `len` bytes. Nothing on a chain that
     /// is not profile 1.
     pub const fn check_block_bytes(&self, len: usize) -> Result<(), Profile1Error> {

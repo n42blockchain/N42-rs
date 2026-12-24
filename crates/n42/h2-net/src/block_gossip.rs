@@ -82,6 +82,9 @@ pub enum BlockGossipError {
     /// The transactions do not hash to the header's transactions root.
     #[error("block transaction root mismatch")]
     TransactionRootMismatch,
+    /// The body is past one of the bounds it is read within.
+    #[error("{0}")]
+    PastBound(String),
     /// The payload could not be turned back into a block.
     #[error("execution payload cannot reconstruct a block: {0}")]
     PayloadReconstruction(String),
@@ -110,6 +113,8 @@ impl From<n42_h2_consensus::BlockBodyError> for BlockGossipError {
             E::HeaderProfile(profile, reason) => Self::HeaderProfile(profile, reason),
             E::InvalidRewards(reason) => Self::InvalidRewards(reason),
             E::RewardsRootMismatch => Self::RewardsRootMismatch,
+            E::TransactionsRootMismatch => Self::TransactionRootMismatch,
+            error @ (E::TooLong { .. } | E::TooManyRewards(_)) => Self::PastBound(error.to_string()),
             error @ (E::Profile1Verifiers(_) | E::Profile1SlotFive | E::Profile1Compact) => Self::Profile1Body(error.to_string()),
         }
     }

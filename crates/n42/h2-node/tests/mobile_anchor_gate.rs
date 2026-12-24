@@ -151,6 +151,7 @@ async fn start(name: &str, mobileverify: bool) -> (Fleet, HttpTransport) {
         .arg(&jwt)
         .args(["--http", "--http.port", &http.to_string(), "--http.api", "eth,net,web3,debug"])
         .args(["--port", &p2p.to_string(), "--disable-discovery", "--ipcdisable"])
+        .args(["--log.file.max-files", "0"])
         .env("RUST_LOG", "info");
     fleet.spawn("el", el);
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -170,7 +171,7 @@ async fn start(name: &str, mobileverify: bool) -> (Fleet, HttpTransport) {
             .args(["--el", &format!("http://127.0.0.1:{auth}"), "--el-rpc", &format!("http://127.0.0.1:{http}")])
             .arg("--jwt")
             .arg(&jwt)
-            .args(["--listen", &format!("/ip4/127.0.0.1/tcp/{listen}"), "--propose", "--datadir"])
+            .args(["--listen", &format!("/ip4/127.0.0.1/tcp/{listen}"), "--propose", "--consensus.vote-floor", "0", "--datadir"])
             .arg(fleet.dir.join(format!("consensus-{index}")))
             .env("RUST_LOG", "n42=debug");
         if mobileverify {

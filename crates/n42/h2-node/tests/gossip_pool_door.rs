@@ -188,6 +188,7 @@ impl Net {
             .args(["--http", "--http.port", &node.http.to_string(), "--http.api", "eth,net,web3,txpool"])
             .args(["--metrics", &format!("127.0.0.1:{}", node.metrics)])
             .args(["--port", &port().to_string(), "--disable-discovery", "--ipcdisable"])
+            .args(["--log.file.max-files", "0"])
             .args(flags)
             .env("RUST_LOG", "info,txpool=debug");
         self.spawn(label, el);
@@ -218,7 +219,7 @@ impl Net {
             .args(["--el-rpc", &format!("http://127.0.0.1:{}", node.http)])
             .arg("--jwt")
             .arg(self.dir.join("jwt.hex"))
-            .args(["--listen", &format!("/ip4/127.0.0.1/tcp/{listen}"), "--propose", "--p2p.open", "--datadir"])
+            .args(["--listen", &format!("/ip4/127.0.0.1/tcp/{listen}"), "--propose", "--p2p.open", "--consensus.vote-floor", "0", "--datadir"])
             .arg(self.dir.join(format!("consensus-{index}")))
             .env("RUST_LOG", "info,n42=debug");
         for peer in &self.peers {
@@ -535,10 +536,15 @@ async fn members_of_two_builds_lose_no_gossiped_transaction() {
         ("all-new", [New, New, New]),
         ("all-old", [Old, Old, Old]),
     ];
-    let crossed = futures::future::join_all(fleets.map(|(name, builds)| mixed(name, builds, &[]))).await;
+    let mut crossed = Vec::new();
+    for (name, builds) in fleets {
+        crossed.push(mixed(name, builds, &[]).await);
+    }
     // An operator's own 64 a sender is that operator's: there only the blocks count.
     let names = fleets.map(|(name, _)| format!("{name}-launcher"));
-    futures::future::join_all(names.iter().zip(fleets).map(|(name, (_, builds))| mixed(name, builds, &LAUNCHER))).await;
+    for (name, (_, builds)) in names.iter().zip(fleets) {
+        mixed(name, builds, &LAUNCHER).await;
+    }
     assert!(crossed.iter().all(|crossed| *crossed == [200, 200]), "{crossed:?}");
 }
 

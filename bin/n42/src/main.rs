@@ -171,6 +171,17 @@ fn main() {
             &mut node.rpc.rpc_state_cache,
         ));
     }
+    // Profile 1's pool limits, where the operator gave none.
+    let pool_chain = cli.command.chain_spec().is_some_and(|spec| reth_chainspec::qmdb::is_profile1(&spec.genesis));
+    if let Some(node) = cli.as_node_command_mut() {
+        let set = n42::pool_defaults::apply_to_node_command(pool_chain, &process_args, &mut node.txpool);
+        if !set.is_empty() {
+            eprintln!("n42: profile 1 pool defaults: {}", set.join(", "));
+        }
+        if let Some(notice) = n42::pool_defaults::sender_limit_notice(pool_chain, &node.txpool) {
+            eprintln!("n42: profile 1: {notice}");
+        }
+    }
     if let Some(cores) = p1_memory.as_ref().and_then(|defaults| defaults.cores) {
         // blst's verification pool (committee evidence in every header) is
         // one thread per CPU and has no setting: make it first, at this size.

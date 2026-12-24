@@ -1353,6 +1353,9 @@ mod clock_tests;
 #[path = "service_signature_tests.rs"]
 mod signature_tests;
 
+#[path = "service_wait_vector_tests.rs"]
+mod wait_vector_tests;
+
 // ---------------------------------------------------------------------------
 // Blocks taken without their transactions (N42_TAKE_COMPACT)
 // ---------------------------------------------------------------------------

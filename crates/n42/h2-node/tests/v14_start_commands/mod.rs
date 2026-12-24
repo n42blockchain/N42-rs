@@ -21,7 +21,7 @@ const COMMANDS_1_SHA: &str = "bc3b56eca1814ed74776dc93b8015b85711002f8023bc5a06e
 const COMMANDS_2: &[u8] = include_bytes!("../../testdata/v14-start-commands/start-commands-2.json");
 const COMMANDS_2_SHA: &str = "dc7db0e9a49c4b2cef36cbd0d5c2f56d032ed397afff6186866b4ed5b06ba579";
 const COMMANDS_3: &[u8] = include_bytes!("../../testdata/v14-start-commands/start-commands-3.json");
-const COMMANDS_3_SHA: &str = "e40e320c8b22bb66e4b50e2bcd7c0b7ce43285657a514a68a1875504105868fe";
+const COMMANDS_3_SHA: &str = "bd6be9c5f3f6fd610847f1758395a24a6eb4f4994fa100a4a8720d36e5e53537";
 const OWN_1: &[u8] = include_bytes!("../../testdata/v14-start-commands/own-messages-1.json");
 const OWN_1_SHA: &str = "616cbeb42b3be464116eeb33c61d33f5c3d05e24361b138c01b3743b01d17f37";
 const OWN_2: &[u8] = include_bytes!("../../testdata/v14-start-commands/own-messages-2.json");
@@ -898,14 +898,18 @@ fn own_messages_for_another_block() {
 /// Every vector of the five files is read, here or where the list says.
 #[test]
 fn no_vector_of_the_commands_is_left_out() {
-    let (here, handover, service) =
-        (include_str!("mod.rs"), include_str!("../../src/handover/start_vector_tests.rs"), include_str!("../../src/service_own_key_tests.rs"));
+    let texts = [
+        include_str!("mod.rs"),
+        include_str!("../../src/handover/start_vector_tests.rs"),
+        include_str!("../../src/service_own_key_tests.rs"),
+        include_str!("../../src/service_wait_vector_tests.rs"),
+    ];
     let files =
         [(COMMANDS_1, COMMANDS_1_SHA), (COMMANDS_2, COMMANDS_2_SHA), (COMMANDS_3, COMMANDS_3_SHA), (OWN_1, OWN_1_SHA), (OWN_2, OWN_2_SHA)];
     for (file, sha) in files {
         for vector in parse(file, sha)["vectors"].as_array().expect("vectors") {
             let name = format!("\"{}\"", vector["name"].as_str().expect("a name"));
-            assert!([here, handover, service].iter().any(|text| text.contains(&name)), "{name}");
+            assert!(texts.iter().any(|text| text.contains(&name)), "{name}");
         }
     }
 }

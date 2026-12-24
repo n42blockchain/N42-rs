@@ -16,14 +16,17 @@
   "A collected floor is the view after a timeout of N, and N is the highest of the views that the certificates in the reports enter. 2f+1 distinct other members are counted. A member gives no report while its certificate enters below a view that it has signed in or below a floor that it holds, or while it waits. The wait ends with a commit above the floor.",
   "During a wait an own message above the floor raises the view that the commit must be above, on disk first, and never halts. Above a given floor the first one is a counted case, above a collected floor none is. After the return only an own message above the base is evidence: above every view in the record, the floor, the last such view and the commit that ended the wait. The first one sends the member back to wait and is counted; if the directory has a counted case already, it halts.",
   "A floor for a lost record is worked out after the old process has stopped for good and no copy of it runs. At least 2f+1 other members are read, of each the higher one of its present view and the view that its highest certificate enters. N is the highest single value of all that were read. The floor is at or above the view after a timeout of N, N plus one tenure, one above every view found for the key, every floor ever given to the key, and a view that the member entered without a certificate. With fewer members read there is no floor. A higher floor is always allowed.",
+  "With more than one validator a member collects a floor from view reports only in a start that allows it, by a flag of the command line. The flag is not on by itself, not in a configuration file and not on disk: each start needs it anew. Without it a lost record waits for a floor from the operator, says so at intervals, and signs nothing; requests for reports are answered as before. After a restart a floor that was collected before is the least value of a later floor and ends nothing by itself; one that the operator gave still counts.",
+  "A message that is lost unchecked ends a collected floor, and it is collected anew. A floor from the operator, or of a handover, is above all that the key may have signed: it ends only if the message names the own key and no copy of it can come any more. The messages that name the own key are checked first, and counted for each peer that brought them.",
   "The only validator of a chain with a lost record does not wait: with a floor above 0, or beside a trace of the chain, the start is refused with the reason. The way out is a new genesis. A complete record with a floor is as with more validators."
  ],
  "setup": {
   "faulty": 2,
+  "floor_from_reports_allowed": true,
   "leader_tenure": 8,
   "lost_member": 1,
   "members": 7,
-  "note": "The view after a timeout of 9 is 16, of 12 is 16, of 17 and of 23 is 24, of 41 is 48. A report_enters of null is a member that gives no report, a collected_floor of null a round that does not complete. Members that are not listed do not answer. A client without handovers has no command of the first two vectors. gov5 is one: its reader checks them against the rules only."
+  "note": "The view after a timeout of 9 is 16, of 12 is 16, of 17 and of 23 is 24, of 41 is 48. A report_enters of null is a member that gives no report, a collected_floor of null a round that does not complete. Members that are not listed do not answer. Every start of a case allows a floor from reports, unless the case has that field itself; the same holds for the earlier files. A client without handovers has no command of the first two vectors. gov5 is one: its reader checks them against the rules only."
  },
  "vectors": [
   {
@@ -1016,6 +1019,266 @@
     }
    ],
    "then": "A refused start signs nothing and leaves the directory as it was. With floor 20 on the complete record the member votes above it only, and its Timeouts are as without. A client may let the first case wait until it is started with floor 0 ('may_wait_for_floor_0'); its first start writes the own mark with floor 0 only."
+  },
+  {
+   "name": "a_floor_from_reports_only_where_the_start_allows_it",
+   "what": "A member of four starts in the state that the case says. The three others answer each request for a view report; what they report gives floor 24. Then commits come, with their blocks and all blocks before them.",
+   "cases": [
+    {
+     "record": "lost",
+     "floor_from_reports_allowed": false,
+     "operator_floor": null,
+     "collects_a_floor": false,
+     "floor_on_disk_before_a_commit": 0,
+     "a_commit_above_this_view_ends_the_wait": null
+    },
+    {
+     "record": "there, with 0 bytes",
+     "floor_from_reports_allowed": false,
+     "operator_floor": null,
+     "that_start_may_be_refused": true,
+     "collects_a_floor": false,
+     "floor_on_disk_before_a_commit": 0,
+     "a_commit_above_this_view_ends_the_wait": null
+    },
+    {
+     "record": "there, with 32 zero bytes",
+     "floor_from_reports_allowed": false,
+     "operator_floor": null,
+     "that_start_may_be_refused": true,
+     "collects_a_floor": false,
+     "floor_on_disk_before_a_commit": 0,
+     "a_commit_above_this_view_ends_the_wait": null
+    },
+    {
+     "record": "lost",
+     "floor_from_reports_allowed": true,
+     "operator_floor": null,
+     "collects_a_floor": true,
+     "floor_on_disk_before_a_commit": 24,
+     "a_commit_above_this_view_ends_the_wait": 24
+    },
+    {
+     "record": "waits, no floor collected yet",
+     "floor_from_reports_allowed": false,
+     "operator_floor": null,
+     "collects_a_floor": false,
+     "floor_on_disk_before_a_commit": 0,
+     "a_commit_above_this_view_ends_the_wait": null
+    },
+    {
+     "record": "waits, no floor collected yet",
+     "floor_from_reports_allowed": true,
+     "operator_floor": null,
+     "collects_a_floor": true,
+     "floor_on_disk_before_a_commit": 24,
+     "a_commit_above_this_view_ends_the_wait": 24
+    },
+    {
+     "record": "waits, a collected floor of 24 is on disk",
+     "floor_from_reports_allowed": false,
+     "operator_floor": null,
+     "collects_a_floor": false,
+     "floor_on_disk_before_a_commit": 24,
+     "a_commit_above_this_view_ends_the_wait": null
+    },
+    {
+     "record": "waits, a collected floor of 24 is on disk",
+     "floor_from_reports_allowed": true,
+     "operator_floor": null,
+     "collects_a_floor": true,
+     "floor_on_disk_before_a_commit": 24,
+     "a_commit_above_this_view_ends_the_wait": 24
+    },
+    {
+     "record": "waits, a collected floor of 24 is on disk",
+     "floor_from_reports_allowed": false,
+     "operator_floor": 23,
+     "start_is_refused": true,
+     "collects_a_floor": false,
+     "floor_on_disk_before_a_commit": 24,
+     "a_commit_above_this_view_ends_the_wait": null
+    },
+    {
+     "record": "waits, a collected floor of 24 is on disk",
+     "floor_from_reports_allowed": false,
+     "operator_floor": 24,
+     "collects_a_floor": false,
+     "floor_on_disk_before_a_commit": 24,
+     "a_commit_above_this_view_ends_the_wait": 24
+    },
+    {
+     "record": "waits, a collected floor of 24 is on disk",
+     "floor_from_reports_allowed": false,
+     "operator_floor": 30,
+     "collects_a_floor": false,
+     "floor_on_disk_before_a_commit": 30,
+     "a_commit_above_this_view_ends_the_wait": 30
+    },
+    {
+     "record": "waits, a collected floor of 24 is on disk, then a message was lost unchecked",
+     "floor_from_reports_allowed": false,
+     "operator_floor": null,
+     "collects_a_floor": false,
+     "floor_on_disk_before_a_commit": 24,
+     "a_commit_above_this_view_ends_the_wait": null
+    },
+    {
+     "record": "waits, a collected floor of 24 is on disk, then a message was lost unchecked",
+     "floor_from_reports_allowed": true,
+     "operator_floor": null,
+     "collects_a_floor": true,
+     "floor_on_disk_before_a_commit": 24,
+     "a_commit_above_this_view_ends_the_wait": 24
+    },
+    {
+     "record": "waits, a collected floor of 24 is on disk, then a message was lost unchecked",
+     "floor_from_reports_allowed": false,
+     "operator_floor": 23,
+     "start_is_refused": true,
+     "collects_a_floor": false,
+     "floor_on_disk_before_a_commit": 24,
+     "a_commit_above_this_view_ends_the_wait": null
+    },
+    {
+     "record": "waits, a collected floor of 24 is on disk, then a message was lost unchecked",
+     "floor_from_reports_allowed": false,
+     "operator_floor": 30,
+     "collects_a_floor": false,
+     "floor_on_disk_before_a_commit": 30,
+     "a_commit_above_this_view_ends_the_wait": 30
+    },
+    {
+     "record": "waits, a floor of 30 from the operator is on disk",
+     "floor_from_reports_allowed": false,
+     "operator_floor": null,
+     "collects_a_floor": false,
+     "floor_on_disk_before_a_commit": 30,
+     "a_commit_above_this_view_ends_the_wait": 30
+    }
+   ],
+   "then": "While the member waits it signs nothing. A null for the commit is: none ends the wait. A member that does not collect asks for no report. A record without content is never taken for that of a new member, whether the start is refused or waits. A client that keeps the record in a file reads those two cases as the size of the file."
+  },
+  {
+   "name": "messages_that_give_way_in_the_wait",
+   "what": "A member of four waits with floor 22. The peers a and b bring gossip messages, in the order given, faster than the member checks them. Each peer has a bound for the messages that name the own key. Then commits come.",
+   "cases": [
+    {
+     "floor": "22, from the operator",
+     "brings": [
+      {
+       "peer": "a",
+       "messages": "false ones that name another member, more than its bound"
+      }
+     ],
+     "a_commit_above_this_view_ends_the_wait": 22
+    },
+    {
+     "floor": "22, from the operator",
+     "brings": [
+      {
+       "peer": "a",
+       "messages": "false ones that name the own key, more than its bound"
+      }
+     ],
+     "a_commit_above_this_view_ends_the_wait": 22
+    },
+    {
+     "floor": "22, from the operator",
+     "brings": [
+      {
+       "peer": "a",
+       "messages": "false ones that name the own key, more than its bound"
+      },
+      {
+       "peer": "b",
+       "messages": "the true one of the own key in view 80"
+      }
+     ],
+     "a_commit_above_this_view_ends_the_wait": 80
+    },
+    {
+     "floor": "22, from the operator",
+     "brings": [
+      {
+       "peer": "b",
+       "messages": "the true one of the own key in view 80"
+      },
+      {
+       "peer": "a",
+       "messages": "false ones that name the own key, more than its bound"
+      }
+     ],
+     "a_commit_above_this_view_ends_the_wait": 80
+    },
+    {
+     "floor": "22, from the operator",
+     "brings": [
+      {
+       "peer": "a",
+       "messages": "false ones that name the own key, more than its bound"
+      },
+      {
+       "peer": "a",
+       "messages": "the true one of the own key in view 80"
+      },
+      {
+       "peer": "a",
+       "messages": "false ones that name the own key, more than its bound"
+      },
+      {
+       "peer": "b",
+       "messages": "the true one of the own key in view 80"
+      }
+     ],
+     "a_commit_above_this_view_ends_the_wait": 80
+    },
+    {
+     "floor": "22, from the operator",
+     "brings": [
+      {
+       "peer": "a",
+       "messages": "one of another member, dropped before anybody looked at it"
+      }
+     ],
+     "no_copy_can_come_any_more": true,
+     "a_commit_above_this_view_ends_the_wait": 22
+    },
+    {
+     "floor": "22, from the operator",
+     "brings": [
+      {
+       "peer": "a",
+       "messages": "one that names the own key, dropped before anybody looked at it"
+      }
+     ],
+     "no_copy_can_come_any_more": true,
+     "a_commit_above_this_view_ends_the_wait": null
+    },
+    {
+     "floor": "22, from view reports",
+     "brings": [
+      {
+       "peer": "a",
+       "messages": "one of another member, dropped before anybody looked at it"
+      }
+     ],
+     "no_copy_can_come_any_more": true,
+     "a_commit_above_this_view_ends_the_wait": null
+    },
+    {
+     "floor": "22, from view reports",
+     "brings": [
+      {
+       "peer": "a",
+       "messages": "one that names the own key, dropped before anybody looked at it"
+      }
+     ],
+     "no_copy_can_come_any_more": true,
+     "a_commit_above_this_view_ends_the_wait": null
+    }
+   ],
+   "then": "A null for the commit is: none ends the wait with this floor. A given floor has to be given anew then, a collected one is collected anew. A message beyond the bound of its peer is dropped with a warning that names the peer; a copy of the same bytes from another peer counts all the same. 'no_copy_can_come_any_more' is a road on which that is not so; a client without such a road skips those cases."
   }
  ]
 }

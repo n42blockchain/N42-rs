@@ -1,0 +1,170 @@
+// Copyright (c) 2017-2025 N42 Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The shared vectors on a member that waits
+//! (`testdata/v14-start-commands/start-commands-3.json`), on the service with the
+//! real store.
+
+use super::checks_tests::{by_gossip, genesis_qc, member, settle, tc, timeout};
+use super::own_queue_tests::flood;
+use super::view_report_tests::commit_in;
+use super::vote_floor_tests::{ended, signed_since, started_with, steps_for, votes_once};
+use super::*;
+use crate::own_queue::{Limits, OwnQueue};
+
+/// The cases of `name` in the shared vectors on start commands.
+fn vector_cases(name: &str) -> Vec<serde_json::Value> {
+    const FILE: &[u8] = include_bytes!("../testdata/v14-start-commands/start-commands-3.json");
+    let file: serde_json::Value = serde_json::from_slice(FILE).expect("json");
+    let vector = file["vectors"].as_array().expect("vectors").iter().find(|vector| vector["name"] == name).expect("the vector");
+    vector["cases"].as_array().expect("cases").clone()
+}
+
+/// Commits come with their blocks: one in the view that the case names, and one
+/// above it. Which of them ends the wait is what `expected` says, `None` for none.
+async fn ends_above(rig: &mut Rig, expected: Option<u64>, what: &str) {
+    let (mut parent, mut number) = (ID.genesis_hash, 1);
+    let views = expected.map_or([90, 100], |view| [view, view + 1]);
+    for view in views {
+        let (hash, header, body) = block(number, parent);
+        rig.svc.remember_block(hash, &header);
+        rig.svc.remember_body(hash, body);
+        rig.svc.remember_imported(hash);
+        commit_in(rig, view, hash);
+        steps_for(rig, Duration::from_millis(if expected.is_some_and(|above| view > above) { 10_000 } else { 700 }), ended).await;
+        let ends = expected.is_some_and(|above| view > above);
+        assert_eq!(ended(rig), ends, "{what}: the commit of view {view}");
+        if !ends {
+            rig.svc.engine.on_timeout().expect("the timer");
+            assert_eq!(signed_since(rig), [""; 0], "{what}: it waits");
+        }
+        (parent, number) = (hash, number + 1);
+    }
+}
+
+/// `a_floor_from_reports_only_where_the_start_allows_it`.
+#[tokio::test]
+async fn the_shared_vectors_on_a_floor_from_reports_hold() {
+    use crate::persistence::{read_vote_floor, VoteFloorRecord};
+    let cases = vector_cases("a_floor_from_reports_only_where_the_start_allows_it");
+    assert_eq!(cases.len(), 16);
+    for case in cases {
+        let what = case.to_string();
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut rig, _) = super::view_report_tests::on_a_store(dir.path()).await;
+        let keys = rig.keys.clone();
+        let log = dir.path().join("vote-log.bin");
+        let record = case["record"].as_str().expect("a record");
+        match record {
+            "waits, a collected floor of 24 is on disk" => assert_eq!(rig.svc.engine.take_collected_floor(24).expect("a floor"), 24),
+            "waits, a collected floor of 24 is on disk, then a message was lost unchecked" => {
+                assert_eq!(rig.svc.engine.take_collected_floor(24).expect("a floor"), 24);
+                assert!(rig.svc.engine.drop_collected_floor());
+            }
+            "waits, a floor of 30 from the operator is on disk" => rig.svc.engine.abstain_under_given_floor(30).expect("recorded"),
+            _ => {}
+        }
+        drop(rig);
+        let gone = |change: &dyn Fn()| {
+            votes_once(dir.path());
+            change();
+        };
+        match record {
+            "lost" => gone(&|| std::fs::remove_file(&log).expect("lost")),
+            "there, with 0 bytes" => gone(&|| std::fs::write(&log, b"").expect("emptied")),
+            "there, with 32 zero bytes" => gone(&|| std::fs::write(&log, [0; 32]).expect("zeroed")),
+            other => assert!(other.starts_with("waits, "), "the record {other}"),
+        }
+        let floor_on_disk = || match read_vote_floor(&dir.path().join("vote-floor.bin")).expect("readable") {
+            VoteFloorRecord::Collected { floor, .. } | VoteFloorRecord::Given { floor, .. } | VoteFloorRecord::Lost(floor) => floor,
+            VoteFloorRecord::Absent | VoteFloorRecord::NoFloor => 0,
+            other => panic!("{what}: {other:?}"),
+        };
+        let (mut rig, plan) = match started_with(dir.path(), &keys, case["operator_floor"].as_u64()).await {
+            Ok(started) => started,
+            Err(err) => {
+                assert!(case["start_is_refused"] == true || case["that_start_may_be_refused"] == true, "{what}: {err}");
+                assert_eq!(floor_on_disk(), case["floor_on_disk_before_a_commit"].as_u64().expect("a floor"), "{what}");
+                continue;
+            }
+        };
+        assert_ne!(case["start_is_refused"], true, "{what}");
+        let allowed = case["floor_from_reports_allowed"] == true;
+        let without_a_floor = !matches!(plan.floor, crate::persistence::FloorStart::AbstainUnder(_));
+        let role = crate::p1_args::view_report_role(true, false, without_a_floor, allowed);
+        rig.svc = rig.svc.with_view_reports(role.serve, role.collect, allowed);
+        let peer = *rig.svc.transport.local_peer_id();
+        let asked = rig.svc.view_reports.due_round(std::time::Instant::now(), &[peer; 3]);
+        assert_eq!(!asked.is_empty(), case["collects_a_floor"] == true, "{what}");
+        let nonce = asked.first().map_or(B256::repeat_byte(0x33), |(_, nonce)| *nonce);
+        for i in 1..4 {
+            let mut member = super::node_in(&keys, &set_of(&keys), i, None).await;
+            let tc = wire_bridge::tc_to_engine(&tc(&rig, 22), 4).expect("a TC");
+            member.svc.engine.restore_entry_certificates(vec![n42_h2_primitives::consensus::EntryCertificate::Tc(tc)]);
+            let body = member.svc.engine.view_report(nonce).expect("a report");
+            let _ = rig.svc.view_reports.on_reply(&mut rig.svc.engine, peer, nonce, Ok(body));
+        }
+        assert_eq!(floor_on_disk(), case["floor_on_disk_before_a_commit"].as_u64().expect("a floor"), "{what}");
+        ends_above(&mut rig, case["a_commit_above_this_view_ends_the_wait"].as_u64(), &what).await;
+    }
+}
+
+/// `messages_that_give_way_in_the_wait`. A paused peer's messages do not get here,
+/// and their ids are not noted, which the tests over real gossip show.
+#[tokio::test]
+async fn the_shared_vectors_on_messages_that_give_way_hold() {
+    const BOUND: usize = 4;
+    let cases = vector_cases("messages_that_give_way_in_the_wait");
+    assert_eq!(cases.len(), 9);
+    for case in cases {
+        let what = case.to_string();
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut rig, _) = super::view_report_tests::on_a_store(dir.path()).await;
+        match case["floor"].as_str().expect("a floor") {
+            "22, from the operator" => rig.svc.engine.abstain_under_given_floor(22).expect("recorded"),
+            "22, from view reports" => assert_eq!(rig.svc.engine.take_collected_floor(22).expect("a floor"), 22),
+            other => panic!("the floor {other}"),
+        }
+        let given = case["floor"] == "22, from the operator";
+        let most = if case["no_copy_can_come_any_more"] == true { 0 } else { 2 * BOUND };
+        rig.svc.checks.own = OwnQueue::new(Limits { places: BOUND, again: BOUND / 2, most, ..Default::default() });
+        let peers = [("a", member(&mut rig)), ("b", member(&mut rig))];
+        let own = timeout(&rig, 0, 0, 80, genesis_qc());
+        let mut next = 40;
+        for brought in case["brings"].as_array().expect("messages") {
+            let peer = peers.iter().find(|(name, _)| brought["peer"] == *name).expect("a or b").1;
+            let sender = match brought["messages"].as_str().expect("messages") {
+                "the true one of the own key in view 80" => {
+                    if !rig.svc.checks.own.holds_paused(&peer) {
+                        by_gossip(&mut rig, peer, own.clone());
+                    }
+                    continue;
+                }
+                "one of another member, dropped before anybody looked at it" => {
+                    flood(&mut rig, peer, 1);
+                    continue;
+                }
+                "one that names the own key, dropped before anybody looked at it" if !given => {
+                    flood(&mut rig, peer, 0);
+                    continue;
+                }
+                "one that names the own key, dropped before anybody looked at it" => {
+                    by_gossip(&mut rig, peer, own.clone());
+                    continue;
+                }
+                "false ones that name another member, more than its bound" => 1,
+                "false ones that name the own key, more than its bound" => 0,
+                other => panic!("the messages {other}"),
+            };
+            for view in next..next + 3 * BOUND as u64 {
+                if !rig.svc.checks.own.holds_paused(&peer) {
+                    let message = timeout(&rig, sender, 2, view, genesis_qc());
+                    by_gossip(&mut rig, peer, message);
+                }
+            }
+            next += 3 * BOUND as u64;
+        }
+        settle(&mut rig).await;
+        ends_above(&mut rig, case["a_commit_above_this_view_ends_the_wait"].as_u64(), &what).await;
+    }
+}

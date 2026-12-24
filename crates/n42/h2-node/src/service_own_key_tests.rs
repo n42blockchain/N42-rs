@@ -125,6 +125,52 @@ async fn the_wait_goes_on_after_a_restart() {
     assert_eq!(heard(dir.path()), Some((OwnKeyState::CameBack, 40)));
 }
 
+/// A running member is halted on a refused commit and hears its key: the first
+/// message above what was on record then is counted, a further one raises the view.
+/// No commit ends the wait while the halt stands, and the wait is left after it.
+#[tokio::test]
+async fn a_member_halted_on_a_refused_commit_goes_on_listening() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = signing(dir.path()).await;
+    rig.svc = rig.svc.with_safety_halt_file(crate::safety_halt::evidence_path(dir.path()));
+    rig.svc.halt_commit_invalid(B256::repeat_byte(0x33), Some(1), "refused".to_owned(), false);
+    let a = committed(&mut rig, 1, ID.genesis_hash, 39);
+    assert_eq!(rig.svc.engine.current_view(), 40, "it follows on");
+    for (view, highest) in [(50, 50), (60, 60), (55, 60)] {
+        let message = commit_vote(&rig, view);
+        hears(&mut rig, message).await;
+        assert_eq!((heard(dir.path()), counted(dir.path())), (Some((OwnKeyState::Waits, highest)), Some(true)), "{view}");
+    }
+    committed(&mut rig, 2, a, 80);
+    steps_for(&mut rig, Duration::from_millis(1_500), ended).await;
+    assert!(!ended(&rig) && heard(dir.path()) == Some((OwnKeyState::Waits, 60)), "the halt stands");
+    drop(rig);
+    // It is over: the wait is what is left.
+    for file in [crate::execution_halt::HALT_FILE, crate::execution_halt::RECORD_FILE] {
+        std::fs::remove_file(dir.path().join(file)).expect("over");
+    }
+    assert_eq!(start(dir.path(), None).expect("starts"), FloorStart::AbstainUnder(60));
+}
+
+/// A member that had come back from a counted message signs, or did until it was
+/// halted on a refused commit: the next message shows a second signer in both.
+#[tokio::test]
+async fn a_second_time_halts_a_member_halted_on_a_refused_commit() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = signing(dir.path()).await;
+    let first = commit_vote(&rig, 40);
+    hears(&mut rig, first).await;
+    committed(&mut rig, 1, ID.genesis_hash, 41);
+    steps_for(&mut rig, Duration::from_secs(10), ended).await;
+    assert!(ended(&rig));
+    rig.svc.halt_commit_invalid(B256::repeat_byte(0x33), Some(1), "refused".to_owned(), false);
+    let second = commit_vote(&rig, 50);
+    hears(&mut rig, second).await;
+    assert_eq!(rig.svc.engine.own_key_record().map(|record| (record.state, record.view)), Some((OwnKeyState::SecondSigner, 50)));
+    assert!(dir.path().join(HALT).exists());
+    assert_eq!(heard(dir.path()), Some((OwnKeyState::Waits, 50)), "for the start after people have looked");
+}
+
 /// A second time after it came back: the member halts, and no start takes the
 /// directory. More of them while it waits are not a second time.
 #[tokio::test]

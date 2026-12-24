@@ -17,20 +17,23 @@
 //! start ([`stands`]). [`ConsensusStore::settle_execution_halt`] runs before a
 //! start is decided: with the record there and the halt file moved away it asks
 //! the execution layer for the block. Where the layer has this very block on its
-//! chain, the record is put aside under another name and the member starts as
-//! its vote record says. In every other case the halt file is written again.
+//! chain and has executed it itself since the halt, the record is put aside under
+//! another name and the member starts as its vote record says. In every other case
+//! the halt file is written again: a layer that only holds the block, or was
+//! filled from a snapshot above it, has not looked at it. The layer tells of its
+//! own executions only as long as its process runs (`n42Engine_executedAgo`).
 //! Without an answer there is no start. Beside a safety halt nothing of this is
 //! looked at or changed.
 
 use std::path::{Path, PathBuf};
 
 use alloy_primitives::B256;
-use n42_h2_execution::ExecutionLayer;
+use n42_h2_execution::{ElError, ExecutionLayer};
 use n42_h2_primitives::consensus::QuorumCertificate;
 use serde::{Deserialize, Serialize};
 
 use crate::persistence::{ConsensusStore, StoreError};
-use crate::safety_halt::{begin_write, end_write, is_missing, parse, read, sync_dir, write_durably, Holder, SafetyHalt, TMP_EXTENSION};
+use crate::safety_halt::{begin_write, end_write, is_missing, now_ms, parse, read, sync_dir, write_durably, Holder, SafetyHalt, TMP_EXTENSION};
 
 /// The halt file's name in the consensus directory.
 pub const HALT_FILE: &str = "execution-halt.json";
@@ -60,7 +63,8 @@ pub struct RefusedCommit {
     pub own_block: bool,
     /// A certificate that names the block as committed, when one is held.
     pub commit_qc: Option<QuorumCertificate>,
-    /// When the halt was entered, Unix milliseconds.
+    /// When the halt was entered, or the execution layer last refused a commit
+    /// since, Unix milliseconds.
     pub halted_at_ms: u64,
 }
 
@@ -71,11 +75,11 @@ pub enum Settled {
     None,
     /// The halt stands: the start runs halted.
     Stands,
-    /// The halt file was moved away and the block is still not on the execution
-    /// layer's chain, or that cannot be told from the record: written again.
+    /// The halt file was moved away and the execution layer has not executed the
+    /// block since, or that cannot be told from the record: written again.
     HaltedAgain(String),
-    /// The execution layer has the block on its chain: the record is kept at the
-    /// path given, and no longer halts.
+    /// The execution layer has executed the block and has it on its chain: the
+    /// record is kept at the path given, and no longer halts.
     Agrees(PathBuf),
 }
 
@@ -208,7 +212,7 @@ async fn settle_start<E: ExecutionLayer>(dir: &Path, holder: &Holder, el: &E) ->
             return Ok(Settled::HaltedAgain(why));
         }
     };
-    if let Err(why) = on_the_layers_chain(el, &refused).await? {
+    if let Err(why) = executed_by_the_layer(el, &refused).await? {
         let bytes = serde_json::to_vec_pretty(&refused).map_err(std::io::Error::other).map_err(at(&halt))?;
         write_durably(&halt, &halt.with_extension(TMP_EXTENSION), &bytes, sync_dir).map_err(at(&halt))?;
         return Ok(Settled::HaltedAgain(why));
@@ -221,6 +225,35 @@ async fn settle_start<E: ExecutionLayer>(dir: &Path, holder: &Holder, el: &E) ->
 /// A name that is not taken yet: a record that was put aside before stays.
 fn put_aside_path(dir: &Path) -> PathBuf {
     (1u32..).map(|n| dir.join(format!("{RECORD_FILE}.settled-{n}"))).find(|path| is_missing(path)).unwrap_or_else(|| dir.join(format!("{RECORD_FILE}.settled")))
+}
+
+/// Whether the execution layer has executed `block` itself, with the result that
+/// its header names, after `since_ms` (Unix milliseconds). The age is counted from
+/// before the question, so the execution is never dated later than it was.
+pub(crate) async fn executed_since<E: ExecutionLayer>(el: &E, block: B256, since_ms: u64) -> Result<bool, ElError> {
+    let asked = now_ms();
+    let ago = el.executed_ago(block).await?.map(|ago| u64::try_from(ago.as_millis()).unwrap_or(u64::MAX));
+    Ok(ago.and_then(|ago| asked.checked_sub(ago)).is_some_and(|ended| ended > since_ms))
+}
+
+/// Whether the execution layer has executed the block since the halt and has it
+/// on its chain; if not, what is missing.
+async fn executed_by_the_layer<E: ExecutionLayer>(el: &E, refused: &RefusedCommit) -> Result<Result<(), String>, SettleError> {
+    if let Err(why) = on_the_layers_chain(el, refused).await? {
+        return Ok(Err(why));
+    }
+    let block = refused.block;
+    let executed = executed_since(el, block, refused.halted_at_ms)
+        .await
+        .map_err(|err| SettleError::NoAnswer { block, reason: err.to_string() })?;
+    Ok(if executed {
+        Ok(())
+    } else {
+        Err(format!(
+            "the execution layer holds block {block} and tells of no execution of its own since the halt: that it holds the block, or was \
+             filled from a snapshot above it, shows nothing"
+        ))
+    })
 }
 
 /// Whether the execution layer has the block on its chain; if not, what it has.

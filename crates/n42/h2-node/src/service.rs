@@ -3507,6 +3507,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         }
         let refused = self.committed_own_refusals().next().map(|refused| (refused.block_hash, refused.reason.clone()));
+        if self.safety_halt.is_none() {
+            self.renew_execution_halt();
+        }
         if let Some((block, reason)) = refused {
             error!(
                 target: "n42.h2.node",

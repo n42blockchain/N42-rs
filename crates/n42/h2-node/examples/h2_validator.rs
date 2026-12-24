@@ -1646,8 +1646,8 @@ async fn settle_execution_halt<E: n42_h2_execution::ExecutionLayer>(
             eprintln!("ERROR        : {LINE_HALTED} {HALT_FILE} was moved and is written again: {why}");
         }
         Ok(Settled::Agrees(kept)) => {
-            tracing::warn!(target: "n42.h2.node", kept = %kept.display(), "the execution layer has the block it refused before: the execution halt is over");
-            println!("execution    : the halt is over, the execution layer has the block it refused before; the record is kept at {}", kept.display());
+            tracing::warn!(target: "n42.h2.node", kept = %kept.display(), "the execution layer has executed the block it refused before: the execution halt is over");
+            println!("execution    : the halt is over, the execution layer has executed the block it refused before; the record is kept at {}", kept.display());
         }
         Err(err) => {
             tracing::error!(target: "n42.h2.node", %err, "refusing to start; nothing was signed");

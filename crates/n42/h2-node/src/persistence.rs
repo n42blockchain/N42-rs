@@ -1076,13 +1076,16 @@ impl StartPlan {
     pub fn halt(&self, engine: &mut n42_h2_consensus::ConsensusEngine) -> bool {
         let Some(halt) = &self.halt else { return false };
         // With a halted record no message is looked at any more. In a safety
-        // halt alone none is, and what is on the disk stays as it is.
+        // halt alone none is, and what is on the disk stays as it is. The halt on
+        // a refused commit can end, so what is heard meanwhile is kept.
         if halt.own_key.is_some() {
             engine.watch_own_key(halt.own_key.clone(), None);
         }
         engine.abstain_without_floor();
         if halt.safety {
             engine.halt_voting("commit_conflict");
+        } else if halt.execution && !halt.safety {
+            self.listen_while_halted(engine);
         } else if halt.execution {
             engine.halt_voting(crate::execution_halt::REASON);
         }
@@ -1093,6 +1096,21 @@ impl StartPlan {
     pub fn least_floor(&self) -> u64 {
         self.evidence.least_floor(self.el)
     }
+    /// Has the engine of a member that starts halted look at messages of its own
+    /// key all the same: above everything this directory names where its record
+    /// would let it sign, and by its floor where it abstains.
+    fn listen_while_halted(&self, engine: &mut n42_h2_consensus::ConsensusEngine) {
+        let barred = match self.evidence.record {
+            VoteFloorRecord::Given { floor, .. } | VoteFloorRecord::Handed(floor) => Some(BarredFloor { floor, given: true }),
+            VoteFloorRecord::Collected { floor, .. } => Some(BarredFloor { floor, given: false }),
+            _ => None,
+        };
+        engine.watch_own_key(self.evidence.own_key.clone(), barred);
+        if !self.floor.abstains() {
+            engine.listen_while_halted(Some(self.evidence.least_floor(ElHead::GENESIS)));
+        }
+    }
+
 }
 
 impl ConsensusStore {

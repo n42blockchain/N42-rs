@@ -32,6 +32,7 @@ fn layer(blocks: &[(u64, u64)]) -> MockExecutionLayer {
     let el = MockExecutionLayer::new();
     for (number, timestamp) in blocks {
         el.hold_block(block_at(*number, *timestamp));
+        el.note_executed(block_at(*number, *timestamp).header.hash_slow());
     }
     el
 }
@@ -91,7 +92,7 @@ async fn the_halt_file_stands_whatever_the_layer_says() {
 }
 
 /// The halt file was moved: the halt is over only where the layer has this very
-/// block on its chain.
+/// block on its chain and has executed it.
 #[tokio::test]
 async fn a_moved_halt_file_has_the_block_looked_at_again() {
     for number in [Some(7), None] {
@@ -119,6 +120,42 @@ async fn a_moved_halt_file_has_the_block_looked_at_again() {
             }
         }
     }
+}
+
+/// A layer that holds the block and tells of no execution of its own, or of one
+/// that ended before the halt, was filled from elsewhere or is as it was: the halt
+/// stands and says so, however often the file is moved.
+#[tokio::test]
+async fn a_layer_that_has_not_executed_the_block_since_ends_nothing() {
+    let held = MockExecutionLayer::new();
+    for number in [7, 8, 9] {
+        held.hold_block(block_at(number, 1));
+    }
+    let later = RefusedCommit { halted_at_ms: now_ms() + 60_000, ..refused_block(Some(7)) };
+    for (el, refused) in [(held, refused_block(Some(7))), (layer(&[(7, 1), (8, 1)]), later)] {
+        let dir = tempfile::tempdir().expect("a dir");
+        persist(dir.path(), &refused).expect("written");
+        for _ in 0..2 {
+            std::fs::remove_file(halt_path(dir.path())).expect("moved");
+            let settled = settle_start(dir.path(), &holder(), &el).await.expect("decided");
+            assert!(matches!(&settled, Settled::HaltedAgain(why) if why.contains("no execution of its own since the halt")), "{settled:?}");
+            assert_eq!(load(&halt_path(dir.path()), &holder()), Ok(refused.clone()));
+        }
+    }
+}
+
+/// Where the layer does not say when it executed the block there is no start.
+#[tokio::test]
+async fn an_execution_that_is_not_told_decides_nothing() {
+    let dir = halted(Some(7));
+    std::fs::remove_file(halt_path(dir.path())).expect("moved");
+    let el = layer(&[(7, 1)]);
+    let mut behaviour = n42_h2_execution::mock::MockBehaviour::default();
+    behaviour.executed_ago_error = Some("busy".into());
+    el.set_behaviour(behaviour);
+    let err = settle_start(dir.path(), &holder(), &el).await.expect_err("no answer");
+    assert!(matches!(err, SettleError::NoAnswer { .. }), "{err}");
+    assert!(is_missing(&halt_path(dir.path())) && !is_missing(&record_path(dir.path())), "nothing was changed");
 }
 
 /// A record that names no block of this member cannot be looked at: halted

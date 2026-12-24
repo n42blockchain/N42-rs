@@ -274,6 +274,34 @@ async fn the_halt_on_a_refused_commit_outlives_a_restart() {
     }
 }
 
+/// The layer refuses another commit after a restart into the halt: an execution
+/// of the block before that is no longer one since the halt.
+#[tokio::test]
+async fn a_refusal_after_a_restart_into_the_halt_renews_it() {
+    use crate::execution_halt::refused;
+    let dir = tempfile::tempdir().expect("a dir");
+    let (rig, block) = halts_in(dir.path(), None).await;
+    let first = refused(dir.path(), &rig.svc.halt_holder()).expect("on the disk");
+    drop(rig);
+    let (mut rig, view) = restarted(invalid("state root mismatch")).await;
+    rig.svc = rig.svc.with_safety_halt_file(crate::safety_halt::evidence_path(dir.path()));
+    let held = refused(dir.path(), &rig.svc.halt_holder()).expect("on the disk");
+    assert_eq!(held, first, "a start alone changes nothing");
+    tokio::time::sleep(Duration::from_millis(3)).await;
+    let (again, rlp) = block_of_view(view, &[], &[]);
+    assert_eq!(again, block);
+    decided(&mut rig, view, block).await;
+    body_arrives(&mut rig, &rlp);
+    settle(&mut rig).await;
+    let renewed = refused(dir.path(), &rig.svc.halt_holder()).expect("on the disk");
+    assert!(renewed.halted_at_ms > first.halted_at_ms);
+    assert_eq!(execution_halt_of(&renewed, first.halted_at_ms), first, "and nothing else");
+}
+
+fn execution_halt_of(refused: &crate::execution_halt::RefusedCommit, halted_at_ms: u64) -> crate::execution_halt::RefusedCommit {
+    crate::execution_halt::RefusedCommit { halted_at_ms, ..refused.clone() }
+}
+
 /// Files that cannot be read halt the member all the same, and the log says so.
 #[tokio::test]
 async fn an_unread_halt_on_a_refused_commit_is_named_in_the_log() {

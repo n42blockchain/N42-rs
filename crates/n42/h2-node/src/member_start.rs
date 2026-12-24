@@ -431,6 +431,7 @@ mod tests {
             let (mut engine, mut sent) = started(dir.path(), &keys, 0, floor);
             assert!(engine.vote_floor().is_abstaining(), "{floor:?}");
             engine.on_timeout().expect("the timer");
+            let execution = halt.starts_with("execution-halt") || halt.starts_with("refused-commit");
             assert!(!engine.announce_view_after_restart().expect("nothing to say"));
             let profile = ConsensusSigningProfile::H2V4(IDENTITY);
             let signature = profile.sign(&keys[0], &profile.timeout_message(60));
@@ -439,8 +440,70 @@ mod tests {
             while let Ok(output) = sent.try_recv() {
                 assert!(!matches!(output, EngineOutput::BroadcastMessage(_) | EngineOutput::SendToValidator(..)), "{output:?}");
             }
-            assert_eq!(floors(dir.path()), before, "{floor:?}: no floor");
+            if execution {
+                // This halt can end, so what was heard is kept for the time after it.
+                assert_eq!(engine.own_key_record().map(|heard| (heard.state, heard.view)), Some((OwnKeyState::Waits, 60)));
+            } else {
+                assert_eq!(floors(dir.path()), before, "{floor:?}: no floor");
+            }
         }
+    }
+
+    fn own_timeout(keys: &[BlsSecretKey], view: u64) -> ConsensusMessage {
+        let profile = ConsensusSigningProfile::H2V4(IDENTITY);
+        let signature = profile.sign(&keys[0], &profile.timeout_message(view));
+        ConsensusMessage::Timeout(TimeoutMessage { view, high_qc: QuorumCertificate::genesis(), sender: 0, signature })
+    }
+
+    fn heard(dir: &std::path::Path) -> Option<(OwnKeyState, u64, bool)> {
+        let evidence = crate::persistence::looked_at(dir, |store| store.start_evidence().expect("read"));
+        evidence.own_key.map(|heard| (heard.state, heard.view, heard.counted))
+    }
+
+    /// A member halted on a refused commit listens on, over restarts too: the
+    /// first message of its key above what its directory names is counted and a
+    /// further one raises the view. When the halt is over the member waits.
+    #[test]
+    fn a_member_halted_on_a_refused_commit_listens_and_waits_after_it() {
+        let (dir, keys) = (tempfile::tempdir().expect("a dir"), four_keys());
+        let (mut engine, _sent) = started(dir.path(), &keys, 0, Some(0));
+        engine.on_timeout().expect("the timer");
+        drop(engine);
+        std::fs::write(dir.path().join("execution-halt.json"), b"{}").expect("a halt");
+        let (mut engine, _sent) = started(dir.path(), &keys, 0, None);
+        engine.note_shown(&own_timeout(&keys, 1), None);
+        assert_eq!(heard(dir.path()), None, "its own, on record");
+        for (view, highest) in [(40, 40), (30, 40), (50, 50)] {
+            engine.note_shown(&own_timeout(&keys, view), None);
+            assert_eq!(heard(dir.path()), Some((OwnKeyState::Waits, highest, true)), "{view}");
+        }
+        drop(engine);
+        let (mut engine, _sent) = started(dir.path(), &keys, 0, None);
+        engine.note_shown(&own_timeout(&keys, 45), None);
+        engine.note_shown(&own_timeout(&keys, 60), None);
+        assert_eq!(heard(dir.path()), Some((OwnKeyState::Waits, 60, true)), "after a restart");
+        assert_eq!(engine.vote_floor(), &VoteFloor::Abstaining);
+        drop(engine);
+        std::fs::remove_file(dir.path().join("execution-halt.json")).expect("over");
+        assert!(matches!(plan(dir.path(), None).floor, FloorStart::AbstainUnder(60)));
+        let (engine, _sent) = started(dir.path(), &keys, 0, None);
+        assert_eq!(engine.vote_floor(), &VoteFloor::Given(60));
+    }
+
+    /// Both halts stand, and the end of the one on the refused commit leaves the
+    /// other: the member does not sign, and a start with a floor is refused.
+    #[test]
+    fn the_end_of_the_halt_on_a_refused_commit_leaves_the_one_on_two_signatures() {
+        let (dir, keys) = (tempfile::tempdir().expect("a dir"), four_keys());
+        drop(started(dir.path(), &keys, 0, Some(0)));
+        std::fs::write(dir.path().join("execution-halt.json"), b"{}").expect("a halt");
+        let log = ConsensusStore::open(dir.path()).expect("open").vote_log().expect("log");
+        log.record_own_key(&own_halt(OwnKeyState::DoubleSigned)).expect("written");
+        drop(log);
+        std::fs::remove_file(dir.path().join("execution-halt.json")).expect("over");
+        assert!(plan(dir.path(), None).is_halted());
+        let refused = ConsensusStore::open(dir.path()).expect("open").check_start(None, ElHead::GENESIS);
+        assert!(matches!(refused, Err(StoreError::DoubleSigned { .. })));
     }
 
     #[test]

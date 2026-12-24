@@ -30,6 +30,12 @@ pub(super) struct Halted {
     unpersisted: Option<(Box<RefusedCommit>, Instant, u32)>,
     /// When the halt's line was last written.
     logged: Option<Instant>,
+    /// The record, where there is one, and how many refusals of this process it
+    /// covers.
+    refused: Option<Box<RefusedCommit>>,
+    refusals: u64,
+    /// When it last covered a new one.
+    renewed: Option<Instant>,
 }
 
 impl<E: ExecutionLayer> H2Service<E> {
@@ -48,7 +54,8 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// `N42_HALT_ON_COMMIT_INVALID` says of new ones.
     pub(super) fn read_execution_halt(&mut self) {
         let Some(dir) = self.execution_halt_dir().filter(|dir| execution_halt::stands(dir)) else { return };
-        let block = match execution_halt::refused(&dir, &self.halt_holder()) {
+        let refused = execution_halt::refused(&dir, &self.halt_holder());
+        let block = match &refused {
             Ok(refused) => format!("{} at height {:?}: {}", refused.block, refused.number, refused.reason),
             Err(why) => {
                 error!(target: "n42.h2.node", dir = %dir.display(), %why,
@@ -57,7 +64,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                 format!("not known: {why}")
             }
         };
-        self.execution_halt = Some(Halted { block, unpersisted: None, logged: None });
+        let refused = refused.ok().map(Box::new);
+        self.execution_halt = Some(Halted { block, unpersisted: None, logged: None, refused, refusals: 0, renewed: None });
         self.stop_signatures();
         self.log_execution_halt();
     }
@@ -68,13 +76,42 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         }
         let block = format!("{} at height {:?}: {}", refused.block, refused.number, refused.reason);
-        let unpersisted = self.execution_halt_dir().map(|_| (Box::new(refused), Instant::now(), 0));
-        self.execution_halt = Some(Halted { block, unpersisted, logged: None });
+        let refusals = self.refused_commits();
+        let refused = Box::new(refused);
+        let unpersisted = self.execution_halt_dir().map(|_| (refused.clone(), Instant::now(), 0));
+        self.execution_halt =
+            Some(Halted { block, unpersisted, logged: None, refused: Some(refused), refusals, renewed: Some(Instant::now()) });
         self.stop_signatures();
         self.persist_execution_halt();
     }
 
+    /// How many commits the execution layer has refused in this process, own
+    /// blocks among them.
+    fn refused_commits(&self) -> u64 {
+        self.driver.commits_refused().saturating_add(self.committed_own_refusals().count() as u64)
+    }
+
+    /// The execution layer has refused a commit again while the node is halted:
+    /// an execution of the block before that shows nothing any more, so the halt
+    /// counts from now on. Written at most once a minute.
+    pub(super) fn renew_execution_halt(&mut self) {
+        if self.execution_halt_dir().is_none() {
+            return;
+        }
+        let refusals = self.refused_commits();
+        let Some(halted) = self.execution_halt.as_mut() else { return };
+        if refusals <= halted.refusals || halted.renewed.is_some_and(|at| at.elapsed() < crate::safety_halt::HALT_LOG_EVERY) {
+            return;
+        }
+        (halted.refusals, halted.renewed) = (refusals, Some(Instant::now()));
+        let Some(refused) = halted.refused.as_mut() else { return };
+        refused.halted_at_ms = crate::safety_halt::now_ms();
+        halted.unpersisted = Some((refused.clone(), Instant::now(), 0));
+        self.persist_execution_halt();
+    }
+
     fn stop_signatures(&mut self) {
+        self.engine.listen_while_halted(None);
         self.engine.halt_voting(REASON);
         self.driver.discard_prepared();
         metrics::gauge!(super::METRIC_VOTING_HALTED, "reason" => REASON).set(1.0);

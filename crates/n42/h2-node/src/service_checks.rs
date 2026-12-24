@@ -67,6 +67,11 @@ fn checks_at_once() -> usize {
     std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1)).clamp(1, MAX_CHECKS)
 }
 
+/// A quarter of the checks this machine has, rounded up, and at most `limit`.
+fn late_at_once(limit: usize, checks: usize) -> usize {
+    checks.div_ceil(4).min(limit)
+}
+
 /// How a message came, and with it who is to be told the outcome.
 #[derive(Debug)]
 pub(super) enum Road {
@@ -151,8 +156,7 @@ impl Checks {
     }
 
     pub(super) fn with_limits(mut limits: Limits) -> Self {
-        // A quarter of the checks, whatever this machine has of them.
-        limits.late_at_once = limits.late_at_once.min(checks_at_once() / 4).max(1);
+        limits.late_at_once = late_at_once(limits.late_at_once, checks_at_once());
         Self {
             queue: CheckQueue::new(limits, Instant::now()),
             far: FarLane::default(),
@@ -658,5 +662,17 @@ impl<E: ExecutionLayer> H2Service<E> {
         for arrived in self.checks.queue.disconnected(peer, Instant::now()).into_iter().chain(far) {
             self.give_back(arrived);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::late_at_once;
+
+    /// Members in debt never hold every slot, but for a machine that has one.
+    #[test]
+    fn members_in_debt_have_a_quarter_of_the_checks() {
+        let of = |checks| late_at_once(4, checks);
+        assert_eq!([1, 2, 3, 4, 5, 7, 8, 9, 15, 63].map(of), [1, 1, 1, 1, 2, 2, 2, 3, 4, 4]);
     }
 }

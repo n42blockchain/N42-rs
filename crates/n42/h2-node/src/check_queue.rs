@@ -129,6 +129,8 @@ struct Connection<T> {
     /// Messages given out and not settled.
     in_hand: usize,
     paused: bool,
+    /// Whether `queue` had its turn before `seen` the last time.
+    own_turn: bool,
     /// Was in debt since its budget was last full.
     was_in_debt: bool,
 }
@@ -221,6 +223,7 @@ impl<T> CheckQueue<T> {
             budget: Budget::full(Self::rate(&limits, member), now),
             in_hand: 0,
             paused: false,
+            own_turn: false,
             was_in_debt: false,
         });
         // A peer may prove itself a member only after it connected.
@@ -272,16 +275,31 @@ impl<T> CheckQueue<T> {
         if late && self.late_is_full() {
             return None;
         }
+        // Those of the other kind keep their place in the turn.
+        let mut skipped = Vec::new();
+        let found = self.next_of(late, now, &mut skipped);
+        for peer in skipped.into_iter().rev() {
+            self.turn.push_front(peer);
+        }
+        found
+    }
+
+    fn next_of(&mut self, late: bool, now: Instant, skipped: &mut Vec<PeerId>) -> Option<(PeerId, T)> {
         for _ in 0..self.turn.len() {
             let peer = self.turn.pop_front()?;
             let Some(connection) = self.connections.get_mut(&peer) else { continue };
             connection.refill(Self::rate(&self.limits, connection.member), now);
             if connection.is_late() != late {
-                self.turn.push_back(peer);
+                skipped.push(peer);
                 continue;
             }
             let shared = connection.member || self.strangers.units - self.strangers_in_hand as f64 >= 1.0;
-            let message = match connection.seen.pop_front() {
+            // What a configured member sends itself takes turns with the gossip
+            // it passes on, which may never end.
+            connection.own_turn = !connection.own_turn;
+            let own_first = connection.configured && connection.own_turn;
+            let own = if own_first { connection.queue.pop_front() } else { None };
+            let message = match own.or_else(|| connection.seen.pop_front()) {
                 Some(message) => Some(message),
                 None if connection.configured || (connection.has_unit() && shared) => connection.queue.pop_front(),
                 None => None,
@@ -790,5 +808,57 @@ mod tests {
         }
         assert_eq!(queue.wake_at(now), None);
         assert!(queue.take_paused().is_empty());
+    }
+
+    /// What a configured member sends itself is not held up by gossip that
+    /// never ends, in debt or not.
+    #[test]
+    fn a_configured_members_own_message_takes_turns_with_its_gossip() {
+        let now = Instant::now();
+        for holds in [true, false] {
+            let mut queue = queue(now);
+            let old = PeerId::random();
+            queue.configure([old]);
+            for n in 0..4 {
+                queue.push(old, true, true, n, now);
+            }
+            queue.push(old, true, false, 99, now);
+            let mut served = Vec::new();
+            for n in 10..20 {
+                let (peer, message) = queue.pop(now).unwrap();
+                queue.checked(&peer, holds);
+                served.push(message);
+                queue.push(old, true, true, n, now);
+            }
+            assert!(served[..2].contains(&99), "{served:?}");
+        }
+    }
+
+    /// Checks go round among those in debt and among the others, whatever
+    /// waits at the other kind.
+    #[test]
+    fn a_connection_passed_over_keeps_its_place() {
+        let now = Instant::now();
+        let mut queue = queue(now);
+        let peers: Vec<_> = (0..5).map(|_| PeerId::random()).collect();
+        queue.configure([peers[0], peers[1]]);
+        for peer in &peers[..2] {
+            for n in 0..4 {
+                queue.push(*peer, true, true, n, now);
+            }
+        }
+        work_off(&mut queue, now, |_| false);
+        for peer in &peers {
+            queue.push(*peer, true, true, 0, now);
+        }
+        let mut served = HashMap::<PeerId, u32>::new();
+        for _ in 0..80 {
+            let (peer, _) = queue.pop(now).unwrap();
+            queue.checked(&peer, true);
+            *served.entry(peer).or_default() += 1;
+            queue.push(peer, true, true, 0, now);
+        }
+        let served: Vec<u32> = peers.iter().map(|peer| served.get(peer).copied().unwrap_or(0)).collect();
+        assert_eq!(served, [10, 10, 20, 20, 20]);
     }
 }

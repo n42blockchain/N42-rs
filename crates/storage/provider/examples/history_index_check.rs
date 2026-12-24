@@ -1,9 +1,10 @@
-//! Offline check of the account-history index against the stored account changesets.
+//! Offline check of the account- and storage-history index against the stored changesets.
 //!
 //! ```text
-//! history_index_check check <copy> <through> [--seed <n>]
-//! history_index_check light <copy> <through> [--seed <n>]
-//! history_index_check spoil <copy> drop|add|stray|marker <n>
+//! history_index_check check <copy> <through> [--seed <n>] [--contract <address>]
+//! history_index_check light <copy> <through> [--seed <n>] [--contract <address>]
+//! history_index_check reads <copy> --contract <address> [--seed <n>]
+//! history_index_check spoil <copy> drop|add|stray|marker|slot <n>
 //! ```
 //!
 //! `<copy>` is a private copy of a stopped node's datadir (`db`, `rocksdb`, `static_files`), never
@@ -24,11 +25,22 @@
 //! Rows are sorted by address within a block, so a range is one short read a block. Every block is
 //! looked at for every sampled account, whether the index names it or not.
 //!
-//! `spoil` puts one fault into a copy, to show that `check` finds it.
+//! Both also compare the storage-history index, for every slot and every block up to the tip: it
+//! is written with its blocks, so the marker does not apply to it. With `--contract` that contract
+//! must have a slot that changed in many blocks: a chain without such a load proves nothing here.
+//!
+//! `reads` asks the provider, as the node does, for accounts and slots at block starts just below
+//! and at or above the marker, and compares each value with the changesets' own answer: what the
+//! first change from that block on replaced, or the latest value. It needs a copy whose index is
+//! behind (a killed node's, taken before its restart) and a contract that changed on both sides of
+//! the marker, and fails without either.
+//!
+//! `spoil` puts one fault into a copy, to show that the check finds it (`slot`: the entry of block
+//! `<n>` goes from one slot's row).
 
 #![allow(missing_docs)]
 
-use alloy_primitives::{Address, BlockNumber};
+use alloy_primitives::{keccak256, Address, BlockNumber, B256, U256};
 use eyre::{bail, ensure, eyre, Result, WrapErr};
 use parking_lot::Mutex;
 use rand::{rngs::StdRng, seq::IteratorRandom, Rng, SeedableRng};
@@ -39,19 +51,28 @@ use reth_db::{
     ClientVersion, Database,
 };
 use reth_db_api::{
-    models::{sharded_key::NUM_OF_INDICES_IN_SHARD, ShardedKey},
+    cursor::DbDupCursorRO,
+    models::{
+        sharded_key::NUM_OF_INDICES_IN_SHARD, storage_sharded_key::StorageShardedKey, ShardedKey,
+    },
     tables,
     transaction::{DbTx, DbTxMut},
     BlockNumberList,
 };
 use reth_ethereum_primitives::EthPrimitives;
+use reth_primitives_traits::Account;
 use reth_provider::{
-    providers::{RocksDBProvider, StaticFileProvider, StaticFileProviderBuilder},
+    providers::{
+        ProviderFactoryBuilder, ReadOnlyConfig, RocksDBProvider, StaticFileProvider,
+        StaticFileProviderBuilder,
+    },
+    test_utils::MockNodeTypes,
     StaticFileSegment,
 };
 use reth_stages_types::StageCheckpoint;
+use reth_storage_api::{ChangeSetReader, HistoryInfo, HistoryReader, StorageChangeSetReader};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::File,
     os::unix::fs::FileExt,
     path::Path,
@@ -68,6 +89,12 @@ const LOADED: u64 = 100_000;
 const SAMPLE: usize = 2_000;
 const MOST_CHANGED: usize = 100;
 const SHOWN: u64 = 20;
+/// A contract's slot must have changed in this many blocks to count as a storage load.
+const SLOT_CHANGES: u64 = 10;
+/// Block starts read on each side of the marker.
+const AROUND: u64 = 3;
+/// Accounts created at most this many blocks below the marker are read too.
+const CREATED: u64 = 20;
 /// Address ranges of the light check.
 const RANGES: u64 = 10;
 
@@ -168,7 +195,394 @@ fn rocksdb(copy: &Path, read_only: bool) -> Result<RocksDBProvider> {
         .build()?)
 }
 
-fn check(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
+/// A slot of a contract.
+type Slot = (Address, B256);
+
+/// What every block up to the tip replaced in contract storage, from the static files.
+fn slot_changes(
+    files: &StaticFileProvider<EthPrimitives>,
+    tip: BlockNumber,
+) -> Result<HashMap<Slot, BTreeMap<BlockNumber, U256>>> {
+    let highest = files.get_highest_static_file_block(StaticFileSegment::StorageChangeSets);
+    ensure!(
+        highest >= Some(tip),
+        "storage changesets reach block {highest:?}, the tip is {tip}"
+    );
+    let blocks = (0..=tip)
+        .into_par_iter()
+        .map(|block| Ok(files.storage_changeset(block)?))
+        .collect::<Result<Vec<_>>>()?;
+    let mut slots: HashMap<Slot, BTreeMap<BlockNumber, U256>> = HashMap::new();
+    for (block, rows) in (0..).zip(blocks) {
+        for (at, entry) in rows {
+            let slot = (at.address(), entry.key);
+            ensure!(
+                slots
+                    .entry(slot)
+                    .or_default()
+                    .insert(block, entry.value)
+                    .is_none(),
+                "block {block} has two rows for {slot:?}"
+            );
+        }
+    }
+    Ok(slots)
+}
+
+/// Asks that `contract` changed one of its slots in many blocks.
+fn storage_load(
+    slots: &HashMap<Slot, BTreeMap<BlockNumber, U256>>,
+    contract: Address,
+) -> Result<()> {
+    let most = slots
+        .iter()
+        .filter(|((address, _), _)| *address == contract)
+        .map(|(_, changes)| changes.len() as u64)
+        .max()
+        .unwrap_or_default();
+    ensure!(
+        most >= SLOT_CHANGES,
+        "no storage load: no slot of {contract} changed in more than {most} blocks"
+    );
+    Ok(())
+}
+
+/// Compares every row of the storage-history index with the changesets, through the tip. Returns
+/// the number of differences.
+fn check_storage(
+    files: &StaticFileProvider<EthPrimitives>,
+    index: &RocksDBProvider,
+    tip: BlockNumber,
+    contract: Option<Address>,
+) -> Result<u64> {
+    let slots = slot_changes(files, tip)?;
+    if let Some(contract) = contract {
+        storage_load(&slots, contract)?;
+    }
+    // Files that reach past the tip are those of a node killed between its commits: its next start
+    // removes what lies above the tip from the files and from the index.
+    let highest = files.get_highest_static_file_block(StaticFileSegment::StorageChangeSets);
+    let unhealed = highest > Some(tip);
+
+    let mut differences = 0u64;
+    let mut differ = |what: String| {
+        differences += 1;
+        if differences <= SHOWN {
+            println!("DIFFERENCE storage {what}");
+        }
+    };
+    let mut found: HashMap<Slot, (BTreeSet<BlockNumber>, Option<u64>)> = HashMap::new();
+    let mut above = 0u64;
+    for row in index.iter::<tables::StoragesHistory>()? {
+        let (key, shard) = row?;
+        let slot = (key.address, key.sharded_key.key);
+        let highest = key.sharded_key.highest_block_number;
+        let (blocks, open) = found.entry(slot).or_default();
+        // Rows of a slot follow each other; only the last one's key is open-ended.
+        if *open == Some(u64::MAX) {
+            differ(format!("{slot:?}: a row after the last one"));
+        }
+        *open = Some(highest);
+        let len = shard.len();
+        if len == 0 || len > NUM_OF_INDICES_IN_SHARD as u64 {
+            differ(format!("{slot:?}: a shard of {len} entries"));
+        }
+        let mut last = blocks.last().copied();
+        for block in shard.iter() {
+            if last.is_some_and(|last| last >= block) {
+                differ(format!("{slot:?}: block {block} after {last:?}"));
+            }
+            last = Some(block);
+            if block > tip {
+                above += 1;
+            } else {
+                blocks.insert(block);
+            }
+        }
+        if highest != u64::MAX && Some(highest) != last {
+            differ(format!(
+                "{slot:?}: shard key {highest}, last entry {last:?}"
+            ));
+        }
+    }
+    if above > 0 && !unhealed {
+        differ(format!("{above} entries above the tip {tip}"));
+    }
+    for (slot, (blocks, open)) in &found {
+        if *open != Some(u64::MAX) {
+            differ(format!("{slot:?}: no open-ended row"));
+        }
+        if !slots.contains_key(slot) && (!blocks.is_empty() || !unhealed) {
+            differ(format!("{slot:?}: no block changed it, but it has a row"));
+        }
+    }
+    let mut entries = 0;
+    for (slot, changes) in &slots {
+        entries += changes.len() as u64;
+        let none = BTreeSet::new();
+        let blocks = found.get(slot).map_or(&none, |(blocks, _)| blocks);
+        let missing: Vec<_> = changes
+            .keys()
+            .filter(|block| !blocks.contains(*block))
+            .take(5)
+            .collect();
+        let extra: Vec<_> = blocks
+            .iter()
+            .filter(|block| !changes.contains_key(*block))
+            .take(5)
+            .collect();
+        if !missing.is_empty() || !extra.is_empty() {
+            differ(format!(
+                "{slot:?}: not in the index {missing:?}, only in the index {extra:?}"
+            ));
+        }
+    }
+    let contracts: HashSet<_> = slots.keys().map(|(address, _)| *address).collect();
+    println!(
+        "storage history: {} slots of {} contracts, {entries} entries, the busiest slot in {} blocks; {above} entries \
+         above the tip; {differences} differences",
+        slots.len(),
+        contracts.len(),
+        slots.values().map(BTreeMap::len).max().unwrap_or_default(),
+    );
+    Ok(differences)
+}
+
+/// The account rows of `block`, with what they replaced.
+fn replaced(
+    files: &StaticFileProvider<EthPrimitives>,
+    block: BlockNumber,
+) -> Result<Vec<(Address, Option<Account>)>> {
+    Ok(files
+        .account_block_changeset(block)?
+        .into_iter()
+        .map(|row| (row.address, row.info))
+        .collect())
+}
+
+fn reads(copy: &Path, contract: Address, seed: u64) -> Result<bool> {
+    let start = Instant::now();
+    let reach = Reach::read(copy)?;
+    let (tip, marker) = (reach.tip, reach.marker());
+    ensure!(
+        marker > AROUND + 1 && marker + AROUND <= tip,
+        "the marker {marker} is too near an end of the chain, tip {tip}: nothing to read on one side"
+    );
+    let files = StaticFileProviderBuilder::read_only(copy.join("static_files"))
+        .build::<EthPrimitives>()
+        .wrap_err("static files")?;
+    let highest = files.get_highest_static_file_block(StaticFileSegment::AccountChangeSets);
+    ensure!(
+        highest >= Some(tip),
+        "changesets reach block {highest:?}, the tip is {tip}"
+    );
+    let queries: BTreeSet<BlockNumber> = (marker - AROUND..=marker + AROUND)
+        .chain([1, marker / 2, tip - 1, tip])
+        .collect();
+
+    // Every slot, and the load that makes them worth reading.
+    let slots = slot_changes(&files, tip)?;
+    storage_load(&slots, contract)?;
+    for (side, blocks) in [
+        ("below", marker - AROUND..marker),
+        ("at or above", marker..marker + AROUND),
+    ] {
+        ensure!(
+            slots
+                .iter()
+                .any(|((address, _), changes)| *address == contract
+                    && changes.range(blocks.clone()).next().is_some()),
+            "no storage load: {contract} changed no slot just {side} the marker {marker}"
+        );
+    }
+
+    // Accounts: drawn from the blocks beside the marker and the tip, those created late, the
+    // contracts, and neighbours that nobody changed.
+    let mut rng = StdRng::seed_from_u64(seed);
+    let mut sample: BTreeSet<Address> = slots.keys().map(|(address, _)| *address).collect();
+    for block in [marker - 1, marker, tip] {
+        let mut changed = changed(&files, block)?;
+        changed.sort_unstable();
+        sample.extend(changed.into_iter().choose_multiple(&mut rng, SAMPLE / 3));
+    }
+    let mut created = Vec::new();
+    for block in marker.saturating_sub(CREATED).max(1)..=tip {
+        created.extend(
+            replaced(&files, block)?
+                .into_iter()
+                .filter(|(_, before)| before.is_none())
+                .map(|(address, _)| (block, address)),
+        );
+    }
+    let created_above = created.iter().filter(|(block, _)| *block >= marker).count();
+    let late: Vec<_> = created
+        .iter()
+        .map(|(_, address)| *address)
+        .choose_multiple(&mut rng, SAMPLE / 4);
+    sample.extend(late);
+    let neighbours: Vec<_> = sample
+        .iter()
+        .take(SAMPLE / 10)
+        .map(|address| {
+            let mut address = *address;
+            address[19] ^= 1;
+            address
+        })
+        .collect();
+    sample.extend(neighbours);
+
+    let rows = (0..=tip)
+        .into_par_iter()
+        .map(|block| {
+            let mut rows = replaced(&files, block)?;
+            rows.retain(|(address, _)| sample.contains(address));
+            Ok(rows)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut accounts: HashMap<Address, BTreeMap<BlockNumber, Option<Account>>> = HashMap::new();
+    for (block, rows) in (0..).zip(rows) {
+        for (address, before) in rows {
+            accounts.entry(address).or_default().insert(block, before);
+        }
+    }
+    println!(
+        "tip {tip}; index marker {marker}; block starts {queries:?}; {} accounts ({} created from block {} on, \
+         {created_above} of them at or above the marker), {} slots",
+        sample.len(),
+        created.len(),
+        marker.saturating_sub(CREATED).max(1),
+        slots.len()
+    );
+
+    let config = ReadOnlyConfig::from_datadir(copy)
+        .no_watch()
+        .disable_long_read_transaction_safety();
+    // The chain specification is not consulted by a history read.
+    let factory = ProviderFactoryBuilder::<MockNodeTypes>::default().open_read_only(
+        reth_chainspec::MAINNET.clone(),
+        config,
+        reth_tasks::Runtime::test(),
+    )?;
+    let shown = Mutex::new(0u64);
+    let differ = |what: String| {
+        let mut shown = shown.lock();
+        *shown += 1;
+        if *shown <= SHOWN {
+            println!("DIFFERENCE {what}");
+        }
+    };
+    // Per block start: values read, and those that a changeset at or above the marker answered.
+    let done = queries
+        .iter()
+        .copied()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|query| {
+            let provider = factory.provider()?;
+            let (mut read, mut from_gap) = ([0u64; 2], [0u64; 2]);
+            for address in &sample {
+                let latest = || {
+                    Ok::<_, eyre::Report>(
+                        provider
+                            .tx_ref()
+                            .get::<tables::HashedAccounts>(keccak256(address))?,
+                    )
+                };
+                let expected = match accounts
+                    .get(address)
+                    .and_then(|changes| changes.range(query..).next())
+                {
+                    Some((_, before)) => before.clone(),
+                    None => latest()?,
+                };
+                let info = provider.account_history_info(*address, query, None)?;
+                let found = match &info {
+                    HistoryInfo::NotYetWritten => None,
+                    HistoryInfo::InChangeset(block) => {
+                        from_gap[0] += u64::from(*block >= marker);
+                        let row = provider.get_account_before_block(*block, *address)?;
+                        if row.is_none() {
+                            differ(format!("{address} at {query}: no row in block {block}"));
+                        }
+                        row.and_then(|row| row.info)
+                    }
+                    HistoryInfo::InPlainState | HistoryInfo::MaybeInPlainState => latest()?,
+                };
+                if found != expected {
+                    differ(format!(
+                        "{address} at the start of {query}: {found:?} by {info:?}, the changesets say {expected:?}"
+                    ));
+                }
+                read[0] += 1;
+            }
+            let mut stored = provider
+                .tx_ref()
+                .cursor_dup_read::<tables::HashedStorages>()?;
+            for ((address, key), changes) in &slots {
+                let mut latest = || {
+                    let hashed = keccak256(key);
+                    Ok::<_, eyre::Report>(
+                        stored
+                            .seek_by_key_subkey(keccak256(address), hashed)?
+                            .filter(|entry| entry.key == hashed)
+                            .map_or(U256::ZERO, |entry| entry.value),
+                    )
+                };
+                let expected = match changes.range(query..).next() {
+                    Some((_, before)) => *before,
+                    None => latest()?,
+                };
+                let info = provider.storage_history_info(*address, *key, query, None)?;
+                let found = match &info {
+                    HistoryInfo::NotYetWritten => U256::ZERO,
+                    HistoryInfo::InChangeset(block) => {
+                        from_gap[1] += u64::from(*block >= marker);
+                        let row = provider.get_storage_before_block(*block, *address, *key)?;
+                        if row.is_none() {
+                            differ(format!("{address} slot {key} at {query}: no row in block {block}"));
+                        }
+                        row.map_or(U256::ZERO, |row| row.value)
+                    }
+                    HistoryInfo::InPlainState | HistoryInfo::MaybeInPlainState => latest()?,
+                };
+                if found != expected {
+                    differ(format!(
+                        "{address} slot {key} at the start of {query}: {found} by {info:?}, the changesets say {expected}"
+                    ));
+                }
+                read[1] += 1;
+            }
+            Ok((query, read, from_gap))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let sum = |above: bool, kind: usize| -> u64 {
+        done.iter()
+            .filter(|(query, ..)| (*query >= marker) == above)
+            .map(|(_, read, _)| read[kind])
+            .sum()
+    };
+    let gap = |kind: usize| -> u64 { done.iter().map(|(.., from_gap)| from_gap[kind]).sum() };
+    ensure!(
+        gap(0) > 0 && gap(1) > 0,
+        "no read was answered by a changeset at or above the marker"
+    );
+    let differences = *shown.lock();
+    println!(
+        "HISTORY READS {} accounts {} below and {} at or above marker {marker}, slots {} and {}; answered by a \
+         changeset at or above it: {} and {}; {differences} differences, {:.1} s",
+        if differences == 0 { "PASS" } else { "FAIL" },
+        sum(false, 0),
+        sum(true, 0),
+        sum(false, 1),
+        sum(true, 1),
+        gap(0),
+        gap(1),
+        start.elapsed().as_secs_f64()
+    );
+    Ok(differences == 0)
+}
+
+fn check(copy: &Path, through: BlockNumber, seed: u64, contract: Option<Address>) -> Result<bool> {
     let start = Instant::now();
     let reach = Reach::read(copy)?;
     let (tip, marker) = (reach.tip, reach.marker());
@@ -378,6 +792,7 @@ fn check(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
         most.first().map_or(0, |(len, _)| *len),
     );
     println!("accounts with more than one shard: {sharded}; untrusted entries at or above the marker: {untrusted}");
+    differences += check_storage(&files, &index, tip, contract)?;
     println!(
         "INDEX CHECK {} {checked} accounts, {entries} entries, {differences} differences, \
          index through block {}, {:.1} s",
@@ -515,7 +930,7 @@ fn cost() -> Result<(f64, f64, f64)> {
     Ok((ticks / 100.0, mb("rchar:")?, mb("read_bytes:")?))
 }
 
-fn light(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
+fn light(copy: &Path, through: BlockNumber, seed: u64, contract: Option<Address>) -> Result<bool> {
     let start = Instant::now();
     let reach = Reach::read(copy)?;
     let (tip, marker) = (reach.tip, reach.marker());
@@ -639,6 +1054,7 @@ fn light(copy: &Path, through: BlockNumber, seed: u64) -> Result<bool> {
         accounts >= SAMPLE as u64 && entries > 0,
         "only {accounts} accounts: no sample"
     );
+    differences += check_storage(&files, &index, tip, contract)?;
     let (cpu, asked, disk) = cost()?;
     println!(
         "sample (seed {seed}): all accounts in {RANGES} address ranges (the first from {}) and \
@@ -671,6 +1087,32 @@ fn spoil(copy: &Path, fault: &str, n: u64) -> Result<()> {
         return Ok(());
     }
     let index = rocksdb(copy, false)?;
+    if fault == "slot" {
+        // A slot that changed in more blocks than this one, or its row would be empty.
+        for row in index.iter::<tables::StoragesHistory>()? {
+            let (key, shard) = row?;
+            let mut blocks: Vec<BlockNumber> = shard.iter().collect();
+            let Some(at) = blocks.iter().position(|block| *block == n) else {
+                continue;
+            };
+            if blocks.len() < 3 || at + 1 == blocks.len() {
+                continue;
+            }
+            blocks.remove(at);
+            println!(
+                "{} slot {}: entry {n} removed",
+                key.address, key.sharded_key.key
+            );
+            let key = StorageShardedKey::new(
+                key.address,
+                key.sharded_key.key,
+                key.sharded_key.highest_block_number,
+            );
+            index.put::<tables::StoragesHistory>(key, &BlockNumberList::new_pre_sorted(blocks))?;
+            return Ok(());
+        }
+        bail!("no slot with a row that holds block {n} among others");
+    }
     // The n-th row.
     let (key, shard) = index
         .iter::<tables::AccountsHistory>()?
@@ -715,11 +1157,30 @@ fn run() -> Result<bool> {
         "{} is not a scratch copy",
         copy.display()
     );
+    let (mut through, mut seed, mut contract) = (None, 20_261_224, None);
+    if *command != "spoil" {
+        let mut rest = rest.iter();
+        while let Some(arg) = rest.next() {
+            let mut value = || rest.next().ok_or_else(|| eyre!("{arg} needs a value"));
+            match *arg {
+                "--seed" => seed = value()?.parse()?,
+                "--contract" => contract = Some(value()?.parse()?),
+                block if through.is_none() => through = Some(block.parse()?),
+                _ => bail!("see the head of the source"),
+            }
+        }
+    }
     match (*command, rest) {
-        ("check", [through]) => check(copy, through.parse()?, 20_261_224),
-        ("check", [through, "--seed", seed]) => check(copy, through.parse()?, seed.parse()?),
-        ("light", [through]) => light(copy, through.parse()?, 20_261_224),
-        ("light", [through, "--seed", seed]) => light(copy, through.parse()?, seed.parse()?),
+        ("check", _) if through.is_some() => {
+            check(copy, through.unwrap_or_default(), seed, contract)
+        }
+        ("light", _) if through.is_some() => {
+            light(copy, through.unwrap_or_default(), seed, contract)
+        }
+        ("reads", _) if through.is_none() => {
+            let contract = contract.ok_or_else(|| eyre!("reads needs --contract"))?;
+            reads(copy, contract, seed)
+        }
         ("spoil", [fault, n]) => spoil(copy, fault, n.parse()?).map(|()| true),
         _ => bail!("see the head of the source"),
     }

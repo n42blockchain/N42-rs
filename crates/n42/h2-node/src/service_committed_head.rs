@@ -89,7 +89,10 @@ const LAYER_LINKS: usize = 16_384;
 const LAYER_HEADERS: usize = 64;
 
 /// How long this loop waits for one answer of the execution layer in the looks
-/// below, and how long it goes without them after one that did not come.
+/// below, and how long it goes without them after one that did not come. The
+/// two that read headers one after the other and go on from the last one the
+/// next time ([`H2Service::fill_committed_head_links`],
+/// [`H2Service::read_headers_down`]) take no longer than that in all.
 const LOOK_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
 const LOOK_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -1020,6 +1023,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.say_lost_commits(now);
             self.say_committed_head();
         }
+        let from = std::time::Instant::now();
         for _ in 0..64 {
             if self.safety_halt.is_some() {
                 return;
@@ -1029,7 +1033,15 @@ impl<E: ExecutionLayer> H2Service<E> {
             };
             let header = match self.block_headers.get(&missing).cloned() {
                 Some(header) => Some(header),
-                None => self.layer().header(missing).await,
+                // Slow: the rest is read with the next look.
+                None if self.headers_read.is_some_and(|at| at.elapsed() < LOOK_EVERY) => return,
+                None => {
+                    let header = self.layer().header(missing).await;
+                    if from.elapsed() >= LOOK_LIMIT && !self.layer_patient {
+                        self.headers_read = Some(std::time::Instant::now());
+                    }
+                    header
+                }
             };
             match header {
                 Some(header) => self.note_wanted_header(missing, &header),
@@ -1173,7 +1185,12 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// on the execution layer is asked of one peer at once, and of the next at
     /// a later look when it has not come.
     async fn read_headers_down(&mut self, walk: &mut HeadWalk, stop: Option<B256>, now: std::time::Instant) {
+        let from = std::time::Instant::now();
         for _ in 0..64 {
+            // Slow: the next look goes on from here.
+            if from.elapsed() >= LOOK_LIMIT && !self.layer_patient {
+                return;
+            }
             let Some(cursor) = walk
                 .cursor
                 .filter(|cursor| walk.left > 0 && *cursor != B256::ZERO && *cursor != self.engine.genesis_block() && Some(*cursor) != stop)

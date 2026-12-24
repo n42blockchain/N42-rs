@@ -2684,6 +2684,33 @@ async fn a_slow_layer_lets_the_votes_go_in_the_end() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A layer that takes a while for each header, and a long way down: no step waits
+/// for all of them, and this member's Timeout leaves in time.
+#[tokio::test]
+async fn the_headers_of_a_slow_layer_do_not_hold_the_loop() {
+    let Gap { mut rig, records, dir, three, between, top, child, .. } = gap("slow-headers", 60).await;
+    hold(&rig, &three.1);
+    for block in between.iter().chain([&top]) {
+        hold_as(&rig, &block.1, false);
+    }
+    let qc = commit_qc(&rig, 9, top.0);
+    executed(&mut rig, &top);
+    rig.svc.accept_message(decide(qc));
+    propose(&mut rig, top.0, child.0);
+    executed(&mut rig, &child);
+    rig.el.delay_reads(Duration::from_millis(40));
+    let (from, mut longest) = (std::time::Instant::now(), Duration::ZERO);
+    while !records.0.lock().expect("records").contains(&("timeout", 10)) {
+        let look = std::time::Instant::now();
+        within(rig.svc.fill_committed_head_links()).await;
+        longest = longest.max(look.elapsed());
+        within(rig.svc.step()).await.expect("a step");
+    }
+    // The view timer of this member is a second long; a look takes 250 ms.
+    assert!(longest < Duration::from_millis(700) && from.elapsed() < Duration::from_millis(2_500), "{longest:?} {:?}", from.elapsed());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The answer wakes the loop, which waits for nothing else then.
 #[tokio::test]
 async fn the_answer_of_the_layer_wakes_the_loop() {

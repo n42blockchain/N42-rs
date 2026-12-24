@@ -251,6 +251,49 @@ impl BlockJournal {
     }
 }
 
+/// A journal read without writing to its directory: no directory is made, no
+/// temporary file removed, nothing synced ([`BlockJournal::open`] does all
+/// three).
+#[derive(Debug, Default)]
+pub(crate) struct JournalReader {
+    files: HashMap<B256, (u64, PathBuf)>,
+}
+
+impl JournalReader {
+    /// The records in `dir` by their names; none when there is no directory.
+    pub(crate) fn open(dir: &Path) -> Result<Self, JournalError> {
+        let mut files = HashMap::new();
+        match fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = entry.map_err(io(dir))?.path();
+                    if let Some((number, hash)) = path.file_name().and_then(|name| name.to_str()).and_then(parse_name) {
+                        files.insert(hash, (number, path));
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(io(dir)(err)),
+        }
+        Ok(Self { files })
+    }
+
+    /// The record of `hash`, if there is one.
+    pub(crate) fn read(&self, hash: &B256) -> Result<Option<JournalEntry>, JournalError> {
+        let Some((number, path)) = self.files.get(hash) else { return Ok(None) };
+        let bytes = fs::read(path).map_err(io(path))?;
+        match bytes.strip_prefix(MAGIC).and_then(|rest| rest.split_first_chunk::<32>()) {
+            Some((parent, body)) => Ok(Some(JournalEntry {
+                number: *number,
+                hash: *hash,
+                parent: B256::from(*parent),
+                body: alloy_primitives::Bytes::copy_from_slice(body),
+            })),
+            None => Err(JournalError::Corrupt { path: path.clone() }),
+        }
+    }
+}
+
 /// What the blocks of a journal say, read without opening it for writing.
 #[derive(Debug, Default)]
 pub(crate) struct HeaderViews {

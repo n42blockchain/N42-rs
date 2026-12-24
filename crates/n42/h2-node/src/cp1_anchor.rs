@@ -103,7 +103,7 @@ pub fn anchor_low(pivot: u64) -> u64 {
 /// already decoded as a descending parent-hash chain from the QC's block:
 /// the top (the QC's block A) is exactly P+1 and the lowest is exactly
 /// [`anchor_low`]`(P)`.
-fn check_bundle_shape(headers: &[(B256, N42Header)], pivot: u64) -> Result<(), String> {
+pub(crate) fn check_bundle_shape(headers: &[(B256, N42Header)], pivot: u64) -> Result<(), String> {
     let (Some((_, top)), Some((_, low))) = (headers.first(), headers.last()) else {
         return Err("no headers".to_owned());
     };

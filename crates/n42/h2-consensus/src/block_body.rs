@@ -564,7 +564,7 @@ pub fn decode_bound_block_body(
 pub fn check_next_block(encoded: &[u8], header_hash: B256, profile1: bool) -> Result<RawBlockBody, String> {
     let body = decode_raw_block_body_with(encoded, None, N42HeaderProfile::Gov5H2, profile1).map_err(|err| err.to_string())?;
     if body.block_hash != header_hash {
-        return Err(format!("it holds block {} {}, not the block {header_hash} of the next header", body.header.number, body.block_hash));
+        return Err(format!("it holds block {} {}, not the block {header_hash} of its header file", body.header.number, body.block_hash));
     }
     // The block has no place for ommers; its header says there are none.
     if profile1 && body.header.ommers_hash != B256::ZERO {

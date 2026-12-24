@@ -197,7 +197,7 @@ struct RawDumpLine {
     address: Address,
     /// Taken here, before `account` sees it.
     #[serde(default)]
-    storage: Option<Slots>,
+    storage: Option<Slots<false>>,
     #[serde(flatten)]
     account: GenesisAccount,
 }
@@ -209,48 +209,145 @@ impl From<RawDumpLine> for DumpLine {
     }
 }
 
+/// An account line of a [`bundle::FORMAT_2`] dump: these five names, each at
+/// most once, and every value in its written form.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictDumpLine {
+    address: String,
+    #[serde(default = "zero_quantity")]
+    balance: String,
+    #[serde(default = "zero_quantity")]
+    nonce: String,
+    #[serde(default = "no_code")]
+    code: String,
+    #[serde(default)]
+    storage: Slots<true>,
+}
+
+fn zero_quantity() -> String {
+    "0x0".to_owned()
+}
+
+fn no_code() -> String {
+    "0x".to_owned()
+}
+
+impl TryFrom<StrictDumpLine> for DumpLine {
+    type Error = eyre::Report;
+
+    fn try_from(row: StrictDumpLine) -> eyre::Result<Self> {
+        fn digits<'a>(name: &str, text: &'a str, form: impl Fn(usize) -> bool) -> eyre::Result<&'a str> {
+            text.strip_prefix("0x")
+                .filter(|digits| form(digits.len()) && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| eyre::eyre!("{name} is {text:?}, not in its form"))
+        }
+        let address = digits("address", &row.address, |len| len == 40)?.parse()?;
+        let balance = U256::from_str_radix(digits("balance", &row.balance, |len| (1..=64).contains(&len))?, 16)?;
+        let nonce = u64::from_str_radix(digits("nonce", &row.nonce, |len| (1..=16).contains(&len))?, 16)?;
+        let code = alloy_primitives::hex::decode(digits("code", &row.code, |len| len.is_multiple_of(2))?)?;
+        let account = GenesisAccount {
+            nonce: Some(nonce),
+            balance,
+            code: (!code.is_empty()).then(|| code.into()),
+            storage: (!row.storage.0.is_empty()).then_some(row.storage.0),
+            ..Default::default()
+        };
+        Ok(Self { address, account })
+    }
+}
+
+/// One line of the dump after the first; `None` for an empty line, which a
+/// strict dump does not have.
+fn dump_line(line: &str, strict: bool) -> eyre::Result<Option<DumpLine>> {
+    if strict {
+        let row: StrictDumpLine = serde_json::from_str(line).wrap_err("account line")?;
+        return row.try_into().map(Some).wrap_err("account line");
+    }
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(line).map(Some).wrap_err("account line")
+}
+
 /// An account's storage rows: each slot written out as `0x` and 64 hex
 /// digits, and none twice. A map read the usual way keeps one of two equal
-/// keys and says nothing.
-struct Slots(std::collections::BTreeMap<B256, B256>);
+/// keys and says nothing. `STRICT`: each value is written out so too.
+#[derive(Default)]
+struct Slots<const STRICT: bool>(std::collections::BTreeMap<B256, B256>);
 
-impl<'de> serde::Deserialize<'de> for Slots {
+impl<'de, const STRICT: bool> serde::Deserialize<'de> for Slots<STRICT> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error as _;
-        struct Rows;
-        impl<'de> serde::de::Visitor<'de> for Rows {
-            type Value = Slots;
+        struct Rows<const STRICT: bool>;
+        impl<'de, const STRICT: bool> serde::de::Visitor<'de> for Rows<STRICT> {
+            type Value = Slots<STRICT>;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("a map of storage slots")
             }
 
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Slots, A::Error> {
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut slots = std::collections::BTreeMap::new();
                 while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                    let slot = key
-                        .strip_prefix("0x")
-                        .filter(|digits| digits.len() == 64)
-                        .and_then(|digits| digits.parse::<B256>().ok())
+                    let slot = bundle::hash_text(&key)
                         .ok_or_else(|| A::Error::custom(format!("storage slot {key:?} is not 0x and 64 hex digits")))?;
-                    let value = map.next_value::<alloy_primitives::Bytes>()?;
-                    if value.len() > 32 {
-                        return Err(A::Error::custom(format!("storage slot {slot}: a value of {} bytes", value.len())));
-                    }
-                    if slots.insert(slot, B256::left_padding_from(&value)).is_some() {
+                    let value = if STRICT {
+                        let text = map.next_value::<std::borrow::Cow<'de, str>>()?;
+                        bundle::hash_text(&text).ok_or_else(|| {
+                            A::Error::custom(format!("storage slot {slot}: the value {text:?} is not 0x and 64 hex digits"))
+                        })?
+                    } else {
+                        let value = map.next_value::<alloy_primitives::Bytes>()?;
+                        if value.len() > 32 {
+                            return Err(A::Error::custom(format!("storage slot {slot}: a value of {} bytes", value.len())));
+                        }
+                        B256::left_padding_from(&value)
+                    };
+                    if slots.insert(slot, value).is_some() {
                         return Err(A::Error::custom(format!("storage slot {slot} stands twice in one account")));
                     }
                 }
                 Ok(Slots(slots))
             }
         }
-        deserializer.deserialize_map(Rows)
+        deserializer.deserialize_map(Rows::<STRICT>)
     }
 }
 
 #[derive(Debug, serde::Deserialize)]
 struct RootLine {
     root: B256,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictRootLine {
+    root: String,
+}
+
+/// The dump's first line; `strict`: the root, written out, and nothing else.
+fn root_of_line(line: &str, strict: bool) -> eyre::Result<B256> {
+    if !strict {
+        return Ok(serde_json::from_str::<RootLine>(line)?.root);
+    }
+    let StrictRootLine { root } = serde_json::from_str(line)?;
+    bundle::hash_text(&root).ok_or_else(|| eyre::eyre!("the root {root:?} is not 0x and 64 hex digits"))
+}
+
+fn ends_with_newline(path: &std::path::Path) -> eyre::Result<bool> {
+    use std::io::{Read as _, Seek as _};
+    let mut file = fs::File::open(path)?;
+    file.seek(std::io::SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    Ok(last == *b"\n")
+}
+
+/// Whether the bundle these manifest fields are from is read as
+/// [`bundle::FORMAT_2`].
+fn is_format_2(manifest: &ManifestCounts) -> bool {
+    manifest.get("format").is_some_and(|format| format == bundle::FORMAT_2)
 }
 
 /// Accounts plus storage slots written before a commit.
@@ -383,9 +480,13 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     let reader = BufReader::new(fs::File::open(&state_path).wrap_err("state file")?);
     let mut lines = reader.lines();
     let first = lines.next().ok_or_else(|| eyre::eyre!("state file is empty"))??;
-    let dump_root: RootLine = serde_json::from_str(&first).wrap_err("first line must be {\"root\": ...}")?;
-    if dump_root.root != root {
-        bail!("state dump root {} is not the header's state root {root}", dump_root.root);
+    let format_2 = manifest_counts.as_ref().is_some_and(is_format_2);
+    let dump_root = root_of_line(&first, format_2).wrap_err("first line must be {\"root\": ...}")?;
+    if dump_root != root {
+        bail!("state dump root {dump_root} is not the header's state root {root}");
+    }
+    if format_2 && !ends_with_newline(&state_path)? {
+        bail!("{}: the last line has no newline", state_path.display());
     }
     // The dump's first line is its own word; the portable snapshot, checked
     // against the header, is what authenticates each row (audit 2026-10
@@ -393,8 +494,8 @@ fn init(args: InitArgs, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
     let format = read_portable_format(&qmdb_path)?;
     // Profile 1 refuses a 0x01 snapshot; any unknown layout fails verification below.
     profile1_format(&chain.genesis, format)?;
-    if let Some(manifest) = &manifest_counts {
-        check_bundle_position(&qmdb_path, &chain, manifest)?;
+    if let (Some(manifest), Some(dir)) = (&manifest_counts, &args.bundle) {
+        check_bundle_leaves(dir, &chain, manifest)?;
     }
 
     // CP1: only an empty datadir. One that holds a tree is a node's, or an
@@ -682,6 +783,7 @@ where
                         + reth_provider::NodePrimitivesProvider,
     >,
 {
+    let strict = manifest_counts.is_some_and(is_format_2);
     let entry_path = qmdb.entry_file_path();
     if let Some(dir) = entry_path.parent() {
         fs::create_dir_all(dir).wrap_err("QMDB directory")?;
@@ -717,7 +819,7 @@ where
     check_append_position(manifest_counts, tree.next_slot())?;
     print_append_position(manifest_counts, tree.next_slot());
     let mut check = DumpCheck::new(&tree, retained_empty);
-    let (accounts, slots) = write_state_v2(provider_factory, head.0, lines, |address, account| check.row(address, account))?;
+    let (accounts, slots) = write_state_v2(provider_factory, head.0, lines, strict, |address, account| check.row(address, account))?;
     let empty = check.finish()?;
     println!("state: {accounts} accounts, {slots} slots, every one a leaf of the snapshot");
     empty.print();
@@ -756,12 +858,13 @@ where
                         + reth_provider::NodePrimitivesProvider,
     >,
 {
+    let strict = manifest_counts.is_some_and(is_format_2);
     let portable = fs::read(qmdb_path).wrap_err("portable snapshot")?;
     let tree = authenticated_tree(&portable, chain, head, root)?;
     check_append_position(manifest_counts, tree.next_slot())?;
     print_append_position(manifest_counts, tree.next_slot());
     let mut check = DumpCheck::new(&tree, retained_empty_accounts(&tree));
-    let (accounts, slots) = write_state_v2(provider_factory, head.0, lines, |address, account| check.row(address, account))?;
+    let (accounts, slots) = write_state_v2(provider_factory, head.0, lines, strict, |address, account| check.row(address, account))?;
     let empty = check.finish()?;
     let (live, next_slot) = (tree.len() as u64, tree.next_slot());
     drop(tree);
@@ -849,7 +952,7 @@ fn bundle_anchor(
         bail!("a snapshot bundle is for a chain under deferred execution at depth 1");
     }
     let profile1 = n42_qmdb_reth::profile1::is_profile1(genesis);
-    let manifest = bundle::check_manifest(dir, chain.chain().id(), chain.genesis_hash(), profile1)?;
+    let mut manifest = bundle::check_manifest(dir, chain.chain().id(), chain.genesis_hash(), profile1)?;
     let hash = header.hash_slow();
     if (manifest.pivot_number, manifest.pivot_hash) != (header.number, hash) {
         bail!("bundle manifest pivot {} {} is not header {} {hash}", manifest.pivot_number, manifest.pivot_hash, header.number);
@@ -877,11 +980,19 @@ fn bundle_anchor(
     bundle::check_field("anchor_block_hash", manifest.anchor_block_hash, certified.block_hash)?;
     bundle::check_field("anchor_qc_view", manifest.anchor_qc_view, certified.view)?;
     bundle::check_field("post_state_root", manifest.post_state_root, next.state_root)?;
+    if manifest.is_format_2() {
+        bundle::read_block(dir, bundle::BLOCK, hash, profile1)?;
+    }
     let next_block = bundle::next_block(dir, &manifest, next.hash_slow(), profile1)?;
+    if let Some(line) = bundle::unchecked_parts(dir, &manifest) {
+        println!("{line}");
+    }
     println!("bundle: pivot {} certified by a CommitQC on block {named}", header.number);
     if next_block.is_some() {
         println!("bundle: block {} is in it", next.number);
     }
+    // Beside the counts, the name that says how the dump is read.
+    manifest.extra.insert("format".to_owned(), manifest.format.into());
     Ok(CheckedBundle { anchor: next, ancestors, commit_qc: commit_qc_bytes, next_block, counts: manifest.extra })
 }
 
@@ -901,7 +1012,7 @@ struct CheckedBundle {
     counts: ManifestCounts,
 }
 
-/// A bundle manifest's descriptive fields (`Manifest::extra`).
+/// A bundle manifest's descriptive fields (`Manifest::extra`) and its `format`.
 type ManifestCounts = std::collections::BTreeMap<String, serde_json::Value>;
 
 /// What `init` counted, under the manifest's names for it (gov5's
@@ -985,14 +1096,26 @@ fn check_manifest_counts(manifest: &ManifestCounts, counts: InitCounts) -> eyre:
 /// The manifest's name for the snapshot's append position.
 const NEXT_SLOT: &str = "qmdb_next_slot";
 
-/// Reads the bundle's snapshot at `path` through, writing nothing, and
-/// compares the append position its records come to with the manifest's: a
-/// refusal leaves no datadir behind.
-fn check_bundle_position(path: &std::path::Path, chain: &n42_header::N42ChainSpec, manifest: &ManifestCounts) -> eyre::Result<()> {
-    let reader = BufReader::with_capacity(STREAM_BUFFER, fs::File::open(path).wrap_err("portable snapshot")?);
-    let verified = verify_portable_stream(reader, chain.chain().id(), &chain.genesis_hash().0)
-        .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
-    check_append_position(Some(manifest), verified.next_slot)
+/// Reads the snapshot of the bundle in `dir` through, writing nothing, and
+/// compares the append position its records come to with the manifest's, and
+/// under [`bundle::FORMAT_2`] the codes its live accounts name with
+/// `codes.bin`: a refusal leaves no datadir behind.
+fn check_bundle_leaves(dir: &std::path::Path, chain: &n42_header::N42ChainSpec, manifest: &ManifestCounts) -> eyre::Result<()> {
+    let open = |name: &str| fs::File::open(dir.join(name)).wrap_err_with(|| name.to_owned());
+    let reader = BufReader::with_capacity(STREAM_BUFFER, open(bundle::QMDB)?);
+    let mut codes = std::collections::BTreeSet::new();
+    let verified = verify_portable_stream_with(reader, chain.chain().id(), &chain.genesis_hash().0, |_, value| {
+        codes.extend(bundle::code_hash_of_leaf(value));
+    })
+    .map_err(|e| eyre::eyre!("portable snapshot: {e}"))?;
+    check_append_position(Some(manifest), verified.next_slot)?;
+    if is_format_2(manifest) {
+        let file = open(bundle::CODES)?;
+        let bytes = file.metadata()?.len();
+        bundle::check_codes(BufReader::new(file), bytes, &codes)?;
+        println!("{}: {} codes, exactly those the live accounts name", bundle::CODES, codes.len());
+    }
+    Ok(())
 }
 
 /// Loads the QMDB just written back from disk, compares its root and append
@@ -1411,6 +1534,7 @@ fn write_state_v2<PF>(
     provider_factory: &PF,
     block: u64,
     lines: impl Iterator<Item = std::io::Result<String>>,
+    strict: bool,
     mut check: impl FnMut(&Address, &GenesisAccount) -> eyre::Result<()>,
 ) -> eyre::Result<(u64, u64)>
 where
@@ -1455,10 +1579,7 @@ where
 
         for line in lines {
             let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let parsed: DumpLine = serde_json::from_str(&line).wrap_err("account line")?;
+            let Some(parsed) = dump_line(&line, strict)? else { continue };
             check(&parsed.address, &parsed.account)?;
             let account_slots = parsed.account.storage.as_ref().map_or(0, |s| s.len());
             if units > 0 && units + 1 + account_slots > COMMIT_UNITS {

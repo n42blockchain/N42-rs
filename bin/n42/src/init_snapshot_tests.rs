@@ -340,7 +340,7 @@ fn write_state_v2_stores_hashed_accounts_code_and_storage() {
         Ok(String::new()),
         Ok(account_line(bob, 5, Some(&code), &[(1, 11), (2, 22)])),
     ];
-    let (accounts, slots) = write_state_v2(&factory, 1, lines.into_iter(), |_, _| Ok(())).expect("written");
+    let (accounts, slots) = write_state_v2(&factory, 1, lines.into_iter(), false, |_, _| Ok(())).expect("written");
     assert_eq!((accounts, slots), (2, 2));
 
     let provider = factory.provider().unwrap();
@@ -367,7 +367,7 @@ fn write_state_v2_names_a_bad_line_and_rejects_invalid_bytecode() {
     let failure = |lines: Vec<std::io::Result<String>>| {
         let scratch = Scratch::new();
         let factory = open_factory!(scratch);
-        write_state_v2(&factory, 1, lines.into_iter(), |_, _| Ok(())).unwrap_err()
+        write_state_v2(&factory, 1, lines.into_iter(), false, |_, _| Ok(())).unwrap_err()
     };
     let err = failure(vec![Ok("{".to_owned())]);
     assert!(format!("{err:#}").contains("account line"), "{err:#}");
@@ -396,7 +396,7 @@ fn write_state_v2_commits_in_chunks_without_losing_accounts() {
     };
     let (first, second) = (Address::repeat_byte(0xC1), Address::repeat_byte(0xC2));
     let (accounts, slots) =
-        write_state_v2(&factory, 1, vec![Ok(big(first)), Ok(big(second))].into_iter(), |_, _| Ok(())).expect("written");
+        write_state_v2(&factory, 1, vec![Ok(big(first)), Ok(big(second))].into_iter(), false, |_, _| Ok(())).expect("written");
     assert_eq!((accounts, slots), (2, 120_000));
     let provider = factory.provider().unwrap();
     for address in [first, second] {
@@ -1620,19 +1620,9 @@ fn own_profile1_bundle_with(
         n42_header::N42Header::from(Header { number, parent_hash: parent, timestamp: start + 8 * number, ..Default::default() })
     };
     let h1 = plain(1, chain.genesis_hash());
-    let h2 = n42_header::N42Header::from(Header { state_root: root, ..plain(2, h1.hash_slow()).inner });
-    // Block 3 certifies the state after block 2 (deferred depth 1): a
-    // profile-1 header sealed by its view's proposer.
-    let view = 3;
-    let proposer = schedule.proposer(view).unwrap();
-    let signer = keys.iter().position(|key| key.public_key() == proposer.bls_public_key).unwrap();
-    let mut h3 = n42_header::N42Header {
+    // A profile-1 header's shape, unsealed.
+    let shaped = |number: u64, parent: B256| n42_header::N42Header {
         inner: Header {
-            number: 3,
-            parent_hash: h2.hash_slow(),
-            timestamp: start + 24,
-            beneficiary: proposer.address,
-            state_root: root,
             gas_limit: rules.gas_limit,
             ommers_hash: B256::ZERO,
             withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
@@ -1641,12 +1631,21 @@ fn own_profile1_bundle_with(
             blob_gas_used: Some(0),
             excess_blob_gas: Some(0),
             base_fee_per_gas: Some(1_000_000_000),
-            slot_number: Some(3),
-            extra_data: n42_h2_consensus::HeaderExtra::for_view(view).encode(),
-            ..Default::default()
+            slot_number: Some(number),
+            state_root: root,
+            extra_data: n42_h2_consensus::HeaderExtra::for_view(number).encode(),
+            ..plain(number, parent).inner
         },
         mobile_registry_root: Some(B256::ZERO),
     };
+    let h2 = shaped(2, h1.hash_slow());
+    // Block 3 certifies the state after block 2 (deferred depth 1): a
+    // profile-1 header sealed by its view's proposer.
+    let view = 3;
+    let proposer = schedule.proposer(view).unwrap();
+    let signer = keys.iter().position(|key| key.public_key() == proposer.bls_public_key).unwrap();
+    let mut h3 = shaped(3, h2.hash_slow());
+    h3.inner.beneficiary = proposer.address;
     let seal = keys[signer].sign_h2_v4(n42_h2_consensus::header_profile::seal_hash(&h3).as_slice()).to_bytes();
     let mut extra = h3.inner.extra_data.to_vec();
     let at = extra.len() - seal.len();
@@ -2143,7 +2142,7 @@ fn the_state_tables_hold_the_dumps_rows_and_no_other() {
     let scratch = Scratch::new();
     let factory = open_factory!(scratch);
     let lines = vec![Ok(account_line(alice, 1_000, None, &[])), Ok(account_line(bob, 5, None, &[(1, 11), (2, 22)]))];
-    assert_eq!(write_state_v2(&factory, 1, lines.into_iter(), |_, _| Ok(())).expect("written"), (2, 2));
+    assert_eq!(write_state_v2(&factory, 1, lines.into_iter(), false, |_, _| Ok(())).expect("written"), (2, 2));
     let slot = |slot: u8, value: u64| StorageEntry { key: keccak256(B256::with_last_byte(slot)), value: U256::from(value) };
     type Change<'a, TX> = &'a dyn Fn(&TX);
     let provider_rw = || factory.database_provider_rw().unwrap();
@@ -2162,7 +2161,7 @@ fn the_state_tables_hold_the_dumps_rows_and_no_other() {
     let scratch = Scratch::new();
     let factory = open_factory!(scratch);
     let twice = [1_000, 2_000].map(|balance| Ok(account_line(alice, balance, None, &[])));
-    let err = write_state_v2(&factory, 1, twice.into_iter(), |_, _| Ok(())).unwrap_err().to_string();
+    let err = write_state_v2(&factory, 1, twice.into_iter(), false, |_, _| Ok(())).unwrap_err().to_string();
     assert!(err.contains("the state tables hold 1 accounts and 0 storage rows, the state dump 2 accounts and 0 slots"), "{err}");
 }
 
@@ -2379,4 +2378,244 @@ fn an_import_ends_when_the_root_record_cannot_be_written() {
     let dir = scratch.path("datadir").join("qmdb");
     assert!(!dir.join("forest.ckpt").exists(), "no checkpoint without the record");
     assert!(import_sign::check_startable(&dir).is_err());
+}
+
+/// Edits the manifest in `dir`, then gives every listed file that is there
+/// its sum again.
+fn edit_manifest(dir: &std::path::Path, edit: impl FnOnce(&mut serde_json::Value)) {
+    let path = dir.join(bundle::MANIFEST);
+    let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    edit(&mut manifest);
+    if let Some(files) = manifest["files_sha256"].as_object_mut() {
+        for (name, sum) in files {
+            if let Ok(found) = bundle::sha256_file(&dir.join(name)) {
+                *sum = found.into();
+            }
+        }
+    }
+    fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+}
+
+/// `[header, [], [], []]` and, if given, a fifth item.
+fn empty_block(header_rlp: &[u8], fifth: Option<u8>) -> Vec<u8> {
+    let items = [header_rlp, &[0xc0, 0xc0, 0xc0], fifth.as_slice()].concat();
+    let mut block = Vec::new();
+    alloy_rlp::Header { list: true, payload_length: items.len() }.encode(&mut block);
+    block.extend(items);
+    block
+}
+
+/// The codes of the dump in `dir`, ascending by hash.
+fn codes_of(dir: &std::path::Path) -> Vec<Vec<u8>> {
+    let state = fs::read_to_string(dir.join(bundle::STATE)).unwrap();
+    let codes: BTreeMap<B256, Vec<u8>> = state
+        .lines()
+        .skip(1)
+        .filter_map(|line| serde_json::from_str::<DumpLine>(line).unwrap().account.code)
+        .filter(|code| !code.is_empty())
+        .map(|code| (keccak256(&code), code.to_vec()))
+        .collect();
+    codes.into_values().collect()
+}
+
+fn codes_file(codes: &[Vec<u8>]) -> Vec<u8> {
+    codes.iter().flat_map(|code| [&(code.len() as u32).to_le_bytes()[..], code].concat()).collect()
+}
+
+/// The planted bundle of [`own_profile1_bundle`] with an empty account that
+/// has a row, in the second format.
+fn own_format_2_bundle(scratch: &Scratch) -> (PathBuf, PathBuf) {
+    let genesis = scratch.path("genesis.json");
+    let keys = own_profile1_genesis(&genesis);
+    let dir = scratch.path("bundle");
+    own_profile1_bundle(&genesis, &keys, &dir, &[EMPTY]);
+    anchor_dir(&genesis, &dir, &dir.with_extension("headers.hex")).expect("anchor");
+    for (header, block) in [(bundle::HEADER, bundle::BLOCK), (bundle::NEXT_HEADER, bundle::NEXT_BLOCK)] {
+        fs::write(dir.join(block), empty_block(&fs::read(dir.join(header)).unwrap(), None)).unwrap();
+    }
+    fs::write(dir.join(bundle::CODES), codes_file(&codes_of(&dir))).unwrap();
+    edit_manifest(&dir, |m| {
+        m["format"] = bundle::FORMAT_2.into();
+        m["next_state_root"] = format!("0x{}", "ab".repeat(32)).into();
+        m["root_label"] = "a text".into();
+        m["anchor_domain"] = "a text".into();
+        for name in [bundle::BLOCK, bundle::NEXT_BLOCK, bundle::CODES] {
+            m["files_sha256"][name] = "".into();
+        }
+    });
+    (genesis, dir)
+}
+
+/// The second format: everything it names is there and right, or the bundle
+/// is refused for it.
+#[test]
+fn a_format_2_bundle_is_read_by_its_own_rules() {
+    type Edit = fn(&std::path::Path);
+    fn rewrite(dir: &std::path::Path, name: &str, edit: impl FnOnce(String) -> String) {
+        let path = dir.join(name);
+        fs::write(&path, edit(fs::read_to_string(&path).unwrap())).unwrap();
+        edit_manifest(dir, |_| {});
+    }
+    fn put(dir: &std::path::Path, name: &str, bytes: Vec<u8>) {
+        fs::write(dir.join(name), bytes).unwrap();
+        edit_manifest(dir, |_| {});
+    }
+    let run = |edit: Edit| {
+        let scratch = Scratch::new();
+        let (genesis, dir) = own_format_2_bundle(&scratch);
+        edit(&dir);
+        init_bundle(&genesis, &scratch.path("datadir"), &dir).map_err(|err| format!("{err:#}"))
+    };
+    run(|_| {}).expect("as written");
+    // A field and a file outside the format: the first is ignored, the
+    // second is not part of the bundle while the manifest does not list it.
+    run(|dir| {
+        edit_manifest(dir, |m| m["another"] = 1.into());
+        fs::write(dir.join("stage.json"), "{}").unwrap();
+    })
+    .expect("more beside it");
+
+    for field in [
+        "chain_id", "genesis_hash", "pivot_number", "pivot_hash", "post_state_root", "next_state_root", "deferred_depth",
+        "root_label", "anchor_qc_view", "anchor_block_number", "anchor_block_hash", "anchor_domain",
+        "anchor_lowest_header", "accounts", "storage_slots", "qmdb_live_leaves", "qmdb_next_slot",
+        "empty_counts_complete", "empty_accounts", "empty_accounts_with_storage", "retained_empty", "files_sha256",
+    ] {
+        for value in [None, Some(serde_json::Value::Null), Some(serde_json::json!([]))] {
+            let scratch = Scratch::new();
+            let (genesis, dir) = own_format_2_bundle(&scratch);
+            edit_manifest(&dir, |m| {
+                match &value {
+                    None => m.as_object_mut().unwrap().remove(field),
+                    Some(value) => m.as_object_mut().unwrap().insert(field.to_owned(), value.clone()),
+                };
+            });
+            let datadir = scratch.path("datadir");
+            let err = format!("{:#}", init_bundle(&genesis, &datadir, &dir).expect_err(field));
+            assert!(err.contains(field), "{field} {value:?}: {err}");
+            assert!(!datadir.exists(), "{field}");
+        }
+    }
+
+    let cases: &[(&str, Edit, &str)] = &[
+        ("an unknown format", |d| edit_manifest(d, |m| m["format"] = "n42-cp1-bundle/3".into()), "bundle format"),
+        ("a root without 0x", |d| edit_manifest(d, |m| m["next_state_root"] = "ab".repeat(32).into()), "next_state_root"),
+        ("a short root", |d| edit_manifest(d, |m| m["next_state_root"] = "0xab".into()), "next_state_root"),
+        ("counts not complete", |d| edit_manifest(d, |m| m["empty_counts_complete"] = false.into()), "empty_counts_complete is false"),
+        ("one empty account fewer", |d| edit_manifest(d, |m| m["empty_accounts"] = 0.into()), "empty_accounts is 0"),
+        ("one retained", |d| edit_manifest(d, |m| m["retained_empty"] = 1.into()), "retained_empty is 1"),
+        ("a file more", |d| {
+            fs::write(d.join("more"), "").unwrap();
+            edit_manifest(d, |m| m["files_sha256"]["more"] = "".into());
+        }, "is no file of"),
+        ("a sum with 0x", |d| {
+            edit_manifest(d, |_| {});
+            rewrite_raw(d, r#""block.rlp":""#, r#""block.rlp":"0x"#);
+        }, "not 64 hex digits"),
+        ("a field twice", |d| rewrite_raw(d, r#""root_label":"#, r#""root_label":"x","root_label":"#), "stands twice"),
+        ("a file twice", |d| rewrite_raw(d, r#""files_sha256":{"#, r#""files_sha256":{"block.rlp":"x","#), "stands twice"),
+        ("no block.rlp listed", |d| edit_manifest(d, |m| {
+            m["files_sha256"].as_object_mut().unwrap().remove(bundle::BLOCK);
+        }), "no sha256 for block.rlp"),
+        ("no next-block.rlp listed", |d| edit_manifest(d, |m| {
+            m["files_sha256"].as_object_mut().unwrap().remove(bundle::NEXT_BLOCK);
+        }), "no sha256 for next-block.rlp"),
+        ("no codes.bin listed", |d| edit_manifest(d, |m| {
+            m["files_sha256"].as_object_mut().unwrap().remove(bundle::CODES);
+        }), "no sha256 for codes.bin"),
+        ("no codes.bin", |d| fs::remove_file(d.join(bundle::CODES)).unwrap(), "codes.bin"),
+        ("the next block for the block", |d| put(d, bundle::BLOCK, fs::read(d.join(bundle::NEXT_BLOCK)).unwrap()), "block.rlp: it holds block 3"),
+        ("the block for the next one", |d| put(d, bundle::NEXT_BLOCK, fs::read(d.join(bundle::BLOCK)).unwrap()), "next-block.rlp: it holds block 2"),
+        ("a fifth item", |d| put(d, bundle::BLOCK, empty_block(&fs::read(d.join(bundle::HEADER)).unwrap(), Some(0x80))), "block.rlp: "),
+        ("a code missing", |d| put(d, bundle::CODES, codes_file(&codes_of(d)[1..])), "is missing"),
+        ("no code at all", |d| put(d, bundle::CODES, Vec::new()), "is missing"),
+        ("an empty line", |d| rewrite(d, bundle::STATE, |s| s + "\n"), "account line"),
+        ("no newline at the end", |d| rewrite(d, bundle::STATE, |s| s.trim_end().to_owned()), "no newline"),
+        ("more on the first line", |d| rewrite(d, bundle::STATE, |s| s.replacen('}', r#","x":1}"#, 1)), "first line"),
+        ("a secret key", |d| rewrite(d, bundle::STATE, |s| s.replacen(r#""balance""#, r#""secretKey":"0x01","balance""#, 1)), "unknown field"),
+        ("a balance twice", |d| rewrite(d, bundle::STATE, |s| s.replacen(r#""balance""#, r#""balance":"0x0","balance""#, 1)), "duplicate field"),
+    ];
+    for (what, edit, want) in cases {
+        let err = run(*edit).expect_err(what);
+        assert!(err.contains(want), "{what}: {err}");
+    }
+}
+
+/// Replaces text in the manifest as it stands.
+fn rewrite_raw(dir: &std::path::Path, old: &str, new: &str) {
+    let path = dir.join(bundle::MANIFEST);
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches(old).count(), 1, "{old}");
+    fs::write(path, text.replace(old, new)).unwrap();
+}
+
+/// The name alone decides: under the first one the second's parts are
+/// neither used nor needed, and `init` says which it passed over; a next
+/// block that is listed must be the next block.
+#[test]
+fn the_first_format_passes_over_the_seconds_parts() {
+    let scratch = Scratch::new();
+    let (genesis, dir) = own_format_2_bundle(&scratch);
+    fs::write(dir.join(bundle::CODES), b"no codes").unwrap();
+    edit_manifest(&dir, |m| {
+        m["format"] = bundle::FORMAT.into();
+        m["next_state_root"] = 7.into();
+    });
+    init_bundle(&genesis, &scratch.path("datadir"), &dir).expect("the first format");
+    let read = |dir: &std::path::Path| -> bundle::Manifest {
+        serde_json::from_slice(&fs::read(dir.join(bundle::MANIFEST)).unwrap()).unwrap()
+    };
+    let line = |dir: &std::path::Path| bundle::unchecked_parts(dir, &read(dir));
+    assert_eq!(
+        line(&dir).unwrap(),
+        "bundle format n42-cp1-bundle/1: ignored and NOT checked: codes.bin, next_state_root"
+    );
+    edit_manifest(&dir, |m| {
+        m.as_object_mut().unwrap().remove("next_state_root");
+        m["files_sha256"].as_object_mut().unwrap().remove(bundle::CODES);
+    });
+    assert!(line(&dir).unwrap().ends_with("NOT checked: codes.bin"), "it is in the directory");
+    fs::remove_file(dir.join(bundle::CODES)).unwrap();
+    assert_eq!(line(&dir), None);
+
+    fs::copy(dir.join(bundle::BLOCK), dir.join(bundle::NEXT_BLOCK)).unwrap();
+    edit_manifest(&dir, |_| {});
+    let err = init_bundle(&genesis, &scratch.path("second"), &dir).expect_err("listed and wrong");
+    assert!(format!("{err:#}").contains("next-block.rlp: it holds block 2"), "{err:#}");
+    edit_manifest(&dir, |m| {
+        m["files_sha256"].as_object_mut().unwrap().remove(bundle::NEXT_BLOCK);
+    });
+    let err = init_bundle(&genesis, &scratch.path("third"), &dir).expect_err("there and not listed");
+    assert!(format!("{err:#}").contains("lists no sha256"), "{err:#}");
+    fs::remove_file(dir.join(bundle::NEXT_BLOCK)).unwrap();
+    init_bundle(&genesis, &scratch.path("fourth"), &dir).expect("none: the first format takes it");
+}
+
+/// A strict row takes the five names in any order, each at most once, and
+/// only values in their written form; an absent one is none.
+#[test]
+fn a_strict_row_is_read_to_the_letter() {
+    let (address, word) = (Address::repeat_byte(5), |byte: u8| B256::with_last_byte(byte));
+    let read = |rest: &str| dump_line(&format!(r#"{{"address":"{address}"{rest}}}"#), true);
+    let row = read("").unwrap().unwrap();
+    assert_eq!((row.address, row.account.balance, row.account.nonce), (address, U256::ZERO, Some(0)));
+    assert_eq!((row.account.code, row.account.storage), (None, None));
+    let full = format!(r#","storage":{{"{}":"{}"}},"code":"0x6000","nonce":"0x0a","balance":"0xff""#, word(1), word(2));
+    let account = read(&full).unwrap().unwrap().account;
+    assert_eq!((account.balance, account.nonce), (U256::from(255), Some(10)));
+    assert_eq!(account.code.unwrap().to_vec(), [0x60, 0x00]);
+    assert_eq!(account.storage.unwrap(), BTreeMap::from([(word(1), word(2))]));
+    for bad in [
+        r#","balance":1"#, r#","balance":null"#, r#","balance":"1""#, r#","balance":"0x""#, r#","balance":"0xg""#, r#","balance":"0x+1""#,
+        r#","nonce":"0x10000000000000000""#, r#","nonce":null"#, r#","code":"0x600""#, r#","code":"6000""#, r#","code":null"#,
+        r#","storage":null"#, r#","other":"0x1""#, r#","nonce":"0x1","nonce":"0x1""#, r#","storage":{},"storage":{}"#,
+        &format!(r#","balance":"0x1{}""#, "0".repeat(64)),
+        &format!(r#","storage":{{"{}":"0x02"}}"#, word(1)),
+        &format!(r#","storage":{{"0x01":"{}"}}"#, word(2)),
+        &format!(r#","storage":{{"{0}":"{0}","{0}":"{0}"}}"#, word(1)),
+    ] {
+        assert!(read(bad).is_err(), "{bad}");
+    }
+    assert!(dump_line("", true).is_err() && dump_line("", false).unwrap().is_none());
+    assert!(dump_line(&format!(r#"{{"address":"{}"}}"#, &address.to_string()[2..]), true).is_err(), "no 0x");
 }

@@ -15,11 +15,20 @@
 //! | `block.rlp` | block P, gov5's `[header, txs, verifiers, rewards]` |
 //! | `next-block.rlp` | optional: block P+1 in the same form; listed in the manifest when it is there |
 //! | `bundle.json` | manifest: chain, pivot, root, anchor, sha256 of every file |
+//!
+//! [`FORMAT_2`] adds a file and a field, and leaves nothing optional:
+//!
+//! | file | content |
+//! | --- | --- |
+//! | `codes.bin` | the code of every live account with code, once each: `u32 LE length ‖ code`, ascending by keccak |
 
 use alloy_primitives::B256;
 use n42_header::N42Header;
 use sha2::Digest as _;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 /// The state JSONL.
 pub const STATE: &str = "state.jsonl";
@@ -33,13 +42,24 @@ pub const NEXT_HEADER: &str = "next-header.rlp";
 pub const COMMIT_QC: &str = "commit-qc.bin";
 /// Block P.
 pub const BLOCK: &str = "block.rlp";
-/// Block P+1, optional.
+/// Block P+1; optional but in [`FORMAT_2`].
 pub const NEXT_BLOCK: &str = "next-block.rlp";
+/// Each contract code once ([`FORMAT_2`]).
+pub const CODES: &str = "codes.bin";
+/// The manifest's name for the state root after P+1 ([`FORMAT_2`]).
+pub const NEXT_STATE_ROOT: &str = "next_state_root";
 /// The manifest.
 pub const MANIFEST: &str = "bundle.json";
 /// The manifest's format tag (CP1, `docs/CP1_CHECKPOINT_START.md` ruling 6;
 /// gov5 writes it since `90cc889a`).
 pub const FORMAT: &str = "n42-cp1-bundle/1";
+/// The second version: every file and field is there, and state rows are read
+/// to the letter. Read by `init`; `anchor` writes [`FORMAT`].
+pub const FORMAT_2: &str = "n42-cp1-bundle/2";
+/// The files a [`FORMAT_2`] manifest lists, no more and no fewer.
+const FILES_2: [&str; 8] = [STATE, HEADER, NEXT_HEADER, COMMIT_QC, BLOCK, NEXT_BLOCK, QMDB, CODES];
+/// The longest code in [`CODES`].
+const MAX_CODE_BYTES: u32 = 16 * 1024 * 1024;
 /// The pre-CP1 tag: refused on profile 1, still read elsewhere.
 pub const LEGACY_FORMAT: &str = "n42-profile1-snapshot-bundle/1";
 
@@ -75,6 +95,184 @@ pub struct Manifest {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+impl Manifest {
+    /// Whether the bundle is read as [`FORMAT_2`].
+    pub fn is_format_2(&self) -> bool {
+        self.format == FORMAT_2
+    }
+}
+
+/// A JSON object none of whose names stands twice. A map read the usual way
+/// keeps the last of two and says nothing.
+struct UniqueNames<V>(BTreeMap<String, V>);
+
+impl<'de, V: serde::Deserialize<'de>> serde::Deserialize<'de> for UniqueNames<V> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Members<V>(std::marker::PhantomData<V>);
+        impl<'de, V: serde::Deserialize<'de>> serde::de::Visitor<'de> for Members<V> {
+            type Value = UniqueNames<V>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut members = BTreeMap::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    if members.contains_key(&name) {
+                        return Err(serde::de::Error::custom(format!("{name:?} stands twice")));
+                    }
+                    members.insert(name, map.next_value()?);
+                }
+                Ok(UniqueNames(members))
+            }
+        }
+        deserializer.deserialize_map(Members(std::marker::PhantomData))
+    }
+}
+
+/// The part of a [`FORMAT_2`] manifest that must be read before its members
+/// lose their order and doubles.
+#[derive(serde::Deserialize)]
+struct FilesNamed {
+    #[serde(rename = "files_sha256")]
+    _files: UniqueNames<serde_json::Value>,
+}
+
+/// The format's name, read before anything it decides about.
+#[derive(serde::Deserialize)]
+struct Named {
+    format: String,
+}
+
+/// `text` as `0x` and exactly 64 hex digits.
+pub fn hash_text(text: &str) -> Option<B256> {
+    text.strip_prefix("0x").filter(|digits| digits.len() == 64).and_then(|digits| digits.parse().ok())
+}
+
+/// A [`FORMAT_2`] manifest's own rules: no name twice, every field there and
+/// of its type, exactly the eight files. The values are compared later, where
+/// what they are compared with is known.
+fn check_format_2(json: &[u8]) -> eyre::Result<()> {
+    let refuse = |err: serde_json::Error| eyre::eyre!("bundle manifest: {err}");
+    let UniqueNames(fields) = serde_json::from_slice::<UniqueNames<serde_json::Value>>(json).map_err(refuse)?;
+    serde_json::from_slice::<FilesNamed>(json).map_err(|err| eyre::eyre!("bundle manifest: files_sha256: {err}"))?;
+    let field = |name: &str| fields.get(name).ok_or_else(|| eyre::eyre!("bundle manifest: no {name:?}, which {FORMAT_2} requires"));
+    for name in [
+        "genesis_hash", "pivot_hash", "post_state_root", NEXT_STATE_ROOT, "anchor_block_hash",
+    ] {
+        let value = field(name)?;
+        if value.as_str().and_then(hash_text).is_none() {
+            eyre::bail!("bundle manifest: {name} is {value}, not 0x and 64 hex digits");
+        }
+    }
+    for name in [
+        "chain_id", "pivot_number", "deferred_depth", "anchor_qc_view", "anchor_block_number", "anchor_lowest_header",
+        "accounts", "storage_slots", "qmdb_live_leaves", "qmdb_next_slot", "empty_accounts",
+        "empty_accounts_with_storage", "retained_empty",
+    ] {
+        let value = field(name)?;
+        if !value.is_u64() {
+            eyre::bail!("bundle manifest: {name} is {value}, not a count");
+        }
+    }
+    for name in ["root_label", "anchor_domain"] {
+        let value = field(name)?;
+        if !value.is_string() {
+            eyre::bail!("bundle manifest: {name} is {value}, not a text");
+        }
+    }
+    let complete = field("empty_counts_complete")?;
+    if *complete != serde_json::Value::Bool(true) {
+        eyre::bail!("bundle manifest: empty_counts_complete is {complete}, not true");
+    }
+    let files = field("files_sha256")?.as_object().ok_or_else(|| eyre::eyre!("bundle manifest: files_sha256 is not an object"))?;
+    for name in FILES_2 {
+        let sum = files.get(name).ok_or_else(|| eyre::eyre!("bundle manifest lists no sha256 for {name}"))?;
+        if !sum.as_str().is_some_and(|sum| sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit())) {
+            eyre::bail!("bundle manifest: the sha256 of {name} is {sum}, not 64 hex digits");
+        }
+    }
+    if let Some(name) = files.keys().find(|name| !FILES_2.contains(&name.as_str())) {
+        eyre::bail!("bundle manifest lists {name:?}, which is no file of {FORMAT_2}");
+    }
+    Ok(())
+}
+
+/// What `init` says of the parts of the bundle in `dir` it did not check.
+pub fn unchecked_parts(dir: &Path, manifest: &Manifest) -> Option<String> {
+    let format = &manifest.format;
+    if manifest.is_format_2() {
+        return Some(format!("bundle format {format}: NOT checked beyond its form: {NEXT_STATE_ROOT}"));
+    }
+    let mut parts = Vec::new();
+    if manifest.files_sha256.contains_key(CODES) || dir.join(CODES).exists() {
+        parts.push(CODES);
+    }
+    if manifest.extra.contains_key(NEXT_STATE_ROOT) {
+        parts.push(NEXT_STATE_ROOT);
+    }
+    (!parts.is_empty()).then(|| format!("bundle format {format}: ignored and NOT checked: {}", parts.join(", ")))
+}
+
+/// The block in the bundle's file `name`, its bytes checked against the hash
+/// of its header ([`n42_h2_consensus::check_next_block`]).
+pub fn read_block(dir: &Path, name: &str, header_hash: B256, profile1: bool) -> eyre::Result<Vec<u8>> {
+    let path = dir.join(name);
+    let bytes = std::fs::read(&path).map_err(|e| eyre::eyre!("{}: {e}", path.display()))?;
+    n42_h2_consensus::check_next_block(&bytes, header_hash, profile1).map_err(|e| eyre::eyre!("bundle file {name}: {e}"))?;
+    Ok(bytes)
+}
+
+/// Reads a [`CODES`] file of `left` bytes: it must hold exactly the codes
+/// `hashes` names, each once, in ascending order.
+pub fn check_codes(mut reader: impl std::io::Read, mut left: u64, hashes: &BTreeSet<B256>) -> eyre::Result<()> {
+    let mut wanted = hashes.iter();
+    let mut last: Option<B256> = None;
+    while left > 0 {
+        if left < 4 {
+            eyre::bail!("{CODES}: {left} bytes left where a code's length begins");
+        }
+        let mut length = [0; 4];
+        reader.read_exact(&mut length)?;
+        left -= 4;
+        let length = u32::from_le_bytes(length);
+        if length == 0 {
+            eyre::bail!("{CODES}: a code of length 0");
+        }
+        if length > MAX_CODE_BYTES {
+            eyre::bail!("{CODES}: a code of {length} bytes, more than {MAX_CODE_BYTES}");
+        }
+        if u64::from(length) > left {
+            eyre::bail!("{CODES}: a code of {length} bytes with {left} bytes left");
+        }
+        let mut code = vec![0; length as usize];
+        reader.read_exact(&mut code)?;
+        left -= u64::from(length);
+        let hash = alloy_primitives::keccak256(&code);
+        if let Some(last) = last.filter(|last| *last >= hash) {
+            let what = if last == hash { "stands twice" } else { "is out of order" };
+            eyre::bail!("{CODES}: code {hash} {what}, after {last}");
+        }
+        last = Some(hash);
+        match wanted.next() {
+            Some(want) if *want == hash => {}
+            Some(want) if *want < hash => eyre::bail!("{CODES}: the code {want} of a live account is missing"),
+            _ => eyre::bail!("{CODES}: no live account has the code {hash}"),
+        }
+    }
+    if let Some(want) = wanted.next() {
+        eyre::bail!("{CODES}: the code {want} of a live account is missing");
+    }
+    Ok(())
+}
+
+/// The code hash in a live QMDB value: an account's (a storage value has 32
+/// bytes, an account's with code at least 33), flagged by bit 8.
+pub fn code_hash_of_leaf(value: &[u8]) -> Option<B256> {
+    (value.len() > 32 && value[0] & 8 != 0).then(|| B256::from_slice(&value[value.len() - 32..]))
+}
+
 /// sha256 of a file, hex.
 pub fn sha256_file(path: &Path) -> eyre::Result<String> {
     // Streamed: a bundle's snapshot and dump run to gigabytes (CP1).
@@ -84,16 +282,16 @@ pub fn sha256_file(path: &Path) -> eyre::Result<String> {
     Ok(alloy_primitives::hex::encode(hasher.finalize()))
 }
 
-/// The manifest's format tag on this chain: [`FORMAT`], or off profile 1
+/// The manifest's format tag on this chain: [`FORMAT`], [`FORMAT_2`], or off profile 1
 /// also [`LEGACY_FORMAT`].
 pub fn check_format(format: &str, profile1: bool) -> eyre::Result<()> {
     match format {
-        FORMAT => Ok(()),
+        FORMAT | FORMAT_2 => Ok(()),
         LEGACY_FORMAT if !profile1 => Ok(()),
         LEGACY_FORMAT => eyre::bail!(
-            "pre-CP1 bundle name {LEGACY_FORMAT:?}: profile 1 takes only {FORMAT:?}; re-export the bundle with the CP1 tools"
+            "pre-CP1 bundle name {LEGACY_FORMAT:?}: profile 1 takes only {FORMAT:?} and {FORMAT_2:?}; re-export the bundle with the CP1 tools"
         ),
-        other => eyre::bail!("bundle format {other:?}, expected {FORMAT:?}"),
+        other => eyre::bail!("bundle format {other:?}, expected {FORMAT:?} or {FORMAT_2:?}"),
     }
 }
 
@@ -118,12 +316,18 @@ pub fn check_field<T: PartialEq + std::fmt::Display>(field: &str, given: T, foun
 /// Checks the manifest of the bundle in `dir`: format, chain, genesis and the
 /// sha256 of every file it lists (which must include the six data files
 /// this importer reads, `block.rlp` excepted). On profile 1 only [`FORMAT`]
-/// is accepted; elsewhere [`LEGACY_FORMAT`] too.
+/// and [`FORMAT_2`] are accepted; elsewhere [`LEGACY_FORMAT`] too. The format
+/// alone decides the rules; [`FORMAT_2`]'s are `check_format_2`'s.
 pub fn check_manifest(dir: &Path, chain_id: u64, genesis_hash: B256, profile1: bool) -> eyre::Result<Manifest> {
     let path = dir.join(MANIFEST);
-    let manifest: Manifest = serde_json::from_slice(&std::fs::read(&path).map_err(|e| eyre::eyre!("{}: {e}", path.display()))?)
-        .map_err(|e| eyre::eyre!("{}: {e}", path.display()))?;
-    check_format(&manifest.format, profile1)?;
+    let json = std::fs::read(&path).map_err(|e| eyre::eyre!("{}: {e}", path.display()))?;
+    let refuse = |e: serde_json::Error| eyre::eyre!("{}: {e}", path.display());
+    let Named { format } = serde_json::from_slice(&json).map_err(refuse)?;
+    check_format(&format, profile1)?;
+    if format == FORMAT_2 {
+        check_format_2(&json)?;
+    }
+    let manifest: Manifest = serde_json::from_slice(&json).map_err(refuse)?;
     if (manifest.chain_id, manifest.genesis_hash) != (chain_id, genesis_hash) {
         eyre::bail!(
             "bundle is for chain {} genesis {}, this chain is {chain_id} genesis {genesis_hash}",
@@ -151,7 +355,7 @@ pub fn check_manifest(dir: &Path, chain_id: u64, genesis_hash: B256, profile1: b
 }
 
 /// The bundle's block P+1 ([`NEXT_BLOCK`]), its bytes checked against `next`,
-/// the hash of header P+1 ([`n42_h2_consensus::check_next_block`]); `None` when
+/// the hash of header P+1 ([`read_block`]); `None` when
 /// the bundle has none. A file that the manifest does not list, or that is not
 /// that block, refuses the bundle.
 pub fn next_block(dir: &Path, manifest: &Manifest, next: B256, profile1: bool) -> eyre::Result<Option<Vec<u8>>> {
@@ -162,9 +366,7 @@ pub fn next_block(dir: &Path, manifest: &Manifest, next: B256, profile1: bool) -
         }
         return Ok(None);
     }
-    let bytes = std::fs::read(&path).map_err(|e| eyre::eyre!("{}: {e}", path.display()))?;
-    n42_h2_consensus::check_next_block(&bytes, next, profile1).map_err(|e| eyre::eyre!("bundle file {NEXT_BLOCK}: {e}"))?;
-    Ok(Some(bytes))
+    read_block(dir, NEXT_BLOCK, next, profile1).map(Some)
 }
 
 /// Decodes a `commit_qc/1` payload: the QC's wire bytes and the headers,
@@ -305,5 +507,55 @@ mod tests {
         std::fs::write(dir.path().join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
         std::fs::write(dir.path().join(QMDB), b"tampered").unwrap();
         assert!(check_manifest(dir.path(), 1144, B256::repeat_byte(2), true).unwrap_err().to_string().contains("sha256"));
+    }
+
+    #[test]
+    fn a_codes_file_holds_the_named_codes_once_each_in_order() {
+        let mut codes = [vec![0x60, 0x00], vec![0x60, 0x01], vec![0x60, 0x02, 0x60]];
+        codes.sort_by_key(|code| alloy_primitives::keccak256(code));
+        let hashes: BTreeSet<B256> = codes.iter().map(alloy_primitives::keccak256).collect();
+        let file = |codes: &[&Vec<u8>]| -> Vec<u8> {
+            codes.iter().flat_map(|code| [&(code.len() as u32).to_le_bytes()[..], code].concat()).collect()
+        };
+        let read = |bytes: &[u8]| check_codes(bytes, bytes.len() as u64, &hashes).map_err(|err| err.to_string());
+        let [a, b, c] = &codes;
+        let good = file(&[a, b, c]);
+        read(&good).expect("the codes");
+        check_codes(&[][..], 0, &BTreeSet::new()).expect("no code in the state");
+        let with = |length: u32| [&good[..], &length.to_le_bytes()].concat();
+        let other = loop_code(&hashes);
+        for (bytes, want) in [
+            (file(&[b, c]), "is missing"),
+            (file(&[a, c]), "is missing"),
+            (file(&[a, b]), "is missing"),
+            (file(&[a, a, b, c]), "stands twice"),
+            (file(&[b, a, c]), "is missing"),
+            (file(&[a, b, c, a]), "out of order"),
+            (file(&[a, b, c, &other]), "no live account"),
+            (good[..good.len() - 1].to_vec(), "bytes left"),
+            ([&good[..], &[1, 0, 0]].concat(), "3 bytes left"),
+            (with(0), "length 0"),
+            (with(MAX_CODE_BYTES + 1), "more than"),
+            (with(MAX_CODE_BYTES), "with 0 bytes left"),
+        ] {
+            let err = read(&bytes).expect_err(want);
+            assert!(err.contains(want), "{want}: {err}");
+        }
+    }
+
+    /// A code whose hash is above all of `hashes`.
+    fn loop_code(hashes: &BTreeSet<B256>) -> Vec<u8> {
+        let last = *hashes.last().unwrap();
+        (0u32..).map(|n| n.to_be_bytes().to_vec()).find(|code| alloy_primitives::keccak256(code) > last).unwrap()
+    }
+
+    #[test]
+    fn a_leaf_names_a_code_only_when_it_is_an_account_with_one() {
+        let hash = B256::repeat_byte(7);
+        let leaf = |flags: u8| [&[flags][..], hash.as_slice()].concat();
+        assert_eq!(code_hash_of_leaf(&leaf(8)), Some(hash));
+        assert_eq!(code_hash_of_leaf(&leaf(3)), None);
+        assert_eq!(code_hash_of_leaf(&[8; 32]), None, "a storage value");
+        assert_eq!(code_hash_of_leaf(&[0]), None);
     }
 }

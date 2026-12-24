@@ -96,6 +96,16 @@ impl std::fmt::Debug for MessageCheck {
 }
 
 impl MessageCheck {
+    /// The check of one signature under `public_key`, over any one of `messages`.
+    pub(super) const fn of_signature(
+        profile: ConsensusSigningProfile,
+        public_key: BlsPublicKey,
+        signature: BlsSignature,
+        messages: Vec<Vec<u8>>,
+    ) -> Self {
+        Self { profile, sender: Some(Sender { public_key, signature, messages }), certificates: Vec::new(), refused: None }
+    }
+
     /// The verdict when it takes no signature: a field alone says it.
     pub const fn refused(&self) -> Option<MessageVerdict> {
         self.refused
@@ -123,6 +133,31 @@ impl MessageCheck {
 }
 
 impl ConsensusEngine {
+    /// What the sender of `message` may have signed: any one of these. `None` for
+    /// a message without a sender.
+    pub(super) fn signed_by_sender(&self, message: &ConsensusMessage) -> Option<Vec<Vec<u8>>> {
+        let profile = self.signing_profile;
+        Some(match message {
+            ConsensusMessage::Vote(vote) => {
+                // A progress vote is a `Vote` signed over a message of its own.
+                // Where the rules know none (profile 1) it is no vote: it
+                // would take the place of the member's true one.
+                let mut messages = vec![profile.vote_message(vote.view, vote.block_hash)];
+                if self.vote_rules.progress_votes_allowed() {
+                    messages.push(profile.progress_vote_message(vote.view, vote.block_hash));
+                }
+                messages
+            }
+            ConsensusMessage::CommitVote(vote) => vec![profile.commit_message(vote.view, vote.block_hash, B256::ZERO)],
+            ConsensusMessage::Timeout(timeout) => vec![profile.timeout_message(timeout.view)],
+            ConsensusMessage::Proposal(proposal) => {
+                vec![profile.proposal_message(proposal.view, proposal.block_hash, &proposal.validator_changes)]
+            }
+            ConsensusMessage::NewView(new_view) => vec![profile.new_view_message(new_view.view)],
+            ConsensusMessage::PrepareQC(_) | ConsensusMessage::Decide(_) => return None,
+        })
+    }
+
     /// The check of everything signed in `message`, against the sets known
     /// exactly for the views named. Changes nothing.
     ///
@@ -142,24 +177,12 @@ impl ConsensusEngine {
             }
             Some(())
         };
-        let (view, sender, signature, messages) = match message {
-            ConsensusMessage::Vote(vote) => {
-                // A progress vote is a `Vote` signed over a message of its own.
-                // Where the rules know none (profile 1) it is no vote: it
-                // would take the place of the member's true one.
-                let mut messages = vec![profile.vote_message(vote.view, vote.block_hash)];
-                if self.vote_rules.progress_votes_allowed() {
-                    messages.push(profile.progress_vote_message(vote.view, vote.block_hash));
-                }
-                (vote.view, vote.voter, &vote.signature, messages)
-            }
-            ConsensusMessage::CommitVote(vote) => {
-                let message = profile.commit_message(vote.view, vote.block_hash, B256::ZERO);
-                (vote.view, vote.voter, &vote.signature, vec![message])
-            }
+        let (view, sender, signature) = match message {
+            ConsensusMessage::Vote(vote) => (vote.view, vote.voter, &vote.signature),
+            ConsensusMessage::CommitVote(vote) => (vote.view, vote.voter, &vote.signature),
             ConsensusMessage::Timeout(timeout) => {
                 quorum(&timeout.high_qc, Domain::Any)?;
-                (timeout.view, timeout.sender, &timeout.signature, vec![profile.timeout_message(timeout.view)])
+                (timeout.view, timeout.sender, &timeout.signature)
             }
             ConsensusMessage::Proposal(proposal) => {
                 quorum(&proposal.justify_qc, Domain::Any)?;
@@ -170,8 +193,7 @@ impl ConsensusEngine {
                 if proposal.proposer != LeaderSelector::leader_for_view_with_tenure(proposal.view, self.leader_tenure, set) {
                     check.refused = Some(MessageVerdict::ForgedSender);
                 }
-                let message = profile.proposal_message(proposal.view, proposal.block_hash, &proposal.validator_changes);
-                (proposal.view, proposal.proposer, &proposal.signature, vec![message])
+                (proposal.view, proposal.proposer, &proposal.signature)
             }
             ConsensusMessage::NewView(new_view) => {
                 let tc = &new_view.timeout_cert;
@@ -184,7 +206,7 @@ impl ConsensusEngine {
                 }
                 quorum(&tc.high_qc, Domain::Any)?;
                 check.certificates.push(Certificate::Timeout(Box::new(tc.clone()), self.set_known_at(tc.view)?.clone()));
-                (new_view.view, new_view.leader, &new_view.signature, vec![profile.new_view_message(new_view.view)])
+                (new_view.view, new_view.leader, &new_view.signature)
             }
             // No sender. View and hash stand unsigned beside the certificate:
             // other ones make another message id of the same certificate, so a
@@ -208,6 +230,7 @@ impl ConsensusEngine {
         };
         match self.set_known_at(view)?.get_public_key(sender) {
             Ok(key) => {
+                let messages = self.signed_by_sender(message)?;
                 check.sender = Some(Sender { public_key: key.clone(), signature: signature.clone(), messages });
             }
             Err(_) => check.refused = Some(MessageVerdict::ForgedSender),

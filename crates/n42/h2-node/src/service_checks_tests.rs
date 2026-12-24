@@ -82,8 +82,8 @@ pub(super) fn tc(rig: &Rig, view: u64) -> H2TimeoutCertificate {
 }
 
 /// Settles every check under way, and those that starts.
-async fn settle(rig: &mut Rig) {
-    while !rig.svc.checks.under_way.is_empty() {
+pub(super) async fn settle(rig: &mut Rig) {
+    while rig.svc.checks.own_under_way || !rig.svc.checks.under_way.is_empty() {
         let checked = within(rig.svc.checks.back.1.recv()).await.expect("open");
         rig.svc.settle_check(checked);
     }

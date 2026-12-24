@@ -25,6 +25,12 @@
 //! nobody and stands by itself: false, it alone is dropped, and paid for by
 //! the connection that brought it.
 //!
+//! While this member waits under a floor that an operator gave it, a message that
+//! names its own key above that floor goes first ([`OwnQueue`]): the signature of
+//! the key alone is looked at, in places and a slot of its own, and what it shows
+//! counts whatever becomes of the message. Any other message may be lost then
+//! without the floor being given up.
+//!
 //! What only waits is not known, not counted and not noted. A member's
 //! unchanged Timeout that comes again is passed on again, by
 //! `/rpc/consensus_msg/1` ([`H2Service::pass_on_repeats`]).
@@ -47,6 +53,7 @@ use tracing::{debug, error, info, warn};
 use super::{report_engine_error, wire_bridge, H2Service};
 use crate::consensus_msgs::MAX_BLS_IN_FLIGHT;
 use crate::check_queue::{CheckQueue, Limits, Taken};
+use crate::own_queue::{self, OwnQueue, Put};
 use crate::message_ledger::{subject_of, justify_of, FarLane, Ledger, Rank, Repeats, Subject};
 
 /// Checks beside the loop at once, at most; see [`checks_at_once`].
@@ -125,6 +132,8 @@ pub(super) struct Checked {
     free: bool,
     /// The check ended without a verdict: nothing is known of the message.
     broken: bool,
+    /// Only the signature of this member's key was looked at.
+    own_look: bool,
 }
 
 /// The time between two lines of [`H2Service::report_checks`].
@@ -161,6 +170,13 @@ pub(super) struct Checks {
     /// The epochs before the last mark, until all of them is settled.
     before: Vec<Weak<()>>,
     pub(super) totals: Totals,
+    /// The messages that name this member's key, before everything else.
+    pub(super) own: OwnQueue<Arrived>,
+    /// One of them is being looked at.
+    pub(super) own_under_way: bool,
+    /// A message that names this member's key could not be looked at: from which
+    /// peer, what it is, and when it is said again.
+    pub(super) unread: Option<(PeerId, Subject, Instant)>,
     /// The next check breaks off.
     #[cfg(test)]
     pub(super) break_next: bool,
@@ -186,6 +202,9 @@ impl Checks {
             epoch: Arc::default(),
             before: Vec::new(),
             totals: Totals::default(),
+            own: OwnQueue::new(own_queue::Limits::default()),
+            own_under_way: false,
+            unread: None,
             #[cfg(test)]
             break_next: false,
         }
@@ -212,7 +231,9 @@ impl Checks {
     pub(super) fn wake_at(&self, now: Instant) -> Option<Instant> {
         // With every slot taken the next result starts the next check.
         let queue = (self.under_way.len() < self.at_once).then(|| self.queue.wake_at(now)).flatten();
-        queue.into_iter().chain(self.far.wake_at(now)).min()
+        let own = (!self.own_under_way && !self.own.is_empty()).then_some(now);
+        let said = self.own.say_at(now).into_iter().chain(self.unread.map(|(_, _, at)| at));
+        queue.into_iter().chain(self.far.wake_at(now)).chain(own).chain(said).min()
     }
 }
 
@@ -262,7 +283,128 @@ impl<E: ExecutionLayer> H2Service<E> {
         if bytes.is_err() || arrived.envelope.changes_hash != B256::ZERO {
             return self.refuse_message(arrived, GossipCheck::Unjudged);
         }
-        self.route_message(arrived);
+        if self.names_own_key(&arrived.subject) {
+            let len = bytes.map_or(0, |bytes| bytes.len());
+            let beside = arrived.high_tc.as_ref().map_or(0, |tc| {
+                [&tc.aggregate_signature, &tc.signers_bitmap, &tc.high_qc.aggregate_signature, &tc.high_qc.signers_bitmap].map(Vec::len).iter().sum()
+            });
+            self.queue_own(arrived, len.saturating_add(beside));
+        } else {
+            self.route_message(arrived);
+        }
+        self.start_checks();
+    }
+
+    /// Whether a message names this member's key in a view that is news to it
+    /// while it waits under an operator's floor.
+    fn names_own_key(&self, subject: &Subject) -> bool {
+        self.engine.may_be_own_key(subject.sender, subject.view)
+            && self.engine.own_message_counts_above().is_some_and(|above| subject.view > above)
+    }
+
+    /// Puts a message that names this member's key where it waits for its look.
+    /// One that is lost, so that no copy of it comes, may have been a true one:
+    /// the floor is given up then.
+    fn queue_own(&mut self, arrived: Arrived, bytes: usize) {
+        let peer = arrived.peer;
+        let gossip = matches!(arrived.road, Road::Gossip(_));
+        match self.checks.own.put(peer, gossip, bytes, arrived) {
+            Put::Waits => {}
+            Put::LeftOut(arrived) => self.refuse_message(arrived, GossipCheck::Unjudged),
+            Put::Lost(arrived) => {
+                self.transport.refuse_for(peer, REFUSED_FOR);
+                self.collect_floor_anew();
+                self.refuse_message(arrived, GossipCheck::Unjudged);
+            }
+        }
+    }
+
+    /// Starts the next look at a message that names this member's key, one at a
+    /// time and beside the other checks. When the wait is over they go the way of
+    /// all messages, and every pause ends.
+    fn look_at_own(&mut self) {
+        if self.engine.own_message_counts_above().is_none() {
+            for (_, arrived) in self.checks.own.take_all() {
+                self.route_message(arrived);
+            }
+        }
+        while !self.checks.own_under_way
+            && let Some((peer, arrived)) = self.checks.own.pop()
+        {
+            let message = self.names_own_key(&arrived.subject).then(|| wire_bridge::to_engine(&arrived.envelope, self.validator_count).ok()).flatten();
+            let Some((message, check)) = message.and_then(|message| self.engine.own_signature_check(&message).map(|check| (message, check))) else {
+                self.route_message(arrived);
+                continue;
+            };
+            self.checks.own_under_way = true;
+            self.checks.queue.reserve(peer, self.is_member_peer(&peer), Instant::now());
+            let back = self.checks.back.0.clone();
+            #[cfg(test)]
+            let breaks = std::mem::take(&mut self.checks.break_next);
+            tokio::task::spawn_blocking(move || {
+                let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    assert!(!breaks, "a check that breaks off");
+                    check.verify()
+                }));
+                let (verdict, broken) = (checked.as_ref().ok().copied(), checked.is_err());
+                // A closed channel (shutdown) just ends it.
+                let _ = back.send(Checked { arrived, message, verdict, whole: false, high_tc: None, free: false, broken, own_look: true });
+            });
+        }
+        for peer in self.checks.own.take_paused() {
+            warn!(target: "n42.h2.node", %peer, "a peer brings messages that name this member's key faster than they are looked at; its gossip is paused");
+            self.transport.pause(peer);
+        }
+        for peer in self.checks.own.take_resumed() {
+            if !self.checks.queue.holds_paused(&peer) {
+                self.transport.resume(peer);
+            }
+        }
+        let now = Instant::now();
+        if let Some(dropped) = self.checks.own.take_dropped(now) {
+            let (count, peers) = (dropped.values().sum::<u64>(), dropped.iter().map(|(peer, count)| format!("{peer}: {count}")).collect::<Vec<_>>().join(", "));
+            warn!(target: "n42.h2.node", count, peers, "messages that name this member's key were dropped unchecked");
+        }
+        if let Some((peer, subject, at)) = self.checks.unread
+            && at <= now
+        {
+            self.checks.unread = Some((peer, subject, now + own_queue::SAY_EVERY));
+            error!(target: "n42.h2.node", %peer, ?subject,
+                "a message that names this member's key could not be looked at: nothing is signed by this process. Start it again, the look begins anew then");
+        }
+    }
+
+    /// A message that names this member's key could not be judged. That says
+    /// nothing against it, so this run signs nothing any more.
+    fn wait_unread(&mut self, peer: PeerId, subject: Subject) {
+        self.engine.hold_abstention();
+        self.checks.unread.get_or_insert((peer, subject, Instant::now()));
+    }
+
+    /// The look at a message that names this member's key is done. One that the key
+    /// signed counts, whatever stands beside the signature, and goes on like any
+    /// other message.
+    fn settle_own_look(&mut self, arrived: Arrived, message: &ConsensusMessage, verdict: Option<MessageVerdict>) {
+        self.checks.own_under_way = false;
+        let (peer, subject) = (arrived.peer, arrived.subject);
+        let holds = verdict == Some(MessageVerdict::Holds);
+        self.checks.queue.checked(&peer, holds || verdict.is_none());
+        self.checks.totals.checked += 1;
+        if holds {
+            self.engine.note_own_message(message);
+            self.route_message(arrived);
+        } else if verdict.is_none() {
+            error!(target: "n42.h2.node", %peer, ?subject, "the look at a message that names this member's key broke off");
+            self.wait_unread(peer, subject);
+            self.give_back(arrived);
+        } else {
+            debug!(target: "n42.h2.node", %peer, ?subject, "a message names this member's key, which did not sign it");
+            self.checks.totals.charged += 1;
+            self.checks.totals.last_charged = Some(peer);
+            metrics::counter!(crate::ops::METRIC_CHECK_CHARGED_TOTAL).increment(1);
+            self.refuse_message(arrived, GossipCheck::Forged);
+        }
         self.start_checks();
     }
 
@@ -345,12 +487,16 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// A message for which its connection's own places are full. By gossip it
     /// may be another member's, and its bytes are noted as seen, so nobody
     /// else's copy comes: while this member abstains the floor is collected
-    /// anew then. The connection ends for a while, so that one peer does not
-    /// start round after round.
+    /// anew then, but for one that an operator gave: only messages of this
+    /// member's key count against that one, and they were looked at before
+    /// ([`Self::queue_own`]). The connection ends for a while, so that one peer
+    /// does not start round after round.
     fn lose_message(&mut self, arrived: Arrived) {
         if matches!(arrived.road, Road::Gossip(_)) && self.engine.vote_floor().is_abstaining() {
             self.transport.refuse_for(arrived.peer, REFUSED_FOR);
-            self.collect_floor_anew();
+            if self.engine.own_message_counts_above().is_none() {
+                self.collect_floor_anew();
+            }
         }
         self.refuse_message(arrived, GossipCheck::Unjudged);
     }
@@ -373,6 +519,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Starts what the budgets and the free slots allow, and lets go on what
     /// is worked off.
     pub(super) fn start_checks(&mut self) {
+        self.look_at_own();
         let now = Instant::now();
         let near = self.engine.current_view().saturating_add(n42_h2_consensus::FUTURE_VIEW_WINDOW);
         for (_, mut arrived) in self.checks.far.due(now, |view| view > near) {
@@ -404,7 +551,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         for peer in self.checks.queue.take_resumed(now) {
             warn!(target: "n42.h2.node", %peer, "the paused peer's gossip is taken again");
-            self.transport.resume(peer);
+            if !self.checks.own.holds_paused(&peer) {
+                self.transport.resume(peer);
+            }
         }
     }
 
@@ -454,7 +603,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let back = self.checks.back.0.clone();
         if refused.is_some() || (check.is_none() && tc_check.is_none()) {
             let verdict = refused.or_else(|| (known.is_none()).then_some(MessageVerdict::Holds));
-            let _ = back.send(Checked { arrived, message, verdict, whole, high_tc: None, free: true, broken: false });
+            let _ = back.send(Checked { arrived, message, verdict, whole, high_tc: None, free: true, broken: false, own_look: false });
             return;
         }
         #[cfg(test)]
@@ -474,7 +623,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             let broken = checked.is_err();
             let (verdict, high_tc) = checked.unwrap_or_default();
             // A closed channel (shutdown) just ends it.
-            let _ = back.send(Checked { arrived, message, verdict, whole, high_tc, free: false, broken });
+            let _ = back.send(Checked { arrived, message, verdict, whole, high_tc, free: false, broken, own_look: false });
         });
     }
 
@@ -487,7 +636,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     pub(super) fn settle_check(&mut self, checked: Checked) {
-        let Checked { arrived, message, verdict, whole, high_tc, free, broken } = checked;
+        let Checked { arrived, message, verdict, whole, high_tc, free, broken, own_look } = checked;
+        if own_look {
+            return self.settle_own_look(arrived, &message, verdict);
+        }
         let (peer, id, subject) = (arrived.peer, arrived.id, arrived.subject);
         if broken {
             error!(target: "n42.h2.node", %peer, ?subject, "the check of a consensus message broke off; the message is lost");
@@ -496,7 +648,10 @@ impl<E: ExecutionLayer> H2Service<E> {
             for copy in self.checks.under_way.remove(&id).unwrap_or_default() {
                 self.give_back(copy);
             }
-            self.collect_floor_anew();
+            // What names this member's key was looked at before.
+            if self.engine.own_message_counts_above().is_none() {
+                self.collect_floor_anew();
+            }
             return self.start_checks();
         }
         let holds = verdict.is_none_or(|verdict| verdict == MessageVerdict::Holds);
@@ -748,6 +903,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// would not pause it again.
     pub(super) fn checks_of_connected(&mut self, peer: &PeerId) {
         self.checks.queue.pause_ended(peer);
+        self.checks.own.pause_ended(peer);
         self.transport.resume(*peer);
     }
 
@@ -759,6 +915,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// that one is lost: its messages are read after both.
     pub(super) fn forget_checks_of(&mut self, peer: &PeerId) {
         self.transport.resume(*peer);
+        self.checks.own.pause_ended(peer);
         // While this member abstains what waits stays and is checked, for a
         // floor has to cover it. It keeps the places and the budget of its
         // peer, or those all strangers share, so nothing is won by coming back.

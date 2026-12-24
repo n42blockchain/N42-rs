@@ -381,6 +381,11 @@ impl<T> CheckQueue<T> {
         }
     }
 
+    /// Whether this queue holds `peer` paused.
+    pub(crate) fn holds_paused(&self, peer: &PeerId) -> bool {
+        self.connections.get(peer).is_some_and(|connection| connection.paused)
+    }
+
     /// When [`Self::pop`] or [`Self::take_resumed`] is worth asking again
     /// though nothing arrives; `None` when nothing waits.
     pub(crate) fn wake_at(&self, now: Instant) -> Option<Instant> {

@@ -48,7 +48,7 @@ fn beside_a_tc(rig: &Rig, sender: u32, view: u64) -> n42_h2_wire::h2_v4::H2V4Env
     envelope
 }
 
-async fn end_of(rig: &mut Rig) -> VoteFloor {
+pub(super) async fn end_of(rig: &mut Rig) -> VoteFloor {
     steps_for(rig, Duration::from_secs(10), ended).await;
     *rig.svc.engine.vote_floor()
 }
@@ -1071,7 +1071,8 @@ async fn started_again(dir: &std::path::Path, keys: &[BlsSecretKey]) -> (Rig, cr
 /// The same with a floor in the command, or why that start is refused.
 pub(super) async fn started_with(dir: &std::path::Path, keys: &[BlsSecretKey], floor: Option<u64>) -> Result<(Rig, crate::persistence::StartPlan), crate::persistence::StoreError> {
     use crate::persistence::{checkpoint_from, ConsensusStore};
-    let store = ConsensusStore::open(dir)?;
+    let member = crate::persistence::StoreMember { key: keys[0].public_key(), tenure: 1, rotate_from: None, epoch_length: 0, profile1: true, only_validator: false };
+    let store = ConsensusStore::open(dir)?.for_member(member);
     let plan = store.check_start_rules(floor, crate::start_rules::ElHead::GENESIS)?;
     let held = store.load().expect("load");
     store.begin_start(&plan).expect("starts");
@@ -1293,7 +1294,7 @@ async fn a_journalled_block_above_the_entered_view_makes_the_next_start_abstain(
 
 /// Member 0 on a new store in `dir`, abstaining under the operator's floor of
 /// 32, with the commit of view 33 here.
-async fn ready_under_a_given_floor(dir: &std::path::Path) -> Rig {
+pub(super) async fn ready_under_a_given_floor(dir: &std::path::Path) -> Rig {
     let (mut rig, _) = super::view_report_tests::on_a_store(dir).await;
     rig.svc.engine.abstain_under_given_floor(32).expect("recorded");
     let (a, header, body) = block(1, ID.genesis_hash);
@@ -1315,25 +1316,6 @@ async fn a_commit_above_a_given_floor_ends_the_abstention() {
     assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Given { floor: 32, barred: false });
     assert_eq!(end_of(&mut rig).await, VoteFloor::At(34));
     assert_eq!(on_disk(dir.path()), (VoteFloorRecord::Set(34), Some(33)));
-}
-
-/// A message lost unchecked bars a given floor, on the disk too: the commit
-/// above it ends nothing, reports are collected, and their floor is not lower.
-#[tokio::test]
-async fn a_message_lost_unchecked_bars_a_given_floor() {
-    use crate::persistence::VoteFloorRecord;
-    let dir = tempfile::tempdir().expect("a dir");
-    let mut rig = ready_under_a_given_floor(dir.path()).await;
-    rig.svc = rig.svc.with_view_reports(false, false, true);
-    let peer = member(&mut rig);
-    rig.svc.checks.break_next = true;
-    let lost = beside_a_tc(&rig, 2, 47);
-    rig.svc.message_arrived(peer, Road::Direct, lost);
-    steps_for(&mut rig, Duration::from_millis(1_500), ended).await;
-    assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Abstaining);
-    assert!(rig.svc.view_reports.is_collecting());
-    assert_eq!(on_disk(dir.path()).0, VoteFloorRecord::Given { floor: 32, barred: true });
-    assert!(rig.svc.engine.take_collected_floor(10).expect("a floor") >= 32);
 }
 
 /// The write that bars a given floor fails: the member abstains without it all

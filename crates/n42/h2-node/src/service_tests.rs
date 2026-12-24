@@ -1341,6 +1341,9 @@ mod handover_tests;
 #[path = "service_own_key_tests.rs"]
 mod own_key_tests;
 
+#[path = "service_own_queue_tests.rs"]
+mod own_queue_tests;
+
 #[path = "service_vote_floor_tests.rs"]
 mod vote_floor_tests;
 

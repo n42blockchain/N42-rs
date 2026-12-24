@@ -74,6 +74,7 @@ use n42_h2_primitives::consensus::{ConsensusMessage, ViewNumber};
 use n42_h2_wire::h2_v4::encode_envelope;
 use serde::{Deserialize, Serialize};
 
+use super::message_check::MessageCheck;
 use super::quorum::ConsensusSigningProfile;
 use super::state_machine::ConsensusEngine;
 use super::vote_floor::VoteFloor;
@@ -384,8 +385,51 @@ impl ConsensusEngine {
         }
     }
 
-    /// Looks at `message`, whose signature and certificates hold, if it is one
-    /// of this key.
+    /// The highest view in which a message of this key is no news to a member
+    /// that waits under a floor given by an operator, or handed over; `None` for
+    /// any other member.
+    pub fn own_message_counts_above(&self) -> Option<ViewNumber> {
+        let (VoteFloor::Given(floor) | VoteFloor::Handed(floor)) = *self.vote_floor() else { return None };
+        let own = &self.entry.own_key;
+        own.watched.then(|| self.signed_on_record().max(own.covered_by(floor)))
+    }
+
+    /// Whether the index `sender` in `view` may be this member's key: it is its
+    /// own one, and no set known here gives it to another key in that view.
+    pub fn may_be_own_key(&self, sender: u32, view: ViewNumber) -> bool {
+        let known = self.epoch_manager.known_validator_set_for_view(view);
+        sender == self.my_index && known.is_none_or(|set| set.get_public_key(sender).ok() == Some(&self.secret_key.public_key()))
+    }
+
+    /// The check of the sender's signature alone in a message that names this
+    /// member ([`Self::may_be_own_key`]), under this member's key: whether the key
+    /// signed it, whatever stands beside the signature.
+    pub fn own_signature_check(&self, message: &ConsensusMessage) -> Option<MessageCheck> {
+        let (_, view, _, signature) = parts(message)?;
+        let names = signer_of(message).is_some_and(|sender| self.may_be_own_key(sender, view));
+        if !names || !matches!(self.signing_profile, ConsensusSigningProfile::H2V4(_)) {
+            return None;
+        }
+        let messages = self.signed_by_sender(message)?;
+        Some(MessageCheck::of_signature(self.signing_profile, self.secret_key.public_key(), signature.clone(), messages))
+    }
+
+    /// Whether the sender of `message` is this member's key, by the set of its
+    /// view.
+    pub(super) fn names_own_key(&self, message: &ConsensusMessage) -> bool {
+        parts(message).is_some_and(|(_, view, _, _)| {
+            signer_of(message).is_some_and(|sender| self.may_be_own_key(sender, view))
+                && self.epoch_manager.known_validator_set_for_view(view).is_some()
+        })
+    }
+
+    /// Takes a message whose signature by this key holds
+    /// ([`Self::own_signature_check`]). The certificates in it are not looked at.
+    pub fn note_own_message(&mut self, message: &ConsensusMessage) {
+        self.judge_own_message(message);
+    }
+
+    /// Looks at `message`, which this key has signed.
     pub(super) fn judge_own_message(&mut self, message: &ConsensusMessage) {
         if signer_of(message) != Some(self.my_index) || !self.entry.own_key.watched {
             return;
@@ -406,10 +450,6 @@ impl ConsensusEngine {
         let Some((kind, view, block_hash, signature)) = parts(message) else { return };
         // The index is the own one in the current set; the key decides.
         let key = self.secret_key.public_key();
-        let set = self.epoch_manager.known_validator_set_for_view(view);
-        if set.and_then(|set| set.get_public_key(self.my_index).ok()) != Some(&key) {
-            return;
-        }
         // A progress vote has the form of a vote and is none.
         if let (OwnKind::Vote, Some(block), true) = (kind, block_hash, self.vote_rules.progress_votes_allowed())
             && !self.signing_profile.verify_single(&key, &self.signing_profile.vote_message(view, block), signature)

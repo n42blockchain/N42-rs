@@ -277,7 +277,9 @@ impl ConsensusEngine {
     /// of this key is looked at also while the member signs
     /// ([`super::own_key`]).
     pub fn note_shown(&mut self, message: &ConsensusMessage, high_tc: Option<&TimeoutCertificate>) {
-        self.judge_own_message(message);
+        if self.names_own_key(message) {
+            self.judge_own_message(message);
+        }
         if !self.vote_floor().is_abstaining() {
             return;
         }

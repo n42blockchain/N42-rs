@@ -355,7 +355,7 @@ fn messages_of_others_are_not_looked_into() {
     assert_eq!((e.own_messages_seen(), log.state()), (0, None));
     e.secret_key = key(0x77);
     e.note_shown(&vote_of(&e, &sks, me, 50, B256::repeat_byte(0xD0)), None);
-    assert_eq!((e.own_messages_seen(), log.state()), (1, None));
+    assert_eq!((e.own_messages_seen(), log.state()), (0, None));
     // An engine that does not watch behaves as before.
     let (mut plain, sks, ..) = engine(me, true, VoteRules::PROFILE1);
     plain.note_shown(&vote_of(&plain, &sks, me, 50, B256::repeat_byte(0xD0)), None);

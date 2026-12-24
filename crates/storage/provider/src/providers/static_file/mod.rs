@@ -18,6 +18,10 @@ mod n42_sf;
 #[cfg(test)]
 mod writer_tests;
 
+// N42: a new static file whose `.conf` was not written before a kill.
+#[cfg(test)]
+mod n42_unfinished_tests;
+
 // N42: the transactions segment's write path, measured and tested on 0x50 transfers.
 mod n42_sf_tests;
 

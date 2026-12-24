@@ -83,6 +83,56 @@ pub const RECORD_FILE: &str = "fork-evidence.json";
 /// How often the halt's `error!` line is repeated.
 pub const HALT_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// What the `error!` line of a halted node begins with, at the halt, once a
+/// minute and at every start with the evidence file or its record there.
+pub const LINE_HALTED: &str = "SAFETY HALT:";
+
+/// What [`starts_halted`] begins with.
+pub const LINE_STARTS_HALTED: &str = "SAFETY HALT  :";
+
+/// What the sync importer's `error!` line begins with. The halt of the node
+/// follows it.
+pub const LINE_SYNC_HALTED: &str = "SYNC HALTED:";
+
+/// The record could not be written; the halt file is written all the same.
+pub const LINE_NO_RECORD: &str = "could not write the fork evidence";
+
+/// The halt is in memory alone.
+pub const LINE_NOT_PERSISTED: &str = "could not persist the safety halt's evidence";
+
+/// It still is.
+pub const LINE_STILL_NOT_PERSISTED: &str = "the safety halt's evidence still cannot be persisted";
+
+/// A later try has written it.
+pub const LINE_PERSISTED_NOW: &str = "the safety halt's evidence is persisted now";
+
+/// What versions up to 4f9115079 say in place of [`LINE_NOT_PERSISTED`]. No
+/// path here prints it.
+pub const LINE_NOT_WRITTEN: &str = "could not write the safety halt's evidence";
+
+/// Every text that shows in a log that the node was halted. The evidence file
+/// decides about a halt that stands; these are for one that no file shows: it
+/// was never written, or its files are gone.
+pub const HALT_LINES: [&str; 8] = [
+    LINE_HALTED,
+    LINE_STARTS_HALTED,
+    LINE_SYNC_HALTED,
+    LINE_NO_RECORD,
+    LINE_NOT_PERSISTED,
+    LINE_STILL_NOT_PERSISTED,
+    LINE_PERSISTED_NOW,
+    LINE_NOT_WRITTEN,
+];
+
+/// What a validator prints at a start with the evidence file at `path`, or its
+/// record beside it.
+pub fn starts_halted(path: &Path) -> String {
+    format!(
+        "{LINE_STARTS_HALTED} {} or {RECORD_FILE} present; this node will not vote, propose or import, also when one of them is moved",
+        path.display()
+    )
+}
+
 /// One side of the evidence: a block, its height when established, the
 /// commit QC behind it and the header held for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +166,11 @@ pub struct SafetyEvidence {
     pub halted_at_ms: u64,
 }
 
+/// Now, Unix milliseconds.
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 impl SafetyEvidence {
     /// The evidence of `halt`, found on `source`, with the headers
     /// `header_of` holds.
@@ -136,16 +191,13 @@ impl SafetyEvidence {
             .to_owned(),
             header: header_of(&c.hash),
         };
-        let halted_at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
         Self {
             reason: halt.kind.label().to_owned(),
             source: source.to_owned(),
             height: height.or(halt.first.number).or(halt.second.number),
             first: side(&halt.first),
             second: side(&halt.second),
-            halted_at_ms,
+            halted_at_ms: now_ms(),
         }
     }
 
@@ -242,7 +294,7 @@ pub fn record_path(path: &Path) -> PathBuf {
 }
 
 /// The extension of the temporary file [`persist`] renames over the evidence.
-const TMP_EXTENSION: &str = "json.tmp";
+pub(crate) const TMP_EXTENSION: &str = "json.tmp";
 
 /// Reads the evidence file: `None` when there is none, a halt otherwise
 /// (one that holds no evidence is a halt too, and a read that fails is
@@ -254,6 +306,15 @@ pub fn load(path: &Path) -> Option<SafetyHalt> {
     Some(match read(path)?.and_then(|bytes| parse::<SafetyEvidence>(path, &bytes)) {
         Ok(evidence) => SafetyHalt::Proven(Box::new(evidence)),
         Err(halt) => halt,
+    })
+}
+
+/// The file of the halt at the evidence file `path` whose read fails, with the
+/// error: whether the member is halted cannot be told then.
+pub fn not_read(path: &Path) -> Option<(PathBuf, String)> {
+    [path.to_owned(), record_path(path)].iter().find_map(|file| match read(file) {
+        Some(Err(SafetyHalt::NotRead { path, error })) => Some((path, error)),
+        _ => None,
     })
 }
 
@@ -281,12 +342,12 @@ pub(crate) fn is_missing(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
 }
 
-fn parse<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T, SafetyHalt> {
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T, SafetyHalt> {
     serde_json::from_slice(bytes).map_err(|err| SafetyHalt::Unreadable { path: path.to_owned(), error: err.to_string() })
 }
 
 /// The bytes at `path`, `None` when neither it nor its temporary file is there.
-fn read(path: &Path) -> Option<Result<Vec<u8>, SafetyHalt>> {
+pub(crate) fn read(path: &Path) -> Option<Result<Vec<u8>, SafetyHalt>> {
     Some(match std::fs::read(path) {
         Ok(bytes) => Ok(bytes),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -365,26 +426,33 @@ fn parent_dir(path: &Path) -> &Path {
 
 /// `bytes` to `tmp`, synced, renamed over `path`, the directory (created
 /// if missing) synced.
-fn write_durably(
+pub(crate) fn write_durably(
     path: &Path,
     tmp: &Path,
     bytes: &[u8],
     sync_dir: impl Fn(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    std::fs::create_dir_all(parent_dir(path))?;
+    begin_write(tmp, bytes)?;
+    end_write(path, tmp, sync_dir)
+}
+
+/// The first half of [`write_durably`]: `bytes` to `tmp`, synced.
+pub(crate) fn begin_write(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let dir = parent_dir(path);
-    std::fs::create_dir_all(dir)?;
-    {
-        let mut file = std::fs::File::create(tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
+    let mut file = std::fs::File::create(tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// The second half: `tmp` renamed over `path`, the directory synced.
+pub(crate) fn end_write(path: &Path, tmp: &Path, sync_dir: impl Fn(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
     std::fs::rename(tmp, path)?;
-    sync_dir(dir)
+    sync_dir(parent_dir(path))
 }
 
 /// Syncs a directory, so a rename in it survives a power loss.
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 

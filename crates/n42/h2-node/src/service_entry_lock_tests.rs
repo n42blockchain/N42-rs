@@ -783,6 +783,29 @@ impl std::io::Write for Log {
     }
 }
 
+/// Records what is logged on this thread for as long as it lives.
+pub(super) struct Recording {
+    log: Log,
+    _guard: tracing::subscriber::DefaultGuard,
+    _second: tracing::Dispatch,
+}
+
+impl Recording {
+    pub(super) fn start() -> Self {
+        // A second subscriber alive, for the reason below.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        Self { log, _guard: tracing::subscriber::set_default(subscriber), _second }
+    }
+
+    /// What was logged since the last call.
+    pub(super) fn take(&self) -> String {
+        String::from_utf8(std::mem::take(&mut *self.log.0.lock().expect("the log"))).expect("utf-8")
+    }
+}
+
 /// The end of the wish names the refusal it was given. A block whose parent
 /// lost its height never reached the execution layer, and the log must not
 /// say that the layer called it INVALID.

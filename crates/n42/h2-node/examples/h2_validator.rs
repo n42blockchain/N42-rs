@@ -1112,8 +1112,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // rule): read at start, written at every commit.
             service = service.with_committed_head_file(n42_h2_consensus::committed_head_marker::marker_path(std::path::Path::new(dir)));
             if service.safety_halt().is_some() {
-                println!("SAFETY HALT  : {} or {} present; this node will not vote, propose or import, also when one of them is moved",
-                    path.display(), n42_h2_node::safety_halt::RECORD_FILE);
+                println!("{}", n42_h2_node::safety_halt::starts_halted(&path));
             }
         }
         // Observed equivocations (E15): the signed pairs, kept in the datadir.

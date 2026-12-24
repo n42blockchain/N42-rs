@@ -70,6 +70,7 @@ use n42_h2_wire::{H2Message, H2V4Envelope};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
+use crate::safety_halt::{LINE_HALTED, LINE_NOT_PERSISTED, LINE_NO_RECORD, LINE_PERSISTED_NOW, LINE_STILL_NOT_PERSISTED, LINE_SYNC_HALTED};
 use crate::sync_anchor::{AnchorBuffer, Buffered, SyncAnchorMode};
 
 /// Decides what a leader proposes for a view, given the view number and the
@@ -2897,7 +2898,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let (Some(SafetyHalt::Unreadable { path, error }), None) = (&halt, &record)
             && let Err(err) = crate::safety_halt::persist_unreadable(&record_file, &self.halt_holder(), path, error)
         {
-            error!(target: "n42.h2.node", path = %record_file.display(), %err, "could not write the fork evidence; this node is halted. Operator: move nothing in its datadir and report (R10)");
+            error!(target: "n42.h2.node", path = %record_file.display(), %err, "{LINE_NO_RECORD}; this node is halted. Operator: move nothing in its datadir and report (R10)");
         }
         let found = match (halt, record) {
             (Some(halt @ SafetyHalt::Proven(_)), _) => Some(halt),
@@ -3042,7 +3043,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     info!(target: "n42.h2.node", path = %file.display(), failures, "the fork evidence is written");
                 }
                 Err(err) => error!(target: "n42.h2.node", path = %file.display(), %err, failures = failures + 1,
-                    "could not write the fork evidence; this node is halted and signs nothing, the halt file is written all the same and this write tried again. Operator: do not restart this validator, move nothing in its datadir, copy the log and report (R10)"),
+                    "{LINE_NO_RECORD}; this node is halted and signs nothing, the halt file is written all the same and this write tried again. Operator: do not restart this validator, move nothing in its datadir, copy the log and report (R10)"),
             }
         }
         if pending.halt {
@@ -3051,13 +3052,13 @@ impl<E: ExecutionLayer> H2Service<E> {
                     pending.halt = false;
                     if failures > 0 {
                         info!(target: "n42.h2.node", path = %path.display(), failures,
-                            "the safety halt's evidence is persisted now; the node stays halted");
+                            "{LINE_PERSISTED_NOW}; the node stays halted");
                     }
                 }
                 Err(err) if failures == 0 => error!(target: "n42.h2.node", path = %path.display(), %err,
-                    "could not persist the safety halt's evidence; halted in memory, never signing, retrying the write. Operator: do not restart this validator; fix the datadir's disk, copy the log and report (R10)"),
+                    "{LINE_NOT_PERSISTED}; halted in memory, never signing, retrying the write. Operator: do not restart this validator; fix the datadir's disk, copy the log and report (R10)"),
                 Err(err) => error!(target: "n42.h2.node", path = %path.display(), %err, failures = failures + 1,
-                    "the safety halt's evidence still cannot be persisted; halted in memory, never signing. Operator: do not restart this validator; copy the log and report (R10)"),
+                    "{LINE_STILL_NOT_PERSISTED}; halted in memory, never signing. Operator: do not restart this validator; copy the log and report (R10)"),
             }
         }
         if pending.record || pending.halt {
@@ -3130,7 +3131,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 second_origin = %e.second.origin,
                 evidence = ?file,
                 ?record,
-                "SAFETY HALT: verified commit certificates contradict this node's committed chain (sync standard 3.3). \
+                "{LINE_HALTED} verified commit certificates contradict this node's committed chain (sync standard 3.3). \
                  This node no longer votes, proposes, imports or commits; it serves what it committed. Operator: stop \
                  every member, seal the directories as they are (delete and move nothing, put no older copy back, start \
                  this key on no other directory) and report. Moving the halt file does not free this member: \
@@ -3141,14 +3142,14 @@ impl<E: ExecutionLayer> H2Service<E> {
                 target: "n42.h2.node",
                 path = %path.display(),
                 %error,
-                "SAFETY HALT: a safety-halt evidence file is present but cannot be read; this node stays halted \
+                "{LINE_HALTED} a safety-halt evidence file is present but cannot be read; this node stays halted \
                  (fail closed). Operator: treat it as the halt it stands for (docs/OPERATOR_FAULTS.md, section 11)"
             ),
             Some(crate::safety_halt::SafetyHalt::Foreign { path, error }) => error!(
                 target: "n42.h2.node",
                 path = %path.display(),
                 %error,
-                "SAFETY HALT: the fork evidence in this directory is of another chain or validator; this node stays \
+                "{LINE_HALTED} the fork evidence in this directory is of another chain or validator; this node stays \
                  halted (fail closed). Operator: seal the directory as it is and report how the file came here \
                  (docs/OPERATOR_FAULTS.md, section 11)"
             ),
@@ -8544,7 +8545,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             second_qc_view = second.qc.view,
             second_qc_names = %second.qc.block_hash,
             second_origin = ?second.origin,
-            "SYNC HALTED: two verified certificates contradict each other (sync standard 3.3); the sync importer executes and reorgs nothing more and the node enters the safety halt; operator action needed"
+            "{LINE_SYNC_HALTED} two verified certificates contradict each other (sync standard 3.3); the sync importer executes and reorgs nothing more and the node enters the safety halt; operator action needed"
         );
         metrics::gauge!(crate::sync_safety::METRIC_SYNC_HALTED, "reason" => halt.kind.label()).set(1.0);
         if halt.kind == crate::sync_safety::HaltKind::Equivocation {

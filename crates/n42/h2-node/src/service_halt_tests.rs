@@ -310,6 +310,80 @@ async fn a_safety_halt_that_cannot_be_persisted_stays_halted_and_retries_the_wri
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Each line by which a log shows a halt is printed by its path.
+#[tokio::test]
+async fn every_line_that_shows_a_halt_is_printed() {
+    use crate::safety_halt::{
+        starts_halted, HALT_LINES, LINE_HALTED, LINE_NOT_PERSISTED, LINE_NOT_WRITTEN, LINE_PERSISTED_NOW, LINE_STARTS_HALTED,
+        LINE_NO_RECORD, LINE_STILL_NOT_PERSISTED, LINE_SYNC_HALTED,
+    };
+    static DISK_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    fn persist(path: &std::path::Path, evidence: &crate::safety_halt::SafetyEvidence) -> std::io::Result<()> {
+        if DISK_OK.load(std::sync::atomic::Ordering::SeqCst) {
+            crate::safety_halt::persist(path, evidence)
+        } else {
+            Err(std::io::Error::other("injected"))
+        }
+    }
+    fn persist_record(path: &std::path::Path, record: &crate::safety_halt::ForkRecord) -> std::io::Result<()> {
+        if DISK_OK.load(std::sync::atomic::Ordering::SeqCst) {
+            crate::safety_halt::persist_record(path, record)
+        } else {
+            Err(std::io::Error::other("injected"))
+        }
+    }
+    let (mut rig, _) = committed_rig().await;
+    let dir = scratch("lines");
+    let path = crate::safety_halt::evidence_path(&dir);
+    rig.svc = rig
+        .svc
+        .with_safety_halt_file(path.clone())
+        .with_safety_halt_persist_for_tests(persist)
+        .with_fork_record_persist_for_tests(persist_record)
+        .with_halt_persist_retry_for_tests(Duration::ZERO);
+    let certified = |byte| crate::sync_safety::Certified {
+        hash: B256::repeat_byte(byte),
+        number: Some(1),
+        qc: QuorumCertificate { view: 5, ..QuorumCertificate::genesis() },
+        origin: crate::sync_safety::Origin::Committed,
+    };
+    let halt = crate::sync_safety::SyncHalt {
+        kind: crate::sync_safety::HaltKind::Conflict,
+        first: certified(1),
+        second: certified(2),
+    };
+    let log = super::entry_lock_tests::Recording::start();
+    let mut printed = Vec::new();
+    let mut shows = |text: String, lines: &[&'static str]| {
+        for line in lines {
+            assert!(text.contains(line), "{line:?} is not in {text}");
+            printed.push(*line);
+        }
+    };
+    rig.svc.halt_sync(halt, &mut Vec::new());
+    shows(log.take(), &[LINE_SYNC_HALTED, LINE_NO_RECORD, LINE_NOT_PERSISTED, LINE_HALTED]);
+    rig.svc.retry_halt_persist();
+    shows(log.take(), &[LINE_STILL_NOT_PERSISTED]);
+    DISK_OK.store(true, std::sync::atomic::Ordering::SeqCst);
+    rig.svc.retry_halt_persist();
+    shows(log.take(), &[LINE_PERSISTED_NOW]);
+    // A start with the file, and one with a file that cannot be read.
+    for _ in 0..2 {
+        assert!(node(4, 0, None).await.svc.with_safety_halt_file(path.clone()).safety_halt().is_some());
+        shows(log.take(), &[LINE_HALTED]);
+        std::fs::write(&path, b"{ not json").expect("written");
+    }
+    shows(starts_halted(&path), &[LINE_STARTS_HALTED]);
+    // The line of version 4f9115079, as it stands in a log.
+    let sample = "2026-12-22T23:46:17.000000Z ERROR n42.h2.node: could not write the safety halt's evidence; the halt holds until this \
+                  process ends path=/data/x/safety-halt.json err=No space left on device (os error 28)";
+    shows(sample.to_owned(), &[LINE_NOT_WRITTEN]);
+    for line in HALT_LINES {
+        assert!(printed.contains(&line), "{line:?} has no path here");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Follow-up 2 at start: a datadir where no halt could be persisted (here
 /// a directory sits where the write has to rename its file to) makes the
 /// node refuse to run -- its first step is a fatal stop, before any vote. A

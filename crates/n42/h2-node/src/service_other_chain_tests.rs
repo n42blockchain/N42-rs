@@ -2640,6 +2640,10 @@ async fn a_late_answer_of_the_layer_lets_the_vote_go() {
     let Gap { mut rig, dir, .. } = asking("late-answer", Duration::from_millis(20)).await;
     let open = |rig: &Rig| rig.svc.layer_asked.as_ref().map(|asked| asked.task.id());
     let first = open(&rig);
+    rig.svc.committed_head_looked = Some(std::time::Instant::now());
+    let reads = rig.el.block_reads();
+    rig.svc.fill_committed_head_links().await;
+    assert!(rig.el.block_reads() <= reads + 1, "no header is read beside the question");
     // As after a header that came meanwhile.
     rig.svc.committed_head_held = None;
     within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");

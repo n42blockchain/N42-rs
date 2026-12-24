@@ -1036,6 +1036,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             };
             let header = match self.block_headers.get(&missing).cloned() {
                 Some(header) => Some(header),
+                // The question that is open brings it with the others, compared
+                // once, or shows that it is not needed.
+                None if self.layer_asked.is_some() && self.layer_cut.is_none() => return,
                 // Slow: the rest is read with the next look.
                 None if self.headers_read.is_some_and(|at| at.elapsed() < LOOK_EVERY) => return,
                 None => {

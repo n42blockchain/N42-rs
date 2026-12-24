@@ -183,3 +183,65 @@ fn a_refused_start_makes_no_network_key_and_asks_for_no_port() {
     assert!(other.text().contains("is in use (last holder"), "{}", other.text());
     assert_eq!(files(&dir), before, "nothing but the lock");
 }
+
+/// An execution layer at height 0 that answers every other call on `el` with
+/// an empty result.
+fn answer(el: TcpListener) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let serve = |mut stream: std::net::TcpStream| -> std::io::Result<()> {
+        let mut calls = BufReader::new(stream.try_clone()?);
+        loop {
+            let (mut line, mut length) = (String::new(), 0);
+            while calls.read_line(&mut line)? > 0 && !line.trim().is_empty() {
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+                line.clear();
+            }
+            if length == 0 {
+                return Ok(());
+            }
+            let mut body = vec![0; length];
+            calls.read_exact(&mut body)?;
+            let call: serde_json::Value = serde_json::from_slice(&body)?;
+            let result = match call["method"].as_str() {
+                Some("eth_blockNumber") => "0x0".into(),
+                Some("eth_getBlockByNumber") if call["params"][0] == "0x0" => serde_json::to_value(n42_h2_el_rpc::engine::RpcBlock::default())?,
+                _ => serde_json::Value::Null,
+            };
+            let said = serde_json::json!({ "jsonrpc": "2.0", "id": call["id"], "result": result }).to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{said}", said.len())?;
+        }
+    };
+    std::thread::spawn(move || {
+        for stream in el.incoming().flatten() {
+            std::thread::spawn(move || serve(stream));
+        }
+    });
+}
+
+/// A halt file that cannot be read ends the start with exit code 5 before
+/// the loop runs, and neither file is written.
+#[test]
+fn a_start_with_an_unread_halt_file_ends_before_it_runs() {
+    let work = tempfile::tempdir().expect("a dir");
+    let el = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let halt = work.path().join("consensus/safety-halt.json");
+    // The read of a directory fails.
+    std::fs::create_dir_all(&halt).expect("in its place");
+    let mut validator = Validator::start(work.path(), "refused", &el);
+    answer(el);
+    let end = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = validator.child.try_wait().expect("a child") {
+            break status;
+        }
+        assert!(Instant::now() < end, "it runs: {}", validator.text());
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let text = validator.text();
+    assert_eq!(status.code(), Some(5), "{text}");
+    assert!(text.contains("FATAL safety_halt_not_read"), "{text}");
+    assert!(!text.contains("running…"), "{text}");
+    assert!(halt.is_dir() && !work.path().join("consensus/fork-evidence.json").exists(), "nothing is written");
+}

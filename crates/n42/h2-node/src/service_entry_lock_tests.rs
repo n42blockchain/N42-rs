@@ -61,6 +61,14 @@ impl Default for Found {
 /// certificates, the anchor step (no anchor file), the block journal's
 /// replay. Returns the rig, B's hash and the lock's view after the restart.
 async fn restart(found: Found) -> (Rig, B256, u64) {
+    let (mut rig, b) = before_the_replay(found).await;
+    within(rig.svc.restore_block_journal()).await.expect("restore");
+    let lock = rig.svc.engine.locked_qc().view;
+    (rig, b, lock)
+}
+
+/// [`restart`] up to the block journal's replay.
+async fn before_the_replay(found: Found) -> (Rig, B256) {
     let dir = tempfile::tempdir().expect("a dir");
     let (a, header_a, body_a) = block(1, ID.genesis_hash);
     let (b, header_b, body_b) = block(2, a);
@@ -148,9 +156,40 @@ async fn restart(found: Found) -> (Rig, B256, u64) {
             persisted
         }
     }));
-    within(rig.svc.restore_block_journal()).await.expect("restore");
-    let lock = rig.svc.engine.locked_qc().view;
-    (rig, b, lock)
+    (rig, b)
+}
+
+/// A halt file that cannot be read refuses the start before the journal's
+/// replay: no block goes to the execution layer and the lock stays.
+#[tokio::test]
+async fn a_start_refused_for_an_unread_halt_file_replays_no_journalled_block() {
+    use n42_h2_execution::ElCall;
+    for refused in [false, true] {
+        let (mut rig, _) = before_the_replay(Found { journalled: &[1, 2], ..Found::default() }).await;
+        let halt = tempfile::tempdir().expect("a dir");
+        let path = crate::safety_halt::evidence_path(halt.path());
+        if refused {
+            // The read of a directory fails.
+            std::fs::create_dir(&path).expect("in its place");
+        }
+        rig.svc = rig.svc.with_safety_halt_file(path);
+        assert_eq!(rig.svc.check_start().is_err(), refused);
+        let replayed = within(rig.svc.restore_block_journal()).await;
+        let told = rig.el.calls().iter().any(|call| matches!(call,
+            ElCall::NewPayload(_) | ElCall::NewPayloadBody(_) | ElCall::ForkchoiceUpdated(_)));
+        assert_eq!(told, !refused, "{:?}", rig.el.calls());
+        assert_eq!(rig.svc.engine.locked_qc().view, if refused { LOCK } else { ENTRY });
+        if !refused {
+            assert_eq!(replayed.expect("replayed"), 2);
+            continue;
+        }
+        let reason = |told: Result<(), crate::ServiceError>| match told {
+            Err(crate::ServiceError::Fatal { reason, .. }) => reason,
+            told => panic!("{told:?}"),
+        };
+        assert_eq!(reason(replayed.map(|_| ())), crate::service::SAFETY_HALT_NOT_READ);
+        assert_eq!(reason(rig.svc.step().await.map(|_| ())), crate::service::SAFETY_HALT_NOT_READ);
+    }
 }
 
 /// Probe R2, the durable form.

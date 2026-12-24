@@ -2892,6 +2892,18 @@ impl<E: ExecutionLayer> H2Service<E> {
         self
     }
 
+    /// The fault for which this node refuses to run, when one was found by now:
+    /// after [`Self::with_safety_halt_file`] that the halt's files cannot be
+    /// read or written. A caller ends here, before it reads the block journal or
+    /// tells the execution layer anything; [`Self::restore_block_journal`] and
+    /// [`Self::step`] return the same fault.
+    pub fn check_start(&self) -> Result<(), ServiceError> {
+        match &self.fatal {
+            Some((reason, detail)) => Err(ServiceError::Fatal { reason, detail: detail.clone() }),
+            None => Ok(()),
+        }
+    }
+
     /// The chain and the validator a halt of this node belongs to.
     fn halt_holder(&self) -> crate::safety_halt::Holder {
         crate::safety_halt::Holder {
@@ -10133,12 +10145,11 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// A block that does not import stops the replay: those above it
     /// descend from it. Last, the lock is raised to the journalled entry
     /// certificate's QC when its block proves held here
-    /// (`Self::lock_from_held_entry`).
+    /// (`Self::lock_from_held_entry`). A start that is refused
+    /// ([`Self::check_start`]) replays nothing.
     pub async fn restore_block_journal(&mut self) -> Result<usize, ServiceError> {
         self.check_restored_commit();
-        if let Some((reason, detail)) = self.fatal.clone().filter(|(reason, _)| *reason == RESTORED_COMMIT_CORRUPT) {
-            return Err(ServiceError::Fatal { reason, detail });
-        }
+        self.check_start()?;
         let Some(journal) = self.block_journal.as_ref() else { return Ok(0) };
         let entries = journal
             .entries()

@@ -98,6 +98,16 @@ const CORRUPT_STATE_EXIT_CODE: i32 = 4;
 /// datadir at start: it refuses to start. Never restart on it.
 const HALT_UNWRITABLE_EXIT_CODE: i32 = 5;
 
+/// Ends the process on a fatal fault, with the exit code that belongs to it.
+fn end_on_fault(reason: &str, detail: &str) -> ! {
+    eprintln!("FATAL {reason}: {detail}; stopping (see docs/OPERATOR_FAULTS.md)");
+    std::process::exit(match reason {
+        n42_h2_node::service::RESTORED_COMMIT_CORRUPT => CORRUPT_STATE_EXIT_CODE,
+        n42_h2_node::service::SAFETY_HALT_UNWRITABLE | n42_h2_node::service::SAFETY_HALT_NOT_READ => HALT_UNWRITABLE_EXIT_CODE,
+        _ => FATAL_EXIT_CODE,
+    })
+}
+
 /// Withdraws the profile's knobs that need a genesis feature the chain does
 /// not enable (`n42_env::profile::reconcile`); called once, as soon as the
 /// chain is known, before any of them is read.
@@ -1086,6 +1096,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(HALT_UNWRITABLE_EXIT_CODE);
             }
             service = service.with_safety_halt_file(path.clone());
+            // A start that is refused ends here: the block journal is not
+            // replayed and the execution layer is told nothing.
+            if let Err(n42_h2_node::ServiceError::Fatal { reason, detail }) = service.check_start() {
+                end_on_fault(reason, &detail);
+            }
             // The committed-head marker (Profile 1's committed-head vote
             // rule): read at start, written at every commit.
             service = service.with_committed_head_file(n42_h2_consensus::committed_head_marker::marker_path(std::path::Path::new(dir)));
@@ -1336,12 +1351,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // voting. Exit non-zero so the supervisor (systemd,
                 // `fleet7.sh roll`) restarts it; the vote log replays then.
                 Err(n42_h2_node::ServiceError::Fatal { reason, detail }) => {
-                    eprintln!("FATAL {reason}: {detail}; stopping (see docs/OPERATOR_FAULTS.md)");
-                    std::process::exit(match reason {
-                        n42_h2_node::service::RESTORED_COMMIT_CORRUPT => CORRUPT_STATE_EXIT_CODE,
-                        n42_h2_node::service::SAFETY_HALT_UNWRITABLE | n42_h2_node::service::SAFETY_HALT_NOT_READ => HALT_UNWRITABLE_EXIT_CODE,
-                        _ => FATAL_EXIT_CODE,
-                    });
+                    end_on_fault(reason, &detail)
                 }
                 Err(err) => return Err(err.into()),
             };

@@ -35,8 +35,8 @@ use n42_h2_net::BlockChunk;
 use n42_h2_primitives::consensus::{EntryCertificate, QuorumCertificate};
 
 use super::format::{
-    decode_qc, encode, encode_qc, max_block_file_bytes, BlockEntry, ChainPart, CommitEntry, LockBlock, LockEntry, RecordHash,
-    SignedParts, FILE_NAME, FORMAT, MAX_BLOCKS, MAX_TOTAL_BLOCK_BYTES, VERSION,
+    decode_qc, encode, encode_qc, max_block_file_bytes, BlockEntry, ChainPart, CommitEntry, HaltedOn, LockBlock, LockEntry,
+    RecordHash, SignedParts, FILE_NAME, FORMAT, MAX_BLOCKS, MAX_TOTAL_BLOCK_BYTES, VERSION,
 };
 use super::holders::{check_unused, Unused};
 use super::verify::check_body;
@@ -79,6 +79,21 @@ pub struct Exported {
 /// Writes the handover file of the sealed directory `dir` into the new
 /// directory `out`. `logs` are all logs of `dir`, from its first start on.
 pub fn export(dir: &Path, out: &Path, member: &Member, logs: &[PathBuf], now: u64) -> Result<Exported, HandoverError> {
+    export_halted(dir, out, member, logs, now, None)
+}
+
+/// [`export`] of a member that has halted on the committed block `halted_on`, which
+/// its execution layer refused. The block is given by the operator, from the
+/// written word that allows it, and has to be the one on record. The file names it
+/// with its height, and the new directory goes on in the halt.
+pub fn export_halted(
+    dir: &Path,
+    out: &Path,
+    member: &Member,
+    logs: &[PathBuf],
+    now: u64,
+    halted_on: Option<B256>,
+) -> Result<Exported, HandoverError> {
     let dir = &std::fs::canonicalize(dir).map_err(io(dir))?;
     let mut notes = Vec::new();
     // Who uses it, by name, and then that nobody can begin to.
@@ -129,13 +144,21 @@ pub fn export(dir: &Path, out: &Path, member: &Member, logs: &[PathBuf], now: u6
     if halts.safety {
         return not_whole("the member halted on a safety violation, and the directory holds its evidence".to_owned());
     }
-    if halts.execution {
-        return not_whole(format!(
-            "the member halted on a committed block that its execution layer refused, and the directory holds the record of it ({}, {})",
-            crate::execution_halt::HALT_FILE,
-            crate::execution_halt::RECORD_FILE
-        ));
-    }
+    let execution_halt = match (halts.execution, halted_on) {
+        (false, None) => None,
+        (false, Some(block)) => {
+            return not_whole(format!("block {block} is given as the one the member halted on, and the directory holds no such halt"))
+        }
+        (true, None) => {
+            return not_whole(format!(
+                "the member halted on a committed block that its execution layer refused, and the directory holds the record of it ({}, {}). \
+                 On the coordinator's written word it may be exported with that block named",
+                crate::execution_halt::HALT_FILE,
+                crate::execution_halt::RECORD_FILE
+            ))
+        }
+        (true, Some(block)) => Some(refused_block(dir, member, block)?),
+    };
     if halts.own_key {
         return not_whole("the member halted on messages of its own key from elsewhere".to_owned());
     }
@@ -231,6 +254,7 @@ pub fn export(dir: &Path, out: &Path, member: &Member, logs: &[PathBuf], now: u6
         lock_block,
         chain,
         blocks: entries,
+        execution_halt,
         created_at: now,
         client: CLIENT.to_owned(),
         tool_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -267,6 +291,23 @@ pub fn export(dir: &Path, out: &Path, member: &Member, logs: &[PathBuf], now: u6
     std::fs::rename(&part, &path).map_err(io(&path))?;
     made.keep()?;
     Ok(Exported { path, file, notes })
+}
+
+/// The block of the execution halt in `dir`, which is `given` and has a height.
+fn refused_block(dir: &Path, member: &Member, given: B256) -> Result<HaltedOn, HandoverError> {
+    let not_whole = |reason: String| HandoverError::NotWhole(reason);
+    let holder = crate::safety_halt::Holder {
+        chain_id: member.identity.chain_id,
+        genesis_hash: member.identity.genesis_hash,
+        validator: alloy_primitives::hex::encode(member.public_key()?.to_bytes()),
+    };
+    let refused = crate::execution_halt::refused(dir, &holder)
+        .map_err(|why| not_whole(format!("the member halted on a committed block, and the record does not name it: {why}")))?;
+    if refused.block != given {
+        return Err(not_whole(format!("the member halted on block {}, not on {given}", refused.block)));
+    }
+    let height = refused.number.ok_or_else(|| not_whole(format!("the member halted on block {given}, whose height is not on record")))?;
+    Ok(HaltedOn { block: given, height })
 }
 
 /// The second look at the sealed directory `dir`, directly before the new

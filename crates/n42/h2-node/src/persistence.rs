@@ -272,7 +272,7 @@ fn write_own_key(dir: &Path, record: &OwnKeyRecord) -> Result<(), StoreError> {
 
 /// The files that hold what this key signed and what it is bound by. The
 /// block journal is not one of them: it is checked block by block.
-pub(crate) const RECORD_FILES: [&str; 9] = [
+pub(crate) const RECORD_FILES: [&str; 11] = [
     VOTE_LOG_FILE,
     CHECKPOINT_FILE,
     VOTE_FLOOR_FILE,
@@ -282,6 +282,8 @@ pub(crate) const RECORD_FILES: [&str; 9] = [
     FIRST_COMMIT_FILE,
     HANDOVER_START_FILE,
     OWN_KEY_FILE,
+    crate::execution_halt::HALT_FILE,
+    crate::execution_halt::RECORD_FILE,
 ];
 
 /// How far a start with a handover file has come.
@@ -882,6 +884,8 @@ pub(crate) struct HandoverUse {
     pub(crate) token: B256,
     /// The floor of the command.
     pub(crate) floor: u64,
+    /// The execution halt of the member that gave the file.
+    pub(crate) halt: Option<crate::handover::halt::TakenHalt>,
 }
 
 /// A start that was not refused, before anything is written
@@ -1080,22 +1084,18 @@ impl StartPlan {
         // a refused commit can end, so what is heard meanwhile is kept.
         if halt.own_key.is_some() {
             engine.watch_own_key(halt.own_key.clone(), None);
+        } else if halt.execution && !halt.safety {
+            self.listen_while_halted(engine);
         }
         engine.abstain_without_floor();
         if halt.safety {
             engine.halt_voting("commit_conflict");
-        } else if halt.execution && !halt.safety {
-            self.listen_while_halted(engine);
         } else if halt.execution {
             engine.halt_voting(crate::execution_halt::REASON);
         }
         true
     }
 
-    /// The least floor a collected one is raised to.
-    pub fn least_floor(&self) -> u64 {
-        self.evidence.least_floor(self.el)
-    }
     /// Has the engine of a member that starts halted look at messages of its own
     /// key all the same: above everything this directory names where its record
     /// would let it sign, and by its floor where it abstains.
@@ -1111,6 +1111,10 @@ impl StartPlan {
         }
     }
 
+    /// The least floor a collected one is raised to.
+    pub fn least_floor(&self) -> u64 {
+        self.evidence.least_floor(self.el)
+    }
 }
 
 impl ConsensusStore {
@@ -1199,8 +1203,8 @@ impl ConsensusStore {
     }
 
     /// Notes here that this directory takes the handover file, before anything
-    /// else: file, token and the floor of the command. A higher floor goes to
-    /// the disk first, a lower one never.
+    /// else but the halt that came with it: file, token and the floor of the
+    /// command. A higher floor goes to the disk first, a lower one never.
     fn begin_handover(&self, take: &HandoverUse) -> Result<(), StoreError> {
         let HandoverUse { file, token, floor, .. } = *take;
         let here = self.handover_mark()?;
@@ -1209,6 +1213,9 @@ impl ConsensusStore {
             return Err(io(&self.dir)(std::io::Error::other("this directory took another handover file, or this one with a higher floor")));
         }
         let mark = HandoverMark { floor, ..begun };
+        if let Some(halt) = &take.halt {
+            halt.take(&self.dir).map_err(io(&self.dir))?;
+        }
         if here == Some(mark) { Ok(()) } else { write_handover_mark(&self.dir, mark) }
     }
 

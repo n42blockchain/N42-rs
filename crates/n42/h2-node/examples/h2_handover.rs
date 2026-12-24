@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! h2_handover export --chain <genesis.json> --index <i> --datadir <sealed dir> \
-//!     --log <file> [--log <file> ...] --out <new dir>
+//!     --log <file> [--log <file> ...] --out <new dir> [--execution-halt <block hash>]
 //! h2_handover check --chain <genesis.json> --index <i> --file <handover.json> \
 //!     [--vote-floor <view>] [--qc <hex>]
 //! h2_handover second-look --file <handover.json> --datadir <sealed dir>
@@ -14,7 +14,10 @@
 //! `export` runs after the member's last stop. It only reads `--datadir`, but for
 //! the mark `handed-over`, after which that directory is never started again, and
 //! needs all logs of that directory from its first start on. Made again, it gives
-//! the same file or none, and none once a start has taken the file. `check` is
+//! the same file or none, and none once a start has taken the file. A member that
+//! has halted on a committed block, which its execution layer refused, is exported
+//! only with `--execution-halt` and that block, on the coordinator's written word;
+//! the new directory goes on in the halt. `check` is
 //! what a start will check. `second-look` compares the sealed directory with the
 //! file, as the new member's start does by itself. Both hold the locks of the
 //! sealed directory while they run, as a member does, and are refused while
@@ -25,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use n42_h2_consensus::protocol::quorum::ConsensusSigningProfile;
 use n42_h2_consensus::ValidatorSet;
-use n42_h2_node::handover::{export, second_look, Handover, Member};
+use n42_h2_node::handover::{export_halted, second_look, Handover, Member};
 use n42_h2_primitives::consensus::H2V4ChainIdentity;
 
 type Error = Box<dyn std::error::Error>;
@@ -67,6 +70,7 @@ struct Args {
     logs: Vec<PathBuf>,
     vote_floor: Option<u64>,
     qc: Option<String>,
+    execution_halt: Option<alloy_primitives::B256>,
 }
 
 fn main() -> Result<(), Error> {
@@ -83,6 +87,7 @@ fn main() -> Result<(), Error> {
             "--file" => given.file.replace(value.into()).is_some(),
             "--vote-floor" => given.vote_floor.replace(value.parse()?).is_some(),
             "--qc" => given.qc.replace(value).is_some(),
+            "--execution-halt" => given.execution_halt.replace(value.parse()?).is_some(),
             "--log" => {
                 given.logs.push(value.into());
                 false
@@ -100,12 +105,15 @@ fn main() -> Result<(), Error> {
         "export" => {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
             let out: &Path = given.out.as_deref().ok_or("--out is required")?;
-            let exported = export(datadir()?, out, &own()?, &given.logs, now).map_err(|err| format!("REFUSED: {err}"))?;
+            let exported = export_halted(datadir()?, out, &own()?, &given.logs, now, given.execution_halt).map_err(|err| format!("REFUSED: {err}"))?;
             println!("file         : {}", exported.path.display());
             println!("member       : {} {}", exported.file.member_index, exported.file.public_key);
             println!("signed up to : {}", exported.file.signed_up_to);
             println!("lock         : view {} ({:?})", exported.file.lock.view, exported.file.lock.domain);
             println!("blocks       : {} (the lock's block: {:?}, the chain: {:?})", exported.file.blocks.len(), exported.file.lock_block, exported.file.chain);
+            if let Some(halt) = exported.file.execution_halt {
+                println!("halted on    : block {} at height {}: the new directory goes on in this halt", halt.block, halt.height);
+            }
             for note in exported.notes {
                 println!("NOTE         : {note}");
             }
@@ -119,6 +127,9 @@ fn main() -> Result<(), Error> {
             println!("least floor  : {}", member.view_after_tc(verified.signed_up_to.max(verified.lock.view))?);
             println!("lock         : view {} ({:?}) block {}", verified.lock.view, verified.domain, verified.lock.block_hash);
             println!("blocks       : {} (the lock's block: {:?})", verified.blocks.len(), verified.lock_block);
+            if let Some(halt) = verified.execution_halt {
+                println!("halted on    : block {} at height {}: nothing is signed until the new execution layer has executed it, or a bundle above it was imported", halt.block, halt.height);
+            }
             if let Some(floor) = given.vote_floor {
                 verified.check_floor(&member, floor).map_err(refused)?;
                 println!("vote floor   : {floor} accepted");

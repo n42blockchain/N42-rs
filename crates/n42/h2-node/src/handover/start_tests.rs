@@ -122,6 +122,47 @@ impl Move {
     }
 }
 
+/// A move of a member that has halted on the committed block of its file.
+fn halted_move() -> (Move, crate::handover::halt::TakenHalt) {
+    let whole = whole();
+    halted_on(&whole.sealed.dir, &whole.commit, Some(10), member().identity.chain_id);
+    let (sealed, out) = (whole.sealed.dir.clone(), whole.sealed.out());
+    let file = crate::handover::export_halted(&sealed, &out, &profile1(), &whole.sealed.logs(), 1, Some(whole.commit.hash)).expect("export").path;
+    let new = whole.sealed.root.path().join("new");
+    std::fs::create_dir(&new).expect("dir");
+    let sha = Handover::read(&file).expect("read").sha256;
+    let halt = crate::handover::halt::TakenHalt { file: sha, block: whole.commit.hash, height: 10, since_ms: 1_000 };
+    (Move { sealed, whole, file, new }, halt)
+}
+
+/// The halt is in the new directory before anything else of the file, a start made
+/// again keeps it, and one after its end does not bring it back.
+#[test]
+fn the_halt_of_the_file_goes_on_in_the_new_directory() {
+    use crate::handover::halt::{end, standing, ENDED_FILE, HALT_FILE};
+    let (moved, halt) = halted_move();
+    let (_, start) = moved.check(F).expect("starts");
+    assert_eq!(standing(&moved.new), Ok(None), "the check writes nothing");
+    // The first write after it fails: the halt is there, and nothing else.
+    let temp = moved.new.join("handover-start.tmp");
+    std::fs::create_dir(&temp).expect("in the way");
+    moved.store().begin_start(&start.plan).expect_err("not written");
+    assert_eq!((standing(&moved.new), moved.store().handover_mark().expect("read")), (Ok(Some(halt.clone())), None));
+    std::fs::remove_dir(&temp).expect("removed");
+    for _ in 0..2 {
+        drop(moved.start(F));
+        assert_eq!(standing(&moved.new), Ok(Some(halt.clone())));
+    }
+    end(&moved.new).expect("noted");
+    drop(moved.start(F));
+    assert_eq!(standing(&moved.new), Ok(None));
+    assert!(moved.new.join(ENDED_FILE).exists() && !moved.new.join(HALT_FILE).exists());
+    // The file of a member that has not halted brings none.
+    let moved = Move::new();
+    drop(moved.start(F));
+    assert_eq!(standing(&moved.new), Ok(None));
+}
+
 /// After each step a stop leaves a member that abstains with that floor, with
 /// or without it in the command, and the start with the file can be made again.
 #[test]

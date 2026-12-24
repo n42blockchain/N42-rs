@@ -7,6 +7,8 @@
 //! [`ConsensusStore::check_handover_start`] refuses with nothing written. Then,
 //! each step synced before the next:
 //!
+//! 0. `handover-halt.json`, where the member that gave the file has halted on a
+//!    committed block ([`super::halt`]): no abstention ends before it is over;
 //! 1. `handover-start.bin`: the SHA-256 of the file, a token drawn for this
 //!    directory and the floor of the command; "begun". Then the floor, as a
 //!    given one: the member abstains under it
@@ -48,6 +50,7 @@ use alloy_primitives::{Bytes, B256};
 use n42_h2_consensus::OwnKeyState;
 use n42_h2_primitives::consensus::{QcDomain, QuorumCertificate};
 
+use super::halt::TakenHalt;
 use super::verify::check_body;
 use super::seal::{read_used, Used};
 use super::verify::Commit;
@@ -253,6 +256,7 @@ impl ConsensusStore {
             file: handover.sha256,
             token: mark.map_or_else(|| B256::from(rand::random::<[u8; 32]>()), |mark| mark.token),
             floor,
+            halt: TakenHalt::of(&handover),
         });
         plan.floor = match plan.floor {
             // Given anew: a stop from here on leaves the floor without the lock,

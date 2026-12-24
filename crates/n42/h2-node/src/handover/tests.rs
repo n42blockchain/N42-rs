@@ -1159,6 +1159,75 @@ fn a_halted_member_is_refused() {
     whole.sealed.export().expect("without them it is a whole record");
 }
 
+/// Leaves the halt on `block` in the sealed directory, as the running member does.
+fn halted_on(dir: &Path, block: &Block, number: Option<u64>, holder: u64) -> crate::execution_halt::RefusedCommit {
+    let refused = crate::execution_halt::RefusedCommit {
+        holder: crate::safety_halt::Holder {
+            chain_id: holder,
+            genesis_hash: member().identity.genesis_hash,
+            validator: alloy_primitives::hex::encode(member().public_key().expect("a key").to_bytes()),
+        },
+        block: block.hash,
+        number,
+        reason: "state root mismatch".to_owned(),
+        own_block: false,
+        commit_qc: None,
+        halted_at_ms: 1,
+    };
+    crate::execution_halt::persist(dir, &refused).expect("written");
+    refused
+}
+
+fn export_on(sealed: &Sealed, block: Option<B256>) -> Result<Exported, HandoverError> {
+    super::export_halted(&sealed.dir, &sealed.out(), &member(), &sealed.logs(), 1_766_500_000, block)
+}
+
+/// A member that has halted on a refused commit is exported only with that very
+/// block given, and the file names it with its height.
+#[test]
+fn a_member_halted_on_a_refused_commit_is_exported_with_its_block_named() {
+    let chain = member().identity.chain_id;
+    let whole = whole();
+    let (sealed, commit) = (&whole.sealed, &whole.commit);
+    for (number, holder, given, says) in [
+        (Some(10), chain, None, "written word"),
+        (Some(10), chain, Some(whole.top.hash), "not on"),
+        (None, chain, Some(commit.hash), "whose height is not on record"),
+        (Some(10), chain + 1, Some(commit.hash), "does not name it"),
+        (Some(9), chain, Some(commit.hash), "does not fit the commit"),
+    ] {
+        halted_on(&sealed.dir, commit, number, holder);
+        let err = export_on(sealed, given).expect_err("refused").to_string();
+        assert!(err.contains(says), "{says:?} is not in {err:?}");
+        assert!(!sealed.out().exists() && !sealed.dir.join(MARK).exists());
+    }
+    halted_on(&sealed.dir, commit, Some(10), chain);
+    // The other halts refuse it as before.
+    std::fs::write(sealed.dir.join("own-key-halt.json"), b"{}").expect("a halt");
+    export_on(sealed, Some(commit.hash)).expect_err("halted on its own key, too");
+    std::fs::remove_file(sealed.dir.join("own-key-halt.json")).expect("removed");
+
+    let exported = export_on(sealed, Some(commit.hash)).expect("export");
+    let halt = Some(format::HaltedOn { block: commit.hash, height: 10 });
+    let handover = read(&exported);
+    assert_eq!((handover.file.execution_halt, handover.verify(&member()).expect("verified").execution_halt), (halt, halt));
+    // What stands in the way of the halt's end belongs to the records.
+    std::fs::write(sealed.dir.join("refused-commit.json"), b"{}").expect("changed");
+    assert!(matches!(second_look(&handover, &sealed.dir), Err(HandoverError::Changed(what)) if what.contains("refused-commit.json")));
+}
+
+/// Without a halt the block is not given, and the file has no such member; a
+/// `null` in its place is another spelling.
+#[test]
+fn a_file_without_a_halt_does_not_name_one() {
+    let whole = whole();
+    let err = export_on(&whole.sealed, Some(whole.commit.hash)).expect_err("no halt").to_string();
+    assert!(err.contains("holds no such halt"), "{err}");
+    let exported = whole.sealed.export().expect("export");
+    assert!(!std::fs::read_to_string(&exported.path).expect("json").contains("execution_halt"));
+    changed(&exported, |file| file["execution_halt"] = Value::Null).expect_err("another spelling");
+}
+
 /// A member whose key was heard elsewhere stays where that is on record, while
 /// it waits, once it has come back, and halted.
 #[test]

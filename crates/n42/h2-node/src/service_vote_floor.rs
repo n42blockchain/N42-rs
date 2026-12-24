@@ -48,6 +48,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Returns whether anything moved: events were taken, or the abstention ended.
     pub(super) async fn secure_collected_floor(&mut self, events: &mut Vec<ServiceEvent>) -> Result<bool, ServiceError> {
         self.engine.record_floor_bar();
+        self.look_at_taken_halt().await;
         let by_lock = self.engine.waits_for_handed_lock();
         if !by_lock && self.engine.collected_floor().is_none_or(|floor| self.engine.last_committed_qc().view <= floor) {
             self.floor_mark = None;
@@ -289,7 +290,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// The same among the commits above `view`.
     fn commit_to_secure_above(&self, view: u64) -> Option<(u64, B256)> {
         let floor = self.engine.collected_floor()?.max(view);
-        if self.blocks_of_a_pull_wait() || self.is_halted() {
+        if self.blocks_of_a_pull_wait() || self.is_halted() || self.taken_halt.stands() {
             return None;
         }
         if self.engine.waits_for_handed_lock() {

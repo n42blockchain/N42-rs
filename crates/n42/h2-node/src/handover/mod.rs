@@ -13,6 +13,8 @@
 //! * [`Handover::read`] and [`Handover::verify`] check it for a member;
 //! * [`second_look`] compares the sealed directory with the file again; the
 //!   start does so by itself;
+//! * [`halt`] is the execution halt of the member that gave the file, which goes
+//!   on in the new directory;
 //! * [`start`] is the new directory's first start. One directory takes the
 //!   file, no second one.
 //!
@@ -21,6 +23,7 @@
 
 pub mod export;
 pub mod format;
+pub mod halt;
 pub mod holders;
 pub(crate) mod seal;
 pub mod start;
@@ -39,7 +42,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::persistence::{StoreError, StoreMember};
 
-pub use export::{export, second_look, Exported};
+pub use export::{export, export_halted, second_look, Exported};
 pub use format::{Domain, Handover, HandoverFile};
 pub use verify::{Commit, Verified};
 

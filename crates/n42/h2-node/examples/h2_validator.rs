@@ -1032,6 +1032,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("lock         : view {} (block {}), written; nothing is signed until that block is durable here with its ancestors. Later starts need neither --consensus.handover nor --consensus.vote-floor", engine.locked_qc().view, engine.locked_qc().block_hash);
             }
         }
+        // The halt that a handover file brought: a bundle above its block ends it.
+        if let Some(dir) = datadir.as_deref().filter(|_| !observer)
+            && let Some(said) = n42_h2_node::handover::halt::settle_by_the_bundle(Path::new(dir), start.anchor_commit.as_ref(), &el).await?
+        {
+            tracing::warn!(target: "n42.h2.node", "{said}");
+            println!("handover     : {said}");
+        }
         let start_anchor_block = start.anchor_commit.as_ref().map(|(qc, _)| qc.block_hash);
         let mut driver = n42_h2_node::settlement_start::start_driver(el, start.start);
         // The execution layer's persistence readings, polled beside the loop

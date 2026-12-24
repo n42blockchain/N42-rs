@@ -805,6 +805,8 @@ pub struct H2Service<E> {
     /// it is written.
     execution_halt: Option<execution_halt::Halted>,
     execution_halt_persist: execution_halt::Persist,
+    /// The halt that came with a handover file, until it is over.
+    taken_halt: taken_halt::TakenHalt,
     /// AM35: the block journal a profile-1 commit vote waits on
     /// ([`crate::block_journal`]); `None` for a node without a datadir.
     block_journal: Option<crate::block_journal::BlockJournal>,
@@ -2678,6 +2680,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             own_key_halt_logged: None,
             execution_halt: None,
             execution_halt_persist: crate::execution_halt::persist,
+            taken_halt: taken_halt::TakenHalt::default(),
             block_journal: None,
             durability_pending: Vec::new(),
             durability_retry: None,
@@ -2941,6 +2944,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.apply_safety_halt(halt);
         }
         self.read_execution_halt();
+        self.read_taken_halt();
         self
     }
 
@@ -3503,13 +3507,13 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Nothing is signed after the halt -- no vote, commit vote, Timeout,
     /// `NewView`, progress vote, proposal or view report.
     fn halt_on_commit_refusal(&mut self) {
+        if self.safety_halt.is_none() {
+            self.renew_execution_halt();
+        }
         if !self.halt_on_commit_invalid || self.execution_halt.is_some() || self.safety_halt.is_some() {
             return;
         }
         let refused = self.committed_own_refusals().next().map(|refused| (refused.block_hash, refused.reason.clone()));
-        if self.safety_halt.is_none() {
-            self.renew_execution_halt();
-        }
         if let Some((block, reason)) = refused {
             error!(
                 target: "n42.h2.node",
@@ -12702,6 +12706,9 @@ mod entry_lock;
 
 #[path = "service_execution_halt.rs"]
 mod execution_halt;
+
+#[path = "service_taken_halt.rs"]
+mod taken_halt;
 
 #[path = "service_handover.rs"]
 mod handover;

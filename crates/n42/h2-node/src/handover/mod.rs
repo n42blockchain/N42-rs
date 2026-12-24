@@ -110,7 +110,16 @@ impl Member {
         Ok(self.store_member()?.view_after_tc(view))
     }
 
-    fn store_member(&self) -> Result<StoreMember, HandoverError> {
+    /// Whom the records of a halt have to name.
+    pub(crate) fn holder(&self) -> Result<crate::safety_halt::Holder, HandoverError> {
+        Ok(crate::safety_halt::Holder {
+            chain_id: self.identity.chain_id,
+            genesis_hash: self.identity.genesis_hash,
+            validator: alloy_primitives::hex::encode(self.public_key()?.to_bytes()),
+        })
+    }
+
+    pub(crate) fn store_member(&self) -> Result<StoreMember, HandoverError> {
         Ok(StoreMember {
             key: self.public_key()?.clone(),
             tenure: self.tenure,

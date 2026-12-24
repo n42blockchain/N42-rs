@@ -184,12 +184,7 @@ impl MemberStart {
         profile: ConsensusSigningProfile,
         member: &Member,
     ) -> Result<Begun, MemberStartError> {
-        let loaded = store.load()?;
-        if let Some(held) = &loaded {
-            check_restored_commit(held, set, profile)
-                .map_err(|reason| MemberStartError::CorruptCommit { view: held.last_committed_qc.view, reason })?;
-        }
-        let recorded_locks = store.recorded_locks()?;
+        let (loaded, recorded_locks) = on_record(store, set, profile)?;
         store.begin_start(&self.plan)?;
         let handed_blocks = match &self.handed {
             Some(taken) => store_blocks(&taken.0, member, store.dir())?,
@@ -251,6 +246,21 @@ pub struct EngineParts {
     pub max_timeout_ms: u64,
     /// Where its output goes.
     pub output: mpsc::Sender<EngineOutput>,
+}
+
+/// What is on record: the checkpoint and the locks. An error where the last commit
+/// does not verify against `set`. Reads only.
+pub(crate) fn on_record(
+    store: &ConsensusStore,
+    set: &ValidatorSet,
+    profile: ConsensusSigningProfile,
+) -> Result<(Option<ConsensusCheckpoint>, Vec<QuorumCertificate>), MemberStartError> {
+    let loaded = store.load()?;
+    if let Some(held) = &loaded {
+        check_restored_commit(held, set, profile)
+            .map_err(|reason| MemberStartError::CorruptCommit { view: held.last_committed_qc.view, reason })?;
+    }
+    Ok((loaded, store.recorded_locks()?))
 }
 
 /// The engine of a member with a store, resumed from `loaded` if there is a

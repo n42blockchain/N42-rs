@@ -1216,6 +1216,43 @@ impl ConsensusStore {
         replace_durably(&self.dir.join(HANDED_OVER_FILE), &crate::handover::seal::mark_bytes(json))
     }
 
+    /// The state of the halt on messages of the own key, by its two files alone:
+    /// for a directory whose record cannot be judged as a whole.
+    pub(crate) fn own_key_halt_state(&self) -> Option<OwnKeyState> {
+        let record = read_own_key(self.dir.join(OWN_KEY_FILE)).ok().flatten().map(|record| record.state).filter(|state| state.is_halt());
+        let halt = || read_own_halt(self.dir.join(OWN_KEY_HALT_FILE)).ok().flatten().map(|halt| halt.state);
+        // The halt file is a halt, whatever it says.
+        record.or_else(|| halt().map(|state| if state.is_halt() { state } else { OwnKeyState::SecondSigner }))
+    }
+
+    /// The highest view that each file here names which can be read, the others
+    /// left out: a least view of what the key may have signed in.
+    pub(crate) fn views_that_can_be_read(&self) -> Vec<(&'static str, u64)> {
+        let log = self.read_log().ok().map(|log| {
+            let entered = log.entry_certificates().iter().map(|cert| self.enters(cert)).max().unwrap_or(0);
+            log.last_vote_view.max(log.last_commit_vote_view).max(log.current_view).max(log.lock_view().unwrap_or(0)).max(entered)
+        });
+        let checkpoint = self.read_checkpoint().ok().flatten().map(|held| {
+            held.view.max(held.last_voted_view).max(held.last_commit_voted_view).max(held.locked_qc.view).max(held.last_committed_qc.view)
+        });
+        let floor = |name: &str| read_vote_floor(&self.dir.join(name)).ok().and_then(VoteFloorRecord::floor);
+        let own_key = |name: &str| read_own_key(self.dir.join(name)).ok().flatten().map(|record| record.view);
+        [
+            (VOTE_LOG_FILE, log),
+            (CHECKPOINT_FILE, checkpoint),
+            (VOTE_FLOOR_FILE, floor(VOTE_FLOOR_FILE)),
+            (VOTE_ABSTAIN_FILE, floor(VOTE_ABSTAIN_FILE)),
+            (VOTE_FLOOR_REQUEST_FILE, self.vote_floor_request().ok().flatten()),
+            (HANDOVER_START_FILE, self.handover_mark().ok().flatten().map(|mark| mark.floor)),
+            (OWN_KEY_FILE, own_key(OWN_KEY_FILE)),
+            (OWN_KEY_HALT_FILE, own_key(OWN_KEY_HALT_FILE)),
+            (crate::block_journal::JOURNAL_DIR, Some(crate::block_journal::header_views(&self.dir.join(crate::block_journal::JOURNAL_DIR)).highest)),
+        ]
+        .into_iter()
+        .filter_map(|(what, view)| Some((what, view.filter(|view| *view > 0)?)))
+        .collect()
+    }
+
     /// Whether a handover start has begun here and the sealed directory may not
     /// name it.
     fn handover_is_held(&self) -> Result<bool, StoreError> {
@@ -1530,6 +1567,11 @@ impl ConsensusStore {
         self.check_not_handed_over()?;
         self.check_no_halt()?;
         self.finish_own_key_halt()?;
+        self.floor_plan(operator, el)
+    }
+
+    /// The decision of [`Self::check_start`], where no halt stands. Reads only.
+    fn floor_plan(&self, operator: Option<u64>, el: ElHead) -> Result<StartPlan, StoreError> {
         let evidence = self.start_evidence()?;
         let (floor, left_out) = match decide(&evidence, operator, el, self.profile1()) {
             Err(StoreError::FloorBelowRecord { floor, .. }) if floor <= evidence.passed => {
@@ -1552,14 +1594,22 @@ impl ConsensusStore {
     /// takes no floor; one in the command does nothing.
     pub fn check_plain_start(&self, operator: Option<u64>, el: ElHead) -> Result<StartPlan, StoreError> {
         self.check_not_handed_over()?;
+        // Where a halt cannot be read nothing is written.
+        self.standing_halts()?;
+        self.finish_own_key_halt()?;
+        self.plain_plan(operator, el)
+    }
+
+    /// The decision of [`Self::check_plain_start`] for a directory that was not
+    /// handed over, which every start asks first. Reads only.
+    pub(crate) fn plain_plan(&self, operator: Option<u64>, el: ElHead) -> Result<StartPlan, StoreError> {
         let halts = self.standing_halts()?;
         let stands = halts.refusal(&self.dir);
-        self.finish_own_key_halt()?;
         let evidence = self.start_evidence()?;
         let own_key = evidence.own_key_halt();
         let own_halt = own_key.as_ref().and_then(|_| decide(&evidence, None, el, self.profile1()).err());
         let Some(text) = stands.as_ref().or(own_halt.as_ref()).map(ToString::to_string) else {
-            return self.check_start(operator, el);
+            return self.floor_plan(operator, el);
         };
         let floor = by_the_record(&evidence, None, el, self.profile1())?;
         let halt = Some(Halt { text, safety: halts.safety, execution: halts.execution, own_key });
@@ -1716,7 +1766,7 @@ impl ConsensusStore {
 
     /// Amendment O: refuses a start that would leave an earlier floor request
     /// behind. Writes nothing.
-    fn check_vote_floor_request(&self, operator: Option<u64>) -> Result<(), StoreError> {
+    pub(crate) fn check_vote_floor_request(&self, operator: Option<u64>) -> Result<(), StoreError> {
         let path = self.vote_floor_request_path();
         let request = read_vote_floor_request(&path)?;
         let journal = self.journal_floor()?;
@@ -2523,10 +2573,13 @@ fn read_floor_state(path: &Path) -> Result<Option<(u8, u64)>, StoreError> {
     Ok(Some((raw[8], u64::from_le_bytes(raw[9..17].try_into().expect("8 bytes")))))
 }
 
-/// Whether an earlier build refuses the directory `dir` for its vote-floor file.
-#[cfg(test)]
+/// Whether an earlier build refuses the directory `dir` for its vote-floor file:
+/// for a state it does not know, or as one it cannot read.
 pub(crate) fn an_earlier_build_refuses(dir: &Path) -> bool {
-    read_floor_state(&dir.join(VOTE_FLOOR_FILE)).expect("readable").is_some_and(|(state, _)| state > STATE_OF_EARLIER_BUILDS)
+    match read_floor_state(&dir.join(VOTE_FLOOR_FILE)) {
+        Ok(state) => state.is_some_and(|(state, _)| state > STATE_OF_EARLIER_BUILDS),
+        Err(_) => true,
+    }
 }
 
 /// Writes the vote-floor file: a temporary file, synced, renamed, and the

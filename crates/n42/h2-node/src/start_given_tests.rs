@@ -13,7 +13,7 @@ use std::path::Path;
 const FLOOR: &str = "vote-floor.bin";
 const MARK: &str = "vote-abstain.bin";
 
-fn store(dir: &Path) -> ConsensusStore {
+pub(crate) fn store(dir: &Path) -> ConsensusStore {
     let member = StoreMember { key: key(1).public_key(), tenure: 8, rotate_from: Some(0), epoch_length: 0, profile1: true };
     ConsensusStore::open(dir).expect("open").for_member(member)
 }
@@ -148,7 +148,7 @@ fn floor_0_is_in_force_from_the_first_start() {
 
 /// Writes both floor files as an earlier build did: floor `floor`, with no sign
 /// of a lock.
-fn as_an_earlier_build(dir: &Path, floor: u64) {
+pub(crate) fn as_an_earlier_build(dir: &Path, floor: u64) {
     for file in [FLOOR, MARK] {
         crate::persistence::write_vote_floor(&dir.join(file), VoteFloorRecord::SetAlone(floor)).expect("written");
     }
@@ -362,9 +362,9 @@ fn no_floor_of_an_earlier_build(dir: &Path) {
 
 /// What a directory holds before a start, the floor of its command, the state
 /// the start leaves in the floor file, and what it does about the floor.
-type Road = (&'static str, fn(&Path), Option<u64>, u8, FloorStart);
+pub(crate) type Road = (&'static str, fn(&Path), Option<u64>, u8, FloorStart);
 
-const ROADS: [Road; 14] = [
+pub(crate) const ROADS: [Road; 14] = [
     ("a new key", |_| {}, Some(0), 8, FloorStart::Floor(0)),
     ("empty, no floor", |_| {}, None, 10, FloorStart::Abstain),
     ("empty, a floor", |_| {}, Some(9), 5, FloorStart::AbstainUnder(9)),
@@ -403,11 +403,11 @@ const ROADS: [Road; 14] = [
     }, None, 5, FloorStart::AbstainUnder(140)),
 ];
 
-fn signed(dir: &Path, view: u64) {
+pub(crate) fn signed(dir: &Path, view: u64) {
     store(dir).vote_log().expect("log").record_vote(view, &QuorumCertificate::genesis()).expect("a vote");
 }
 
-fn entered(dir: &Path, view: u64) {
+pub(crate) fn entered(dir: &Path, view: u64) {
     store(dir).vote_log().expect("log").record_view(view).expect("a view");
 }
 

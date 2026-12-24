@@ -9,6 +9,7 @@
 //! h2_handover check --chain <genesis.json> --index <i> --file <handover.json> \
 //!     [--vote-floor <view>] [--qc <hex>]
 //! h2_handover second-look --file <handover.json> --datadir <sealed dir>
+//! h2_handover look --chain <genesis.json> --datadir <dir> (--index <i> | --observer)
 //! ```
 //!
 //! `export` runs after the member's last stop. It only reads `--datadir`, but for
@@ -25,8 +26,16 @@
 //! sealed directory while they run, as a member does, and are refused while
 //! another process has them. No command takes or opens a secret key. Exit code 0
 //! is the only "yes".
+//!
+//! `look` says what a plain restart would find in a member's consensus directory, in
+//! the four lines of `n42_h2_node::look`, and nothing else on stdout; more on stderr.
+//! It writes nothing. Exit code 0: `restart=yes` or `waits`; 1: `restart=no`; 2: it
+//! could not look, because the member runs, a file cannot be read or an argument is
+//! wrong, and stdout is empty. The member is given with `--index`; a node without a
+//! key says so with `--observer`.
 
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use n42_h2_consensus::protocol::quorum::ConsensusSigningProfile;
 use n42_h2_consensus::ValidatorSet;
@@ -73,13 +82,28 @@ struct Args {
     vote_floor: Option<u64>,
     qc: Option<String>,
     execution_halt: Option<alloy_primitives::B256>,
+    observer: bool,
 }
 
-fn main() -> Result<(), Error> {
+fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
-    let command = args.next().ok_or("give a command: export, check or second-look")?;
+    let command = args.next().unwrap_or_default();
+    match run(&command, args) {
+        Ok(code) => ExitCode::from(code),
+        Err(err) => {
+            eprintln!("Error: {err}");
+            ExitCode::from(if command == "look" { 2 } else { 1 })
+        }
+    }
+}
+
+fn run(command: &str, mut args: impl Iterator<Item = String>) -> Result<u8, Error> {
     let mut given = Args::default();
     while let Some(name) = args.next() {
+        if name == "--observer" && command == "look" {
+            given.observer = true;
+            continue;
+        }
         let value = args.next().ok_or_else(|| format!("{name} needs a value"))?;
         let doubled = match name.as_str() {
             "--chain" => given.chain.replace(value).is_some(),
@@ -103,7 +127,7 @@ fn main() -> Result<(), Error> {
     let own = || member(given.chain.as_deref().ok_or("--chain is required")?, given.index.ok_or("--index is required")?);
     let file = || given.file.as_deref().ok_or("--file is required");
     let datadir = || given.datadir.as_deref().ok_or("--datadir is required");
-    match command.as_str() {
+    match command {
         "export" => {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
             let out: &Path = given.out.as_deref().ok_or("--out is required")?;
@@ -150,7 +174,22 @@ fn main() -> Result<(), Error> {
                 println!("NOTE         : {} processes of other users could not be looked into; none names the directory in its arguments", looked.not_inspected);
             }
         }
-        other => return Err(format!("{other} is no command: export, check or second-look").into()),
+        "look" => {
+            if given.observer == given.index.is_some() {
+                return Err("name the member with --index, or a node without a key with --observer".into());
+            }
+            let chain = given.chain.as_deref().ok_or("--chain is required")?;
+            let seen = n42_h2_node::look::look(datadir()?, &member(chain, given.index.unwrap_or(0))?, given.observer)?;
+            for note in &seen.notes {
+                eprintln!("{note}");
+            }
+            for line in seen.lines() {
+                println!("{line}");
+            }
+            return Ok(seen.exit_code());
+        }
+        "" => return Err("give a command: export, check, second-look or look".into()),
+        other => return Err(format!("{other} is no command: export, check, second-look or look").into()),
     }
-    Ok(())
+    Ok(0)
 }

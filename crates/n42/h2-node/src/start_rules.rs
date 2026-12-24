@@ -243,6 +243,15 @@ pub fn decide(
     })
 }
 
+/// Whether a start without an operator's floor goes by the execution layer's head:
+/// an empty log beside a floor above 0 is a new one below that floor (row C) and a
+/// lost one from it on (row D).
+pub(crate) fn depends_on_the_head(evidence: &StartEvidence, profile1: bool) -> bool {
+    let above_all = ElHead { number: 1, view: None };
+    let start = |el| decide(evidence, None, el, profile1).ok();
+    start(ElHead::GENESIS) != start(above_all)
+}
+
 /// The table alone.
 pub(crate) fn by_the_record(
     evidence: &StartEvidence,
@@ -368,8 +377,8 @@ fn after_loss(evidence: &StartEvidence, floor: u64) -> StoreError {
 
 #[cfg(test)]
 #[path = "start_rules_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "start_given_tests.rs"]
-mod given_tests;
+pub(crate) mod given_tests;

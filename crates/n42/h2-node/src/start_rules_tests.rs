@@ -14,7 +14,7 @@ use super::*;
 use crate::block_journal::{BlockJournal, JOURNAL_DIR};
 use crate::persistence::{write_cut, ConsensusCheckpoint, ConsensusStore};
 
-pub(super) const LOG: &str = "vote-log.bin";
+pub(crate) const LOG: &str = "vote-log.bin";
 const FLOOR: &str = "vote-floor.bin";
 const ABSTAIN: &str = "vote-abstain.bin";
 pub(super) const GENESIS: ElHead = ElHead::GENESIS;
@@ -34,7 +34,7 @@ fn start(dir: &Path, operator: Option<u64>, el: ElHead) -> Result<FloorStart, St
 
 /// Every file below `dir` with its bytes, but for `consensus.lock`: opening the
 /// directory makes it, it says nothing of what the member did.
-pub(super) fn files(dir: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+pub(crate) fn files(dir: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
     let mut out = BTreeMap::new();
     for entry in std::fs::read_dir(dir).expect("read") {
         let path = entry.expect("an entry").path();
@@ -56,7 +56,7 @@ fn refused(dir: &Path, operator: u64, el: ElHead) -> StoreError {
     errs.into_iter().next().expect("two")
 }
 
-pub(super) fn checkpoint(view: u64) -> ConsensusCheckpoint {
+pub(crate) fn checkpoint(view: u64) -> ConsensusCheckpoint {
     ConsensusCheckpoint {
         view,
         locked_qc: QuorumCertificate::genesis(),
@@ -83,7 +83,7 @@ fn vote(dir: &Path, view: u64) {
     log.record_vote(view, &QuorumCertificate::genesis()).expect("vote");
 }
 
-pub(super) fn marker(dir: &Path) {
+pub(crate) fn marker(dir: &Path) {
     let marker = committed_head_marker::Marker { hash: B256::repeat_byte(9), height: Some(7), qc: vec![1] };
     committed_head_marker::write(&committed_head_marker::marker_path(dir), &marker).expect("marker");
 }
@@ -319,7 +319,7 @@ fn a_floor_between_the_views_passed_and_named_is_refused() {
     assert_eq!(left_out(dir.path(), 20), (FloorStart::Floor(20), None));
 }
 
-pub(super) fn key(seed: u8) -> n42_h2_primitives::BlsSecretKey {
+pub(crate) fn key(seed: u8) -> n42_h2_primitives::BlsSecretKey {
     n42_h2_primitives::BlsSecretKey::key_gen(&[seed; 32]).expect("key")
 }
 

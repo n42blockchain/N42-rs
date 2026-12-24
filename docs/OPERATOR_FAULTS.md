@@ -607,6 +607,17 @@ beside a member's own record the start says so (`--consensus.vote-floor <F> bind
 this member's own record`) and names the highest view signed on it: compare that view with
 the member's logs before you let it run.
 
+**A look before a restart.** `h2_handover look --chain <genesis> --datadir <consensus
+directory> --index <i>` says in four lines what a restart without extra flags would find; its
+module text (`crates/n42/h2-node/src/look.rs`) names every word. It uses the start's own
+rules, writes nothing and needs no secret key. Exit code 0: `restart=yes` or `waits`. 1:
+`restart=no`, which asks for a person's word first, also where the start by itself would only
+abstain. 2: it could not look, for example because the member runs; then nothing is on
+stdout, and that is never "none". `signed` speaks of this one directory: over a key's
+directories the highest counts. `halt=none` is said of the disk; a halt whose write failed
+stands in the log alone, so search the log as well. A node without a key is named with
+`--observer`.
+
 **A move with a handover file.**
 
 1. Stop the member for good. `h2_handover export` with all logs of the old directory from

@@ -144,6 +144,13 @@ pub fn stands(dir: &Path) -> bool {
     !files_there(dir).is_empty()
 }
 
+/// Whether the halt file itself is in `dir`, or its write was begun. Only one that was
+/// moved away as a whole asks for the block to be looked at again.
+pub(crate) fn halt_file_stands(dir: &Path) -> bool {
+    let halt = halt_path(dir);
+    !is_missing(&halt) || !is_missing(&halt.with_extension(TMP_EXTENSION))
+}
+
 /// Writes what of the halt is not in `dir` yet, the record first. The halt file
 /// is written also when the record's write failed; the first error is returned.
 pub fn persist(dir: &Path, refused: &RefusedCommit) -> std::io::Result<()> {
@@ -212,9 +219,7 @@ async fn settle_start<E: ExecutionLayer>(dir: &Path, holder: &Holder, el: &E) ->
         return Ok(Settled::None);
     }
     let halt = halt_path(dir);
-    // Also a begun write alone: only a file that was moved away as a whole asks
-    // for the block to be looked at again.
-    if !is_missing(&halt) || !is_missing(&halt.with_extension(TMP_EXTENSION)) {
+    if halt_file_stands(dir) {
         // The record says which block to ask for once the halt file is moved.
         if is_missing(&record_path(dir))
             && let Ok(refused) = load(&halt, holder)

@@ -477,14 +477,14 @@ fn canonical(value: &Value) -> Result<String, HandoverError> {
 }
 
 /// A certificate in the H2 SSZ form.
-pub(super) fn encode_qc(qc: &QuorumCertificate) -> Result<Bytes, String> {
+pub(crate) fn encode_qc(qc: &QuorumCertificate) -> Result<Bytes, String> {
     let wire = n42_h2_consensus::wire_bridge::qc_to_wire(qc).map_err(|err| err.to_string())?;
     n42_h2_wire::h2_wire::encode_h2_qc(&wire).map(Bytes::from).map_err(|err| err.to_string())
 }
 
 /// A certificate of a set of `members`, in the one spelling [`encode_qc`]
 /// writes.
-pub(super) fn decode_qc(raw: &[u8], members: u32) -> Result<QuorumCertificate, String> {
+pub(crate) fn decode_qc(raw: &[u8], members: u32) -> Result<QuorumCertificate, String> {
     let wire = n42_h2_wire::h2_wire::decode_h2_qc(raw).map_err(|err| err.to_string())?;
     let qc = n42_h2_consensus::wire_bridge::qc_to_engine(&wire, members as usize, "handover lock").map_err(|err| err.to_string())?;
     if encode_qc(&qc)?.as_ref() != raw {

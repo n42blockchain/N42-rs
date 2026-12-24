@@ -332,12 +332,7 @@ pub fn export_halted(
 /// The block of the execution halt in `dir`, which is `given` and has a height.
 fn refused_block(dir: &Path, member: &Member, given: B256) -> Result<HaltedOn, HandoverError> {
     let not_whole = |reason: String| HandoverError::NotWhole(reason);
-    let holder = crate::safety_halt::Holder {
-        chain_id: member.identity.chain_id,
-        genesis_hash: member.identity.genesis_hash,
-        validator: alloy_primitives::hex::encode(member.public_key()?.to_bytes()),
-    };
-    let refused = crate::execution_halt::refused(dir, &holder)
+    let refused = crate::execution_halt::refused(dir, &member.holder()?)
         .map_err(|why| not_whole(format!("the member halted on a committed block, and the record does not name it: {why}")))?;
     if refused.block != given {
         return Err(not_whole(format!("the member halted on block {}, not on {given}", refused.block)));

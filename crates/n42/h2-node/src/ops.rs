@@ -41,6 +41,8 @@ pub const METRIC_CHECK_CHARGED_TOTAL: &str = "n42_consensus_check_charged_total"
 pub const METRIC_CHECK_PAUSES_TOTAL: &str = "n42_consensus_check_pauses_total";
 /// Strangers disconnected for false consensus messages.
 pub const METRIC_CHECK_DISCONNECTS_TOTAL: &str = "n42_consensus_check_disconnects_total";
+/// Block bodies that were wrong whoever looks at them, by any road.
+pub const METRIC_WRONG_BODIES_TOTAL: &str = "n42_wrong_bodies_total";
 /// Views whose leader sealed two different blocks, as this node saw them. Not
 /// a fault by itself: a leader that builds anew seals twice.
 pub const METRIC_VIEWS_SEALED_TWICE_TOTAL: &str = "n42_views_sealed_twice_total";
@@ -122,6 +124,7 @@ pub fn install_prometheus() -> Option<PrometheusHandle> {
     metrics::describe_counter!(METRIC_CHECK_CHARGED_TOTAL, "Consensus messages charged to the peer that brought them");
     metrics::describe_counter!(METRIC_CHECK_PAUSES_TOTAL, "Peers paused while their consensus messages wait for a check");
     metrics::describe_counter!(METRIC_CHECK_DISCONNECTS_TOTAL, "Strangers disconnected for false consensus messages");
+    metrics::describe_counter!(METRIC_WRONG_BODIES_TOTAL, "Wrong block bodies peers sent");
     metrics::describe_counter!(METRIC_VIEWS_SEALED_TWICE_TOTAL, "Views whose leader sealed two different blocks");
     metrics::describe_counter!(METRIC_TC_FORMED_TOTAL, "Timeout certificates this node formed");
     metrics::describe_counter!(METRIC_EQUIVOCATIONS_TOTAL, "Equivocations recorded (E15)");
@@ -137,6 +140,7 @@ pub fn install_prometheus() -> Option<PrometheusHandle> {
         METRIC_CHECK_CHARGED_TOTAL,
         METRIC_CHECK_PAUSES_TOTAL,
         METRIC_CHECK_DISCONNECTS_TOTAL,
+        METRIC_WRONG_BODIES_TOTAL,
         METRIC_VIEWS_SEALED_TWICE_TOTAL,
         METRIC_TC_FORMED_TOTAL,
         METRIC_EQUIVOCATIONS_TOTAL,

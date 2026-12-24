@@ -113,7 +113,8 @@ impl H2V4Observer {
         keypair: Keypair,
     ) -> Result<Self, ObserverError> {
         Ok(Self {
-            transport: H2V4Transport::with_keypair(config, keypair)?,
+            // It checks votes and certificates, not the seals of blocks.
+            transport: H2V4Transport::with_keypair(config.keeping_blocks(), keypair)?,
             validators,
         })
     }
@@ -163,7 +164,8 @@ impl H2V4Observer {
                 }
                 TransportEvent::BlockFetched { .. }
                 | TransportEvent::BlockFetchFailed { .. }
-                | TransportEvent::RangeFetched { .. } => {}
+                | TransportEvent::RangeFetched { .. }
+                | TransportEvent::RangeNoRoom { .. } => {}
                 other => break other,
             }
         };
@@ -214,6 +216,9 @@ impl H2V4Observer {
             // A body pushed straight at this node is a body like any other; an
             // observer watches finality and does not import blocks.
             TransportEvent::BlockPushed { peer, .. } => ObserverEvent::NonDecide { from: Some(peer) },
+            TransportEvent::BodyDropped { peer, .. } => ObserverEvent::NonDecide { from: Some(peer) },
+            TransportEvent::BodyChecked { road, .. } => ObserverEvent::NonDecide { from: Some(road.peer()) },
+            TransportEvent::BodyRefused { peer, reason, .. } => ObserverEvent::Rejected { from: Some(peer), reason },
             // Native-topic traffic is not chain-bound; an observer trusts
             // only the v4 Decide proofs.
             TransportEvent::Native { from, .. } => ObserverEvent::NonDecide { from },
@@ -222,6 +227,7 @@ impl H2V4Observer {
             | TransportEvent::BlockFetchFailed { peer, .. }
             | TransportEvent::RangeRequest { peer, .. }
             | TransportEvent::RangeFetched { peer, .. }
+            | TransportEvent::RangeNoRoom { peer, .. }
             | TransportEvent::RangeV2Request { peer, .. }
             | TransportEvent::CommitQcRequest { peer, .. }
             | TransportEvent::CommitQcFetched { peer, .. }

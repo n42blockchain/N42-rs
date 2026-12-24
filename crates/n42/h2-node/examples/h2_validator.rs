@@ -552,10 +552,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if header_rules.is_profile1() {
         let header_profile =
             if gov5_profile { n42_h2_net::HeaderProfile::Gov5H2 } else { n42_h2_net::HeaderProfile::Ethereum };
-        let mut gossip = n42_h2_net::Profile1Gossip::new(validator_count, header_profile);
+        let mut gossip = n42_h2_net::Profile1Gossip::new(validator_count, header_profile).with_header_rules(header_rules.clone());
         gossip.mobile_packets = mobile_packet_gate.clone();
         config = config.with_profile1(gossip);
         println!("gossip       : validated before forwarding (profile 1, AM36)");
+        if header_rules.proposers.is_none() {
+            println!("blocks       : taken, not passed on (the validator set is not known here)");
+        }
     }
     // The connection allowlist: required of a profile-1 validator, elsewhere
     // an opt-in.

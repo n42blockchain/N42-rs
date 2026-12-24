@@ -61,9 +61,10 @@ impl GossipVerdict {
     }
 }
 
-/// The view of this node's latest commit QC, shared between the consensus
-/// loop (which raises it) and the transport (which reads it to judge
-/// staleness). Zero means unknown: nothing is stale.
+/// A view the consensus loop raises and the transport reads: that of this
+/// node's latest commit QC, to judge staleness, or the one this node is in
+/// ([`crate::body_check::ViewWindow`]). Zero means unknown: nothing is
+/// stale, and the block topic passes nothing on.
 #[derive(Debug, Clone, Default)]
 pub struct CommitViewHint(Arc<AtomicU64>);
 
@@ -75,12 +76,12 @@ impl CommitViewHint {
 
     /// Raises the hint to `view`; it never moves back.
     pub fn raise(&self, view: u64) {
-        self.0.fetch_max(view, Ordering::Relaxed);
+        self.0.fetch_max(view, Ordering::Release);
     }
 
-    /// The latest commit view known.
+    /// The latest view known.
     pub fn get(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.0.load(Ordering::Acquire)
     }
 }
 
@@ -127,10 +128,16 @@ pub struct Profile1Gossip {
     pub validator_count: usize,
     /// The header profile a block body is decoded under.
     pub header_profile: HeaderProfile,
-    /// The latest commit QC's view, raised by the consensus loop.
-    pub commit_view: CommitViewHint,
+    /// The views of the latest commit QC and of this node, raised by the
+    /// consensus loop.
+    pub views: crate::body_check::ViewWindow,
     /// The mobile packet check, installed by the mobile service.
     pub mobile_packets: MobilePacketGate,
+    /// The chain's header rules. With them a block body, by the topic, pushed
+    /// or fetched by hash, is judged in full before it is passed on or handed
+    /// up ([`crate::body_check`]); without, a gossiped one is passed on once
+    /// it decodes.
+    pub header_rules: Option<Arc<n42_h2_consensus::HeaderRules>>,
 }
 
 impl Profile1Gossip {
@@ -139,19 +146,27 @@ impl Profile1Gossip {
         Self {
             validator_count,
             header_profile,
-            commit_view: CommitViewHint::new(),
+            views: Default::default(),
             mobile_packets: MobilePacketGate::new(),
+            header_rules: None,
         }
+    }
+
+    /// The same, judging block bodies under the chain's header rules.
+    #[must_use]
+    pub fn with_header_rules(mut self, rules: n42_h2_consensus::HeaderRules) -> Self {
+        self.header_rules = Some(Arc::new(rules));
+        self
     }
 
     /// The verdict on a decoded consensus message (HotStuff native topic or
     /// H2-v4 topic; the decoder has checked the chain identity already).
     pub fn consensus_verdict(&self, message: &H2Message) -> GossipVerdict {
-        consensus_verdict_for(message, self.validator_count, self.commit_view.get())
+        consensus_verdict_for(message, self.validator_count, self.views.commit.get())
     }
 
     /// The verdict on a block topic payload (raw snappy), against this
-    /// node's clock.
+    /// node's clock, where the chain's header rules are not known.
     pub fn block_verdict(&self, data: &[u8]) -> GossipVerdict {
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -544,7 +559,7 @@ mod tests {
     #[test]
     fn a_well_formed_message_is_accepted_at_and_above_the_commit_view() {
         let p = p1();
-        p.commit_view.raise(10);
+        p.views.commit.raise(10);
         assert_eq!(p.consensus_verdict(&vote(10)), GossipVerdict::Accept);
         assert_eq!(p.consensus_verdict(&vote(1_000_000)), GossipVerdict::Accept, "no future cap");
         assert_eq!(p.consensus_verdict(&proposal(11, 10)), GossipVerdict::Accept);
@@ -555,9 +570,9 @@ mod tests {
     fn a_stale_message_is_ignored_not_rejected() {
         let p = p1();
         assert_eq!(p.consensus_verdict(&vote(3)), GossipVerdict::Accept, "unknown commit view: nothing stale");
-        p.commit_view.raise(10);
-        p.commit_view.raise(4);
-        assert_eq!(p.commit_view.get(), 10, "the hint never moves back");
+        p.views.commit.raise(10);
+        p.views.commit.raise(4);
+        assert_eq!(p.views.commit.get(), 10, "the hint never moves back");
         assert!(matches!(p.consensus_verdict(&vote(9)), GossipVerdict::Ignore(_)));
         assert!(matches!(p.consensus_verdict(&proposal(9, 8)), GossipVerdict::Ignore(_)));
         let new_view = H2Message::NewView(H2NewView {

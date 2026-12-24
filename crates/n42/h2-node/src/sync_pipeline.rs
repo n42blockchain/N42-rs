@@ -325,6 +325,9 @@ struct PeerStat {
     /// It served a block that failed screening (a provable fault): not
     /// asked again in this pull.
     excluded: bool,
+    /// It answered with a wrong body: until then it is asked only for what no
+    /// other peer has.
+    last_until: Option<Instant>,
 }
 
 /// One range in flight.
@@ -402,6 +405,15 @@ pub const P1_READY_BYTES: usize = 16 << 20;
 /// for a reply to free its share (one block is always served).
 const MIN_RANGE_BYTES: u64 = 1 << 20;
 
+/// How long a peer that answered with a wrong body is asked last.
+pub(crate) const ASKED_LAST: Duration = Duration::from_secs(30);
+
+/// How long a pull asks for nothing after an answer found no room here.
+pub(crate) const NO_ROOM_PAUSE: Duration = Duration::from_millis(250);
+
+/// Its pause before it is asked again when nobody else can be.
+const WRONG_BODY_PAUSE: Duration = Duration::from_secs(3);
+
 /// A reply waiting in the reorder buffer.
 #[derive(Debug)]
 struct Ready {
@@ -438,6 +450,8 @@ pub(crate) struct RangeScheduler {
     ready: BTreeMap<u64, Ready>,
     ready_bytes: usize,
     peers: HashMap<PeerId, PeerStat>,
+    /// Nothing is asked before this: the last answer found no room here.
+    paused_until: Option<Instant>,
     range_blocks: u64,
     max_slots: usize,
     budget: PullBudget,
@@ -474,6 +488,7 @@ impl RangeScheduler {
             ready: BTreeMap::new(),
             ready_bytes: 0,
             peers: HashMap::new(),
+            paused_until: None,
             range_blocks: range_blocks.max(1),
             max_slots: max_slots.max(1),
             block_bytes: None,
@@ -512,6 +527,36 @@ impl RangeScheduler {
     /// `rest` (the failing block's range and what followed it in the reply).
     pub(crate) fn exclude(&mut self, peer: PeerId, rest: Option<(u64, u64)>) {
         self.peers.entry(peer).or_default().excluded = true;
+        self.give_back_all(peer);
+        if let Some((start, count)) = rest {
+            self.add_gap(start, count);
+        }
+    }
+
+    /// `peer` answered with a wrong body: `rest` (that block and what
+    /// followed it) and everything else it has goes to be asked of another
+    /// peer at once. An order of asking and no more: `peer` is asked last for
+    /// [`ASKED_LAST`], and after a pause even then if there is nobody else.
+    pub(crate) fn set_aside(&mut self, peer: PeerId, rest: (u64, u64), now: Instant) {
+        self.ask_last(peer, now + ASKED_LAST);
+        self.peers.entry(peer).or_default().backoff_until = Some(now + WRONG_BODY_PAUSE);
+        self.give_back_all(peer);
+        self.add_gap(rest.0, rest.1);
+    }
+
+    /// Asks `peer` last until `until`.
+    pub(crate) fn ask_last(&mut self, peer: PeerId, until: Instant) {
+        self.peers.entry(peer).or_default().last_until = Some(until);
+    }
+
+    /// `count` blocks from `start` are to be asked for again.
+    pub(crate) fn give_back(&mut self, start: u64, count: u64) {
+        self.add_gap(start, count);
+    }
+
+    /// The range `peer` has in flight and its buffered replies go back to be
+    /// asked of another peer.
+    fn give_back_all(&mut self, peer: PeerId) {
         if let Some(slot) = self.slots.get_mut(&peer)
             && !slot.reassigned
         {
@@ -525,9 +570,6 @@ impl RangeScheduler {
                 self.ready_bytes = self.ready_bytes.saturating_sub(ready.bytes);
                 self.add_gap(start, ready.chunks.len() as u64);
             }
-        }
-        if let Some((start, count)) = rest {
-            self.add_gap(start, count);
         }
     }
 
@@ -562,6 +604,9 @@ impl RangeScheduler {
     /// the caller will screen (the reorder window's base).
     pub(crate) fn assign(&mut self, deliver_next: u64, peers: &[(PeerId, u64)], now: Instant) -> Vec<(PeerId, RangeRequest)> {
         let mut out = Vec::new();
+        if self.paused_until.is_some_and(|until| now < until) {
+            return out;
+        }
         while self.active() < self.max_slots {
             let (start, count, from_gap) = match self.gaps.iter().next() {
                 Some((start, count)) => (*start, *count, true),
@@ -594,11 +639,16 @@ impl RangeScheduler {
                 }
                 None => (count, 0),
             };
+            let last = |peer: &PeerId| {
+                self.peers.get(peer).and_then(|stat| stat.last_until).is_some_and(|until| now < until)
+            };
+            let another = peers.iter().any(|(peer, height)| !last(peer) && Self::serves(self.peers.get(peer), *height, start));
             let mut best: Option<(PeerId, u64, f64)> = None;
             for (peer, height) in peers {
                 let stat = self.peers.get(peer);
                 if stat.is_some_and(|s| s.busy || s.backoff_until.is_some_and(|until| now < until))
                     || !Self::serves(stat, *height, start)
+                    || (another && last(peer))
                 {
                     continue;
                 }
@@ -715,6 +765,21 @@ impl RangeScheduler {
         stat.timeouts += 1;
         stat.backoff_until = Some(now + Duration::from_secs(1u64 << stat.timeouts.min(6)));
         self.add_gap(slot.start, slot.count);
+    }
+
+    /// `peer`'s answer to `request` was dropped for want of room here: the
+    /// range is asked for again after [`NO_ROOM_PAUSE`], of whichever peer is
+    /// free. Nothing is noted of `peer`.
+    pub(crate) fn on_no_room(&mut self, peer: PeerId, request: &RangeRequest, now: Instant) {
+        let Some(slot) = self.slots.get(&peer).filter(|slot| slot.start == request.start).cloned() else {
+            return;
+        };
+        self.slots.remove(&peer);
+        self.peers.entry(peer).or_default().busy = false;
+        if !slot.reassigned {
+            self.add_gap(slot.start, slot.count);
+        }
+        self.paused_until = Some(now + NO_ROOM_PAUSE);
     }
 
     /// Ranges whose deadline passed go back to be asked of another peer;
@@ -1248,6 +1313,46 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_with_a_wrong_body_is_asked_last_and_its_ranges_go_to_another_at_once() {
+        let (wrong, right) = (peer(1), peer(2));
+        let mut s = RangeScheduler::with_shape(1, 10, 2);
+        let now = Instant::now();
+        let both = [(wrong, 100), (right, 100)];
+        let asked = s.assign(1, &both, now);
+        let theirs = asked.iter().find(|(p, _)| *p == wrong).expect("asked").1;
+        let other = asked.iter().find(|(p, _)| *p == right).expect("asked").1;
+        assert_eq!(s.on_reply(wrong, &theirs, chunks(10), now), ReplyOutcome::Buffered(10));
+        assert_eq!(s.on_reply(right, &other, chunks(10), now), ReplyOutcome::Buffered(10));
+        let start = theirs.start;
+        while s.pop_ready(start).is_some_and(|(_, request, _)| request.start != start) {}
+        s.set_aside(wrong, (start + 3, 7), now);
+        let again = s.assign(start + 3, &both, now);
+        assert_eq!(again[0], (right, RangeRequest { start: start + 3, count: 7, step: 1 }), "at once, to the other");
+        assert!(again.iter().all(|(p, _)| *p != wrong), "the other has it all");
+        assert!(!s.is_excluded(&wrong));
+        // The other is busy: the wrong one still waits its turn.
+        let later = now + WRONG_BODY_PAUSE;
+        assert!(s.assign(start + 3, &both, later).is_empty());
+        // In turn again once the time is over.
+        assert_eq!(s.assign(start + 3, &both, now + ASKED_LAST).first().map(|(p, _)| *p), Some(wrong));
+    }
+
+    #[test]
+    fn the_only_peer_is_asked_again_after_a_pause() {
+        let only = peer(1);
+        let mut s = RangeScheduler::with_shape(1, 10, 1);
+        let now = Instant::now();
+        let (_, request) = s.assign(1, &[(only, 100)], now).remove(0);
+        assert_eq!(s.on_reply(only, &request, chunks(10), now), ReplyOutcome::Buffered(10));
+        assert!(s.pop_ready(1).is_some());
+        s.set_aside(only, (1, 10), now);
+        assert!(s.assign(1, &[(only, 100)], now).is_empty(), "not at once");
+        assert!(!s.exhausted(&[(only, 100)]), "the pull waits for it");
+        let again = s.assign(1, &[(only, 100)], now + WRONG_BODY_PAUSE);
+        assert_eq!(again, vec![(only, RangeRequest { start: 1, count: 10, step: 1 })]);
+    }
+
+    #[test]
     fn a_busy_refusal_backs_the_peer_off_without_ending_it() {
         let (a, b) = (peer(1), peer(2));
         let mut s = RangeScheduler::with_shape(1, 10, 1);
@@ -1258,6 +1363,26 @@ mod tests {
         let again = s.assign(1, &[(a, 100), (b, 100)], now).remove(0);
         assert_ne!(again.0, r.0, "the other peer takes the range while it backs off");
         assert_eq!(again.1.start, 1);
+    }
+
+    /// An answer that found no room here is asked for again of the same peer
+    /// after a pause, with nothing noted of it.
+    #[test]
+    fn an_answer_without_room_here_leaves_the_peer_as_it_was() {
+        let only = peer(1);
+        let mut s = RangeScheduler::with_shape(1, 10, 1);
+        let now = Instant::now();
+        let (_, request) = s.assign(1, &[(only, 100)], now).remove(0);
+        for round in 0..20 {
+            let at = now + NO_ROOM_PAUSE * round;
+            s.on_no_room(only, &request, at);
+            let stat = &s.peers[&only];
+            assert_eq!((stat.timeouts, stat.backoff_until, stat.last_until, stat.exhausted_from), (0, None, None, None));
+            assert!(s.assign(1, &[(only, 100)], at).is_empty(), "not at once");
+            assert!(!s.exhausted(&[(only, 100)]), "the pull goes on");
+            let again = s.assign(1, &[(only, 100)], at + NO_ROOM_PAUSE);
+            assert_eq!(again, vec![(only, request)]);
+        }
     }
 
     #[test]

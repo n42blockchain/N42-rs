@@ -49,6 +49,7 @@ use crate::rpc::{
 };
 use crate::status::Status;
 use crate::block_gossip::gov5_block_topic;
+use crate::body_check::{BodyChecks, BodyRoad, BodyVerdict, Judged, NotTaken, Origin, PassOn};
 use crate::topic::{fork_scoped_topic, h2_v4_topic};
 use n42_h2_wire::h2_wire::{decode_gov5_gossip_message, encode_gov5_gossip_message};
 use n42_h2_wire::H2Message;
@@ -195,6 +196,9 @@ pub struct TransportConfig {
     /// consensus message is forwarded once it decodes, a body, a transaction
     /// batch or a mobile message unread.
     pub profile1: Option<crate::validate::Profile1Gossip>,
+    /// Off profile 1: a gossiped block body is taken and not passed on, as by
+    /// a node that does not check seals. Off by default.
+    pub keep_blocks: bool,
     /// Hands a gossiped consensus message on as [`TransportEvent::Held`] and
     /// forwards it only on [`H2V4Transport::report_gossip`], after its
     /// sender's signature was checked. Needs [`Self::profile1`]; off by
@@ -208,7 +212,8 @@ pub struct TransportConfig {
     /// derived from it, and stays as it is for the run. Where the headers vote
     /// the limit up larger blocks are still read, up to the message bound, but
     /// one longer than a peer's first body may be counts with what all peers
-    /// have here. `None`: the least room, as up to 82M.
+    /// have here. On profile 1 the limit is a constant of the chain and the
+    /// header rules' one is taken. `None`: the least room, as up to 82M.
     pub block_gas_limit: Option<u64>,
 }
 
@@ -225,6 +230,7 @@ impl TransportConfig {
             sync_v11_client: None,
             sync_v11_serve: true,
             profile1: None,
+            keep_blocks: false,
             hold_consensus_gossip: false,
             connection_allowlist: None,
             block_gas_limit: None,
@@ -233,7 +239,9 @@ impl TransportConfig {
 
     /// The bounds bodies are read within.
     fn body_reads(&self) -> crate::rpc::ReadBounds {
-        let gas_limit = self.block_gas_limit.unwrap_or(0);
+        let rules = self.profile1.as_ref().and_then(|profile1| profile1.header_rules.as_ref());
+        let constant = rules.filter(|rules| rules.is_profile1()).map(|rules| rules.gas_limit);
+        let gas_limit = constant.or(self.block_gas_limit).unwrap_or(0);
         let max = crate::config::max_block_chunk();
         let largest = crate::config::largest_body(gas_limit, max);
         if largest as u64 == max {
@@ -255,6 +263,13 @@ impl TransportConfig {
     /// (see [`Self::profile1`]).
     pub fn with_profile1(mut self, profile1: crate::validate::Profile1Gossip) -> Self {
         self.profile1 = Some(profile1);
+        self
+    }
+
+    /// Takes block bodies by the topic without passing them on (see
+    /// [`Self::keep_blocks`]).
+    pub const fn keeping_blocks(mut self) -> Self {
+        self.keep_blocks = true;
         self
     }
 
@@ -305,12 +320,15 @@ impl TransportConfig {
 
 /// Where the answer to a [`TransportEvent::BlockRequest`] goes.
 #[derive(Debug)]
-pub struct BlockRequestChannel(request_response::ResponseChannel<Counted<BlockReply>>, request_response::InboundRequestId);
+pub struct BlockRequestChannel(
+    pub(crate) request_response::ResponseChannel<Counted<BlockReply>>,
+    request_response::InboundRequestId,
+);
 
 /// Where the answer to a [`TransportEvent::RangeRequest`] goes.
 #[derive(Debug)]
 pub struct RangeRequestChannel(
-    request_response::ResponseChannel<RangeReply>,
+    pub(crate) request_response::ResponseChannel<RangeReply>,
     request_response::InboundRequestId,
 );
 
@@ -336,7 +354,7 @@ impl std::fmt::Debug for ServeGuard {
 /// takes is given back with it.
 #[derive(Debug)]
 pub struct BlockTxnsChannel(
-    request_response::ResponseChannel<BlockTxnsReply>,
+    pub(crate) request_response::ResponseChannel<BlockTxnsReply>,
     request_response::InboundRequestId,
     #[allow(dead_code)] Option<crate::rpc::OpenRead>,
 );
@@ -574,6 +592,14 @@ pub enum TransportEvent {
         /// The blocks, in order, or the peer's error.
         reply: RangeReply,
     },
+    /// A range this node asked for came back and was dropped: too many others
+    /// wait here already. It says nothing of the peer; ask again a little later.
+    RangeNoRoom {
+        /// Who answered.
+        peer: PeerId,
+        /// What was asked.
+        request: RangeRequest,
+    },
     /// A peer wants named transactions of a block it could not assemble
     /// from its own queue (`BLOCK_TXNS_PROTOCOL`).
     BlockTxnsRequested {
@@ -604,6 +630,34 @@ pub enum TransportEvent {
         peer: PeerId,
         /// The body, as a chunk.
         chunk: BlockChunk,
+    },
+    /// A block body, judged ([`crate::body_check`]): its header carries the
+    /// seal of its view's proposer and the body is that header's.
+    BodyChecked {
+        /// How it came.
+        road: crate::body_check::BodyRoad,
+        /// The body.
+        body: Box<crate::body_check::CheckedBody>,
+    },
+    /// A block body was dropped for want of room, unjudged. Once a message
+    /// names the block it is to be asked for by hash without a wait.
+    BodyDropped {
+        /// The peer that delivered it.
+        peer: PeerId,
+        /// What its header says it is.
+        block_hash: B256,
+    },
+    /// A block body that is wrong whoever looks at it. That says nothing
+    /// against the block hash it came under.
+    BodyRefused {
+        /// The peer that delivered it.
+        peer: PeerId,
+        /// How it came.
+        road: crate::body_check::BodyRoad,
+        /// The block, when its header is genuine and only the body is wrong.
+        block_hash: Option<B256>,
+        /// What is wrong.
+        reason: String,
     },
     /// A `StreamPacket` from gov5's `mobileverify_packet` topic, raw as
     /// received (gov5 gossips it uncompressed). Validated above the
@@ -953,6 +1007,10 @@ pub(crate) struct TransportCore {
     v11: crate::sync_v11::peers::V11State,
     /// Profile 1's validate-then-forward rules, when the chain is profile 1.
     profile1: Option<crate::validate::Profile1Gossip>,
+    /// See [`TransportConfig::keep_blocks`].
+    keep_blocks: bool,
+    /// The bodies being judged, when the chain's header rules are known.
+    bodies: Option<BodyChecks>,
     /// See [`TransportConfig::hold_consensus_gossip`].
     hold_consensus_gossip: bool,
     /// Peers whose gossip is not read for now ([`Self::pause`]).
@@ -976,6 +1034,14 @@ async fn tick_or_never(interval: &mut Option<tokio::time::Interval>) {
         Some(interval) => {
             interval.tick().await;
         }
+        None => std::future::pending().await,
+    }
+}
+
+/// Waits for the next judged body, or forever where none is judged.
+async fn judged_or_never(bodies: &mut Option<BodyChecks>) -> Judged {
+    match bodies {
+        Some(bodies) => bodies.next().await,
         None => std::future::pending().await,
     }
 }
@@ -1145,6 +1211,16 @@ impl TransportCore {
             }
         }
 
+        // Without the members' keys no seal can be checked.
+        let keyless = config
+            .profile1
+            .as_ref()
+            .and_then(|profile1| profile1.header_rules.as_ref())
+            .is_some_and(|rules| rules.is_profile1() && rules.proposers.is_none());
+        let keep_blocks = config.keep_blocks;
+        if keyless || keep_blocks {
+            tracing::info!(target: "n42.h2.net", "blocks are taken from the topic and not passed on: their seals are not checked here");
+        }
         Ok(Self {
             swarm,
             topic,
@@ -1169,7 +1245,12 @@ impl TransportCore {
             v11: crate::sync_v11::peers::V11State::new(
                 config.sync_v11_client.unwrap_or_else(crate::sync_v11::peers::client_enabled),
             ),
+            bodies: config.profile1.as_ref().and_then(|profile1| {
+                let rules = profile1.header_rules.clone().filter(|rules| rules.is_profile1())?;
+                Some(BodyChecks::new(rules, profile1.header_profile).with_window(profile1.views.clone()))
+            }),
             profile1: config.profile1,
+            keep_blocks,
             hold_consensus_gossip: config.hold_consensus_gossip,
             paused: HashSet::new(),
             refused: HashMap::new(),
@@ -1457,6 +1538,7 @@ impl TransportCore {
         v2: crate::sync_v11::bodies::RangeV2Request,
         reply: crate::sync_v11::bodies::RangeV2Reply,
     ) -> TransportEvent {
+        use crate::sync_v11::frame::{CodeError, EndReason, CODE_RATE_LIMITED, DEFAULT_RETRY_AFTER_MS};
         let fork_digest = self.our_status().fork_digest();
         let reply = match crate::sync_v11::bodies::check_range_v2(&v2, reply) {
             Err(fault) => {
@@ -1464,6 +1546,14 @@ impl TransportCore {
                 Err(format!("bodies_by_range/2 provable fault: {fault}"))
             }
             Ok(Err(refused)) => Err(refused.to_string()),
+            // Nothing but the end, for the server's rate limit: a refusal as
+            // the code says it, not a chain that ends here.
+            Ok(Ok(checked))
+                if checked.payloads.is_empty()
+                    && checked.end.as_ref().is_some_and(|end| end.reason == EndReason::RateLimited) =>
+            {
+                Err(CodeError { code: CODE_RATE_LIMITED, message: DEFAULT_RETRY_AFTER_MS.to_string() }.to_string())
+            }
             Ok(Ok(checked)) => {
                 if checked.end.is_none() {
                     tracing::debug!(target: "n42.h2.net", %peer, ?v2, blocks = checked.payloads.len(), "bodies_by_range/2 reply without END: keeping the blocks");
@@ -1804,6 +1894,14 @@ impl TransportCore {
         message: gossipsub::Message,
     ) -> Option<TransportEvent> {
         use crate::validate::{transactions_verdict, GossipVerdict};
+        if message.topic == self.block_topic.hash()
+            && let Some(bodies) = &mut self.bodies
+        {
+            // The verdict waits for the header, its seal and the body.
+            let origin = Origin::Topic { from: message.source, id: message_id };
+            let not_taken = bodies.take(propagation_source, origin, message.data.into()).err()?;
+            return self.body_not_taken(propagation_source, not_taken);
+        }
         let profile1 = self.profile1.as_ref().expect("checked by the caller");
         let rejected = |reason: String| TransportEvent::Rejected { from: Some(propagation_source), reason };
         let topic = &message.topic;
@@ -1870,6 +1968,124 @@ impl TransportCore {
         }
     }
 
+    /// Whether gossipsub still knew the message.
+    fn report_body(&mut self, id: &gossipsub::MessageId, peer: &PeerId, acceptance: gossipsub::MessageAcceptance) -> bool {
+        let known = self.swarm.behaviour_mut().gossipsub.report_message_validation_result(id, peer, acceptance);
+        if !known {
+            tracing::debug!(target: "n42.h2.net", message_id = %id, "a body was judged after gossipsub forgot it; not forwarded");
+        }
+        known
+    }
+
+    /// Has a pushed or fetched body judged; hands `event` back where nothing
+    /// is judged here.
+    fn judge_first(&mut self, event: TransportEvent) -> Option<TransportEvent> {
+        let Some(bodies) = &mut self.bodies else { return Some(event) };
+        let (peer, origin, chunk) = match event {
+            TransportEvent::BlockPushed { peer, chunk } => (peer, Origin::Push { fork_digest: chunk.fork_digest }, chunk),
+            TransportEvent::BlockFetched { peer, hash, reply: Ok(chunk) } => {
+                (peer, Origin::Fetched { hash, fork_digest: chunk.fork_digest }, chunk)
+            }
+            other => return Some(other),
+        };
+        let not_taken = bodies.take(peer, origin, chunk.rlp).err()?;
+        self.body_not_taken(peer, not_taken)
+    }
+
+    /// A body that is not judged further: a gossiped one has its verdict at
+    /// once. One that gives way does not mark `peer`: its votes come by the
+    /// same connection.
+    fn body_not_taken(&mut self, peer: PeerId, not_taken: NotTaken) -> Option<TransportEvent> {
+        match not_taken {
+            NotTaken::Wrong(judged) => self.body_judged(*judged),
+            NotTaken::LetGo { origin, why, block_hash } => {
+                tracing::debug!(target: "n42.h2.net", %peer, ?block_hash, why, "a body was not taken");
+                if let Origin::Topic { id, .. } = &*origin {
+                    self.report_body(id, &peer, gossipsub::MessageAcceptance::Ignore);
+                }
+                block_hash.map(|block_hash| TransportEvent::BodyDropped { peer, block_hash })
+            }
+        }
+    }
+
+    /// Passes a gossiped body on, or not, and says what the caller is handed.
+    /// One that can not be judged here is not passed on, marks nobody and goes
+    /// up unjudged. A good one that is ahead of the clock leaves its hash.
+    fn body_judged(&mut self, judged: Judged) -> Option<TransportEvent> {
+        use gossipsub::MessageAcceptance as Acceptance;
+        let Judged { peer, origin, verdict, .. } = judged;
+        if let Origin::Topic { id, .. } = &origin {
+            // Of a good body: its hash, its view, and whether it goes on.
+            let mut good = None;
+            if let BodyVerdict::Good(body) = &verdict
+                && let Some(bodies) = &mut self.bodies
+                && let Ok(extra) = n42_h2_consensus::HeaderExtra::decode(&body.block.header.extra_data)
+            {
+                let on = bodies.pass_on(&body.block.block_hash, extra.view);
+                if on == PassOn::Further {
+                    bodies.tell_further(extra.view, body.block.header.beneficiary);
+                }
+                good = Some((body.block.block_hash, extra.view, on));
+            }
+            let acceptance = match (&verdict, good) {
+                (BodyVerdict::Refused { .. }, _) => Acceptance::Reject,
+                (_, Some((_, _, PassOn::Yes))) => Acceptance::Accept,
+                _ => Acceptance::Ignore,
+            };
+            let known = self.report_body(id, &peer, acceptance);
+            match (good, &mut self.bodies) {
+                (Some((_, _, PassOn::Again)), _) => return None,
+                // One gossipsub had forgotten did not go on: the next copy may.
+                (Some((hash, view, PassOn::Yes)), Some(bodies)) if known => bodies.passed_on(hash, view),
+                _ => {}
+            }
+        }
+        let road = match &origin {
+            Origin::Topic { from, .. } => BodyRoad::Topic { peer, from: *from },
+            Origin::Push { .. } => BodyRoad::Push { peer },
+            Origin::Fetched { hash, .. } => BodyRoad::Fetched { peer, hash: *hash },
+        };
+        match verdict {
+            BodyVerdict::Good(body) => {
+                if let Origin::Fetched { hash, .. } = &origin {
+                    self.body_found(hash);
+                }
+                Some(TransportEvent::BodyChecked { road, body })
+            }
+            BodyVerdict::Refused { block_hash, reason } => {
+                Some(TransportEvent::BodyRefused { peer, road, block_hash, reason })
+            }
+            BodyVerdict::TooEarly(block_hash) => Some(TransportEvent::BodyDropped { peer, block_hash }),
+            BodyVerdict::Unjudged(why, rlp) => {
+                tracing::debug!(target: "n42.h2.net", %peer, ?road, why, "a body was not judged here");
+                match origin {
+                    // The check did not finish: nothing came back.
+                    Origin::Topic { .. } | Origin::Push { .. } if rlp.is_empty() => None,
+                    Origin::Topic { from, .. } => Some(TransportEvent::Block { from, data: rlp.to_vec() }),
+                    Origin::Fetched { hash, .. } if rlp.is_empty() => {
+                        Some(TransportEvent::BlockFetched { peer, hash, reply: Err(why.to_owned()) })
+                    }
+                    Origin::Push { fork_digest } => {
+                        Some(TransportEvent::BlockPushed { peer, chunk: BlockChunk { fork_digest, rlp } })
+                    }
+                    Origin::Fetched { hash, fork_digest } => {
+                        Some(TransportEvent::BlockFetched { peer, hash, reply: Ok(BlockChunk { fork_digest, rlp }) })
+                    }
+                }
+            }
+        }
+    }
+
+    /// `hash` was answered with a good body: the other answers for it, on
+    /// their way or waiting for their check, are dropped. A later request
+    /// asks anew.
+    fn body_found(&mut self, hash: &B256) {
+        self.block_requests.retain(|_, asked| asked != hash);
+        if let Some(bodies) = &mut self.bodies {
+            bodies.forget_answers(hash);
+        }
+    }
+
     /// Drives the swarm until something worth reporting happens.
     ///
     /// Returns `None` only if the swarm stream ends, which it does not do in
@@ -1902,6 +2118,12 @@ impl TransportCore {
                     self.end_refusals();
                     self.redial_fleet();
                     continue;
+                }
+                judged = judged_or_never(&mut self.bodies) => {
+                    match self.body_judged(judged) {
+                        Some(event) => return Some(event),
+                        None => continue,
+                    }
                 }
                 () = tick_or_never(&mut self.allowlist_tick) => {
                     if let Some(watch) = &mut self.allowlist {
@@ -1967,6 +2189,7 @@ impl TransportCore {
                     };
                     let verdict = match &event {
                         None => gossipsub::MessageAcceptance::Ignore,
+                        Some(TransportEvent::Block { .. }) if self.keep_blocks => gossipsub::MessageAcceptance::Ignore,
                         Some(TransportEvent::Rejected { .. }) => gossipsub::MessageAcceptance::Reject,
                         Some(_) => gossipsub::MessageAcceptance::Accept,
                     };
@@ -2028,12 +2251,11 @@ impl TransportCore {
                         request_id,
                         response,
                     } => {
-                        if let Some(hash) = self.block_requests.remove(&request_id) {
-                            return Some(TransportEvent::BlockFetched {
-                                peer,
-                                hash,
-                                reply: response.message,
-                            });
+                        if let Some(hash) = self.block_requests.remove(&request_id)
+                            && let Some(event) =
+                                self.judge_first(TransportEvent::BlockFetched { peer, hash, reply: response.message })
+                        {
+                            return Some(event);
                         }
                     }
                 },
@@ -2076,10 +2298,9 @@ impl TransportCore {
                             channel,
                             crate::status::RESPONSE_CODE_SUCCESS,
                         );
-                        return Some(TransportEvent::BlockPushed {
-                            peer,
-                            chunk: request.message,
-                        });
+                        if let Some(event) = self.judge_first(TransportEvent::BlockPushed { peer, chunk: request.message }) {
+                            return Some(event);
+                        }
                     }
                     request_response::Message::Response { .. } => {}
                 },
@@ -2541,8 +2762,9 @@ pub struct H2V4Transport {
     identity: H2V4ChainIdentity,
     local_peer_id: PeerId,
     commit_qc_peers: crate::sync_v11::peers::CommitQcPeers,
-    /// Profile 1: the commit view the transport judges staleness by.
-    commit_view: Option<crate::validate::CommitViewHint>,
+    /// Profile 1: the views the transport judges staleness and the block
+    /// topic by.
+    views: Option<crate::body_check::ViewWindow>,
     /// The configured fleet members' peer ids (static).
     fleet_peers: Vec<PeerId>,
     /// The connection allowlist's counters, when it is configured.
@@ -2574,13 +2796,13 @@ impl H2V4Transport {
     /// the fleet gates inbound connections on a known peer id, which a
     /// validator's fleet generally does.
     pub fn with_keypair(config: TransportConfig, keypair: Keypair) -> Result<Self, TransportError> {
-        let commit_view = config.profile1.as_ref().map(|p| p.commit_view.clone());
+        let views = config.profile1.as_ref().map(|p| p.views.clone());
         let core = TransportCore::with_keypair(config, keypair)?;
         Ok(Self {
             identity: core.identity(),
             local_peer_id: *core.local_peer_id(),
             commit_qc_peers: core.v11.commit_qc_peers(),
-            commit_view,
+            views,
             fleet_peers: core.fleet_peer_ids(),
             allowlist_stats: core.allowlist_stats(),
             order: Default::default(),
@@ -2597,13 +2819,13 @@ impl H2V4Transport {
     /// machine leave the thread that awaits [`Self::next_event`]. Events of one
     /// kind keep the order the swarm produced them in.
     pub fn with_keypair_off_loop(config: TransportConfig, keypair: Keypair) -> Result<Self, TransportError> {
-        let commit_view = config.profile1.as_ref().map(|p| p.commit_view.clone());
+        let views = config.profile1.as_ref().map(|p| p.views.clone());
         let core = TransportCore::with_keypair(config, keypair)?;
         Ok(Self {
             identity: core.identity(),
             local_peer_id: *core.local_peer_id(),
             commit_qc_peers: core.v11.commit_qc_peers(),
-            commit_view,
+            views,
             fleet_peers: core.fleet_peer_ids(),
             allowlist_stats: core.allowlist_stats(),
             order: Default::default(),
@@ -2615,7 +2837,14 @@ impl H2V4Transport {
     /// QC's view, so the transport can tell a stale message (AM36 item 6).
     /// `None` when the transport does not validate under profile 1.
     pub fn commit_view_hint(&self) -> Option<crate::validate::CommitViewHint> {
-        self.commit_view.clone()
+        self.views.as_ref().map(|views| views.commit.clone())
+    }
+
+    /// Profile 1: the hint the consensus loop raises to the view it is in,
+    /// the upper end of the views the block topic passes on
+    /// ([`crate::body_check::ViewWindow`]).
+    pub fn current_view_hint(&self) -> Option<crate::validate::CommitViewHint> {
+        self.views.as_ref().map(|views| views.current.clone())
     }
 
     /// Whether this node speaks the AM42 transport
@@ -2624,7 +2853,7 @@ impl H2V4Transport {
     /// neither advertised nor served, and [`Self::send_consensus_msg`] sends
     /// nothing.
     pub const fn speaks_consensus_msg(&self) -> bool {
-        self.commit_view.is_some()
+        self.views.is_some()
     }
 
     /// The connection allowlist's counters (flood fix phase 1), when the
@@ -3069,24 +3298,36 @@ impl H2V4Transport {
     /// swarm stream (or its task) ends, which it does not do in normal
     /// operation.
     pub async fn next_event(&mut self) -> Option<TransportEvent> {
-        if self.order.is_empty() {
-            let event = self.inner.next_event().await?;
-            self.order.push(event);
-        }
-        for _ in 0..crate::event_order::READ_AHEAD {
-            if !self.order.has_room() {
-                break;
+        loop {
+            if self.order.is_empty() {
+                let event = self.inner.next_event().await?;
+                self.order.push(event);
             }
-            let ready = tokio::select! {
-                biased;
-                event = self.inner.next_event() => event,
-                () = std::future::ready(()) => None,
-            };
-            // The end of the stream shows again once the queues are empty.
-            let Some(event) = ready else { break };
-            self.order.push(event);
+            for _ in 0..crate::event_order::READ_AHEAD {
+                if !self.order.has_room() {
+                    break;
+                }
+                let ready = tokio::select! {
+                    biased;
+                    event = self.inner.next_event() => event,
+                    () = std::future::ready(()) => None,
+                };
+                // The end of the stream shows again once the queues are empty.
+                let Some(event) = ready else { break };
+                self.order.push(event);
+            }
+            // Empty when all that was read was forgotten: read on.
+            if let Some(event) = self.order.pop() {
+                return Some(event);
+            }
         }
-        self.order.pop()
+    }
+
+    /// Names the hashes whose bodies, once here, do not give way to others
+    /// asked for later: the block the current view's proposal names and the
+    /// one the highest certificate names.
+    pub fn keep_bodies(&mut self, named: [Option<B256>; 2], waiting: impl Iterator<Item = B256>) {
+        self.order.keep_bodies(named, waiting);
     }
 
     /// Puts `event` behind what was read ahead, as if the network had brought
@@ -3158,6 +3399,217 @@ mod tests {
         assert!(!held(false, Duration::ZERO).is_open());
         assert_eq!(REPORT_WITHIN, Duration::from_millis(3_500));
         assert!(!held(true, REPORT_WITHIN).is_open());
+    }
+
+    /// Reads `core` until `done` says so.
+    async fn read_until(core: &mut super::TransportCore, mut done: impl FnMut(super::TransportEvent) -> bool) {
+        tokio::time::timeout(super::Duration::from_secs(30), async {
+            while !done(core.next_event().await.expect("the swarm runs")) {}
+        })
+        .await
+        .expect("in time");
+    }
+
+    /// Profile 1's constant gas limit counts, not the genesis header's.
+    #[test]
+    fn the_read_bounds_take_the_constant_gas_limit_of_the_chain() {
+        use super::*;
+        let identity = H2V4ChainIdentity { chain_id: 1143, genesis_hash: B256::repeat_byte(7) };
+        let rules = n42_h2_consensus::HeaderRules { gas_limit: 480_000_000, ..crate::body_check::tests::rules() };
+        let profile1 =
+            crate::validate::Profile1Gossip::new(4, crate::block_gossip::HeaderProfile::Gov5H2).with_header_rules(rules);
+        let mut config = TransportConfig::new(identity).with_profile1(profile1);
+        config.block_gas_limit = Some(30_000_000);
+        assert_eq!(config.body_reads(), crate::rpc::ReadBounds::bodies(48_131_072));
+    }
+
+    /// A block whose message gossipsub has forgotten did not go on: it is
+    /// handed up, and the next copy of it still may.
+    #[tokio::test]
+    async fn a_block_gossipsub_has_forgotten_is_not_noted_as_passed_on() {
+        use super::*;
+        use crate::block_gossip::HeaderProfile;
+        use crate::body_check::tests::{of_view, rules};
+        let identity = H2V4ChainIdentity { chain_id: 1143, genesis_hash: B256::repeat_byte(7) };
+        let profile1 = crate::validate::Profile1Gossip::new(4, HeaderProfile::Gov5H2).with_header_rules(rules());
+        profile1.views.current.raise(5);
+        let config = TransportConfig::new(identity).with_profile1(profile1);
+        let mut core = TransportCore::with_keypair(config, Keypair::generate_ed25519()).expect("a transport");
+        let (hash, rlp) = of_view(5);
+        let verdict = crate::body_check::judge_body(rlp, None, HeaderProfile::Gov5H2, &rules(), &Default::default());
+        let origin = Origin::Topic { from: None, id: gossipsub::MessageId::from(vec![1]) };
+        let event = core.body_judged(Judged { peer: PeerId::random(), origin, verdict, bytes: 0 });
+        assert!(matches!(event, Some(TransportEvent::BodyChecked { .. })), "{event:?}");
+        assert_eq!(core.bodies.as_ref().expect("bodies are judged").pass_on(&hash, 5), PassOn::Yes);
+    }
+
+    /// A good block ahead of the clock leaves its hash and does not go on.
+    #[tokio::test]
+    async fn a_block_ahead_of_the_clock_leaves_its_hash() {
+        use super::*;
+        let identity = H2V4ChainIdentity { chain_id: 1143, genesis_hash: B256::repeat_byte(7) };
+        let mut core =
+            TransportCore::with_keypair(TransportConfig::new(identity), Keypair::generate_ed25519()).expect("a transport");
+        let (from, hash) = (PeerId::random(), B256::repeat_byte(1));
+        let origin = Origin::Topic { from: None, id: gossipsub::MessageId::from(vec![1]) };
+        let judged = Judged { peer: from, origin, verdict: BodyVerdict::TooEarly(hash), bytes: 0 };
+        let event = core.body_judged(judged);
+        assert!(
+            matches!(event, Some(TransportEvent::BodyDropped { peer, block_hash }) if peer == from && block_hash == hash),
+            "{event:?}"
+        );
+    }
+
+    /// Peers' requests wait without a count towards the bound that stops the
+    /// reading. A connection holds 100 of one protocol at most, however many
+    /// are asked for; when it closes, or their time is up, those of it that
+    /// wait are forgotten and not handed out, and the next connection's are
+    /// kept. The list that waits beside the off-loop channel does the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requests_are_bounded_by_their_streams_and_forgotten_with_them() {
+        use super::*;
+        use crate::event_order::EventOrder;
+        const STREAMS: usize = 100;
+        let identity = H2V4ChainIdentity { chain_id: 1143, genesis_hash: B256::repeat_byte(7) };
+        let core = |config: TransportConfig| {
+            TransportCore::with_keypair(
+                config.with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().expect("an address")),
+                libp2p::identity::Keypair::generate_ed25519(),
+            )
+            .expect("a transport")
+        };
+        let mut server = core(TransportConfig::new(identity));
+        let server_id = *server.local_peer_id();
+        let mut addr = None;
+        read_until(&mut server, |event| {
+            if let TransportEvent::Listening(at) = event {
+                addr = Some(at.with(libp2p::multiaddr::Protocol::P2p(server_id)));
+            }
+            addr.is_some()
+        })
+        .await;
+        let addr = addr.expect("it listens");
+        let mut order = EventOrder::default();
+        let mut beside = crate::pump::Requests::default();
+        for round in 0..4 {
+            let mut asker = core(TransportConfig::new(identity).with_peer(addr.clone()));
+            let asking = tokio::spawn(async move {
+                let mut refused = 0;
+                while let Some(event) = asker.next_event().await {
+                    match event {
+                        TransportEvent::PeerConnected(_) => {
+                            for n in 0..STREAMS as u64 + 50 {
+                                asker.request_block(server_id, B256::from(alloy_primitives::U256::from(n)));
+                            }
+                        }
+                        TransportEvent::BlockFetchFailed { .. } => {
+                            refused += 1;
+                            if refused == 50 {
+                                return asker;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                asker
+            });
+            // The server answers none; 50 of the 150 were never streams.
+            let mut asked = 0;
+            read_until(&mut server, |event| {
+                let request = matches!(event, TransportEvent::BlockRequest { .. });
+                asked += usize::from(request);
+                if request && round == 1 {
+                    beside.push(event);
+                } else if request {
+                    order.push(event);
+                }
+                asked == STREAMS
+            })
+            .await;
+            let mut asker = tokio::time::timeout(Duration::from_secs(9), asking).await.expect("in time").expect("ran");
+            if round == 1 {
+                drop(asker);
+                read_until(&mut server, |event| matches!(event, TransportEvent::PeerDisconnected(_))).await;
+                // The connection's task ends a moment after it is reported
+                // closed.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let (inbound, mut taken) = tokio::sync::mpsc::channel(1_000);
+                assert!(beside.hand_up(&inbound));
+                assert!(taken.try_recv().is_err(), "none is handed up");
+                continue;
+            }
+            assert_eq!(order.requests(), (STREAMS, 0), "round {round}: all still waited for");
+            order.forget_gone();
+            assert_eq!(order.requests(), (STREAMS, 0), "round {round}: none forgotten while the peer waits");
+            if round == 3 {
+                // Not looked for, but passed over when their turn comes.
+                drop(asker);
+                read_until(&mut server, |event| matches!(event, TransportEvent::PeerDisconnected(_))).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_eq!(order.requests(), (STREAMS, 0));
+                assert!(order.pop().is_none(), "none is handed out");
+                continue;
+            }
+            if round == 0 {
+                // They take none of the places that bound the reading.
+                let hello = || TransportEvent::VoteHello { peer: server_id, index: 0, signature: [0; 96] };
+                while order.has_room() {
+                    order.push(hello());
+                }
+                assert_eq!(order.requests(), (STREAMS, crate::event_order::HARD_CAPACITY));
+            }
+            let gone = async {
+                while order.requests().0 > 0 {
+                    order.forget_gone();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            if round == 0 {
+                drop(asker);
+                read_until(&mut server, |event| matches!(event, TransportEvent::PeerDisconnected(_))).await;
+                tokio::time::timeout(Duration::from_secs(20), gone).await.expect("the closed connection's are forgotten");
+                while order.pop().is_some() {}
+            } else {
+                // The connection stays; the requests' time ends.
+                let mut gone = Box::pin(tokio::time::timeout(Duration::from_secs(30), gone));
+                loop {
+                    let event = tokio::select! {
+                        ended = &mut gone => {
+                            ended.expect("forgotten when their time is up");
+                            break;
+                        }
+                        event = asker.next_event() => event,
+                        event = server.next_event() => event,
+                    };
+                    assert!(!matches!(event, Some(TransportEvent::PeerDisconnected(_))), "the connection stays");
+                }
+            }
+            assert!(order.is_empty());
+        }
+    }
+
+    /// A range answered with nothing but "rate limited" is a refusal, not a
+    /// range the peer has no block of.
+    #[tokio::test]
+    async fn an_empty_rate_limited_range_is_a_refusal() {
+        use super::*;
+        use crate::sync_v11::bodies::{RangeEnd, RangeV2Reply, RangeV2Request};
+        use crate::sync_v11::frame::EndReason;
+        let identity = H2V4ChainIdentity { chain_id: 1143, genesis_hash: B256::repeat_byte(7) };
+        let core =
+            TransportCore::with_keypair(TransportConfig::new(identity), libp2p::identity::Keypair::generate_ed25519())
+                .expect("a transport");
+        let request = RangeRequest { start: 5, count: 8, step: 1 };
+        let answered = |reason| {
+            let end = Some(RangeEnd { next: 5, served_bytes: 0, reason });
+            let reply = RangeV2Reply::Served { payloads: Vec::new(), end };
+            match core.range_v2_fetched(PeerId::random(), request, RangeV2Request::bodies(5, 8), reply) {
+                TransportEvent::RangeFetched { reply, .. } => reply,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(answered(EndReason::RateLimited), Err("remote returned code 0x04: 1000".to_owned()));
+        assert_eq!(answered(EndReason::CanonicalEnd), Ok(Vec::new()));
     }
 
     /// Audit 2026-10 round 3 (R3-N5): any peer could send any consensus

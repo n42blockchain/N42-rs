@@ -60,6 +60,19 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// the header alone): it takes no place, no room and no wish from the one
     /// that is.
     pub(super) fn takes_body(&mut self, hash: B256, header: &Header, rlp: &[u8], from: Option<PeerId>) -> bool {
+        self.takes_judged_body(hash, header, rlp, from, false)
+    }
+
+    /// [`Self::takes_body`]; `fits` when the body was found to be the
+    /// header's own already, so that its root is not computed again.
+    pub(super) fn takes_judged_body(
+        &mut self,
+        hash: B256,
+        header: &Header,
+        rlp: &[u8],
+        from: Option<PeerId>,
+        fits: bool,
+    ) -> bool {
         if !self.gates_unnamed() {
             return true;
         }
@@ -87,7 +100,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // hashed.
         let own = match self.body_store.get(&hash) {
             Some(held) => held[..] == *rlp,
-            None => self.body_fits(rlp),
+            None => fits || self.body_fits(rlp),
         };
         if !own {
             self.note_wrong_copy(hash, from);
@@ -131,12 +144,21 @@ impl<E: ExecutionLayer> H2Service<E> {
     fn body_fits(&self, rlp: &[u8]) -> bool {
         #[cfg(test)]
         self.bodies_hashed.set(self.bodies_hashed.get() + 1);
-        n42_h2_consensus::body_fits_header(rlp, self.header_profile, self.profile1_body())
+        let limits = self.header_rules.body_limits();
+        n42_h2_consensus::decode_bound_block_body(rlp, self.header_profile, self.profile1_body(), limits).is_ok()
+    }
+
+    /// The transport had no room for a body of `hash`: asked for as soon as the
+    /// block is named, or now if it is.
+    pub(super) fn note_body_dropped(&mut self, hash: B256) {
+        if self.gates_unnamed() && !self.has_block(&hash) {
+            self.unnamed.note_dropped(hash);
+        }
     }
 
     /// `from` sent other transactions under `hash`: a named block that is not
     /// here is asked for further, first of the others.
-    fn note_wrong_copy(&mut self, hash: B256, from: Option<PeerId>) {
+    pub(super) fn note_wrong_copy(&mut self, hash: B256, from: Option<PeerId>) {
         debug!(target: "n42.h2.node", block_hash = ?hash, peer = ?from, "dropped a body that is not its header's");
         if !self.is_named(&hash) || self.has_block(&hash) {
             return;
@@ -171,7 +193,13 @@ impl<E: ExecutionLayer> H2Service<E> {
     pub(super) fn keep_asking(&mut self, hash: B256) {
         if self.gates_unnamed() && !self.has_block(&hash) {
             let certified = self.is_certified(&hash);
-            self.unnamed.want(hash, Instant::now() + BODY_REQUEST_INTERVAL, BODY_REQUEST_INTERVAL, certified);
+            let now = Instant::now();
+            // One dropped here is on no other road.
+            let dropped = self.unnamed.dropped().any(|gone| *gone == hash);
+            self.unnamed.want(hash, now + BODY_REQUEST_INTERVAL, BODY_REQUEST_INTERVAL, certified);
+            if dropped {
+                self.unnamed.hurry(&hash, now);
+            }
         }
     }
 
@@ -368,6 +396,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         let dropped = self.unnamed.dropped().any(|gone| *gone == hash);
         let certified = self.is_certified(&hash);
         self.unnamed.want(hash, if dropped { now } else { now + self.body_grace }, BODY_REQUEST_INTERVAL, certified);
+        if dropped {
+            self.unnamed.hurry(&hash, now);
+        }
     }
 
     /// Settles what was named since the last call, and what may run now.

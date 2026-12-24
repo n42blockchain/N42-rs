@@ -1101,6 +1101,80 @@ async fn a_pull_asks_on_after_a_prefix_and_ends_without_blame_where_the_peer_sto
     assert!(!rig.svc.refused_range_peers.contains_key(&peer), "nor refused");
 }
 
+/// A range that found no room here is asked for again after a pause, however
+/// often, and nothing is held against its peer: not its height, not its place
+/// in the order of asking, nor is it an empty answer.
+#[tokio::test]
+async fn a_range_without_room_here_leaves_the_peer_as_it_was() {
+    for pipelined in [false, true] {
+        let mut rig = node(1, 0, None).await;
+        let peer = PeerId::random();
+        rig.svc.note_peer_height(peer, 8);
+        catching_up(&mut rig, peer, 1, 8);
+        let mut request = RangeRequest { start: 1, count: 8, step: 1 };
+        if pipelined {
+            let mut sched = crate::sync_pipeline::RangeScheduler::with_shape(1, 8, 1);
+            request = sched.assign(1, &[(peer, 8)], std::time::Instant::now()).remove(0).1;
+            rig.svc.catch_up.as_mut().expect("pulling").sched = Some(sched);
+        }
+        for _ in 0..3 {
+            rig.svc.handle_transport_event(TransportEvent::RangeNoRoom { peer, request }).expect("handled");
+            assert!(rig.svc.pending_imports.is_empty(), "no empty answer");
+            assert!(import(&mut rig).await.is_empty(), "the pull goes on");
+            let c = rig.svc.catch_up.as_ref().expect("still pulling");
+            assert!(!c.sent.contains_key(&(peer, 1)), "not at once");
+            tokio::time::sleep(crate::sync_pipeline::NO_ROOM_PAUSE + Duration::from_millis(20)).await;
+            assert!(import(&mut rig).await.is_empty());
+            let c = rig.svc.catch_up.as_ref().expect("still pulling");
+            assert!(c.sent.contains_key(&(peer, 1)), "asked again, pipelined {pipelined}");
+            assert_eq!((c.busy, c.next), (0, 1));
+        }
+        assert_eq!(rig.svc.peer_heights[&peer], 8);
+        assert_eq!(rig.svc.failed_peer, None);
+        assert!(rig.svc.asked_last.is_empty() && rig.svc.refused_range_peers.is_empty());
+    }
+}
+
+/// A peer that says it is busy is asked again after a pause, and when it stays
+/// busy the pull ends with the height known of it unchanged, over both
+/// versions of the protocol.
+#[tokio::test]
+async fn a_busy_peer_keeps_its_height() {
+    for reason in ["server busy", "remote returned code 0x04: 1000"] {
+        let mut rig = node(1, 0, None).await;
+        let peer = PeerId::random();
+        rig.svc.note_peer_height(peer, 8);
+        catching_up(&mut rig, peer, 1, 8);
+        let request = RangeRequest { start: 1, count: 8, step: 1 };
+        for ask in 0..=MAX_BUSY_ASKS {
+            assert!(rig.svc.catch_up.is_some(), "still pulling at {ask}");
+            rig.svc
+                .handle_transport_event(TransportEvent::RangeFetched { peer, request, reply: Err(reason.into()) })
+                .expect("handled");
+            assert!(rig.svc.pending_imports.is_empty(), "no empty answer");
+            let c = rig.svc.catch_up.as_mut().expect("pulling");
+            assert!(c.again_at.is_some());
+            c.again_at = Some(std::time::Instant::now());
+            let ended = import(&mut rig).await;
+            assert_eq!(ended.is_empty(), ask < MAX_BUSY_ASKS, "{ask}: {ended:?}");
+        }
+        assert!(rig.svc.catch_up.is_none());
+        assert_eq!(rig.svc.peer_heights[&peer], 8, "{reason}");
+
+        // Pipelined: the peer backs off and is not taken to end there.
+        let mut sched = crate::sync_pipeline::RangeScheduler::with_shape(1, 8, 1);
+        let request = sched.assign(1, &[(peer, 8)], std::time::Instant::now()).remove(0).1;
+        catching_up(&mut rig, peer, 1, 8);
+        rig.svc.catch_up.as_mut().expect("pulling").sched = Some(sched);
+        rig.svc
+            .handle_transport_event(TransportEvent::RangeFetched { peer, request, reply: Err(reason.into()) })
+            .expect("handled");
+        let sched = rig.svc.catch_up.as_ref().and_then(|c| c.sched.as_ref()).expect("pulling");
+        assert_eq!(sched.exhausted_from(&peer), None, "{reason}");
+        assert_eq!(rig.svc.peer_heights[&peer], 8);
+    }
+}
+
 /// Replaces `rig`'s engine with one restored from a persisted commit of
 /// `block_hash` at `view`, as a restart does: nothing committed live yet.
 /// The commit QC is signed by every key (a checkpoint's QC is checked in
@@ -1829,8 +1903,8 @@ async fn a_fifth_range_request_from_one_peer_is_refused_with_the_server_error_co
     }
     b.svc.committed_height = Some(3);
     let target = peer_of(&b);
-    // `a` pulls from `b`, so a refusal reaches its import queue (as an empty
-    // reply) rather than only a log line.
+    // `a` pulls from `b`: it asks again after a pause, and does not take the
+    // refusal for the end of `b`'s chain.
     a.svc.catch_up =
         Some(CatchUp::new(target, 1, 2));
 
@@ -1844,12 +1918,13 @@ async fn a_fifth_range_request_from_one_peer_is_refused_with_the_server_error_co
     // `b` has block 2.
     a.svc.transport.request_range(target, RangeRequest { start: 2, count: 1, step: 1 });
     let mut a_events = Vec::new();
-    pump(&mut a, &mut b, (false, true), &mut a_events, |a, _, _| !a.svc.pending_imports.is_empty()).await;
-    assert!(a.svc.pending_imports[0].2.is_empty(), "the request past the share is refused");
+    pump(&mut a, &mut b, (false, true), &mut a_events, |a, _, _| a.svc.catch_up.as_ref().is_some_and(|c| c.busy > 0)).await;
+    let pull = a.svc.catch_up.as_ref().expect("the pull goes on");
+    assert_eq!((pull.busy, pull.next, pull.again_at.is_some()), (1, 2, true), "the request past the share is refused");
+    assert!(a.svc.pending_imports.is_empty(), "and nothing is imported of it");
 
     // With the share free again the same request is served.
     drop(held);
-    a.svc.pending_imports.clear();
     a.svc.transport.request_range(target, RangeRequest { start: 2, count: 1, step: 1 });
     pump(&mut a, &mut b, (false, true), &mut a_events, |a, _, _| !a.svc.pending_imports.is_empty()).await;
     assert_eq!(a.svc.pending_imports[0].2.len(), 1, "block 2");

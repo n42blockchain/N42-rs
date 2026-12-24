@@ -290,6 +290,8 @@ pub struct H2Service<E> {
     /// Profile 1 (AM36 item 6): the transport's view of this node's latest
     /// commit QC, raised every step so a stale message is not forwarded.
     commit_view_hint: Option<n42_h2_net::CommitViewHint>,
+    /// Profile 1: the view this node is in, for the block topic's window.
+    current_view_hint: Option<n42_h2_net::CommitViewHint>,
     engine: ConsensusEngine,
     driver: ExecutionDriver<E>,
     /// Our own blocks as the execution layer takes them, from the driver's
@@ -970,6 +972,12 @@ pub struct H2Service<E> {
     /// Blocks already counted in `n42_blocks_refused_total`, so one block
     /// refused on several paths counts once (cleared when large).
     refused_blocks: std::collections::HashSet<B256>,
+    /// The wrong bodies this node was sent.
+    wrong_bodies: bodies::WrongBodies,
+    /// Transactions roots of pulled bodies, computed off the loop.
+    pulled_roots: bodies::PulledRoots,
+    /// Peers that answered a range with a wrong body: asked last until then.
+    asked_last: std::collections::HashMap<PeerId, std::time::Instant>,
     /// Commits whose consensus checkpoint could not be written, so were not
     /// finalised (also [`METRIC_CHECKPOINT_FAILURES_TOTAL`]).
     checkpoint_failures: u64,
@@ -1083,6 +1091,10 @@ struct CatchUp {
     /// Sync v1.1: the `commit_qc/1` question a complete pull asks for its
     /// unanchored tail before it ends.
     commit_qc: CommitQcAsk,
+    /// A serial pull that waits before it asks for the same range again.
+    again_at: Option<std::time::Instant>,
+    /// How often in a row its peer said it was busy.
+    busy: u32,
 }
 
 /// Where a pull stands with the `commit_qc/1` question for its unanchored
@@ -1255,6 +1267,8 @@ impl CatchUp {
             pending_qcs: std::collections::HashMap::new(),
             prev_peer: None,
             commit_qc: CommitQcAsk::NotAsked,
+            again_at: None,
+            busy: 0,
         }
     }
 }
@@ -1506,6 +1520,10 @@ const HELD_TOO_LONG: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_IMPORTED: usize = 8192;
 /// Between the end of one catch-up and the start of the next.
 const CATCH_UP_RETRY: Duration = Duration::from_secs(3);
+
+/// How often a serial pull asks a peer again that says it is busy, after 1, 2
+/// and 4 s, before it ends.
+const MAX_BUSY_ASKS: u32 = 3;
 
 /// The pause between pulls in Range mode (sync standard §3.4.7): the gap is
 /// known to be open, so the next pull starts almost at once.
@@ -1843,6 +1861,14 @@ enum Served {
         reply: n42_h2_net::sync_v11::commit_qc::CommitQcReply,
         restored: Option<(B256, u64)>,
         slot: ServeSlot,
+    },
+    /// A range this node asked for, with the bodies whose transactions root was
+    /// computed.
+    Pulled {
+        peer: PeerId,
+        request: n42_h2_net::RangeRequest,
+        chunks: Vec<BlockChunk>,
+        judged: Vec<(alloy_primitives::Bytes, bool)>,
     },
 }
 
@@ -2473,8 +2499,10 @@ impl<E: ExecutionLayer> H2Service<E> {
             transport.hold_consensus_gossip();
         }
         let commit_view_hint = transport.commit_view_hint();
+        let current_view_hint = transport.current_view_hint();
         Self {
             commit_view_hint,
+            current_view_hint,
             transport,
             engine,
             own_imports: driver.take_own_imports(),
@@ -2696,6 +2724,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             #[cfg(feature = "test-hooks")]
             test_equivocation: None,
             refused_blocks: std::collections::HashSet::new(),
+            wrong_bodies: bodies::WrongBodies::default(),
+            pulled_roots: bodies::PulledRoots::default(),
+            asked_last: std::collections::HashMap::new(),
             checkpoint_failures: 0,
             halt_reported: false,
         }
@@ -3063,6 +3094,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.catch_up.take().is_some() {
             self.pending_imports.clear();
         }
+        self.pulled_roots.forget();
         self.abandon_pulled_imports();
         self.log_safety_halt();
     }
@@ -4020,12 +4052,16 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     /// Profile 1: tells the transport the latest commit QC's view (AM36
-    /// item 6). One relaxed atomic store; nothing without profile 1.
-    fn raise_commit_view_hint(&self) {
+    /// item 6), and after it the view this node is in, which says that both
+    /// are given. An atomic store each; nothing without profile 1.
+    fn raise_view_hints(&self) {
         if let Some(hint) = &self.commit_view_hint
             && let Some(qc) = self.engine.trusted_last_committed_qc()
         {
             hint.raise(qc.view);
+        }
+        if let Some(hint) = &self.current_view_hint {
+            hint.raise(self.engine.current_view());
         }
     }
 
@@ -4083,7 +4119,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             still_advancing = remaining == 0;
         }
-        self.raise_commit_view_hint();
+        self.raise_view_hints();
 
         // A range reply half imported is finished the same way: the swarm
         // gets one poll and the step returns to import the next batch.
@@ -4139,6 +4175,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let retry_durable_at = self.durability_wake(std::time::Instant::now()).map(tokio::time::Instant::from_std);
         // What the last drain left can go, one import a drain.
         let blocks_left = !self.ready_bodies.is_empty();
+        self.name_bodies_to_keep();
         let outbound = self.outbound_transactions.as_mut();
         let mobile_outbound = self.mobile_outbound.as_mut();
         let body_rx = self.body_rx.as_mut();
@@ -4147,7 +4184,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         let foreign_imports = self.foreign_imports.as_mut();
         let commit_reports = self.commit_reports.as_mut();
         let pulled_reports = self.pulled_reports.as_mut();
-        let pull_ticks = !self.in_import.is_empty() || self.catch_up.as_ref().is_some_and(|c| c.sched.is_some());
+        let pull_ticks = !self.in_import.is_empty()
+            || self.catch_up.as_ref().is_some_and(|c| c.sched.is_some() || c.again_at.is_some());
         // Any view change cancels the pending asks, also one that reached
         // the loop without a ViewChanged output.
         self.view_certs.on_view(self.engine.current_view());
@@ -4288,7 +4326,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             // Defect 17b: a fill a worker has prepared for a peer goes out
             // now, not on the drain after whatever event comes next. The
             // sender half lives on `self`, so this never ends.
-            served = self.served_txns.1.recv(), if !fill_reply_on_drain() => {
+            served = self.served_txns.1.recv(), if !fill_reply_on_drain() || self.pulled_roots.under_way() => {
                 if let Some(served) = served {
                     self.respond_served(served);
                 }
@@ -4430,6 +4468,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let mut handle = std::time::Duration::ZERO;
         let mut slowest = (std::time::Duration::ZERO, "");
         for _ in 0..MAX_TRANSPORT_DRAIN {
+            self.name_bodies_to_keep();
             // This node's own reports do not wait behind the whole drain: a
             // vote may hang on an import that has long been answered.
             if drained > 0 && drained % OWN_REPORTS_EVERY == 0 {
@@ -4635,8 +4674,14 @@ impl<E: ExecutionLayer> H2Service<E> {
             TransportEvent::BlockTxnsRequested { .. } => "txns_served",
             TransportEvent::BlockTxnsFetched { .. } => "txns_fetched",
             TransportEvent::BlockFetched { .. } | TransportEvent::BlockFetchFailed { .. } => "body_fetched",
-            TransportEvent::BlockPushed { .. } | TransportEvent::Block { .. } => "body_in",
-            TransportEvent::RangeRequest { .. } | TransportEvent::RangeFetched { .. } => "range",
+            TransportEvent::BlockPushed { .. }
+            | TransportEvent::Block { .. }
+            | TransportEvent::BodyChecked { .. }
+            | TransportEvent::BodyRefused { .. }
+            | TransportEvent::BodyDropped { .. } => "body_in",
+            TransportEvent::RangeRequest { .. }
+            | TransportEvent::RangeFetched { .. }
+            | TransportEvent::RangeNoRoom { .. } => "range",
             TransportEvent::RangeV2Request { .. } => "range_v2",
             TransportEvent::CommitQcRequest { .. } | TransportEvent::CommitQcFetched { .. } => "commit_qc",
             TransportEvent::Transactions { .. } => "tx_gossip",
@@ -5033,6 +5078,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                     debug!(target: "n42.h2.node", %peer, ?hash, reason, "peer does not have a requested block");
                 }
             },
+            TransportEvent::BodyChecked { road, body } => self.take_checked_body(road, *body),
+            TransportEvent::BodyDropped { block_hash, .. } => self.note_body_dropped(block_hash),
+            TransportEvent::BodyRefused { peer, road, block_hash, reason } => {
+                self.wrong_body_came(peer, road, block_hash, &reason);
+            }
             TransportEvent::BlockPushed { peer, chunk } if n42_h2_execution::body_once() => {
                 // As below, with only the header read here.
                 match self.accept_body_once(chunk.rlp, Some(peer)) {
@@ -5164,6 +5214,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
             }
             TransportEvent::CommitQcFetched { peer, request, reply } => self.commit_qc_fetched(peer, request, reply),
+            TransportEvent::RangeNoRoom { peer, request } => self.range_found_no_room(peer, request),
             TransportEvent::RangeFetched { peer, request, reply } => {
               if let Some(c) = self.catch_up.as_mut()
                   && let Some(sent) = c.sent.remove(&(peer, request.start))
@@ -5173,24 +5224,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                       c.times.bytes += chunks.iter().map(|chunk| chunk.rlp.len() as u64).sum::<u64>();
                   }
               }
-              if self.catch_up.as_ref().is_some_and(|c| c.sched.is_some()) {
-                  self.pipeline_reply(peer, request, reply);
-              } else {
-              match reply {
-                Ok(chunks) => self.pending_imports.push((peer, request, chunks)),
-                Err(reason) => {
-                    if self.catch_up.as_ref().is_some_and(|c| c.peer == peer) {
-                        // Handed to the import loop as an empty reply: a
-                        // refusal of a probe past the peer's head is the end
-                        // of its chain, anything else stops the catch-up.
-                        debug!(target: "n42.h2.node", %peer, ?request, reason, "range request refused");
-                        self.pending_imports.push((peer, request, Vec::new()));
-                    } else {
-                        warn!(target: "n42.h2.node", %peer, ?request, reason, "range request refused");
-                    }
-                }
-              }
-              }
+              self.range_came(peer, request, reply);
             }
             TransportEvent::StatusExchanged {
                 peer,
@@ -7646,15 +7680,25 @@ impl<E: ExecutionLayer> H2Service<E> {
         if let Some(tip) = self.imported_height {
             self.refused_range_peers.retain(|_, at| *at > tip);
         }
+        // One that sent a wrong body comes after every other that has more
+        // than this node.
+        let now = std::time::Instant::now();
+        self.asked_last.retain(|_, until| now < *until);
         let refused = &self.refused_range_peers;
-        let best = |exclude: Option<PeerId>| {
+        let (last, tip) = (&self.asked_last, self.imported_height);
+        let in_turn = |peer: &PeerId, height: u64| {
+            last.is_empty() || (!last.contains_key(peer) && tip.is_none_or(|tip| height > tip))
+        };
+        let best = |exclude: Option<PeerId>, any: bool| {
             self.peer_heights
                 .iter()
-                .filter(|(peer, _)| Some(**peer) != exclude && !refused.contains_key(*peer))
+                .filter(|(peer, height)| {
+                    Some(**peer) != exclude && !refused.contains_key(*peer) && (any || in_turn(peer, **height))
+                })
                 .max_by_key(|(_, height)| **height)
                 .map(|(peer, height)| (*peer, *height))
         };
-        let Some((peer, height)) = best(failed).or_else(|| best(None)) else {
+        let Some((peer, height)) = best(failed, false).or_else(|| best(None, false)).or_else(|| best(None, true)) else {
             return;
         };
         // How far to go: the (f+1)-th highest height peers advertise, never
@@ -7732,7 +7776,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                 crate::sync_pipeline::PullBudget::DEFAULT
             };
             if let Some(c) = self.catch_up.as_mut() {
-                c.sched = Some(crate::sync_pipeline::RangeScheduler::with_budget(latest + 1, budget));
+                let mut sched = crate::sync_pipeline::RangeScheduler::with_budget(latest + 1, budget);
+                for (peer, until) in &self.asked_last {
+                    sched.ask_last(*peer, *until);
+                }
+                c.sched = Some(sched);
             }
             self.pull_progress_at = Some(std::time::Instant::now());
             if self.range_mode.is_none() {
@@ -7747,6 +7795,88 @@ impl<E: ExecutionLayer> H2Service<E> {
             from: latest,
             to: height,
         });
+    }
+
+    /// Tells the transport which bodies do not give way to others: of the
+    /// block this view's proposal names, and of the highest certificate's.
+    /// Those of commits that wait to be carried out give way last.
+    fn name_bodies_to_keep(&mut self) {
+        let named = [self.engine.standing_proposal_block(), Some(self.proposal_parent())];
+        self.transport.keep_bodies(named, self.held_commits.iter().map(|qc| qc.block_hash));
+    }
+
+    /// Takes the answer to a range into the pull that asked for it.
+    fn take_range(&mut self, peer: PeerId, request: RangeRequest, reply: Result<Vec<BlockChunk>, String>) {
+        if self.catch_up.as_ref().is_some_and(|c| c.sched.is_some()) {
+            return self.pipeline_reply(peer, request, reply);
+        }
+        match reply {
+            Ok(chunks) => {
+                if let Some(c) = self.catch_up.as_mut().filter(|c| c.peer == peer) {
+                    c.busy = 0;
+                }
+                self.pending_imports.push((peer, request, chunks));
+            }
+            Err(reason) if says_busy(&reason) => self.serial_peer_busy(peer, request, &reason),
+            Err(reason) => {
+                if let Some(c) = self.catch_up.as_mut().filter(|c| c.peer == peer) {
+                    c.busy = 0;
+                    // Handed to the import loop as an empty reply: a
+                    // refusal of a probe past the peer's head is the end
+                    // of its chain, anything else stops the catch-up.
+                    debug!(target: "n42.h2.node", %peer, ?request, reason, "range request refused");
+                    self.pending_imports.push((peer, request, Vec::new()));
+                } else {
+                    warn!(target: "n42.h2.node", %peer, ?request, reason, "range request refused");
+                }
+            }
+        }
+    }
+
+    /// The answer to `request` was dropped for want of room here: the range is
+    /// asked for again after a pause. What is known of `peer` stays as it is.
+    fn range_found_no_room(&mut self, peer: PeerId, request: RangeRequest) {
+        let now = std::time::Instant::now();
+        let Some(c) = self.catch_up.as_mut() else {
+            return;
+        };
+        c.sent.remove(&(peer, request.start));
+        debug!(target: "n42.h2.node", %peer, ?request, "no room here for a range; asking for it again");
+        if let Some(sched) = c.sched.as_mut() {
+            sched.on_no_room(peer, &request, now);
+        } else if c.peer == peer && c.next == request.start {
+            c.again_at = Some(now + crate::sync_pipeline::NO_ROOM_PAUSE);
+        }
+    }
+
+    /// The peer of a serial pull said it is busy: the same range is asked for
+    /// again after a pause, [`MAX_BUSY_ASKS`] times. No sign of its head.
+    fn serial_peer_busy(&mut self, peer: PeerId, request: RangeRequest, reason: &str) {
+        let Some(c) = self.catch_up.as_mut().filter(|c| c.peer == peer && c.next == request.start) else {
+            return;
+        };
+        debug!(target: "n42.h2.node", %peer, ?request, reason, "range request refused as busy");
+        let pause = if c.busy < MAX_BUSY_ASKS { Duration::from_secs(1 << c.busy) } else { Duration::ZERO };
+        c.busy += 1;
+        c.again_at = Some(std::time::Instant::now() + pause);
+    }
+
+    /// Asks again for the range a serial pull waits with, once it is due, or
+    /// ends the pull whose peer stays busy.
+    fn ask_range_again(&mut self, events: &mut Vec<ServiceEvent>) {
+        let Some(c) = self.catch_up.as_mut() else {
+            return;
+        };
+        if c.again_at.is_none_or(|at| std::time::Instant::now() < at) {
+            return;
+        }
+        c.again_at = None;
+        if c.busy > MAX_BUSY_ASKS {
+            let complete = c.probing || c.next > c.started_at + 1;
+            self.finish_catch_up(events, complete);
+        } else {
+            self.request_next_range();
+        }
     }
 
     fn request_next_range(&mut self) {
@@ -7779,6 +7909,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         let pipelined = self.catch_up.as_ref().is_some_and(|c| c.sched.is_some());
         if pipelined {
             self.pipeline_tick(events);
+        } else {
+            self.ask_range_again(events);
         }
         // A pull waiting on its tail's commit QC (sync v1.1): applied and
         // ended once answered, nothing else done meanwhile.
@@ -7847,6 +7979,15 @@ impl<E: ExecutionLayer> H2Service<E> {
                 let expected = self.catch_up.as_ref().map(|c| c.next).unwrap_or_default();
                 let block = match self.decode_body(&chunk.rlp) {
                     Ok(block) => block,
+                    // The header reads: the body is wrong, the block may not be.
+                    Err(err)
+                        if self.header_rules.is_profile1()
+                            && n42_h2_consensus::decode_block_body_header(&chunk.rlp, self.header_profile).is_ok() =>
+                    {
+                        let rest = chunks.len() as u64 + 1;
+                        self.range_body_wrong(peer, expected, rest, &err.to_string(), replies.collect(), events);
+                        return;
+                    }
                     Err(err) => {
                         warn!(target: "n42.h2.node", %peer, %err, "peer served a block this node cannot read");
                         if self.pull_fault(peer, expected, events) {
@@ -7860,6 +8001,10 @@ impl<E: ExecutionLayer> H2Service<E> {
                     if self.pull_fault(peer, expected, events) {
                         self.requeue_after_fault(peer, chunks.len() as u64, replies.collect());
                     }
+                    return;
+                }
+                if let Some(reason) = self.pulled_body_unbound(&block, &chunk.rlp) {
+                    self.range_body_wrong(peer, expected, chunks.len() as u64 + 1, reason, replies.collect(), events);
                     return;
                 }
                 let hash = block.block_hash;
@@ -8489,7 +8634,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         let was_empty = sched.buffered() == 0;
         if let Err(reason) = &reply
-            && reason.contains("busy")
+            && says_busy(reason)
         {
             // Over a server quota (sync standard §6.3): back off, no score,
             // and the range goes to whichever peer is free.
@@ -9277,8 +9422,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// verifier entry or a fifth item is refused (stage H, `body_verifiers`
     /// and `body_zkproof`; [`n42_h2_consensus::check_profile1_body_shape`]),
     /// on every road a body arrives by, as the execution layer's decode does.
+    /// On profile 1 its lists are read within the chain's bounds.
     fn decode_body(&self, rlp: &[u8]) -> Result<n42_h2_net::RawGossipBlock, n42_h2_net::BlockGossipError> {
-        Ok(n42_h2_consensus::decode_raw_block_body_with(rlp, None, self.header_profile, self.profile1_body())?)
+        let limits = self.header_rules.body_limits();
+        Ok(n42_h2_consensus::decode_raw_block_body_within(rlp, None, self.header_profile, self.profile1_body(), limits)?)
     }
 
     /// [`Self::decode_body`] over a shared buffer (the transactions are slices of it).
@@ -9286,7 +9433,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         &self,
         rlp: &alloy_primitives::Bytes,
     ) -> Result<n42_h2_net::RawGossipBlock, n42_h2_net::BlockGossipError> {
-        Ok(n42_h2_consensus::decode_raw_block_body_with(rlp, Some(rlp), self.header_profile, self.profile1_body())?)
+        let limits = self.header_rules.body_limits();
+        Ok(n42_h2_consensus::decode_raw_block_body_within(rlp, Some(rlp), self.header_profile, self.profile1_body(), limits)?)
     }
 
     /// Whether profile 1's body rules hold here: the chain's header rules
@@ -9548,6 +9696,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             return;
         };
         self.enter_after_pull();
+        self.pulled_roots.forget();
         if catch_up.sched.is_some() {
             // Replies still in flight are dropped as not part of a pull;
             // queued ones go with the pull.
@@ -9593,7 +9742,10 @@ impl<E: ExecutionLayer> H2Service<E> {
                     *known = (*known).min(from.saturating_sub(1).max(catch_up.started_at));
                 }
             }
-        } else if let Some(known) = self.peer_heights.get_mut(&catch_up.peer) {
+        } else if catch_up.busy == 0
+            && let Some(known) = self.peer_heights.get_mut(&catch_up.peer)
+        {
+            // A peer that was busy to the end did not show where its chain ends.
             *known = (*known).min(pulled.max(catch_up.started_at));
         }
         info!(target: "n42.h2.node", from = catch_up.started_at, height, target = catch_up.target, complete, "catch-up finished");
@@ -10815,6 +10967,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
                 self.transport.respond_range_v2(channel, reply, Some(n42_h2_net::ServeGuard::new((range, slot))));
             }
+            Served::Pulled { peer, request, chunks, judged } => self.range_judged(peer, request, chunks, judged),
             Served::CommitQc { peer, channel, reply, restored, slot } => {
                 debug!(target: "n42.h2.node", %peer, answered = reply.is_ok(), "peer asked for a commit QC");
                 if let Some(restored) = restored {
@@ -12224,7 +12377,8 @@ const fn transport_event_kind(event: &TransportEvent) -> &'static str {
         TransportEvent::DirectVote { .. } => "direct_vote",
         TransportEvent::Rejected { .. } => "rejected",
         TransportEvent::Transactions { .. } => "transactions",
-        TransportEvent::Block { .. } => "block",
+        TransportEvent::Block { .. } | TransportEvent::BodyChecked { .. } | TransportEvent::BodyRefused { .. } => "block",
+        TransportEvent::BodyDropped { .. } => "body_dropped",
         TransportEvent::RangeRequest { .. } => "range_request",
         TransportEvent::RangeV2Request { .. } => "range_v2_request",
         TransportEvent::CommitQcRequest { .. } => "commit_qc_request",
@@ -12232,6 +12386,12 @@ const fn transport_event_kind(event: &TransportEvent) -> &'static str {
         TransportEvent::ConsensusMsgSent { .. } => "consensus_msg_sent",
         _ => "other",
     }
+}
+
+/// Whether a peer refused a range because it is over a quota of its own:
+/// "server busy" over `/1`, `RATE_LIMITED` (0x04) over `/2`.
+fn says_busy(reason: &str) -> bool {
+    reason.contains("busy") || reason.starts_with("remote returned code 0x04")
 }
 
 /// `N42_BODY_REQUEST_GRACE_MS`: how long a follower waits for a proposal's
@@ -12488,6 +12648,9 @@ mod lock_fetch;
 
 #[path = "service_unnamed.rs"]
 mod unnamed;
+
+#[path = "service_bodies.rs"]
+mod bodies;
 
 #[path = "service_vote_floor.rs"]
 mod vote_floor;

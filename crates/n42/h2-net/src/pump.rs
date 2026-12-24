@@ -49,6 +49,11 @@ use crate::transport::{
 /// Events the task may have forwarded and the loop not yet taken.
 pub const INBOUND_CAPACITY: usize = 4096;
 
+/// Payload bytes nobody asked for (bodies pushed or gossiped, transactions) in
+/// that channel: as many as the queue behind it holds
+/// ([`crate::event_order::REST_BYTES`]).
+const UNASKED_BYTES: usize = crate::event_order::REST_BYTES;
+
 /// Publishes the loop may have queued and the task not yet taken.
 pub const PUBLISH_CAPACITY: usize = 1024;
 
@@ -146,6 +151,8 @@ pub(crate) struct Shared {
     mesh: AtomicUsize,
     native_mesh: AtomicUsize,
     queue_max: AtomicUsize,
+    /// Payload bytes in the inbound channel that nobody asked for.
+    unasked_bytes: AtomicUsize,
     poll_us: AtomicU64,
 }
 
@@ -164,6 +171,24 @@ impl Shared {
 
     pub(crate) fn native_mesh_size(&self) -> usize {
         self.native_mesh.load(Ordering::Relaxed)
+    }
+
+    /// Counts `event`'s bytes in, unless they pass the bound; one payload is
+    /// always taken, whatever its size.
+    fn takes(&self, event: &TransportEvent) -> bool {
+        let bytes = crate::event_order::droppable(event).unwrap_or(0);
+        self.unasked_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                (held == 0 || held.saturating_add(bytes) <= UNASKED_BYTES).then_some(held.saturating_add(bytes))
+            })
+            .is_ok()
+    }
+
+    /// `event` left the channel, or did not get in.
+    fn taken(&self, event: &TransportEvent) {
+        if let Some(bytes) = crate::event_order::droppable(event) {
+            self.unasked_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        }
     }
 
     /// The deepest inbound queue and the swarm poll time since the last call.
@@ -223,7 +248,9 @@ impl OffLoop {
     }
 
     pub(crate) async fn next_event(&mut self) -> Option<TransportEvent> {
-        self.inbound.recv().await
+        let event = self.inbound.recv().await?;
+        self.shared.taken(&event);
+        Some(event)
     }
 }
 
@@ -257,7 +284,11 @@ async fn pump(
     let mut retry: VecDeque<(PubTopic, Vec<u8>)> = VecDeque::new();
     let mut lost: VecDeque<Lost> = VecDeque::new();
     let mut connected: HashSet<PeerId> = HashSet::new();
+    let mut requests = Requests::default();
     loop {
+        if !requests.hand_up(&inbound) {
+            return;
+        }
         tokio::select! {
             biased;
             command = commands.recv() => match command {
@@ -268,6 +299,8 @@ async fn pump(
                 Some((topic, data)) => publish_or_keep(&mut core, topic, data, &mut retry, &mut lost),
                 None => return,
             },
+            // Requests wait for the loop to take from the channel.
+            () = tokio::time::sleep(REQUESTS_AGAIN_AFTER), if !requests.waiting.is_empty() => {}
             (event, spent) = Timed { inner: Box::pin(core.next_event()), spent: Duration::ZERO } => {
                 shared.poll_us.fetch_add(spent.as_micros() as u64, Ordering::Relaxed);
                 let Some(event) = event else { return };
@@ -284,10 +317,14 @@ async fn pump(
                 }
                 shared.mesh.store(core.mesh_size(), Ordering::Relaxed);
                 shared.native_mesh.store(core.native_mesh_size(), Ordering::Relaxed);
-                // Back-pressure, not drops: a consensus message is never
-                // discarded here.
-                if inbound.send(event).await.is_err() {
-                    return;
+                if crate::event_order::asker_waits(&event).is_some() {
+                    requests.push(event);
+                } else {
+                    match hand_up(&inbound, &shared, event).await {
+                        HandedUp::Yes => {}
+                        HandedUp::Dropped(left) => requests.push_left(left),
+                        HandedUp::Closed => return,
+                    }
                 }
                 let depth = inbound.max_capacity() - inbound.capacity();
                 shared.queue_max.fetch_max(depth, Ordering::Relaxed);
@@ -302,6 +339,102 @@ async fn pump(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Hashes of dropped bodies that wait for a place in the channel.
+const LEFT_KEPT: usize = 256;
+
+/// How soon requests that found the channel half full are tried again.
+const REQUESTS_AGAIN_AFTER: Duration = Duration::from_millis(5);
+
+/// Peers' requests on their way to the loop. They wait here, not in the
+/// channel, once that is half full: as many as the peers have streams open for
+/// ([`crate::event_order`]), so they never keep the task from the swarm. The
+/// hashes of dropped bodies wait with them, [`LEFT_KEPT`] at most.
+#[derive(Debug, Default)]
+pub(crate) struct Requests {
+    waiting: VecDeque<TransportEvent>,
+    /// Those that wait when gone ones are looked for next.
+    forget_at: usize,
+    /// The hashes among them.
+    left: usize,
+}
+
+impl Requests {
+    pub(crate) fn push(&mut self, event: TransportEvent) {
+        self.waiting.push_back(event);
+        if self.waiting.len() >= self.forget_at.max(crate::event_order::REQUESTS_KEPT) {
+            self.waiting.retain(|event| crate::event_order::asker_waits(event) != Some(false));
+            self.forget_at = 2 * self.waiting.len();
+        }
+    }
+
+    /// Keeps what a dropped body left, while there is a place.
+    fn push_left(&mut self, left: Option<(PeerId, B256)>) {
+        if let Some((peer, block_hash)) = left
+            && self.left < LEFT_KEPT
+        {
+            self.left += 1;
+            self.waiting.push_back(TransportEvent::BodyDropped { peer, block_hash });
+        }
+    }
+
+    /// Hands up what the channel has room for, without the requests nobody
+    /// waits for any more; `false` when the loop is gone.
+    pub(crate) fn hand_up(&mut self, inbound: &mpsc::Sender<TransportEvent>) -> bool {
+        while inbound.capacity() > inbound.max_capacity() / 2 {
+            let Some(event) = self.waiting.pop_front() else { return true };
+            if matches!(event, TransportEvent::BodyDropped { .. }) {
+                self.left -= 1;
+            }
+            if crate::event_order::asker_waits(&event) == Some(false) {
+                continue;
+            }
+            if matches!(inbound.try_send(event), Err(mpsc::error::TrySendError::Closed(_))) {
+                return false;
+            }
+        }
+        !inbound.is_closed()
+    }
+}
+
+/// What became of an event on its way to the loop.
+#[derive(Debug)]
+enum HandedUp {
+    /// It is in the channel.
+    Yes,
+    /// It gave way; a judged body leaves its hash.
+    Dropped(Option<(PeerId, B256)>),
+    /// The loop is gone.
+    Closed,
+}
+
+/// Hands `event` to the loop.
+///
+/// Back-pressure, not drops: a consensus message and an answer are never
+/// discarded here. What nobody asked for (transactions, gossiped and
+/// pushed bodies) is, once the channel is half full or holds
+/// [`UNASKED_BYTES`] of it: it neither waits nor takes the places a vote or a
+/// timeout needs. Answers are as many as this node's own requests, and further
+/// ones for a hash already judged are not handed up.
+async fn hand_up(inbound: &mpsc::Sender<TransportEvent>, shared: &Shared, event: TransportEvent) -> HandedUp {
+    if !crate::event_order::gives_way(&event) {
+        return if inbound.send(event).await.is_ok() { HandedUp::Yes } else { HandedUp::Closed };
+    }
+    if inbound.is_closed() {
+        return HandedUp::Closed;
+    }
+    if inbound.capacity() <= inbound.max_capacity() / 2 || !shared.takes(&event) {
+        return HandedUp::Dropped(crate::event_order::left_of(&event));
+    }
+    match inbound.try_send(event) {
+        Ok(()) => HandedUp::Yes,
+        Err(mpsc::error::TrySendError::Closed(_)) => HandedUp::Closed,
+        Err(mpsc::error::TrySendError::Full(event)) => {
+            shared.taken(&event);
+            HandedUp::Dropped(crate::event_order::left_of(&event))
         }
     }
 }
@@ -408,5 +541,99 @@ fn apply(core: &mut TransportCore, command: Command) {
         Command::RespondViewCert(channel, reply) => core.respond_view_cert(channel, reply),
         Command::SendConsensusMsg(peer, envelope) => core.send_consensus_msg(peer, envelope),
         Command::RespondConsensusMsg(channel, code) => core.respond_consensus_msg(channel, code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::body_check::BodyRoad;
+
+    /// Pushed bodies, judged or not, and transactions, however many come and
+    /// with nobody taking them, neither hold up the task nor fill the channel:
+    /// the consensus messages after them go in at once.
+    #[tokio::test]
+    async fn what_nobody_asked_for_leaves_the_channel_open_for_consensus() {
+        let (inbound, mut taken) = mpsc::channel(INBOUND_CAPACITY);
+        let shared = Shared::default();
+        let peer = PeerId::random();
+        let hello = || TransportEvent::VoteHello { peer: PeerId::random(), index: 0, signature: [0; 96] };
+        let all = async {
+            for _ in 0..2 * INBOUND_CAPACITY {
+                let road = BodyRoad::Push { peer };
+                let body = TransportEvent::BodyRefused { peer, road, block_hash: None, reason: "wrong".into() };
+                assert!(!matches!(hand_up(&inbound, &shared, body).await, HandedUp::Closed));
+                let chunk = crate::rpc::BlockChunk { fork_digest: [0; 4], rlp: Default::default() };
+                assert!(!matches!(hand_up(&inbound, &shared, TransportEvent::BlockPushed { peer, chunk }).await, HandedUp::Closed));
+                assert!(!matches!(hand_up(&inbound, &shared, TransportEvent::Transactions { from: None, data: vec![0] }).await, HandedUp::Closed));
+            }
+            for _ in 0..INBOUND_CAPACITY / 2 {
+                assert!(!matches!(hand_up(&inbound, &shared, hello()).await, HandedUp::Closed));
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), all).await.expect("nothing waited");
+        let mut heard = 0;
+        while let Ok(event) = taken.try_recv() {
+            heard += usize::from(matches!(event, TransportEvent::VoteHello { .. }));
+        }
+        assert_eq!(heard, INBOUND_CAPACITY / 2);
+        drop(taken);
+        assert!(matches!(hand_up(&inbound, &shared, hello()).await, HandedUp::Closed));
+    }
+
+    /// Judged pushes of 64 MiB with nobody taking: the channel holds its bound
+    /// of them, the others leave their hash, and a consensus message still goes
+    /// in. What is taken makes room again.
+    #[tokio::test]
+    async fn bodies_nobody_asked_for_are_bounded_in_bytes() {
+        const LEN: usize = 64 << 20;
+        let (inbound, taken) = mpsc::channel(INBOUND_CAPACITY);
+        let shared = Arc::new(Shared::default());
+        let mut loops = OffLoop {
+            commands: mpsc::unbounded_channel().0,
+            publishes: mpsc::channel(1).0,
+            inbound: taken,
+            shared: Arc::clone(&shared),
+        };
+        let peer = PeerId::random();
+        // Every copy shares one buffer.
+        let rlp = alloy_primitives::Bytes::from(vec![0u8; LEN]);
+        let judged = |n: u64| {
+            let block = crate::block_gossip::RawGossipBlock {
+                block_hash: B256::from(alloy_primitives::U256::from(n)),
+                header: Default::default(),
+                transactions: Vec::new(),
+                rewards: Vec::new(),
+                withdrawals: Vec::new(),
+                bal: None,
+            };
+            let body = Box::new(crate::body_check::CheckedBody { block, rlp: rlp.clone() });
+            TransportEvent::BodyChecked { road: BodyRoad::Push { peer }, body }
+        };
+        let fit = (UNASKED_BYTES / LEN) as u64;
+        let mut requests = Requests::default();
+        for n in 0..fit + LEFT_KEPT as u64 + 10 {
+            match hand_up(&inbound, &shared, judged(n)).await {
+                HandedUp::Yes => assert!(n < fit),
+                HandedUp::Dropped(left) => {
+                    assert!(n >= fit);
+                    assert_eq!(left, Some((peer, B256::from(alloy_primitives::U256::from(n)))));
+                    requests.push_left(left);
+                }
+                HandedUp::Closed => panic!("open"),
+            }
+        }
+        assert_eq!(shared.unasked_bytes.load(Ordering::Relaxed), UNASKED_BYTES);
+        assert_eq!(requests.waiting.len(), LEFT_KEPT);
+        let hello = TransportEvent::VoteHello { peer, index: 0, signature: [0; 96] };
+        assert!(matches!(hand_up(&inbound, &shared, hello).await, HandedUp::Yes));
+        assert!(requests.hand_up(&inbound));
+        assert_eq!((requests.waiting.len(), requests.left), (0, 0));
+        assert!(matches!(loops.next_event().await, Some(TransportEvent::BodyChecked { .. })));
+        assert!(matches!(hand_up(&inbound, &shared, judged(0)).await, HandedUp::Yes));
+        for _ in 0..fit as usize + 1 + LEFT_KEPT {
+            loops.next_event().await.expect("one more");
+        }
+        assert_eq!(shared.unasked_bytes.load(Ordering::Relaxed), 0);
     }
 }

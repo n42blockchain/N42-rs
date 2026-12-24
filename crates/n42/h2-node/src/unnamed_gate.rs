@@ -382,6 +382,15 @@ impl UnnamedGate {
         self.wanted.insert(hash, wanted);
     }
 
+    /// The wanted `hash` is not on its way here: its first ask does not wait.
+    pub fn hurry(&mut self, hash: &B256, now: Instant) {
+        if let Some(wanted) = self.wanted.get_mut(hash)
+            && wanted.asks == 0
+        {
+            wanted.next = wanted.next.min(now);
+        }
+    }
+
     /// The certified block `hash` of height `number` is not imported.
     pub fn open(&mut self, number: u64, hash: B256) {
         if self.halted || self.refused.set.contains(&hash) {

@@ -22,6 +22,7 @@ const FEW: Limits = Limits {
     stranger: Rate { burst: 2.0, per_sec: 0.001 },
     strangers: Rate { burst: 100.0, per_sec: 0.001 },
     strangers_queue: 100,
+    late_at_once: 1,
 };
 
 pub(super) async fn p1_node(index: usize) -> Rig {
@@ -644,6 +645,29 @@ async fn a_paused_members_own_messages_arrive_by_the_others() {
     let next = timeout(&a, 0, 0, 2, genesis_qc());
     a.svc.transport.publish(&next).expect("published");
     pump_all(&mut [&mut a, &mut b, &mut c], |rigs| rigs[2].svc.checks.ledger.holds_block(&timeout_of(0, 2), &B256::ZERO)).await;
+}
+
+/// One on the operator's list is not paused for what others send through it:
+/// its own message arrives by itself while it is deep in debt.
+#[tokio::test]
+async fn a_configured_member_in_debt_is_heard_at_once() {
+    set_profile1(true);
+    let (keys, set) = keys(4);
+    let mut a = node_in(&keys, &set, 0, None).await;
+    let mut b = node_in(&keys, &set, 1, Some(a.addr.clone())).await;
+    set_profile1(false);
+    let a_id = *a.svc.transport.local_peer_id();
+    assert!(b.svc.transport.fleet_peer_ids().contains(&a_id), "configured by its address");
+    pump_all(&mut [&mut a, &mut b], |rigs| rigs.iter().all(|rig| rig.svc.transport.mesh_size() > 0)).await;
+    for n in 0..100 {
+        let forged = timeout(&a, 1 + n % 3, 0, 1 + u64::from(n / 3), genesis_qc());
+        arrives(&mut b, a_id, forged).await;
+    }
+    assert!(b.svc.checks.queue.state_of(&a_id).1 < 1.0, "in debt");
+    assert!(b.svc.checks.totals.charged > 60, "and charged");
+    let at = std::time::Instant::now();
+    assert!(is_heard(&mut a, &mut b, Duration::from_secs(8)).await);
+    assert!(at.elapsed() < Duration::from_millis(500), "it waited {:?}", at.elapsed());
 }
 
 /// Over gossip: a forged Timeout does not make this node leave the member's

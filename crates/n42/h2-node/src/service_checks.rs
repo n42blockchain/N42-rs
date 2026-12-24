@@ -14,7 +14,8 @@
 //! 2. a view too far ahead, or one whose set is not known, waits in the
 //!    [`FarLane`];
 //! 3. the queue of the connection that brought it ([`CheckQueue`]); one above
-//!    its budget is paused, so that `GossipSub` takes what it has from others;
+//!    its budget is paused, so that `GossipSub` takes what it has from others,
+//!    or, on the operator's list, served later;
 //! 4. the sender's signature, then the certificates, then the TC beside the
 //!    message, on the blocking pool;
 //! 5. the verdict to `GossipSub`, then the engine. It makes the same checks
@@ -149,7 +150,9 @@ impl Checks {
         Self::with_limits(Limits::default())
     }
 
-    pub(super) fn with_limits(limits: Limits) -> Self {
+    pub(super) fn with_limits(mut limits: Limits) -> Self {
+        // A quarter of the checks, whatever this machine has of them.
+        limits.late_at_once = limits.late_at_once.min(checks_at_once() / 4).max(1);
         Self {
             queue: CheckQueue::new(limits, Instant::now()),
             far: FarLane::default(),

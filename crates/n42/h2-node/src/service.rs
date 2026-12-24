@@ -2389,6 +2389,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         }));
         let max_connected_peers = transport.max_connected_peers();
         let consensus_msg_on = transport.speaks_consensus_msg();
+        let mut checks = checks::Checks::new();
+        checks.queue.configure(transport.fleet_peer_ids().iter().copied());
         // Every message is then answered in `message_arrived`.
         if consensus_msg_on {
             transport.hold_consensus_gossip();
@@ -2467,7 +2469,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             pending_txns_requests: Vec::new(),
             loop_spend: LoopSpend::default(),
             served_txns: tokio::sync::mpsc::channel(SERVED_REPLY_CAPACITY),
-            checks: checks::Checks::new(),
+            checks,
             body_wait: std::collections::HashMap::new(),
             body_grace: body_request_grace(),
             direct_push: false,

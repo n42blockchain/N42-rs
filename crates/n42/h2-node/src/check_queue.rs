@@ -17,6 +17,14 @@
 //! came by request waits until the debt is paid, no list keeps a copy of that
 //! away.
 //!
+//! That is for strangers, and for a member that only proved itself by its key.
+//! A *configured* member, one on the operator's list, may pass on
+//! messages it did not check itself, and what it says itself may come from
+//! nobody else. In debt it is served later, not paused:
+//! while others wait one check in [`LATE_EVERY`] is for such members, and they
+//! never have more than `late_at_once` checks under way together. Its gossip
+//! is paused only by a full queue, until half of it is worked off.
+//!
 //! A stranger's messages always wait for its budget: a new peer id must not
 //! buy a queue full of checks. It is disconnected when its queue is full and
 //! it has spent units, and when it goes on with false ones after a pause.
@@ -28,10 +36,13 @@
 //! The verdict falls on the connection that delivered the message, never on
 //! the member the message names: anyone can write a member's index.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use n42_h2_net::PeerId;
+
+/// One check in so many is for configured members in debt while others wait.
+const LATE_EVERY: u32 = 4;
 
 /// A budget of failed checks: at most `burst` at once, `per_sec` over time.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,6 +64,8 @@ pub(crate) struct Limits {
     pub(crate) strangers: Rate,
     /// Messages of all strangers together that may wait.
     pub(crate) strangers_queue: usize,
+    /// Checks under way at once for all configured members in debt together.
+    pub(crate) late_at_once: usize,
 }
 
 impl Default for Limits {
@@ -63,6 +76,7 @@ impl Default for Limits {
             stranger: Rate { burst: 16.0, per_sec: 10.0 },
             strangers: Rate { burst: 64.0, per_sec: 130.0 },
             strangers_queue: 4096,
+            late_at_once: 4,
         }
     }
 }
@@ -105,6 +119,8 @@ impl Budget {
 #[derive(Debug)]
 struct Connection<T> {
     member: bool,
+    /// On the operator's list.
+    configured: bool,
     /// Gossip of a member: checked in debt, too.
     seen: VecDeque<T>,
     queue: VecDeque<T>,
@@ -129,6 +145,11 @@ impl<T> Connection<T> {
         }
     }
 
+    /// A configured member in debt.
+    fn is_late(&self) -> bool {
+        self.configured && self.budget.units < 1.0
+    }
+
     /// Whether a unit is left beside those reserved.
     fn has_unit(&self) -> bool {
         self.budget.units - self.in_hand as f64 >= 1.0
@@ -140,6 +161,10 @@ impl<T> Connection<T> {
 #[derive(Debug)]
 pub(crate) struct CheckQueue<T> {
     limits: Limits,
+    /// The members on the operator's list.
+    configured: HashSet<PeerId>,
+    /// Messages given out since the last one of a configured member in debt.
+    since_late: u32,
     connections: HashMap<PeerId, Connection<T>>,
     /// Every connection with something waiting, once, in turn.
     turn: VecDeque<PeerId>,
@@ -157,6 +182,8 @@ impl<T> CheckQueue<T> {
     pub(crate) fn new(limits: Limits, now: Instant) -> Self {
         Self {
             limits,
+            configured: HashSet::new(),
+            since_late: 0,
             connections: HashMap::new(),
             turn: VecDeque::new(),
             strangers: Budget::full(limits.strangers, now),
@@ -167,6 +194,16 @@ impl<T> CheckQueue<T> {
         }
     }
 
+    /// The members on the operator's list; before the first message.
+    pub(crate) fn configure(&mut self, members: impl IntoIterator<Item = PeerId>) {
+        self.configured = members.into_iter().collect();
+    }
+
+    /// Whether configured members in debt have all the checks they may have.
+    fn late_is_full(&self) -> bool {
+        self.connections.values().filter(|c| c.is_late()).map(|c| c.in_hand).sum::<usize>() >= self.limits.late_at_once
+    }
+
     const fn rate(limits: &Limits, member: bool) -> Rate {
         if member { limits.member } else { limits.stranger }
     }
@@ -175,8 +212,10 @@ impl<T> CheckQueue<T> {
     /// by `gossip` or on a stream of its own.
     pub(crate) fn push(&mut self, peer: PeerId, member: bool, gossip: bool, message: T, now: Instant) -> Taken<T> {
         let limits = self.limits;
+        let configured = self.configured.contains(&peer);
         let connection = self.connections.entry(peer).or_insert_with(|| Connection {
             member,
+            configured,
             seen: VecDeque::new(),
             queue: VecDeque::new(),
             budget: Budget::full(Self::rate(&limits, member), now),
@@ -213,7 +252,7 @@ impl<T> CheckQueue<T> {
         }
         self.strangers_waiting += usize::from(!connection.member);
         // In debt here: it came back before it had paid.
-        if !connection.paused && (waiting + 1 >= limits.queue || connection.budget.units < 1.0) {
+        if !connection.paused && (waiting + 1 >= limits.queue || (connection.budget.units < 1.0 && !connection.configured)) {
             connection.paused = true;
             self.to_pause.push(peer);
         }
@@ -224,14 +263,27 @@ impl<T> CheckQueue<T> {
     /// reserved: [`Self::checked`] settles it.
     pub(crate) fn pop(&mut self, now: Instant) -> Option<(PeerId, T)> {
         self.strangers.refill(self.limits.strangers, now);
+        let late_first = self.since_late >= LATE_EVERY - 1;
+        self.pop_of(late_first, now).or_else(|| self.pop_of(!late_first, now))
+    }
+
+    /// [`Self::pop`] of the configured members in debt, or of all others.
+    fn pop_of(&mut self, late: bool, now: Instant) -> Option<(PeerId, T)> {
+        if late && self.late_is_full() {
+            return None;
+        }
         for _ in 0..self.turn.len() {
             let peer = self.turn.pop_front()?;
             let Some(connection) = self.connections.get_mut(&peer) else { continue };
             connection.refill(Self::rate(&self.limits, connection.member), now);
+            if connection.is_late() != late {
+                self.turn.push_back(peer);
+                continue;
+            }
             let shared = connection.member || self.strangers.units - self.strangers_in_hand as f64 >= 1.0;
             let message = match connection.seen.pop_front() {
                 Some(message) => Some(message),
-                None if connection.has_unit() && shared => connection.queue.pop_front(),
+                None if connection.configured || (connection.has_unit() && shared) => connection.queue.pop_front(),
                 None => None,
             };
             if connection.waiting() > 0 {
@@ -239,6 +291,7 @@ impl<T> CheckQueue<T> {
             }
             let Some(message) = message else { continue };
             connection.in_hand += 1;
+            self.since_late = if late { 0 } else { self.since_late.saturating_add(1) };
             if !connection.member {
                 self.strangers_in_hand += 1;
                 self.strangers_waiting -= 1;
@@ -260,6 +313,11 @@ impl<T> CheckQueue<T> {
             return;
         }
         connection.budget.units -= 1.0;
+        if connection.configured {
+            // No deeper, so that it is out of debt soon after the last one.
+            connection.budget.units = connection.budget.units.max(-self.limits.member.burst);
+            return;
+        }
         if !connection.member {
             self.strangers.units -= 1.0;
         }
@@ -277,6 +335,7 @@ impl<T> CheckQueue<T> {
     /// When [`Self::pop`] or [`Self::take_resumed`] is worth asking again
     /// though nothing arrives; `None` when nothing waits.
     pub(crate) fn wake_at(&self, now: Instant) -> Option<Instant> {
+        let late_is_full = self.late_is_full();
         self.connections
             .values()
             .filter_map(|connection| {
@@ -284,7 +343,12 @@ impl<T> CheckQueue<T> {
                 let rate = Self::rate(&self.limits, connection.member);
                 own.refill(rate, now);
                 let resume = (connection.paused && connection.waiting() <= self.limits.queue / 2)
-                    .then(|| own.wait(rate.burst / 2.0, rate));
+                    .then(|| if connection.configured { Duration::ZERO } else { own.wait(rate.burst / 2.0, rate) });
+                if connection.configured {
+                    // With all its checks under way the next result wakes the loop.
+                    let waits = connection.waiting() > 0 && !(own.units < 1.0 && late_is_full);
+                    return resume.or_else(|| waits.then_some(Duration::ZERO));
+                }
                 let next = if !connection.seen.is_empty() {
                     Some(Duration::ZERO)
                 } else if connection.queue.is_empty() {
@@ -335,7 +399,8 @@ impl<T> CheckQueue<T> {
             let rate = Self::rate(&limits, connection.member);
             connection.refill(rate, now);
             // A hair less, or rounding would wake the loop for nothing.
-            if connection.waiting() <= limits.queue / 2 && connection.budget.units >= rate.burst / 2.0 - 1e-6 {
+            let paid = connection.configured || connection.budget.units >= rate.burst / 2.0 - 1e-6;
+            if connection.waiting() <= limits.queue / 2 && paid {
                 connection.paused = false;
                 resumed.push(*peer);
             }
@@ -386,6 +451,7 @@ mod tests {
         stranger: Rate { burst: 2.0, per_sec: 1.0 },
         strangers: Rate { burst: 3.0, per_sec: 1.0 },
         strangers_queue: 100,
+        late_at_once: 2,
     };
 
     fn queue(now: Instant) -> CheckQueue<u32> {
@@ -649,5 +715,80 @@ mod tests {
             now += Duration::from_millis(1_500);
             queue.take_resumed(now);
         }
+    }
+
+    /// A configured member in debt goes on being heard: at once when nobody
+    /// else waits, and one check in four beside others.
+    #[test]
+    fn a_configured_member_in_debt_is_served_later_and_not_paused() {
+        let now = Instant::now();
+        let mut queue = queue(now);
+        let (old, other) = (PeerId::random(), PeerId::random());
+        queue.configure([old]);
+        for n in 0..50 {
+            queue.push(old, true, n % 2 == 0, n, now);
+            assert_eq!(queue.wake_at(now), Some(now), "it is served at once");
+            assert_eq!(work_off(&mut queue, now, |_| false).len(), 1);
+        }
+        assert_eq!(queue.state_of(&old), (0, -4.0), "every one is charged, the debt has a floor");
+        assert!(queue.take_paused().is_empty());
+        for n in 0..6 {
+            queue.push(other, true, true, 100 + n, now);
+            queue.push(old, true, n > 0, n, now);
+        }
+        let order: Vec<bool> = work_off(&mut queue, now, |_| true).iter().map(|(peer, _)| *peer == old).collect();
+        let (t, f) = (true, false);
+        assert_eq!(order, [f, f, f, t, f, f, f, t, t, t, t, t]);
+        assert!(queue.take_paused().is_empty());
+    }
+
+    /// Configured members in debt never have more checks under way together
+    /// than their bound; the next result wakes the loop, not a timer.
+    #[test]
+    fn configured_members_in_debt_share_a_few_checks() {
+        let now = Instant::now();
+        let mut queue = queue(now);
+        let (one, two, other) = (PeerId::random(), PeerId::random(), PeerId::random());
+        queue.configure([one, two]);
+        for peer in [one, two] {
+            for n in 0..4 {
+                queue.push(peer, true, true, n, now);
+            }
+        }
+        work_off(&mut queue, now, |_| false);
+        for n in 0..3 {
+            queue.push(one, true, true, n, now);
+            queue.push(two, true, true, n, now);
+        }
+        let in_hand: Vec<_> = std::iter::from_fn(|| queue.pop(now)).map(|(peer, _)| peer).collect();
+        assert_eq!(in_hand.len(), LIMITS.late_at_once);
+        assert_eq!(queue.wake_at(now), None);
+        queue.push(other, true, true, 9, now);
+        assert_eq!(queue.pop(now), Some((other, 9)), "the others have the rest");
+        queue.checked(&in_hand[0], true);
+        assert_eq!(queue.wake_at(now), Some(now));
+        assert!(queue.pop(now).is_some());
+    }
+
+    /// Only a full queue pauses it, and half of it worked off ends the pause,
+    /// whatever its debt.
+    #[test]
+    fn a_configured_member_is_paused_by_its_queue_alone() {
+        let now = Instant::now();
+        let mut queue = queue(now);
+        let old = PeerId::random();
+        queue.configure([old]);
+        for n in 0..8 {
+            assert!(queue.take_paused().is_empty());
+            queue.push(old, true, true, n, now);
+        }
+        assert_eq!(queue.take_paused(), [old]);
+        for left in (0..8).rev() {
+            assert_eq!(queue.pop(now), Some((old, 7 - left)));
+            queue.checked(&old, false);
+            assert_eq!(queue.take_resumed(now).len(), usize::from(left == 4), "{left} left");
+        }
+        assert_eq!(queue.wake_at(now), None);
+        assert!(queue.take_paused().is_empty());
     }
 }

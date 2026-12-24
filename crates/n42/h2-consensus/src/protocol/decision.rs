@@ -41,6 +41,7 @@ impl ConsensusEngine {
             // (AM48 1.2: below the view, so in place).
             let adopted = self.adopt_qc_by(&decide.commit_qc, super::adoption::QcCarrier::AboveView);
             self.note_stale_commit(&decide);
+            self.note_carried_commit(&decide.commit_qc);
             adopted?;
             tracing::debug!(target: "n42::cl::decision", decide_view = decide.view, current_view, "ignoring stale Decide");
             return Ok(());

@@ -1417,6 +1417,11 @@ impl ConsensusEngine {
         self.genesis_block = genesis;
     }
 
+    /// The genesis block ([`Self::set_genesis_block`]); zero when not named.
+    pub const fn genesis_block(&self) -> B256 {
+        self.genesis_block
+    }
+
     /// Turns the committed-head vote rule on ([`super::committed_head`];
     /// Profile 1 only, set by the service). C starts `Unavailable`: every
     /// endorsement waits until the service seeds C from a verified source
@@ -1460,9 +1465,8 @@ impl ConsensusEngine {
         self.committed_head.conflict()
     }
 
-    /// The empty-store start: C = genesis (only height-1 children of the
-    /// genesis block until the first commit). Ignored once any verified
-    /// commit is known.
+    /// The start before any commit: C = genesis, a commit of height 0.
+    /// Ignored once any verified commit is known.
     pub fn set_committed_head_genesis(&mut self) -> ConsensusResult<()> {
         self.committed_head.set_genesis();
         self.recheck_committed_head_hold()
@@ -1485,8 +1489,82 @@ impl ConsensusEngine {
         if !self.committed_head.active || hash == B256::ZERO {
             return Ok(());
         }
-        self.committed_head.note_commit(hash, qc);
+        self.note_commit(hash, qc);
         self.recheck_committed_head_hold()
+    }
+
+    /// The start found no commit: from now on one has to agree with the lock
+    /// to end the wait. `Err` with the lock
+    /// when it does not verify here: then it never proves a conflict.
+    pub fn await_first_commit(&mut self) -> Result<(), Box<QuorumCertificate>> {
+        let lock = self.round_state.locked_qc().clone();
+        let verified = lock.view == 0 || self.resolve_qc_domain(&lock).is_known();
+        self.committed_head.wait_lock = Some(Box::new((lock.clone(), verified)));
+        if verified { Ok(()) } else { Err(Box::new(lock)) }
+    }
+
+    /// Whether a commit is still waited for ([`Self::await_first_commit`]).
+    pub const fn awaits_first_commit(&self) -> bool {
+        self.committed_head.wait_lock.is_some()
+    }
+
+    /// The commits held that links do not join to the lock's block, with
+    /// their heights, and that block: the caller asks the execution layer's
+    /// chain and answers with [`Self::admit_first_commit`].
+    pub fn first_commit_undecided(&self) -> Option<(Vec<(B256, u64)>, B256)> {
+        self.committed_head.undecided_wait()
+    }
+
+    /// The execution layer's chain leads from the lock's block to the commit
+    /// `hash`: the wait ends with it.
+    pub fn admit_first_commit(&mut self, hash: B256) -> ConsensusResult<()> {
+        self.committed_head.admit(hash);
+        self.recheck_committed_head_hold()
+    }
+
+    /// Checks the lock against the committed head the start found: both
+    /// verified and on two chains is a conflict.
+    pub fn check_lock_against_committed_head(&mut self) {
+        let lock = self.round_state.locked_qc().clone();
+        if self.committed_head.active && lock.view > 0 && self.resolve_qc_domain(&lock).is_known() {
+            self.committed_head.judge_lock(&lock);
+        }
+    }
+
+    /// Verified commits below the committed head that are not joined to it,
+    /// each with its height when known: they make nothing wait.
+    pub fn committed_head_aside(&self) -> Vec<(B256, Option<u64>)> {
+        self.committed_head.aside_commits()
+    }
+
+    /// Settles one of [`Self::committed_head_aside`] by the execution
+    /// layer's chain: on it below the committed head, or a conflict.
+    pub fn settle_committed_head_aside(&mut self, hash: B256, on_chain: bool) {
+        self.committed_head.settle_aside(hash, on_chain);
+    }
+
+    /// Hands the rule a verified commit. The lock written before the next
+    /// signature is never below it: a committed block is final and every
+    /// honest node can serve it.
+    fn note_commit(&mut self, hash: B256, qc: QuorumCertificate) {
+        if qc.view > self.durable_lock.view {
+            self.durable_lock = qc.clone();
+        }
+        // A lock raised since the wait began counts.
+        if let Some((lock, verified)) = self.committed_head.wait_lock.as_deref_mut()
+            && self.round_state.locked_qc().view > lock.view
+        {
+            (*lock, *verified) = (self.round_state.locked_qc().clone(), true);
+        }
+        self.committed_head.note_commit(hash, qc);
+    }
+
+    /// A commit QC any road brought (a stale Decide, a `view_cert` answer, a
+    /// fetched header) counts for the committed-head rule like the view's own.
+    pub(super) fn note_carried_commit(&mut self, qc: &QuorumCertificate) {
+        if matches!(self.qc_domain(qc), n42_h2_primitives::consensus::QcDomain::Commit(_)) {
+            self.note_own_commit(qc);
+        }
     }
 
     /// Whether the service's last marker write failed: while it did,
@@ -1505,14 +1583,36 @@ impl ConsensusEngine {
     /// The rule's verdict for endorsing `block_hash` now. A chain on an own
     /// block that stands INVALID waits too, for the INVALID to be lifted.
     pub fn committed_head_verdict(&self, block_hash: B256) -> super::committed_head::ChVerdict {
-        let verdict = self.committed_head.verdict(block_hash, self.genesis_block, &self.imported_parents);
+        let verdict = self.committed_head.verdict(block_hash, self.genesis_block, &self.imported_parents, self.lock_above_waiting_commits());
         self.unless_own_chain_barred(verdict, block_hash)
     }
 
     /// The rule's verdict for a block still to be built on `parent`.
     pub fn committed_head_child_verdict(&self, parent: B256) -> super::committed_head::ChVerdict {
-        let verdict = self.committed_head.child_verdict(parent, self.genesis_block, &self.imported_parents);
+        let verdict = self.committed_head.child_verdict(parent, self.genesis_block, &self.imported_parents, self.lock_above_waiting_commits());
         self.unless_own_chain_barred(verdict, if parent == B256::ZERO { self.genesis_block } else { parent })
+    }
+
+    /// Whether a child of the lock's block waits because that block is not
+    /// shown to stand on the committed head: links missing, or more of them
+    /// than the rule follows.
+    pub fn lock_not_joined_to_committed_head(&self) -> bool {
+        use super::committed_head::ChVerdict;
+        let lock = self.round_state.locked_qc().block_hash;
+        lock != B256::ZERO
+            && matches!(
+                self.committed_head.child_verdict(lock, self.genesis_block, &self.imported_parents, self.lock_above_waiting_commits()),
+                ChVerdict::Wait(_)
+            )
+    }
+
+    /// The lock's block for the committed-head rule: zero while a verified
+    /// commit without its header is above the lock (a pull's anchor above the
+    /// view raises it only when the pull ends), so a block on the lock's says
+    /// nothing about that commit.
+    fn lock_above_waiting_commits(&self) -> B256 {
+        let lock = self.round_state.locked_qc();
+        if self.committed_head.highest_pending_view().is_some_and(|view| view > lock.view) { B256::ZERO } else { lock.block_hash }
     }
 
     fn unless_own_chain_barred(&self, verdict: super::committed_head::ChVerdict, block: B256) -> super::committed_head::ChVerdict {
@@ -1545,7 +1645,7 @@ impl ConsensusEngine {
     /// service's to write.
     pub(super) fn note_own_commit(&mut self, qc: &QuorumCertificate) {
         if self.committed_head.active && qc.view != 0 {
-            self.committed_head.note_commit(qc.block_hash, qc.clone());
+            self.note_commit(qc.block_hash, qc.clone());
         }
     }
 
@@ -1582,7 +1682,7 @@ impl ConsensusEngine {
     /// Re-runs the signature the committed-head rule holds when its view is
     /// still current and the verdict is now Allow; a Refuse drops it, a
     /// Wait keeps it.
-    pub(super) fn recheck_committed_head_hold(&mut self) -> ConsensusResult<()> {
+    pub fn recheck_committed_head_hold(&mut self) -> ConsensusResult<()> {
         use super::committed_head::{ChHold, ChVerdict};
         let Some(hold) = self.committed_head.hold.as_ref() else {
             return Ok(());

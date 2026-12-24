@@ -851,6 +851,62 @@ fn a_released_vote_whose_log_write_failed_is_retried_on_the_next_event() {
     assert_eq!(commit_votes(&outputs(&mut rx)), 1, "retried on the next event");
 }
 
+/// Records the view and the lock of every commit vote.
+#[derive(Debug, Default)]
+struct CommitVoteLog(std::sync::Mutex<Vec<(u64, u64)>>);
+
+impl crate::vote_log::VoteLogWriter for CommitVoteLog {
+    fn record_vote(&self, _view: u64, _locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+        Ok(())
+    }
+    fn record_commit_vote(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+        self.0.lock().expect("the log").push((view, locked_qc.view));
+        Ok(())
+    }
+}
+
+/// The lock written with a commit vote is at the vote's view, also when a
+/// later QC arrives while the vote waits for its block to be durable: from a
+/// pull, in a Timeout that does not verify, in a PrepareQC of a view behind.
+#[test]
+fn the_lock_written_with_a_commit_vote_is_at_the_votes_view() {
+    let (block, later) = (B256::repeat_byte(0xB6), B256::repeat_byte(0xB9));
+    let me = follower_of(&[1, 2]);
+    for arrival in ["nothing", "a pull", "a Timeout that does not verify", "a PrepareQC of a view behind"] {
+        let (mut e, sks, vs, mut rx) = engine(me, true, VoteRules::PROFILE1);
+        let log = std::sync::Arc::new(CommitVoteLog::default());
+        e.vote_log = log.clone();
+        e.advance_to_view(2).expect("view 2");
+        e.process_event(ConsensusEvent::BlockImported(block)).expect("the import");
+        let qc = prepare_qc(&e, &sks, &vs, 2, block);
+        e.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(PrepareQC { view: 2, block_hash: block, qc })))
+            .expect("the PrepareQC");
+        assert_eq!(commit_votes(&outputs(&mut rx)), 0, "{arrival}: held until the block is durable");
+        let far = prepare_qc(&e, &sks, &vs, 5, later);
+        match arrival {
+            "a pull" => {
+                e.adopt_verified_qc(&far);
+            }
+            "a Timeout that does not verify" => {
+                let signature = sks[0].sign(b"another message");
+                let timeout = TimeoutMessage { view: 1, high_qc: far, sender: 0, signature };
+                let _ = e.process_event(ConsensusEvent::Message(ConsensusMessage::Timeout(timeout)));
+            }
+            "a PrepareQC of a view behind" => {
+                let behind = PrepareQC { view: 1, block_hash: later, qc: far };
+                let _ = e.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(behind)));
+            }
+            _ => {}
+        }
+        e.process_event(ConsensusEvent::BlockDurable(block)).expect("durable");
+        let sent = commit_votes(&outputs(&mut rx));
+        let written = log.0.lock().expect("the log").clone();
+        assert!(written.iter().all(|(vote, lock)| lock >= vote), "{arrival}: (vote, lock) {written:?}");
+        assert_eq!(sent, written.len(), "{arrival}: every vote sent was written");
+        assert!(sent == 1 || e.current_view() > 2, "{arrival}: sent, or its view is over");
+    }
+}
+
 /// The extends rule on the leader's own block (`on_block_ready`): with its
 /// lock (the justify it would send) a view-2 QC for `X`, a leader handed a
 /// block whose parent is not `X` -- another block, a zero parent, or none

@@ -10,10 +10,11 @@
 //! released in its view only; Timeouts are never gated.
 
 use super::profile1_tests::{engine, follower_of, outputs, prepare_qc, propose, votes_for, Keys};
+use super::v14_wire_tests::commit_qc;
 use super::*;
 use crate::protocol::committed_head::{ChVerdict, CommittedHead};
 use crate::VoteRules;
-use n42_h2_primitives::consensus::{PrepareQC, Vote};
+use n42_h2_primitives::consensus::{Decide, PrepareQC, Vote};
 
 const fn g() -> B256 {
     B256::repeat_byte(0x01)
@@ -247,5 +248,70 @@ fn ch_a_kept_round1_vote_needs_the_execution_still_there() {
             }
             assert_eq!(votes_for(&outputs(&mut rx), b), votes, "{case}");
         }
+    }
+}
+
+/// The first block has a Round-1 certificate and no commit: in view 2 a
+/// member votes for the child of block 1 and commit-votes for it, and the
+/// leader reserves it.
+#[test]
+fn ch_the_child_of_a_certified_first_block_goes_on_without_a_commit() {
+    let (one, two) = (B256::repeat_byte(0x31), B256::repeat_byte(0x32));
+    // As a member of view 2.
+    let me = follower_of(&[1, 2]);
+    let (mut e, sks, vs, mut rx) = ruled(me);
+    e.set_committed_head_genesis().expect("genesis");
+    take_and_execute(&mut e, &sks, one);
+    assert_eq!(votes_for(&outputs(&mut rx), one), 1);
+    let certified = prepare_qc(&e, &sks, &vs, 1, one);
+    e.advance_to_view(2).expect("view 2");
+    e.note_header_link(two, 2, one).expect("link");
+    propose(&mut e, &sks, 2, two, certified.clone()).expect("the proposal");
+    e.remember_header_view(two, 2);
+    e.header_known(two, one).expect("the header");
+    e.process_event(ConsensusEvent::BlockImported(two)).expect("the import");
+    assert_eq!(votes_for(&outputs(&mut rx), two), 1, "the Round-1 vote for block 2");
+    e.process_event(ConsensusEvent::BlockDurable(two)).expect("durable");
+    let qc = prepare_qc(&e, &sks, &vs, 2, two);
+    e.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(PrepareQC { view: 2, block_hash: two, qc })))
+        .expect("the PrepareQC");
+    assert_eq!(commit_votes(&outputs(&mut rx)), 1, "and its commit vote");
+    assert_eq!(e.committed_head(), CommittedHead::Genesis, "still no commit");
+
+    // As the leader of view 2.
+    let (probe, ..) = engine(0, true, VoteRules::TODAY);
+    let (mut e, sks, vs, _rx) = ruled(probe.leader_index_for_view(2));
+    e.set_committed_head_genesis().expect("genesis");
+    take_and_execute(&mut e, &sks, one);
+    let qc = prepare_qc(&e, &sks, &vs, 1, one);
+    e.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(PrepareQC { view: 1, block_hash: one, qc })))
+        .expect("the PrepareQC");
+    e.advance_to_view(2).expect("view 2");
+    assert_eq!(e.locked_qc().block_hash, one);
+    assert!(e.reserve_proposal().expect("reserve"), "a proposal on the certified block 1");
+}
+
+/// The commit QC of a Decide below the view counts like the view's own: it
+/// waits for its header, a block not shown to extend it waits, and it is the
+/// committed head once the links are here. One that does not verify does not.
+#[test]
+fn ch_the_commit_of_a_stale_decide_counts() {
+    let (b1, b2, fork) = (B256::repeat_byte(0xB1), B256::repeat_byte(0xB2), B256::repeat_byte(0xF2));
+    for verifies in [true, false] {
+        let (mut e, sks, vs, _rx) = ruled(follower_of(&[1, 5]));
+        e.note_verified_commit(b1, some_qc(1, b1)).expect("commit");
+        e.note_header_link(b1, 1, B256::repeat_byte(0x44)).expect("link");
+        e.note_header_link(fork, 2, b1).expect("link");
+        e.advance_to_view(5).expect("view 5");
+        assert_eq!(e.committed_head_verdict(fork), ChVerdict::Allow);
+        let commit_qc = commit_qc(&e, &sks, &vs, 4, if verifies { b2 } else { fork }, B256::ZERO);
+        let commit_qc = QuorumCertificate { block_hash: b2, ..commit_qc };
+        let decide = Decide { view: 4, block_hash: b2, commit_qc, validator_changes_hash: B256::ZERO };
+        let _ = e.process_event(ConsensusEvent::Message(ConsensusMessage::Decide(decide)));
+        assert_eq!(e.committed_head_pending(), usize::from(verifies));
+        assert_eq!(matches!(e.committed_head_verdict(fork), ChVerdict::Wait(_)), verifies);
+        e.note_header_link(b2, 2, b1).expect("link");
+        let head = if verifies { CommittedHead::Known { hash: b2, height: 2 } } else { CommittedHead::Known { hash: b1, height: 1 } };
+        assert_eq!(e.committed_head(), head);
     }
 }

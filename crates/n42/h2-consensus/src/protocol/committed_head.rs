@@ -20,6 +20,17 @@
 //! wait: votes wait and the relation is checked again when a link or a
 //! commit arrives. It never halts and never allows.
 //!
+//! The highest verified commit counts, and a lower one never makes a vote
+//! wait, however far below it lies: it is kept aside only to be
+//! recognised on another chain. A verified commit whose own header is
+//! missing raises the lock and is fetched, and becomes C when its height is
+//! known; until then it holds only the votes for a block that is not shown to
+//! extend it or the lock's block.
+//!
+//! A start that finds no commit waits, and any verified commit QC, old or
+//! new, ends that wait once it agrees with the lock
+//! ([`CommittedHeadRule::admits`]).
+//!
 //! The rule is a further AND before the vote-log write and the signature;
 //! signing bytes, the wire and QC formation are unchanged. Timeouts,
 //! NewView and view reports are not gated.
@@ -36,9 +47,13 @@ pub const VOTE_WALK_BOUND: u64 = 1280;
 /// that relates two verified commits.
 pub const MAX_LINKS: usize = 16_384;
 
-/// Verified commits whose place against C is not decided yet; the oldest
-/// is dropped past this (the newest decide the head).
+/// Verified commits whose place against C is not decided yet; past this the
+/// lowest is set aside (the newest decide the head).
 pub const MAX_PENDING: usize = 16;
+
+/// Verified commits set aside at most: past it one that is neither the lowest
+/// nor the highest is lost, with a log line.
+pub const MAX_ASIDE: usize = 1_024;
 
 /// This node's committed head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,8 +61,9 @@ pub enum CommittedHead {
     /// No verified source and the store is not empty: every endorsement
     /// waits until a verified commit sets C.
     Unavailable,
-    /// A truly empty store on a chain at block 0: only height-1 children of
-    /// the genesis block are allowed until the first commit.
+    /// No commit yet: the genesis block is the commit, at height
+    /// 0. A block whose chain leads down to it is judged like a descendant of
+    /// any other commit.
     Genesis,
     /// The highest verified commit.
     Known {
@@ -115,6 +131,8 @@ enum Relation {
     Undecided,
 }
 
+const MISSING_COMMIT: &str = "a verified commit's header is missing and the block is not shown to extend it or the lock's block";
+
 /// The rule's state (see the module documentation).
 #[derive(Debug)]
 pub(super) struct CommittedHeadRule {
@@ -123,6 +141,15 @@ pub(super) struct CommittedHeadRule {
     head: CommittedHead,
     head_qc: Option<QuorumCertificate>,
     pending: VecDeque<(B256, QuorumCertificate)>,
+    /// Set once the start found no commit: the lock (and whether it is
+    /// verified) a commit has to agree with before it ends the wait
+    /// ([`Self::admits`]).
+    pub(super) wait_lock: Option<Box<(QuorumCertificate, bool)>>,
+    /// Verified commits below C whose place under it is not proven: no vote
+    /// waits for them, one found on another chain is the conflict. An entry
+    /// goes only when headers or the execution layer's chain show it to be C
+    /// or an ancestor of it, never by its view or height.
+    aside: Vec<(B256, QuorumCertificate)>,
     links: HashMap<B256, (u64, B256)>,
     link_fifo: VecDeque<B256>,
     /// The service could not write the marker of the last commit: every
@@ -139,6 +166,8 @@ impl Default for CommittedHeadRule {
             head: CommittedHead::Unavailable,
             head_qc: None,
             pending: VecDeque::new(),
+            wait_lock: None,
+            aside: Vec::new(),
             links: HashMap::new(),
             link_fifo: VecDeque::new(),
             write_blocked: false,
@@ -168,14 +197,20 @@ impl CommittedHeadRule {
         self.pending.iter().map(|(hash, _)| (*hash, self.links.get(hash).map(|(height, _)| *height))).collect()
     }
 
+    /// The highest view of a verified commit still waiting for its place.
+    pub(super) fn highest_pending_view(&self) -> Option<ViewNumber> {
+        self.pending.iter().map(|(_, qc)| qc.view).max()
+    }
+
     pub(super) fn pending_len(&self) -> usize {
         self.pending.len()
     }
 
-    /// The empty-store start: C = genesis. Only from `Unavailable` with
+    /// The start before any commit: C = genesis. Only from `Unavailable` with
     /// nothing pending (a verified source always wins).
     pub(super) fn set_genesis(&mut self) {
         if self.head == CommittedHead::Unavailable && self.pending.is_empty() {
+            self.wait_lock = None;
             self.head = CommittedHead::Genesis;
         }
     }
@@ -197,6 +232,11 @@ impl CommittedHeadRule {
     /// caller hash-linked down to it).
     pub(super) fn note_commit(&mut self, hash: B256, qc: QuorumCertificate) {
         if matches!(self.head, CommittedHead::Known { hash: head, .. } if head == hash) {
+            // Its own certificate after its anchor's.
+            if qc.block_hash == hash && !self.views_compare() {
+                self.head_qc = Some(qc);
+                self.resolve();
+            }
             return;
         }
         if self.pending.iter().any(|(pending, _)| *pending == hash) {
@@ -204,11 +244,177 @@ impl CommittedHeadRule {
         }
         self.pending.push_back((hash, qc));
         while self.pending.len() > MAX_PENDING {
-            if let Some((dropped, _)) = self.pending.pop_front() {
-                tracing::warn!(target: "n42::cl::committed_head", %dropped, "too many verified commits not placed against the committed head; dropping the oldest");
+            // The lowest view: the newest decide the head. Set aside, not
+            // forgotten: it may stand on another chain.
+            let lowest = self.pending.iter().enumerate().min_by_key(|(_, (_, qc))| qc.view).map(|(index, _)| index);
+            if let Some((hash, qc)) = lowest.and_then(|index| self.pending.remove(index)) {
+                tracing::warn!(target: "n42::cl::committed_head", %hash, "too many verified commits not placed against the committed head; setting the lowest aside");
+                self.set_aside(hash, qc);
             }
         }
         self.resolve();
+    }
+
+    /// Verified commits whose place under C is not proven.
+    pub(super) fn aside_commits(&self) -> Vec<(B256, Option<u64>)> {
+        self.aside.iter().map(|(hash, _)| (*hash, self.links.get(hash).map(|(height, _)| *height))).collect()
+    }
+
+    /// What the execution layer's chain, which holds C, says about a commit
+    /// set aside: below C on it (done), or another block stands there.
+    pub(super) fn settle_aside(&mut self, hash: B256, on_chain: bool) {
+        let (CommittedHead::Known { hash: head, height: head_height }, Some((height, _)), Some(index)) =
+            (self.head, self.links.get(&hash).copied(), self.aside.iter().position(|(aside, _)| *aside == hash))
+        else {
+            return;
+        };
+        let (_, qc) = self.aside.remove(index);
+        if !on_chain {
+            self.set_conflict((head, head_height), (hash, height), qc);
+        }
+    }
+
+    /// Whether the verified commit `hash` ends the wait of a start without
+    /// one: its view is above the lock's,
+    /// or it is the lock's block, or the lock's block descends from it. The
+    /// lock is what protects a commit; this decides only when the member votes.
+    fn admits(&self, hash: B256, height: u64, qc: &QuorumCertificate) -> Relation {
+        let Some((lock, _)) = self.wait_lock.as_deref().filter(|(lock, _)| lock.view >= qc.view) else {
+            return Relation::Extends;
+        };
+        if lock.block_hash == qc.block_hash {
+            return Relation::Extends;
+        }
+        if lock.view == qc.view {
+            return Relation::Conflict;
+        }
+        match self.links.get(&lock.block_hash) {
+            // At or below C with a higher view: on no one chain.
+            Some((lock_height, _)) if *lock_height <= height => Relation::Conflict,
+            Some((lock_height, _)) => self.relation(lock.block_hash, *lock_height, hash, height, MAX_LINKS as u64),
+            None => Relation::Undecided,
+        }
+    }
+
+    /// The pending commits [`Self::admits`] cannot judge by links, each with
+    /// its height, and the lock's block.
+    pub(super) fn undecided_wait(&self) -> Option<(Vec<(B256, u64)>, B256)> {
+        let (lock, _) = self.wait_lock.as_deref().filter(|_| self.head == CommittedHead::Unavailable && self.conflict.is_none())?;
+        let known = self.pending.iter().filter_map(|(hash, _)| self.links.get(hash).map(|(height, _)| (*hash, *height)));
+        Some((known.collect(), lock.block_hash))
+    }
+
+    /// The execution layer's chain joins the pending commit `hash` to the
+    /// lock's block: the wait ends with it.
+    pub(super) fn admit(&mut self, hash: B256) {
+        let Some(index) = self.pending.iter().position(|(pending, _)| *pending == hash) else {
+            return;
+        };
+        if self.head == CommittedHead::Unavailable
+            && let Some((height, _)) = self.links.get(&hash).copied()
+            && let Some((_, qc)) = self.pending.remove(index)
+        {
+            self.take_first_commit(hash, height, qc);
+            self.resolve();
+        }
+    }
+
+    /// The lock against C at the start: two verified certificates of one
+    /// view for two blocks, or a lock above C that does not descend from it.
+    pub(super) fn judge_lock(&mut self, lock: &QuorumCertificate) {
+        let (CommittedHead::Known { hash, height }, Some(qc)) = (self.head, self.head_qc.clone()) else {
+            return;
+        };
+        self.wait_lock = Some(Box::new((lock.clone(), true)));
+        if self.admits(hash, height, &qc) == Relation::Conflict {
+            self.lock_conflict((hash, height), qc);
+        }
+        self.wait_lock = None;
+    }
+
+    fn lock_conflict(&mut self, commit: (B256, u64), commit_qc: QuorumCertificate) {
+        let Some((lock, true)) = self.wait_lock.as_deref().cloned() else {
+            return;
+        };
+        let height = self.links.get(&lock.block_hash).map_or(commit.1, |(height, _)| *height);
+        if self.conflict.is_none() {
+            tracing::error!(target: "n42::cl::committed_head", commit = %commit.0, height = commit.1, commit_view = commit_qc.view,
+                lock = %lock.block_hash, lock_view = lock.view, "the lock and a verified commit are on different chains");
+            self.conflict =
+                Some(ChConflict { head: commit, head_qc: Some(commit_qc), other: (lock.block_hash, height), other_qc: lock });
+        }
+    }
+
+    fn set_conflict(&mut self, head: (B256, u64), other: (B256, u64), other_qc: QuorumCertificate) {
+        if self.conflict.is_none() {
+            tracing::error!(target: "n42::cl::committed_head", head = %head.0, head_height = head.1,
+                other = %other.0, other_height = other.1,
+                "two verified commits on different chains: no vote extends both");
+            self.conflict = Some(ChConflict { head, head_qc: self.head_qc.clone(), other, other_qc });
+        }
+    }
+
+    /// The end of the wait: the first verified commit whose height is known
+    /// becomes C. The only way out of [`CommittedHead::Unavailable`] but the
+    /// start at genesis; every road (the start's sources, a pulled block, an
+    /// own commit, a peer's answer) leads here through [`Self::note_commit`]
+    /// and, after a start that found none, [`Self::admits`].
+    fn take_first_commit(&mut self, hash: B256, height: u64, qc: QuorumCertificate) {
+        self.head = CommittedHead::Known { hash, height };
+        self.head_qc = Some(qc);
+        self.wait_lock = None;
+    }
+
+    /// C moves up to `hash` without links to the old one, which is set aside.
+    fn jump_to(&mut self, hash: B256, height: u64, qc: QuorumCertificate) {
+        if let (CommittedHead::Known { hash: old, .. }, Some(old_qc)) = (self.head, self.head_qc.replace(qc)) {
+            self.set_aside(old, old_qc);
+        }
+        self.head = CommittedHead::Known { hash, height };
+    }
+
+    fn set_aside(&mut self, hash: B256, qc: QuorumCertificate) {
+        if !self.aside.iter().any(|(aside, _)| *aside == hash) {
+            self.aside.push((hash, qc));
+        }
+        if self.aside.len() > MAX_ASIDE {
+            let views = || self.aside.iter().map(|(_, qc)| qc.view);
+            let (lowest, highest) = (views().min(), views().max());
+            let middle = views().position(|view| Some(view) != lowest && Some(view) != highest).unwrap_or(0);
+            let (lost, qc) = self.aside.remove(middle);
+            tracing::error!(target: "n42::cl::committed_head", %lost, view = qc.view,
+                "too many verified commits whose place under the committed head is not proven; one is lost");
+        }
+    }
+
+    /// Whether a lower view than C's says that a block is below C: only when
+    /// C's certificate names C itself. A pulled block carries its anchor's,
+    /// whose view is that of a block above it.
+    fn views_compare(&self) -> bool {
+        matches!((self.head, &self.head_qc), (CommittedHead::Known { hash, .. }, Some(qc)) if qc.block_hash == hash)
+    }
+
+    fn head_view(&self) -> ViewNumber {
+        self.head_qc.as_ref().map_or(0, |qc| qc.view)
+    }
+
+    /// Judges the commits set aside against C, by links only.
+    fn judge_aside(&mut self) {
+        let CommittedHead::Known { hash: head, height: head_height } = self.head else {
+            return;
+        };
+        for (hash, qc) in std::mem::take(&mut self.aside) {
+            let relation = match self.links.get(&hash) {
+                Some((height, _)) => self.relation(hash, *height, head, head_height, MAX_LINKS as u64),
+                None => Relation::Undecided,
+            };
+            match (relation, self.links.get(&hash).copied()) {
+                (Relation::Conflict, Some((height, _))) => self.set_conflict((head, head_height), (hash, height), qc),
+                (Relation::Ancestor, _) => {}
+                _ if hash == head => {}
+                _ => self.aside.push((hash, qc)),
+            }
+        }
     }
 
     /// Places every pending commit whose relation to C is decidable, lowest
@@ -216,8 +422,29 @@ impl CommittedHeadRule {
     /// is dropped, one on another chain is a conflict (kept pending: votes
     /// keep waiting, the service halts). Strict: hash-checked links only.
     fn resolve(&mut self) {
+        self.place_pending();
+        if !self.aside.is_empty() {
+            self.judge_aside();
+        }
+    }
+
+    fn place_pending(&mut self) {
+        // Set aside by its view while its height was not known.
+        if let CommittedHead::Known { height: head_height, .. } = self.head {
+            let above = |hash: &B256| self.links.get(hash).is_some_and(|(height, _)| *height > head_height);
+            let (above, aside) = std::mem::take(&mut self.aside).into_iter().partition(|(hash, _)| above(hash));
+            self.aside = aside;
+            self.pending.extend::<Vec<_>>(above);
+        }
         loop {
             let mut placed = false;
+            if self.views_compare() {
+                let head_view = self.head_view();
+                let (lower, pending): (VecDeque<_>, _) =
+                    self.pending.drain(..).partition(|(hash, qc)| qc.view < head_view && !self.links.contains_key(hash));
+                self.pending = pending;
+                lower.into_iter().for_each(|(hash, qc)| self.set_aside(hash, qc));
+            }
             let mut order: Vec<(usize, u64)> = self
                 .pending
                 .iter()
@@ -228,12 +455,15 @@ impl CommittedHeadRule {
             for (index, height) in order {
                 let (hash, qc) = self.pending[index].clone();
                 match self.head {
-                    CommittedHead::Unavailable | CommittedHead::Genesis => {
-                        self.head = CommittedHead::Known { hash, height };
-                        self.head_qc = Some(qc);
-                        self.pending.remove(index);
-                        placed = true;
-                    }
+                    CommittedHead::Unavailable | CommittedHead::Genesis => match self.admits(hash, height, &qc) {
+                        Relation::Extends => {
+                            self.take_first_commit(hash, height, qc);
+                            self.pending.remove(index);
+                            placed = true;
+                        }
+                        Relation::Conflict => self.lock_conflict((hash, height), qc),
+                        Relation::Ancestor | Relation::Undecided => {}
+                    },
                     CommittedHead::Known { hash: head, height: head_height } => {
                         match self.relation(hash, height, head, head_height, MAX_LINKS as u64) {
                             Relation::Extends => {
@@ -249,19 +479,20 @@ impl CommittedHeadRule {
                                 placed = true;
                             }
                             Relation::Conflict => {
-                                if self.conflict.is_none() {
-                                    tracing::error!(target: "n42::cl::committed_head", head = %head, head_height,
-                                        other = %hash, other_height = height,
-                                        "two verified commits on different chains: no vote extends both");
-                                    self.conflict = Some(ChConflict {
-                                        head: (head, head_height),
-                                        head_qc: self.head_qc.clone(),
-                                        other: (hash, height),
-                                        other_qc: qc,
-                                    });
-                                }
+                                self.set_conflict((head, head_height), (hash, height), qc);
                             }
-                            Relation::Undecided => {}
+                            // The higher one counts, joined or not.
+                            Relation::Undecided if height > head_height => {
+                                self.pending.remove(index);
+                                self.jump_to(hash, height, qc);
+                                placed = true;
+                            }
+                            // Below C and not joined: nothing waits for it.
+                            Relation::Undecided => {
+                                self.pending.remove(index);
+                                self.set_aside(hash, qc);
+                                placed = true;
+                            }
                         }
                     }
                 }
@@ -365,13 +596,21 @@ impl CommittedHeadRule {
     }
 
     /// The first block whose header link the rule lacks on the way from
-    /// `from` down to C's height (or `from` itself when C is not known):
-    /// what the service fetches from the execution layer so a wait can end.
+    /// `from` down to C's height (0 for genesis; `from` itself when C is not
+    /// known): what the service fetches so a wait can end.
     fn missing_below(&self, from: B256, imported_parents: Option<&HashMap<B256, B256>>) -> Option<B256> {
-        let floor = match self.head {
+        self.missing_above(from, self.floor(), imported_parents)
+    }
+
+    const fn floor(&self) -> u64 {
+        match self.head {
             CommittedHead::Known { height, .. } => height,
-            _ => u64::MAX,
-        };
+            CommittedHead::Genesis => 0,
+            CommittedHead::Unavailable => u64::MAX,
+        }
+    }
+
+    fn missing_above(&self, from: B256, floor: u64, imported_parents: Option<&HashMap<B256, B256>>) -> Option<B256> {
         let mut cursor = from;
         for _ in 0..=VOTE_WALK_BOUND {
             let (height, parent) = match self.step(cursor, imported_parents) {
@@ -396,41 +635,75 @@ impl CommittedHeadRule {
                 return Some(missing);
             }
         }
-        block.and_then(|block| self.missing_below(block, Some(imported_parents)))
+        // Waiting for a first commit: the lock's chain down to each.
+        if let Some((commits, lock)) = self.undecided_wait().filter(|(_, lock)| *lock != B256::ZERO)
+            && let Some(missing) = commits.iter().find_map(|(_, height)| self.missing_above(lock, *height, None))
+        {
+            return Some(missing);
+        }
+        // One set aside is looked for at its height: its own header last.
+        block
+            .and_then(|block| self.missing_below(block, Some(imported_parents)))
+            .or_else(|| self.aside.iter().map(|(hash, _)| *hash).find(|hash| !self.links.contains_key(hash)))
+    }
+
+    /// While a verified commit's own header is missing:
+    /// whether `block` is it, the lock's block or a descendant of either by
+    /// the links held; `None` when no commit is missing. A block that is needs
+    /// no more: both are at or above C, on its chain.
+    fn beside_missing_commit(&self, block: B256, imported_parents: &HashMap<B256, B256>, lock: B256) -> Option<bool> {
+        let (missing, _) = self.pending.iter().max_by_key(|(_, qc)| qc.view)?;
+        let mut cursor = block;
+        for _ in 0..=VOTE_WALK_BOUND {
+            if cursor == *missing || (lock != B256::ZERO && cursor == lock) {
+                return Some(true);
+            }
+            let Some((_, parent)) = self.step(cursor, Some(imported_parents)) else {
+                break;
+            };
+            cursor = parent;
+        }
+        Some(false)
     }
 
     /// The verdict for endorsing `block` (`genesis`: the genesis block's
-    /// hash; `imported_parents`: the parents the import recorded).
-    pub(super) fn verdict(&self, block: B256, genesis: B256, imported_parents: &HashMap<B256, B256>) -> ChVerdict {
+    /// hash; `imported_parents`: the parents the import recorded; `lock`: the
+    /// block of the lock, zero when a waiting commit is above it).
+    pub(super) fn verdict(&self, block: B256, genesis: B256, imported_parents: &HashMap<B256, B256>, lock: B256) -> ChVerdict {
         if !self.active {
             return ChVerdict::Allow;
         }
         if self.write_blocked {
             return ChVerdict::Wait("committed-head marker write failed");
         }
-        if !self.pending.is_empty() {
-            return ChVerdict::Wait("a verified commit is not placed against the committed head yet");
+        if self.conflict.is_some() {
+            return ChVerdict::Wait("two verified commits on different chains");
         }
-        let Some((height, parent)) = self.step(block, Some(imported_parents)) else {
+        let Some((height, _)) = self.step(block, Some(imported_parents)) else {
             return ChVerdict::Wait("the block's height is not known");
+        };
+        let on_missing = match self.beside_missing_commit(block, imported_parents, lock) {
+            Some(false) => return ChVerdict::Wait(MISSING_COMMIT),
+            shown => shown.is_some(),
         };
         match self.head {
             CommittedHead::Unavailable => ChVerdict::Wait("no verified committed head"),
             CommittedHead::Genesis => {
                 if genesis == B256::ZERO {
-                    ChVerdict::Wait("the genesis block is not known")
-                } else if height == 1 && parent == genesis {
-                    ChVerdict::Allow
-                } else if height == 1 {
-                    ChVerdict::Refuse("a height-1 block that is not a child of genesis")
-                } else {
-                    ChVerdict::Wait("no commit yet: only height 1 is allowed")
+                    return ChVerdict::Wait("the genesis block is not known");
+                }
+                match self.relation_with(block, height, genesis, 0, VOTE_WALK_BOUND, Some(imported_parents)) {
+                    Relation::Extends => ChVerdict::Allow,
+                    Relation::Ancestor | Relation::Conflict => ChVerdict::Refuse("the block's chain does not lead to the genesis block"),
+                    Relation::Undecided if on_missing => ChVerdict::Allow,
+                    Relation::Undecided => ChVerdict::Wait("no commit yet: the block's ancestry to genesis is not known"),
                 }
             }
             CommittedHead::Known { hash, height: head_height } => {
                 match self.relation_with(block, height, hash, head_height, VOTE_WALK_BOUND, Some(imported_parents)) {
                     Relation::Extends | Relation::Ancestor => ChVerdict::Allow,
                     Relation::Conflict => ChVerdict::Refuse("the block does not extend the committed head"),
+                    Relation::Undecided if on_missing => ChVerdict::Allow,
                     Relation::Undecided => ChVerdict::Wait("the block's ancestry to the committed head is not known"),
                 }
             }
@@ -440,24 +713,41 @@ impl CommittedHeadRule {
     /// The verdict for a block still to be built on `parent` (the leader's
     /// reservation before the seal): the child extends C only when the
     /// parent is C or extends it.
-    pub(super) fn child_verdict(&self, parent: B256, genesis: B256, imported_parents: &HashMap<B256, B256>) -> ChVerdict {
+    pub(super) fn child_verdict(&self, parent: B256, genesis: B256, imported_parents: &HashMap<B256, B256>, lock: B256) -> ChVerdict {
         if !self.active {
             return ChVerdict::Allow;
         }
         if self.write_blocked {
             return ChVerdict::Wait("committed-head marker write failed");
         }
-        if !self.pending.is_empty() {
-            return ChVerdict::Wait("a verified commit is not placed against the committed head yet");
+        if self.conflict.is_some() {
+            return ChVerdict::Wait("two verified commits on different chains");
         }
         let parent = if parent == B256::ZERO { genesis } else { parent };
+        let on_missing = match self.beside_missing_commit(parent, imported_parents, lock) {
+            Some(false) => return ChVerdict::Wait(MISSING_COMMIT),
+            shown => shown.is_some(),
+        };
         match self.head {
             CommittedHead::Unavailable => ChVerdict::Wait("no verified committed head"),
+            CommittedHead::Genesis | CommittedHead::Known { .. } if on_missing && self.step(parent, Some(imported_parents)).is_none() => {
+                ChVerdict::Allow
+            }
             CommittedHead::Genesis => {
-                if genesis != B256::ZERO && parent == genesis {
-                    ChVerdict::Allow
-                } else {
-                    ChVerdict::Wait("no commit yet: only children of genesis")
+                if genesis == B256::ZERO {
+                    return ChVerdict::Wait("the genesis block is not known");
+                }
+                if parent == genesis {
+                    return ChVerdict::Allow;
+                }
+                let Some((height, _)) = self.step(parent, Some(imported_parents)) else {
+                    return ChVerdict::Wait("the parent's height is not known");
+                };
+                match self.relation_with(parent, height, genesis, 0, VOTE_WALK_BOUND, Some(imported_parents)) {
+                    Relation::Extends => ChVerdict::Allow,
+                    Relation::Ancestor | Relation::Conflict => ChVerdict::Refuse("the parent's chain does not lead to the genesis block"),
+                    Relation::Undecided if on_missing => ChVerdict::Allow,
+                    Relation::Undecided => ChVerdict::Wait("no commit yet: the parent's ancestry to genesis is not known"),
                 }
             }
             CommittedHead::Known { hash, height: head_height } => {
@@ -475,6 +765,7 @@ impl CommittedHeadRule {
                     Relation::Ancestor | Relation::Conflict => {
                         ChVerdict::Refuse("the parent is not the committed head or a descendant")
                     }
+                    Relation::Undecided if on_missing => ChVerdict::Allow,
                     Relation::Undecided => ChVerdict::Wait("the parent's ancestry to the committed head is not known"),
                 }
             }
@@ -528,28 +819,266 @@ mod tests {
         assert_eq!(conflict.other, (h(0x23), 3));
         // Votes keep waiting; the head is not moved onto the other chain.
         assert_eq!(rule.head(), CommittedHead::Known { hash: h(0x12), height: 2 });
-        assert!(matches!(rule.verdict(h(0x13), h(0x01), &HashMap::new()), ChVerdict::Wait(_)));
+        assert!(matches!(rule.verdict(h(0x13), h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Wait(_)));
     }
 
+    /// A verified commit whose header is not
+    /// here is fetched and holds only votes not shown to extend it or the
+    /// lock's block; it counts once its height is known, joined or not.
     #[test]
-    fn an_undecidable_relation_waits_and_is_rechecked_never_halts_never_allows() {
+    fn a_commit_without_its_header_holds_other_branches_and_counts_once_it_comes() {
+        let none = HashMap::new();
+        for before in [true, false] {
+            let mut rule = CommittedHeadRule { active: true, ..Default::default() };
+            rule.note_link(h(0x11), 1, h(0x01));
+            if before {
+                rule.note_commit(h(0x11), qc(3, h(0x11)));
+            } else {
+                rule.set_genesis();
+            }
+            rule.note_commit(h(0x13), qc(7, h(0x13)));
+            assert_eq!(rule.pending_len(), 1);
+            // A block that is not shown to extend it waits, one that is goes.
+            rule.note_link(h(0x14), 4, h(0x13));
+            rule.note_link(h(0x24), 4, h(0x23));
+            assert_eq!(rule.verdict(h(0x11), h(0x01), &none, B256::ZERO), ChVerdict::Wait(MISSING_COMMIT));
+            assert_eq!(rule.child_verdict(h(0x11), h(0x01), &none, B256::ZERO), ChVerdict::Wait(MISSING_COMMIT));
+            assert_eq!(rule.verdict(h(0x24), h(0x01), &none, h(0x13)), ChVerdict::Wait(MISSING_COMMIT));
+            assert_eq!(rule.verdict(h(0x24), h(0x01), &none, h(0x23)), ChVerdict::Allow, "on the lock's block");
+            assert_eq!(rule.verdict(h(0x14), h(0x01), &none, B256::ZERO), ChVerdict::Allow);
+            assert_eq!(rule.child_verdict(h(0x14), h(0x01), &none, B256::ZERO), ChVerdict::Allow);
+            assert_eq!(rule.child_verdict(h(0x13), h(0x01), &none, B256::ZERO), ChVerdict::Allow, "its own child");
+            assert_eq!(rule.missing_link(None, &none), Some(h(0x13)), "it is fetched");
+            rule.note_link(h(0x13), 3, h(0x12));
+            assert_eq!(rule.head(), CommittedHead::Known { hash: h(0x13), height: 3 }, "the higher counts");
+            assert_eq!((rule.pending_len(), rule.aside.len()), (0, usize::from(before)));
+            rule.note_link(h(0x12), 2, h(0x11));
+            assert!(rule.conflict().is_none());
+            assert_eq!(rule.aside.len(), 0);
+            assert_eq!(rule.verdict(h(0x13), h(0x01), &none, B256::ZERO), ChVerdict::Allow);
+        }
+    }
+
+    /// What a commit has to show against the lock before it ends
+    /// the wait of a start without one.
+    #[test]
+    fn the_first_commit_after_a_start_without_one_agrees_with_the_lock() {
+        let none = HashMap::new();
+        let known = |hash, height| CommittedHead::Known { hash, height };
+        // The lock: view 8 on a3.
+        for (what, commit, height, view, verified, head, conflict) in [
+            ("above the lock's view", 0x22, 2, 9, true, known(h(0x22), 2), false),
+            ("the lock's block and view", 0x13, 3, 8, true, known(h(0x13), 3), false),
+            ("the lock descends from it", 0x11, 1, 2, true, known(h(0x11), 1), false),
+            ("another block of the lock's view", 0x23, 3, 8, true, CommittedHead::Unavailable, true),
+            ("a lower one on another chain", 0x22, 2, 5, true, CommittedHead::Unavailable, true),
+            ("the same, the lock not verified", 0x22, 2, 5, false, CommittedHead::Unavailable, false),
+        ] {
+            let mut rule = chain();
+            rule.wait_lock = Some(Box::new((qc(8, h(0x13)), verified)));
+            rule.note_commit(h(commit), qc(view, h(commit)));
+            assert_eq!(rule.head(), head, "{what}");
+            assert_eq!(rule.conflict().is_some(), conflict, "{what}");
+            assert_eq!(rule.verdict(h(0x13), h(0x01), &none, B256::ZERO) == ChVerdict::Allow, height != 2 && !conflict, "{what}");
+        }
+        // Headers missing: the lock's chain is what is fetched, no alarm.
         let mut rule = CommittedHeadRule { active: true, ..Default::default() };
+        rule.wait_lock = Some(Box::new((qc(8, h(0x13)), true)));
         rule.note_link(h(0x11), 1, h(0x01));
-        rule.note_commit(h(0x11), qc(3, h(0x11)));
-        // A verified commit whose header is not held: wait.
-        rule.note_commit(h(0x13), qc(7, h(0x13)));
-        assert!(rule.conflict().is_none());
-        assert!(matches!(rule.verdict(h(0x11), h(0x01), &HashMap::new()), ChVerdict::Wait(_)));
-        // Its header arrives, the link between is still missing: wait.
-        rule.note_link(h(0x13), 3, h(0x12));
-        assert!(rule.conflict().is_none());
-        assert_eq!(rule.pending_len(), 1);
-        assert!(matches!(rule.verdict(h(0x13), h(0x01), &HashMap::new()), ChVerdict::Wait(_)));
-        // The missing link arrives: placed, no halt.
-        rule.note_link(h(0x12), 2, h(0x11));
-        assert_eq!(rule.head(), CommittedHead::Known { hash: h(0x13), height: 3 });
-        assert!(rule.conflict().is_none());
-        assert_eq!(rule.verdict(h(0x13), h(0x01), &HashMap::new()), ChVerdict::Allow);
+        rule.note_commit(h(0x11), qc(2, h(0x11)));
+        for (missing, height, parent) in [(0x13, 3, 0x12), (0x12, 2, 0x11)] {
+            assert_eq!(rule.head(), CommittedHead::Unavailable);
+            assert!(rule.conflict().is_none());
+            assert_eq!(rule.missing_link(None, &none), Some(h(missing)));
+            rule.note_link(h(missing), height, h(parent));
+        }
+        assert_eq!(rule.head(), known(h(0x11), 1));
+    }
+
+    fn far(n: u64) -> B256 {
+        B256::from(alloy_primitives::U256::from(1_000_000 + n))
+    }
+
+    /// A pulled block becomes C with its anchor's certificate, whose view is
+    /// that of a block above it: a verified commit between the two is not a
+    /// lower one, with its header here or not, and is not forgotten.
+    #[test]
+    fn a_commit_above_a_pulled_head_is_not_taken_for_a_lower_one() {
+        let none = HashMap::new();
+        for header_first in [true, false] {
+            let mut rule = CommittedHeadRule { active: true, ..Default::default() };
+            let block = |n: u64| if n == 0 { h(0x01) } else { far(n) };
+            rule.note_link(block(1), 1, block(0));
+            rule.note_commit(block(1), qc(2, block(1)));
+            if header_first {
+                rule.note_link(block(200), 200, block(199));
+            }
+            rule.note_commit(block(200), qc(300, block(200)));
+            // A pull anchored at block 400 (view 400) stops after 3.
+            for n in [2, 3] {
+                rule.note_link(block(n), n, block(n - 1));
+                rule.note_commit(block(n), qc(400, block(400)));
+            }
+            rule.note_link(h(0x44), 4, block(3));
+            assert!(matches!(rule.verdict(h(0x44), block(0), &none, B256::ZERO), ChVerdict::Wait(_)), "header first {header_first}");
+            assert!(matches!(rule.child_verdict(block(3), block(0), &none, B256::ZERO), ChVerdict::Wait(_)));
+            let is_head = rule.head() == CommittedHead::Known { hash: block(200), height: 200 };
+            assert!(is_head || rule.pending_commits() == [(block(200), None)], "still waiting for its link, or C itself");
+            for n in 4..=200 {
+                rule.note_link(block(n), n, block(n - 1));
+            }
+            assert_eq!(rule.head(), CommittedHead::Known { hash: block(200), height: 200 });
+            assert_eq!((rule.pending_len(), rule.aside.len()), (0, 0));
+            assert!(matches!(rule.verdict(h(0x44), block(0), &none, B256::ZERO), ChVerdict::Refuse(_)));
+        }
+    }
+
+    /// A pulled head gets its own certificate from its Decide: the marker
+    /// needs it, and views compare again.
+    #[test]
+    fn the_heads_own_certificate_replaces_its_anchors() {
+        let mut rule = chain();
+        rule.note_commit(h(0x12), qc(9, h(0x13)));
+        assert_eq!(rule.head(), CommittedHead::Known { hash: h(0x12), height: 2 });
+        rule.note_commit(h(0x12), qc(5, h(0x12)));
+        assert_eq!(rule.head_qc().map(|qc| (qc.view, qc.block_hash)), Some((5, h(0x12))));
+        rule.note_commit(h(0x12), qc(9, h(0x13)));
+        assert_eq!(rule.head_qc().map(|qc| qc.view), Some(5), "and stays");
+    }
+
+    /// More verified commits without a header than are kept pending: none is
+    /// forgotten, and one of them on another chain is still the conflict.
+    #[test]
+    fn a_commit_past_the_bound_is_set_aside_not_forgotten() {
+        let mut rule = chain();
+        rule.note_commit(h(0x22), qc(3, h(0x22)));
+        for n in 0..=MAX_PENDING as u64 {
+            rule.note_commit(far(n), qc(100 + n, far(n)));
+        }
+        assert_eq!((rule.pending_len(), rule.aside.len()), (MAX_PENDING, 1));
+        rule.note_link(far(0), 2, h(0x11));
+        assert!(rule.conflict().is_some());
+    }
+
+    /// The list of those set aside is bounded; its lowest and highest stay.
+    #[test]
+    fn the_commits_set_aside_are_bounded_and_keep_both_ends() {
+        let mut rule = chain();
+        for view in [500, 1].into_iter().chain(2..500).chain(501..1_100) {
+            rule.set_aside(far(view), qc(view, far(view)));
+        }
+        let views: Vec<u64> = rule.aside.iter().map(|(_, qc)| qc.view).collect();
+        assert_eq!(views.len(), MAX_ASIDE);
+        assert!(views.contains(&1) && views.contains(&1_099));
+    }
+
+    /// Two verified commits wait: X at 200, Y at 210. Votes are held against
+    /// Y; X is looked for at its height once Y's chain is linked: there, both
+    /// are done, another block there is the alarm.
+    #[test]
+    fn the_lower_of_two_waiting_commits_is_looked_for_on_the_higher_ones_chain() {
+        let none = HashMap::new();
+        for on_chain in [true, false] {
+            for headers_first in [true, false] {
+                let what = format!("X on Y's chain {on_chain}, headers first {headers_first}");
+                let mut rule = CommittedHeadRule { active: true, ..Default::default() };
+                let block = |n: u64| if n == 0 { h(0x01) } else { far(n) };
+                let x = if on_chain { block(200) } else { h(0x99) };
+                rule.note_link(block(1), 1, block(0));
+                rule.note_link(h(0x44), 2, block(1));
+                rule.note_commit(block(1), qc(2, block(1)));
+                if headers_first {
+                    rule.note_link(x, 200, block(199));
+                    rule.note_link(block(210), 210, block(209));
+                }
+                rule.note_commit(x, qc(300, x));
+                rule.note_commit(block(210), qc(310, block(210)));
+                assert!(matches!(rule.verdict(h(0x44), block(0), &none, B256::ZERO), ChVerdict::Wait(_)), "{what}");
+                rule.note_link(block(210), 210, block(209));
+                assert_eq!(rule.head(), CommittedHead::Known { hash: block(210), height: 210 }, "{what}");
+                assert!(rule.aside.iter().any(|(hash, _)| *hash == x), "{what}: X is not forgotten");
+                if !headers_first {
+                    assert_eq!(rule.missing_link(None, &none), Some(x), "its header is fetched");
+                    rule.note_link(x, 200, block(199));
+                }
+                for n in (2..210).rev() {
+                    rule.note_link(block(n), n, block(n - 1));
+                }
+                assert_eq!(rule.conflict().is_some(), !on_chain, "{what}");
+                assert_eq!((rule.pending_len(), rule.aside.len()), (0, 0), "{what}");
+                rule.note_link(h(0x45), 211, block(210));
+                assert_eq!(rule.verdict(h(0x45), block(0), &none, B256::ZERO) == ChVerdict::Allow, on_chain, "{what}");
+            }
+        }
+    }
+
+    /// Two commits on different chains stop a proposal like a vote.
+    #[test]
+    fn a_conflict_stops_a_child_too() {
+        let none = HashMap::new();
+        let mut rule = chain();
+        rule.note_commit(h(0x12), qc(5, h(0x12)));
+        assert_eq!(rule.child_verdict(h(0x12), h(0x01), &none, B256::ZERO), ChVerdict::Allow);
+        rule.note_commit(h(0x22), qc(9, h(0x22)));
+        assert!(rule.conflict().is_some());
+        rule.pending.clear();
+        assert!(matches!(rule.child_verdict(h(0x12), h(0x01), &none, B256::ZERO), ChVerdict::Wait(_)));
+    }
+
+    /// The highest verified commit is C. A lower one it
+    /// cannot be joined to leaves nothing pending, in either order.
+    #[test]
+    fn a_lower_commit_never_makes_a_vote_wait() {
+        let none = HashMap::new();
+        let (low, high) = (far(1), far(5_000));
+        for high_first in [true, false] {
+            for low_link in [true, false] {
+                let mut rule = CommittedHeadRule { active: true, ..Default::default() };
+                if low_link {
+                    rule.note_link(low, 1, h(0x01));
+                }
+                rule.note_link(high, 5_000, far(4_999));
+                rule.note_link(far(5_001), 5_001, high);
+                let mut sources = [(low, qc(2, low)), (high, qc(5_100, high))];
+                if high_first {
+                    sources.reverse();
+                }
+                for (hash, qc) in sources {
+                    rule.note_commit(hash, qc);
+                }
+                assert_eq!(rule.head(), CommittedHead::Known { hash: high, height: 5_000 });
+                assert_eq!(rule.head_qc().map(|qc| qc.view), Some(5_100));
+                assert_eq!((rule.pending_len(), rule.aside.len()), (0, 1));
+                assert_eq!(rule.verdict(far(5_001), h(0x01), &none, B256::ZERO), ChVerdict::Allow);
+                assert_eq!(rule.child_verdict(far(5_001), h(0x01), &none, B256::ZERO), ChVerdict::Allow);
+                assert!(rule.conflict().is_none());
+                // The next commit is placed: the old gap is no part of it.
+                rule.note_commit(far(5_001), qc(5_101, far(5_001)));
+                assert_eq!(rule.head(), CommittedHead::Known { hash: far(5_001), height: 5_001 });
+            }
+        }
+    }
+
+    /// A lower source set aside is still recognised on another chain when
+    /// the links between arrive; on C's own chain it goes quietly.
+    #[test]
+    fn a_source_set_aside_is_the_conflict_once_it_is_seen_on_another_chain() {
+        let none = HashMap::new();
+        for (low, conflicts) in [(0x22, true), (0x12, false)] {
+            let mut rule = CommittedHeadRule { active: true, ..Default::default() };
+            rule.note_link(h(low), 2, h(0x11));
+            rule.note_commit(h(low), qc(2, h(low)));
+            rule.note_commit(h(0x14), qc(9, h(0x14)));
+            assert_eq!(rule.missing_link(None, &none), Some(h(0x14)));
+            rule.note_link(h(0x14), 4, h(0x13));
+            assert_eq!(rule.head(), CommittedHead::Known { hash: h(0x14), height: 4 });
+            assert_eq!((rule.pending_len(), rule.aside.len()), (0, 1));
+            assert_eq!(rule.verdict(h(0x14), h(0x01), &none, B256::ZERO), ChVerdict::Allow);
+            rule.note_link(h(0x13), 3, h(0x12));
+            assert_eq!(rule.conflict().is_some(), conflicts, "{low:#x}");
+            assert_eq!(rule.aside.len(), 0);
+            assert_eq!(matches!(rule.verdict(h(0x14), h(0x01), &none, B256::ZERO), ChVerdict::Wait(_)), conflicts);
+        }
     }
 
     #[test]
@@ -565,8 +1094,8 @@ mod tests {
         }
         rule.note_commit(hashes[0], qc(2, hashes[0]));
         let far = *hashes.last().expect("chain");
-        assert!(matches!(rule.verdict(far, h(0x01), &HashMap::new()), ChVerdict::Wait(_)));
-        assert_eq!(rule.verdict(hashes[5], h(0x01), &HashMap::new()), ChVerdict::Allow);
+        assert!(matches!(rule.verdict(far, h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Wait(_)));
+        assert_eq!(rule.verdict(hashes[5], h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Allow);
     }
 
     #[test]
@@ -576,29 +1105,81 @@ mod tests {
         // its height.
         let mut rule = chain();
         rule.note_commit(h(0x12), qc(5, h(0x12)));
-        assert!(matches!(rule.verdict(h(0x23), h(0x01), &HashMap::new()), ChVerdict::Refuse(_)));
-        assert_eq!(rule.verdict(h(0x13), h(0x01), &HashMap::new()), ChVerdict::Allow);
+        assert!(matches!(rule.verdict(h(0x23), h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Refuse(_)));
+        assert_eq!(rule.verdict(h(0x13), h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Allow);
         // At or below C's height: only C's chain.
-        assert_eq!(rule.verdict(h(0x11), h(0x01), &HashMap::new()), ChVerdict::Allow);
-        assert!(matches!(rule.verdict(h(0x22), h(0x01), &HashMap::new()), ChVerdict::Refuse(_)));
+        assert_eq!(rule.verdict(h(0x11), h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Allow);
+        assert!(matches!(rule.verdict(h(0x22), h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Refuse(_)));
         // The leader's build: on C or above it only.
-        assert_eq!(rule.child_verdict(h(0x12), h(0x01), &HashMap::new()), ChVerdict::Allow);
-        assert!(matches!(rule.child_verdict(h(0x11), h(0x01), &HashMap::new()), ChVerdict::Refuse(_)));
-        assert!(matches!(rule.child_verdict(B256::ZERO, h(0x01), &HashMap::new()), ChVerdict::Refuse(_)));
+        assert_eq!(rule.child_verdict(h(0x12), h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Allow);
+        assert!(matches!(rule.child_verdict(h(0x11), h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Refuse(_)));
+        assert!(matches!(rule.child_verdict(B256::ZERO, h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Refuse(_)));
     }
 
     #[test]
-    fn genesis_allows_height_one_only_and_unavailable_never_allows() {
+    fn unavailable_never_allows_and_the_first_commit_moves_c_off_genesis() {
         let mut rule = chain();
-        assert!(matches!(rule.verdict(h(0x11), h(0x01), &HashMap::new()), ChVerdict::Wait(_)));
-        assert!(matches!(rule.child_verdict(B256::ZERO, h(0x01), &HashMap::new()), ChVerdict::Wait(_)));
+        assert!(matches!(rule.verdict(h(0x11), h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Wait(_)));
+        assert!(matches!(rule.child_verdict(B256::ZERO, h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Wait(_)));
         rule.set_genesis();
-        assert_eq!(rule.verdict(h(0x11), h(0x01), &HashMap::new()), ChVerdict::Allow);
-        assert!(matches!(rule.verdict(h(0x12), h(0x01), &HashMap::new()), ChVerdict::Wait(_)));
-        assert_eq!(rule.child_verdict(B256::ZERO, h(0x01), &HashMap::new()), ChVerdict::Allow);
-        // The first commit moves C off genesis.
-        rule.note_commit(h(0x11), qc(1, h(0x11)));
-        assert_eq!(rule.verdict(h(0x12), h(0x01), &HashMap::new()), ChVerdict::Allow);
+        assert_eq!(rule.verdict(h(0x11), h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Allow);
+        assert_eq!(rule.child_verdict(B256::ZERO, h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Allow);
+        rule.note_commit(h(0x12), qc(2, h(0x12)));
+        assert_eq!(rule.head(), CommittedHead::Known { hash: h(0x12), height: 2 });
+        assert_eq!(rule.verdict(h(0x13), h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Allow);
+        assert!(matches!(rule.verdict(h(0x23), h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Refuse(_)));
+    }
+
+    /// With no commit yet the genesis block is the commit.
+    /// Any block whose chain leads down to it is voted for and built on; a
+    /// chain that reaches height 0 on another hash is refused.
+    #[test]
+    fn genesis_is_a_commit_of_height_zero() {
+        let mut rule = chain();
+        rule.set_genesis();
+        let none = HashMap::new();
+        for block in [0x11, 0x12, 0x13, 0x23] {
+            assert_eq!(rule.verdict(h(block), h(0x01), &none, B256::ZERO), ChVerdict::Allow, "{block:#x}");
+            assert_eq!(rule.child_verdict(h(block), h(0x01), &none, B256::ZERO), ChVerdict::Allow, "a child of {block:#x}");
+        }
+        // The same chain under another genesis block.
+        for block in [0x11, 0x12, 0x13] {
+            assert!(matches!(rule.verdict(h(block), h(0x02), &none, B256::ZERO), ChVerdict::Refuse(_)), "{block:#x}");
+            assert!(matches!(rule.child_verdict(h(block), h(0x02), &none, B256::ZERO), ChVerdict::Refuse(_)), "a child of {block:#x}");
+        }
+        // The genesis block itself not known: neither.
+        assert!(matches!(rule.verdict(h(0x12), B256::ZERO, &none, B256::ZERO), ChVerdict::Wait(_)));
+        assert!(matches!(rule.child_verdict(h(0x11), B256::ZERO, &none, B256::ZERO), ChVerdict::Wait(_)));
+    }
+
+    /// A link missing on the way to genesis: wait, and name what is missing
+    /// so that the service fetches it; past the walk's bound: wait.
+    #[test]
+    fn a_gap_above_genesis_waits_and_names_the_missing_block() {
+        let none = HashMap::new();
+        let mut rule = CommittedHeadRule { active: true, ..Default::default() };
+        rule.note_link(h(0x13), 3, h(0x12));
+        rule.set_genesis();
+        assert!(matches!(rule.verdict(h(0x13), h(0x01), &none, B256::ZERO), ChVerdict::Wait(_)));
+        assert!(matches!(rule.child_verdict(h(0x13), h(0x01), &none, B256::ZERO), ChVerdict::Wait(_)));
+        assert_eq!(rule.missing_link(Some(h(0x13)), &none), Some(h(0x12)));
+        rule.note_link(h(0x12), 2, h(0x11));
+        assert_eq!(rule.missing_link(Some(h(0x13)), &none), Some(h(0x11)));
+        rule.note_link(h(0x11), 1, h(0x01));
+        assert_eq!(rule.missing_link(Some(h(0x13)), &none), None);
+        assert_eq!(rule.verdict(h(0x13), h(0x01), &none, B256::ZERO), ChVerdict::Allow);
+
+        let mut rule = CommittedHeadRule { active: true, ..Default::default() };
+        let mut parent = h(0x01);
+        for n in 1..=(VOTE_WALK_BOUND + 1) {
+            let hash = B256::from(alloy_primitives::U256::from(1_000_000 + n));
+            rule.note_link(hash, n, parent);
+            parent = hash;
+        }
+        rule.set_genesis();
+        assert!(matches!(rule.verdict(parent, h(0x01), &none, B256::ZERO), ChVerdict::Wait(_)));
+        let below = B256::from(alloy_primitives::U256::from(1_000_000 + VOTE_WALK_BOUND));
+        assert_eq!(rule.verdict(below, h(0x01), &none, B256::ZERO), ChVerdict::Allow);
     }
 
     #[test]
@@ -606,9 +1187,9 @@ mod tests {
         let mut rule = chain();
         rule.note_commit(h(0x12), qc(5, h(0x12)));
         rule.write_blocked = true;
-        assert!(matches!(rule.verdict(h(0x13), h(0x01), &HashMap::new()), ChVerdict::Wait(_)));
-        assert!(matches!(rule.child_verdict(h(0x12), h(0x01), &HashMap::new()), ChVerdict::Wait(_)));
+        assert!(matches!(rule.verdict(h(0x13), h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Wait(_)));
+        assert!(matches!(rule.child_verdict(h(0x12), h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Wait(_)));
         rule.write_blocked = false;
-        assert_eq!(rule.verdict(h(0x13), h(0x01), &HashMap::new()), ChVerdict::Allow);
+        assert_eq!(rule.verdict(h(0x13), h(0x01), &HashMap::new(), B256::ZERO), ChVerdict::Allow);
     }
 }

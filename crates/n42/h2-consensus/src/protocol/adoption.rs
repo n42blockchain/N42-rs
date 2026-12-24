@@ -97,6 +97,12 @@ impl ConsensusEngine {
         if qc.view == 0 {
             return Ok(QcAdoption::Unchanged);
         }
+        let adoption = self.raise_or_enter(qc, carrier)?;
+        self.note_carried_commit(qc);
+        Ok(adoption)
+    }
+
+    fn raise_or_enter(&mut self, qc: &QuorumCertificate, carrier: QcCarrier) -> ConsensusResult<QcAdoption> {
         let view = self.round_state.current_view();
         let enters = qc.view > view || (qc.view == view && carrier == QcCarrier::AboveView);
         if enters {

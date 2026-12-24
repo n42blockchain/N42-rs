@@ -183,11 +183,12 @@ async fn ch_start_takes_c_from_the_head_headers_verified_commit_qc_only() {
     }
 }
 
-/// Condition 1: two verified commits where neither is an ancestor of the
-/// other (the marker and the anchor) halt, evidence first; one that cannot
-/// be placed (a link missing) waits and is placed when the link arrives.
+/// Two verified commits where neither is an ancestor of the
+/// other (the marker and the anchor) halt, evidence first. Two that cannot
+/// be joined (a link missing) never do: the higher counts and nothing waits
+/// for the lower one, which is still judged when the link arrives.
 #[tokio::test]
-async fn ch_start_halts_only_on_a_proven_conflict_and_waits_on_a_missing_link() {
+async fn ch_start_halts_only_on_a_proven_conflict_and_takes_the_higher_over_a_gap() {
     let blocks = super::net_tests::chain(3);
     // Conflict: the marker names block 2, the anchor a sibling of it.
     let dir = scratch("conflict");
@@ -211,21 +212,25 @@ async fn ch_start_halts_only_on_a_proven_conflict_and_waits_on_a_missing_link() 
     let _ = std::fs::remove_dir_all(&dir);
 
     // Undecidable: the anchor names block 3 whose parent link is missing.
-    let dir = scratch("undecided");
-    let marker = committed_head_marker::marker_path(&dir);
-    let mut rig = ruled().await;
-    hold(&rig, &blocks[0].1);
-    write_marker(&marker, blocks[0].0, commit_qc(&rig, 1, blocks[0].0).0);
-    let anchor_qc = commit_qc(&rig, 5, blocks[2].0).1;
-    rig.svc = rig.svc.with_committed_head_file(marker).with_start_anchor(anchor_qc, vec![(blocks[2].0, blocks[2].1.clone())]);
-    rig.svc.start_committed_head().await;
-    assert!(rig.svc.safety_halt().is_none(), "undecidable is never a halt");
-    assert_eq!(rig.svc.engine.committed_head_pending(), 1);
-    assert!(matches!(rig.svc.engine.committed_head_verdict(blocks[2].0), ChVerdict::Wait(_)), "and never an allow");
-    rig.svc.remember_block(blocks[1].0, &blocks[1].1);
-    assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: blocks[2].0, height: 3 }, "placed when the link arrives");
-    assert!(rig.svc.safety_halt().is_none());
-    let _ = std::fs::remove_dir_all(&dir);
+    for other_chain in [false, true] {
+        let dir = scratch("undecided");
+        let marker = committed_head_marker::marker_path(&dir);
+        let mut rig = ruled().await;
+        let low = if other_chain { self::sibling(1, B256::ZERO) } else { (blocks[0].0, blocks[0].1.clone()) };
+        hold(&rig, &low.1);
+        write_marker(&marker, low.0, commit_qc(&rig, 1, low.0).0);
+        let anchor_qc = commit_qc(&rig, 5, blocks[2].0).1;
+        rig.svc = rig.svc.with_committed_head_file(marker).with_start_anchor(anchor_qc, vec![(blocks[2].0, blocks[2].1.clone())]);
+        rig.svc.start_committed_head().await;
+        assert_eq!(rig.svc.committed_head(), CommittedHead::Known { hash: blocks[2].0, height: 3 }, "the higher counts");
+        assert_eq!((rig.svc.engine.committed_head_pending(), rig.svc.engine.committed_head_aside().len()), (0, 1));
+        assert!(rig.svc.safety_halt().is_none(), "undecidable is never a halt");
+        assert_eq!(rig.svc.engine.committed_head_verdict(blocks[2].0), ChVerdict::Allow, "nothing waits for the lower one");
+        rig.svc.remember_block(blocks[1].0, &blocks[1].1);
+        assert_eq!(rig.svc.engine.committed_head_aside().len(), 0, "judged when the link arrives");
+        assert_eq!(rig.svc.safety_halt().is_some(), other_chain, "and a halt only on another chain");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Condition 3 + 2: the commit step writes the marker before the

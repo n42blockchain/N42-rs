@@ -46,6 +46,8 @@ pub const BLOCK: &str = "block.rlp";
 pub const NEXT_BLOCK: &str = "next-block.rlp";
 /// Each contract code once ([`FORMAT_2`]).
 pub const CODES: &str = "codes.bin";
+/// The manifest's fields for people, checked to be texts ([`FORMAT_2`]).
+const TEXTS: [&str; 2] = ["root_label", "anchor_domain"];
 /// The manifest's name for the state root after P+1 ([`FORMAT_2`]).
 pub const NEXT_STATE_ROOT: &str = "next_state_root";
 /// The manifest.
@@ -176,7 +178,7 @@ fn check_format_2(json: &[u8]) -> eyre::Result<()> {
             eyre::bail!("bundle manifest: {name} is {value}, not a count");
         }
     }
-    for name in ["root_label", "anchor_domain"] {
+    for name in TEXTS {
         let value = field(name)?;
         if !value.is_string() {
             eyre::bail!("bundle manifest: {name} is {value}, not a text");
@@ -203,7 +205,10 @@ fn check_format_2(json: &[u8]) -> eyre::Result<()> {
 pub fn unchecked_parts(dir: &Path, manifest: &Manifest) -> Option<String> {
     let format = &manifest.format;
     if manifest.is_format_2() {
-        return Some(format!("bundle format {format}: NOT checked beyond its form: {NEXT_STATE_ROOT}"));
+        return Some(format!(
+            "bundle format {format}: NOT checked beyond its form: {NEXT_STATE_ROOT}; checked to be a text only: {}",
+            TEXTS.join(", ")
+        ));
     }
     let mut parts = Vec::new();
     if manifest.files_sha256.contains_key(CODES) || dir.join(CODES).exists() {

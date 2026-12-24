@@ -2608,6 +2608,19 @@ fn a_strict_line_is_an_object() {
     assert_eq!(root_of_line(&first, false).unwrap(), root);
 }
 
+/// The second format's output names the fields it does not compare.
+#[test]
+fn a_format_2_bundle_names_its_unchecked_fields() {
+    let scratch = Scratch::new();
+    let (_, dir) = own_format_2_bundle(&scratch);
+    let manifest: bundle::Manifest = serde_json::from_slice(&fs::read(dir.join(bundle::MANIFEST)).unwrap()).unwrap();
+    assert_eq!(
+        bundle::unchecked_parts(&dir, &manifest).unwrap(),
+        "bundle format n42-cp1-bundle/2: NOT checked beyond its form: next_state_root; \
+         checked to be a text only: root_label, anchor_domain"
+    );
+}
+
 /// A strict row takes the five names in any order, each at most once, and
 /// only values in their written form; an absent one is none.
 #[test]

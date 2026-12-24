@@ -191,6 +191,61 @@ const IMPORT_FIELDS: [(&str, bool); 18] = [
     ("anchor-lowest-header-one-too-high", false),
 ];
 
+const BUNDLE_2: [(&str, bool); 52] = [
+    ("good", true),
+    ("next-block-missing", false),
+    ("next-block-is-block-p", false),
+    ("next-block-one-transaction-short", false),
+    ("codes-missing", false),
+    ("codes-one-missing", false),
+    ("codes-one-too-many", false),
+    ("codes-empty-code", false),
+    ("codes-wrong-order", false),
+    ("codes-one-twice", false),
+    ("codes-cut-short", false),
+    ("codes-length-one-too-low", false),
+    ("codes-length-huge", false),
+    ("codes-other-than-state-jsonl", false),
+    ("next-state-root-missing", false),
+    ("next-state-root-malformed", false),
+    ("accounts-missing", false),
+    ("storage-slots-missing", false),
+    ("qmdb-live-leaves-missing", false),
+    ("qmdb-next-slot-missing", false),
+    ("post-state-root-missing", false),
+    ("deferred-depth-missing", false),
+    ("anchor-qc-view-missing", false),
+    ("anchor-block-number-missing", false),
+    ("anchor-block-hash-missing", false),
+    ("anchor-lowest-header-missing", false),
+    ("empty-counts-complete-missing", false),
+    ("empty-accounts-missing", false),
+    ("empty-accounts-with-storage-missing", false),
+    ("retained-empty-missing", false),
+    ("root-label-missing", false),
+    ("anchor-domain-missing", false),
+    ("old-name-new-parts", true),
+    ("new-name-old-parts", false),
+    ("anchor-names-p-plus-2", false),
+    ("pivot-is-block-1", false),
+    ("state-empty-line", false),
+    ("state-no-newline-at-end", false),
+    ("state-unknown-key", false),
+    ("state-secret-key", false),
+    ("state-balance-twice", false),
+    ("state-slot-value-short", false),
+    ("manifest-name-twice", false),
+    ("manifest-file-name-twice", false),
+    ("manifest-one-file-more", false),
+    ("block-missing", false),
+    ("block-one-transaction-short", false),
+    ("block-with-fifth-item", false),
+    ("empty-account-with-row", true),
+    ("empty-accounts-one-too-low", false),
+    ("retained-empty-one-too-high", false),
+    ("empty-account-with-row-and-slot", true),
+];
+
 /// Every case of the directory the variable `var` names, through
 /// `init --bundle`; `wants` are the texts one of which must be in a refusal.
 /// A directory, case or file that is missing, or a file with another sha256
@@ -224,7 +279,9 @@ fn run_cases(var: &str, expected: &[(&str, bool)], wants: impl Fn(&serde_json::V
         let (name, accept) = (case["name"].as_str().unwrap(), case["expected"] == "accept");
         let dir = tempfile::tempdir().unwrap();
         let genesis = dir.path().join("genesis.json");
-        std::fs::write(&genesis, read("genesis.json", &index["genesis"]["sha256"])).unwrap();
+        // A case may name a genesis of its own.
+        let own = if case["genesis"].is_object() { &case["genesis"] } else { &index["genesis"] };
+        std::fs::write(&genesis, read(own["file"].as_str().unwrap_or("genesis.json"), &own["sha256"])).unwrap();
         for file in case["files"].as_array().unwrap() {
             let path = file["file"].as_str().or_else(|| file["path"].as_str()).unwrap();
             assert!(path.starts_with(&format!("{name}/")) && !path.contains(".."), "{path}");
@@ -283,5 +340,31 @@ fn the_import_field_cases_come_out_as_expected() {
             vec![format!("bundle manifest: {field} is {}, the bundle's files have {}", text(&case["given_value"]), text(&case["true_value"]))]
         }
         None => vec!["storage slot".to_owned()],
+    });
+}
+
+#[test]
+#[ignore = "needs BUNDLE_2_VECTORS, a directory with vectors.json"]
+fn the_second_bundle_format_cases_come_out_as_expected() {
+    run_cases("BUNDLE_2_VECTORS", &BUNDLE_2, |case| {
+        let name = case["name"].as_str().unwrap();
+        let field = name.strip_suffix("-missing").map(|field| field.replace('-', "_"));
+        case["rule"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|rule| match rule.as_u64().unwrap() {
+                1 => vec!["next-block.rlp".to_owned()],
+                2 => vec!["codes.bin".to_owned()],
+                3 => vec!["next_state_root".to_owned()],
+                4 => field.iter().cloned().collect(),
+                6 => vec!["must be block 2 or later".to_owned(), "names block 8".to_owned()],
+                7 => vec!["account line".to_owned(), "no newline".to_owned()],
+                8 => vec!["stands twice".to_owned(), "is no file of".to_owned()],
+                9 => vec!["block.rlp".to_owned()],
+                10 => vec!["empty_accounts is".to_owned(), "retained_empty is".to_owned()],
+                other => panic!("rule {other}"),
+            })
+            .collect()
     });
 }

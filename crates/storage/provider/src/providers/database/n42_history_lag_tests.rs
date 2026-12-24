@@ -455,6 +455,41 @@ fn an_unwind_leaves_nothing_of_the_old_blocks() {
     }
 }
 
+/// The pipeline stage goes on from its checkpoint, above the marker, and leaves a hole below its
+/// entries: a read below the marker must not take them for the next change. The jobs fill the hole.
+#[test]
+fn entries_above_the_marker_are_not_trusted() {
+    for seed in 0..8 {
+        let mut rng = Rng(300 + seed);
+        let mut model = Model::default();
+        model.extend(&mut rng, 60);
+        let (lagging, today) = (factory_with_genesis(), factory_with_genesis());
+        save(&today, &model, 0, 60);
+        save(&lagging, &model, 0, 20);
+        {
+            let _switches = Switches::lag(1_000);
+            save(&lagging, &model, 20, 60);
+        }
+        assert_eq!(marker(&lagging), Some(21));
+        let sf = lagging.static_file_provider();
+        let mut entries: BTreeMap<Address, Vec<u64>> = BTreeMap::new();
+        for block in 41..=60 {
+            for address in super::n42_account_history::changed_accounts(&sf, block).expect("rows") {
+                entries.entry(address).or_default().push(block);
+            }
+        }
+        let rocksdb = lagging.rocksdb_provider();
+        let mut batch = rocksdb.batch();
+        for (address, blocks) in entries {
+            batch.append_account_history_shard(address, blocks).expect("append");
+        }
+        batch.commit().expect("commit");
+        assert_reads(&lagging, Some(&today), &model, 60, 1..=60, &format!("seed {seed}"));
+        drain(&lagging, &today, &mut model, &mut rng);
+        assert_reads(&lagging, Some(&today), &model, model.tip(), 1..=model.tip(), "filled");
+    }
+}
+
 /// More blocks wait than are held in memory: the changesets give the rest.
 #[test]
 fn blocks_not_held_are_read_from_the_changesets() {

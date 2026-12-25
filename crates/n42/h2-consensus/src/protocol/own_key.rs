@@ -782,14 +782,18 @@ impl ConsensusEngine {
     }
 
     /// Writes the record if that is still to be done: the node calls it again
-    /// after a write that failed.
+    /// after a write that failed. The message that a wait is for comes after the least
+    /// floor that it raised.
     pub(super) fn record_own_key(&mut self) {
         let without_a_floor = matches!(self.vote_floor(), VoteFloor::Abstaining);
         let own = &mut self.entry.own_key;
         if without_a_floor && own.barred_floor.is_none() && own.least.0 > own.least.1 {
             match self.vote_log.record_collected_floor(own.least.0) {
                 Ok(()) => own.least.1 = own.least.0,
-                Err(error) => tracing::warn!(target: "n42::cl::own_key", %error, "could not record the least vote floor; tried again"),
+                Err(error) => {
+                    tracing::warn!(target: "n42::cl::own_key", %error, "could not record the least vote floor; tried again");
+                    return;
+                }
             }
         }
         let Some(record) = own.record.as_ref().filter(|_| own.unwritten) else { return };

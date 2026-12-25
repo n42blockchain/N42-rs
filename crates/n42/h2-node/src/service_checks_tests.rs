@@ -1300,7 +1300,7 @@ pub(super) fn own_new_view(rig: &Rig, view: u64) -> H2V4Envelope {
     new_view(rig, view, tc)
 }
 
-fn new_view(rig: &Rig, view: u64, timeout_certificate: H2TimeoutCertificate) -> H2V4Envelope {
+pub(super) fn new_view(rig: &Rig, view: u64, timeout_certificate: H2TimeoutCertificate) -> H2V4Envelope {
     let leader = (view % 4) as u32;
     let signature = rig.keys[leader as usize].sign_h2_v4(&n42_h2_wire::h2_v4::new_view_signing_message(ID, view));
     envelope(H2Message::NewView(n42_h2_wire::h2_wire::H2NewView { view, timeout_certificate, leader, signature }))

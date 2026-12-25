@@ -771,6 +771,71 @@ async fn a_certificate_that_lists_this_key_counts_while_the_member_signs_or_has_
     }
 }
 
+/// A member that signs has signed up to view 2, holds the commit of view 10 and is in
+/// view 11. A signature of its key in view 5, by a certificate or by a message, shows
+/// it: the wait is for a commit above view 11. Neither the commit it had, nor that one
+/// come again, nor one of view 11 ends it, and nothing is signed until one of view 12
+/// does. So it is over a start in the wait.
+#[tokio::test]
+async fn a_commit_that_was_here_before_does_not_end_the_wait() {
+    use super::vote_floor_tests::{signed_since, started_with};
+    let roads = [Some(Brings::Vote), Some(Brings::Commit), Some(Brings::Timeout), Some(Brings::Pulled), None];
+    for (road, floor, again) in roads.into_iter().flat_map(|road| [(road, 0, false), (road, 0, true), (road, 2, false), (road, 2, true)]) {
+        let what = format!("{road:?}, floor {floor}, a start in the wait: {again}");
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut rig, _) = on_a_store(dir.path()).await;
+        rig.svc.engine.set_vote_floor(floor).expect("in force");
+        let a = committed(&mut rig, 1, ID.genesis_hash, 1);
+        rig.svc.engine.on_timeout().expect("a Timeout of view 2");
+        let b = committed(&mut rig, 2, a, 10);
+        steps_for(&mut rig, Duration::from_millis(300), |_| false).await;
+        let engine = &rig.svc.engine;
+        assert_eq!((engine.current_view(), engine.last_committed_qc().view, engine.highest_signed_view()), (11, 10, 2), "{what}");
+        assert!(ended(&rig), "{what}: it signs");
+        let _ = signed_since(&mut rig);
+
+        match road {
+            // In a message of its own: one beside a vote is not looked at when it leads nowhere.
+            Some(Brings::Timeout) => {
+                let (aggregate_signature, signers_bitmap) = aggregate(&rig, [0, 1, 2], &n42_h2_wire::h2_v4::timeout_signing_message(ID, 5));
+                let tc = n42_h2_wire::h2_wire::H2TimeoutCertificate { view: 5, aggregate_signature, signers_bitmap, high_qc: genesis_qc() };
+                let message = super::checks_tests::new_view(&rig, 6, tc);
+                hears(&mut rig, message).await;
+            }
+            Some(brings) => certificate_comes(&mut rig, brings, [0, 1, 2], 5, true).await,
+            None => {
+                let message = vote(&rig, 0, 0, 5, BLOCK, None);
+                hears(&mut rig, message).await;
+            }
+        }
+        assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Given(11), "{what}");
+        assert_eq!(heard(dir.path()), Some((OwnKeyState::Waits, 11)), "{what}");
+        if again {
+            let keys = rig.keys.clone();
+            drop(rig);
+            rig = started_with(dir.path(), &keys, None).await.expect("starts").0;
+            assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::Given(11), "{what}");
+            assert_eq!((here(&mut rig, 1, ID.genesis_hash), here(&mut rig, 2, a)), (a, b));
+        }
+        for view in [None, Some(10), Some(11)] {
+            match view {
+                Some(10) => commit_in(&mut rig, 10, b),
+                Some(view) => _ = committed(&mut rig, 3, b, view),
+                None => {}
+            }
+            steps_for(&mut rig, Duration::from_millis(700), ended).await;
+            assert!(!ended(&rig), "{what}: after the commit of {view:?}");
+            rig.svc.engine.on_timeout().expect("the timer");
+            assert_eq!(signed_since(&mut rig), [""; 0], "{what}: after the commit of {view:?}");
+        }
+        let c = here(&mut rig, 3, b);
+        committed(&mut rig, 4, c, 12);
+        steps_for(&mut rig, Duration::from_secs(10), ended).await;
+        assert_eq!(rig.svc.engine.vote_floor(), &VoteFloor::At(13), "{what}");
+        assert_eq!(heard(dir.path()), Some((OwnKeyState::CameBack, 11)), "{what}");
+    }
+}
+
 /// The next start after a floor from view reports, after an operator's one and after
 /// none: a certificate with this key's signature from a view that the member has only
 /// entered counts, but for the first. So it does for a member that starts halted.

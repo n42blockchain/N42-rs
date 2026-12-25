@@ -250,14 +250,20 @@ impl ConsensusEngine {
         self.note_loss();
         let (VoteFloor::Collected(floor) | VoteFloor::Given(floor) | VoteFloor::Handed(floor)) = *self.vote_floor() else { return false };
         if matches!(self.vote_floor(), VoteFloor::Given(_) | VoteFloor::Handed(_)) {
-            self.entry.floor_bar_unwritten = true;
-            self.record_floor_bar();
+            self.bar_given_floor();
         }
         let given = matches!(self.vote_floor(), VoteFloor::Given(_) | VoteFloor::Handed(_));
         self.note_barred_floor(BarredFloor { floor, given });
         self.note_shown_view(floor);
         *self.round_state.vote_floor_mut() = VoteFloor::Abstaining;
         true
+    }
+
+    /// Bars the given floor on the disk where it is out of force already
+    /// ([`Self::own_message_bars_above`]): no start brings it back.
+    pub fn bar_given_floor(&mut self) {
+        self.entry.floor_bar_unwritten = true;
+        self.record_floor_bar();
     }
 
     /// Records that the given floor is barred, and what was heard of this key

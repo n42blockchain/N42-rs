@@ -445,6 +445,14 @@ impl ConsensusEngine {
         own.watched.then(|| self.signed_on_record().max(own.covered_by(floor)))
     }
 
+    /// The same for a member that a halt keeps from signing while the floor given to
+    /// it is out of force: what is above this bars that floor when it is lost.
+    pub fn own_message_bars_above(&self) -> Option<ViewNumber> {
+        let own = &self.entry.own_key;
+        let barred = own.barred_floor.filter(|barred| barred.given && matches!(self.vote_floor(), VoteFloor::Abstaining))?;
+        own.watched.then(|| self.signed_on_record().max(own.covered_by(barred.floor)))
+    }
+
     /// Whether the index `sender` in `view` may be this member's key: it is its
     /// own one, and no set known here gives it to another key in that view.
     pub fn may_be_own_key(&self, sender: u32, view: ViewNumber) -> bool {

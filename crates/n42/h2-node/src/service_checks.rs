@@ -494,11 +494,31 @@ impl<E: ExecutionLayer> H2Service<E> {
     fn lose_message(&mut self, arrived: Arrived) {
         if matches!(arrived.road, Road::Gossip(_)) && self.engine.vote_floor().is_abstaining() {
             self.transport.refuse_for(arrived.peer, REFUSED_FOR);
+            self.bar_by_a_loss(&arrived);
             if self.engine.own_message_counts_above().is_none() {
                 self.collect_floor_anew();
             }
         }
         self.refuse_message(arrived, GossipCheck::Unjudged);
+    }
+
+    /// Whether `arrived` may show that this member's key signed above `above`: by
+    /// its sender, or by a certificate in it or beside it. Nothing is verified here.
+    fn may_show_own_key(&self, arrived: &Arrived, above: u64) -> bool {
+        let subject = arrived.subject;
+        let beside = arrived.high_tc.as_ref().and_then(|tc| wire_bridge::tc_to_engine(tc, self.validator_count).ok());
+        (subject.view > above && self.engine.may_be_own_key(subject.sender, subject.view))
+            || wire_bridge::to_engine(&arrived.envelope, self.validator_count)
+                .is_ok_and(|message| self.engine.certificates_name_own_key_above(&message, beside.as_ref(), above))
+    }
+
+    /// `arrived` is lost unchecked. Where a halt has put a given floor out of force
+    /// it is barred for the time after the halt, if the message may be news of this
+    /// member's key.
+    fn bar_by_a_loss(&mut self, arrived: &Arrived) {
+        if self.engine.own_message_bars_above().is_some_and(|above| self.may_show_own_key(arrived, above)) {
+            self.engine.bar_given_floor();
+        }
     }
 
     fn disconnect_stranger(&mut self, peer: PeerId) {
@@ -645,11 +665,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             error!(target: "n42.h2.node", %peer, ?subject, "the check of a consensus message broke off; the message is lost");
             self.checks.queue.checked(&peer, true);
             let above = self.engine.own_key_news_above();
-            let beside = arrived.high_tc.as_ref().and_then(|tc| wire_bridge::tc_to_engine(tc, self.validator_count).ok());
-            let names_own_key = above.is_some_and(|above| {
-                (subject.view > above && self.engine.may_be_own_key(subject.sender, subject.view))
-                    || self.engine.certificates_name_own_key_above(&message, beside.as_ref(), above)
-            });
+            let names_own_key = above.is_some_and(|above| self.may_show_own_key(&arrived, above));
+            self.bar_by_a_loss(&arrived);
             self.give_back(arrived);
             for copy in self.checks.under_way.remove(&id).unwrap_or_default() {
                 self.give_back(copy);

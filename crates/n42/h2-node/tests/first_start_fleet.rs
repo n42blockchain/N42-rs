@@ -19,6 +19,9 @@
 //!   run together, and the new ones sign after a commit above it;
 //! * members that all move to new directories with their handover files go on
 //!   from the lock in them, also where one file lacks the lock's block;
+//! * where the views after P + 1 are void, an old directory that holds blocks of
+//!   them does not start with the setting, and beside one that runs without it
+//!   the six others go on from P + 1;
 //! * members that go on and too many moved ones for a quorum without them do
 //!   the same.
 
@@ -31,7 +34,8 @@ use alloy_rpc_types_engine::PayloadAttributes;
 use n42_h2_consensus::committed_head_marker::{self, Marker};
 use n42_h2_consensus::protocol::quorum::ConsensusSigningProfile;
 use n42_h2_consensus::{
-    ConsensusEngine, ConsensusResult, EngineOutput, N42Header, ValidatorInfo, ValidatorSet, VoteCollector, VoteLogWriter,
+    ConsensusEngine, ConsensusResult, EngineOutput, N42Header, ValidatorInfo, ValidatorSet, VoidGate, VoidViews, VoteCollector,
+    VoteLogWriter,
 };
 use n42_h2_execution::{ChainBlock, ExecutionLayer, MockExecutionLayer, PersistedHeight};
 use n42_h2_net::{H2V4Transport, TransportConfig, TransportEvent};
@@ -44,6 +48,7 @@ use n42_h2_node::member_start::{self, EngineParts, MemberStart, StartAs};
 use n42_h2_node::persistence::{checkpoint_from, ConsensusStore, FileVoteLog, StoreMember};
 use n42_h2_node::settlement_start::{decide_start, start_driver, StartRetry};
 use n42_h2_node::start_rules::ElHead;
+use n42_h2_node::void_views::{write_range, VoidStart};
 use n42_h2_node::{FloorStart, H2Service, ProposalContext, ServiceEvent};
 use n42_h2_primitives::bls::BlsSecretKey;
 use n42_h2_primitives::consensus::{EntryCertificate, H2V4ChainIdentity, QcDomain, QuorumCertificate};
@@ -255,6 +260,19 @@ async fn member(
     el: MockExecutionLayer,
     how: Start,
 ) -> Result<(H2Service<MockExecutionLayer>, libp2p::Multiaddr, Views, FloorStart), String> {
+    member_with(replay, index, peers, dir, el, how, None).await
+}
+
+/// [`member`] with `--consensus.void-views`, if it is given or held.
+async fn member_with(
+    replay: &Replay,
+    index: usize,
+    peers: &[libp2p::Multiaddr],
+    dir: &Path,
+    el: MockExecutionLayer,
+    how: Start,
+    void: Option<VoidViews>,
+) -> Result<(H2Service<MockExecutionLayer>, libp2p::Multiaddr, Views, FloorStart), String> {
     let identity = identity();
     let key = replay.keys[index].clone();
     let public = key.public_key();
@@ -266,6 +284,12 @@ async fn member(
     let mut probe = ConsensusEngine::new(0, key.clone(), replay.set.clone(), 1_000, 4_000, mpsc::channel(1).0);
     probe.enable_h2_v4_signing(identity);
     let handover_member = replay.member(index);
+    let (given, first) = match &how {
+        Start::AllNew(floor) => (Some(*floor), Some(replay.head)),
+        Start::Given(floor) | Start::Handed(floor, _) => (Some(*floor), None),
+        Start::Plain => (None, None),
+    };
+    let void = VoidStart::check(Some(dir), Some(&store), void, given, first.as_ref(), &el).await.map_err(|err| err.to_string())?;
     let sealed;
     let how = match &how {
         Start::Handed(floor, file) => {
@@ -285,6 +309,9 @@ async fn member(
         Start::Plain => StartAs::Plain(None),
     };
     let start = MemberStart::check(&store, how, head).map_err(|err| err.to_string())?;
+    if let Some(void) = &void {
+        write_range(dir, &void.range).expect("written");
+    }
     let begun = start.begin(&store, &replay.set, probe.signing_profile(), &handover_member).expect("written");
     let views = Views::default();
     let log: Arc<dyn VoteLogWriter> = Arc::new(Signed { inner: begun.vote_log, views: views.clone() });
@@ -316,6 +343,9 @@ async fn member(
         output: output_tx,
     };
     let mut engine = member_start::engine(parts, loaded, log);
+    if let Some(void) = &void {
+        engine.set_void_views(Arc::new(VoidGate::new(void.range)))?;
+    }
     start.set_floor(&mut engine).expect("the floor");
     engine.enable_h2_v4_signing(identity);
     engine.restore_entry_certificates_with_domains(store.entry_certificates_with_domains().expect("entries"));
@@ -338,7 +368,8 @@ async fn member(
         .with_committed_head_file(committed_head_marker::marker_path(dir))
         .with_checkpoint(move |engine| store.save(&checkpoint_from(engine)).map_err(|e| e.to_string()))
         .with_gov5_h2_profile(key)
-        .with_payload_attributes(attributes);
+        .with_payload_attributes(attributes)
+        .with_void_views();
     if service.engine().waits_for_handed_lock() {
         service = service.with_handed_blocks(HandedBlocks::load(dir, &handover_member));
     }
@@ -885,4 +916,101 @@ async fn moved_members_that_the_quorum_needs_go_on() {
     for (index, signed) in views.iter().enumerate().take(5).skip(2) {
         assert!(first_vote(signed).is_some_and(|view| view > floor), "moved member {index} voted at or below {floor}: {signed:?}");
     }
+}
+
+/// Seven members go on above P + 1; then those views are made void. An old
+/// directory with the setting does not start and is left as it is. Six new ones
+/// with it go on from P + 1 while the seventh runs its old directory without it:
+/// they take none of its blocks. One of them, killed and started without the
+/// flag, still holds the value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn six_members_go_on_from_the_block_before_the_void_views_beside_an_old_one() {
+    let replay = replay();
+    let root = tempfile::tempdir().expect("a dir");
+    let old: Vec<_> = (0..VALIDATORS).map(|i| root.path().join(format!("old{i}"))).collect();
+    let old_layers: Vec<_> = old.iter().map(|dir| replay.import(dir, true)).collect();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (mut handles, mut addrs, mut views) = (Vec::new(), Vec::new(), Vec::new());
+    for index in 0..VALIDATORS {
+        let (service, addr, signed, _) =
+            member(&replay, index, &addrs, &old[index], old_layers[index].clone(), Start::AllNew(V + 1)).await.expect("starts");
+        addrs.push(addr);
+        views.push(signed);
+        handles.push(run(index, service, tx.clone()));
+    }
+    let commits = commits_above(&mut rx, V + 1).await;
+    for handle in handles {
+        handle.abort();
+        let _ = handle.await;
+    }
+    assert!(commits.iter().all(|count| *count >= 2), "the old set commits: {commits:?}");
+    let signed = views.iter().flat_map(|signed| {
+        let views = signed.lock().expect("views");
+        views.votes.iter().chain(&views.timeouts).copied().collect::<Vec<_>>()
+    });
+    let last_void = signed.max().expect("signatures") + 1;
+    let range = VoidViews::new(replay.head.number, replay.head.hash, V, last_void).expect("a range");
+    let left = old_layers[6].latest_block_number().await.expect("answers").expect("a head");
+    let left_child = old_layers[6].block_by_number(PIVOT + 2).await.expect("answers").expect("on the old chain").header.hash_slow();
+    assert!(left > PIVOT + 2);
+
+    // With the setting an old directory is refused, whatever floor is given.
+    for how in [Start::Plain, Start::Given(last_void + 5)] {
+        let err = member_with(&replay, 6, &[], &old[6], old_layers[6].clone(), how, Some(range)).await.err().expect("refused");
+        assert!(err.contains("inside the void views") && err.contains("nothing was changed"), "{err}");
+    }
+
+    // The six in new directories, the seventh in its old one without the setting.
+    let dirs: Vec<_> = (0..VALIDATORS).map(|i| if i == 6 { old[6].clone() } else { root.path().join(format!("new{i}")) }).collect();
+    let layers: Vec<_> = (0..VALIDATORS).map(|i| if i == 6 { old_layers[6].clone() } else { replay.import(&dirs[i], true) }).collect();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (mut handles, mut addrs, mut views) = (Vec::new(), Vec::new(), Vec::new());
+    for index in [6, 0, 1, 2, 3, 4, 5] {
+        let (how, void) = if index == 6 { (Start::Plain, None) } else { (Start::AllNew(last_void), Some(range)) };
+        let (service, addr, signed, _) =
+            member_with(&replay, index, &addrs, &dirs[index], layers[index].clone(), how, void).await.expect("starts");
+        addrs.push(addr);
+        if index < 6 {
+            views.push(signed);
+        }
+        handles.push((index, run(index, service, tx.clone())));
+    }
+    let mut commits = [0usize; 6];
+    let mut chain = std::collections::BTreeMap::new();
+    let wait = Duration::from_secs(60 + 5 * (last_void - V));
+    let _ = tokio::time::timeout(wait, async {
+        while let Some((index, view, hash)) = rx.recv().await {
+            if index == 6 {
+                continue;
+            }
+            assert!(view > last_void, "member {index} committed in view {view}");
+            assert_eq!(*chain.entry(view).or_insert(hash), hash, "one block for each view");
+            commits[index] += 1;
+            if commits.iter().all(|count| *count >= 3) {
+                return;
+            }
+        }
+    })
+    .await;
+    for (_, handle) in &handles {
+        handle.abort();
+    }
+    for (_, handle) in handles {
+        let _ = handle.await;
+    }
+    assert!(commits.iter().all(|count| *count >= 3), "void up to {last_void}: commits per member {commits:?}");
+    for index in 0..6 {
+        let child = layers[index].block_by_number(PIVOT + 2).await.expect("answers").expect("the chain goes on").header;
+        assert_eq!(child.parent_hash, replay.head.hash);
+        assert_ne!(child.hash_slow(), left_child, "member {index} is on the old chain");
+        assert!(first_vote(&views[index]).is_some_and(|view| view > last_void), "member {index}: {:?}", views[index]);
+    }
+
+    // Without the flag it holds, and another value is refused.
+    let (service, ..) = member(&replay, 0, &[], &dirs[0], layers[0].clone(), Start::Plain).await.expect("starts");
+    assert_eq!(service.engine().void_gate().map(|gate| *gate.range()), Some(range));
+    drop(service);
+    let other = VoidViews { to: last_void + 1, ..range };
+    let err = member_with(&replay, 0, &[], &dirs[0], layers[0].clone(), Start::Plain, Some(other)).await.err().expect("refused");
+    assert!(err.contains("does not change"), "{err}");
 }

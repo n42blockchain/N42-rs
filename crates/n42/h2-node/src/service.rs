@@ -2997,16 +2997,12 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Puts `--consensus.void-views` in force on the node's own roads; the
     /// engine has it already ([`ConsensusEngine::set_void_views`]).
     /// `look`: what the start found of the block before the range. Another block
-    /// at its height that nothing certifies is unproven: a pull starts below it.
+    /// at its height that nothing certifies is replaced: a pull starts there.
     pub fn with_void_views(mut self, look: Option<crate::void_views::HeadLook>) -> Self {
         use crate::void_views::HeadLook;
         let head_checked = look == Some(HeadLook::Holds);
-        if matches!(look, Some(HeadLook::LeftProposal(_)))
-            && let Some(gate) = self.engine.void_gate()
-        {
-            self.unproven_from = Some(gate.range().number);
-        }
-        self.void = self.engine.void_gate().cloned().map(|gate| void_views::VoidRoads::new(gate, head_checked));
+        let left_proposal = matches!(look, Some(HeadLook::LeftProposal(_)));
+        self.void = self.engine.void_gate().cloned().map(|gate| void_views::VoidRoads::new(gate, head_checked, left_proposal));
         self
     }
 
@@ -7982,9 +7978,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         // last read from it -- below the unproven start, when pulled blocks
         // wait for a proof: that start stays put, and the layer was read on
         // every drain while it did (audit 2026-10 round 2, R2-R5).
+        let replaced_from = self.unproven_from.into_iter().chain(self.left_proposal_from()).min();
         let held = self
             .imported_height
-            .map(|tip| self.unproven_from.map_or(tip, |from| tip.min(from.saturating_sub(1))));
+            .map(|tip| replaced_from.map_or(tip, |from| tip.min(from.saturating_sub(1))));
         if held.is_some_and(|held| height <= held) {
             return;
         }
@@ -8001,7 +7998,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         // Pulled blocks nothing has proven do not count as held: the pull
         // starts below them, and an honest peer's chain replaces them
         // through the forkchoice that follows its blocks.
-        let latest = self.unproven_from.map_or(latest, |from| latest.min(from - 1));
+        let latest = replaced_from.map_or(latest, |from| latest.min(from - 1));
         // Under the anchor rule a pull starts on a certified block -- the
         // committed head, or the highest block a pull released -- when the
         // execution layer holds uncommitted ones above it, so the first

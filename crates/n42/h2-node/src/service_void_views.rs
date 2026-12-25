@@ -45,14 +45,17 @@ pub(super) struct VoidRoads {
     /// The view of the commit certificate on the block before the range was
     /// compared with the setting.
     pub(super) head_checked: Cell<bool>,
+    /// The start found another block, that nothing certifies, at the height of
+    /// the one before the range, and that one was not imported since.
+    left_proposal: Cell<bool>,
     /// Since when, and how many certificates of messages on that block did not
     /// hold as commits.
     in_vain: Cell<(Option<Instant>, u32)>,
 }
 
 impl VoidRoads {
-    pub(super) fn new(gate: Arc<VoidGate>, head_checked: bool) -> Self {
-        Self { gate, blocks: RefCell::default(), wrong: RefCell::default(), aside: HashMap::new(), counted: 0, head_checked: Cell::new(head_checked), in_vain: Cell::default() }
+    pub(super) fn new(gate: Arc<VoidGate>, head_checked: bool, left_proposal: bool) -> Self {
+        Self { gate, blocks: RefCell::default(), wrong: RefCell::default(), aside: HashMap::new(), counted: 0, head_checked: Cell::new(head_checked), in_vain: Cell::default(), left_proposal: Cell::new(left_proposal) }
     }
 }
 
@@ -138,7 +141,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// asked: at most [`TRIES_A_MINUTE`] that come to nothing.
     pub(super) fn sent_a_wrong_last_view(&self, qc: &n42_h2_wire::h2_wire::H2QuorumCertificate) -> bool {
         let Some(void) = &self.void else { return false };
-        if void.head_checked.get() || qc.block_hash != void.gate.range().hash {
+        if void.head_checked.get() || qc.block_hash != void.gate.range().hash || qc.view > void.gate.range().to {
             return false;
         }
         let now = Instant::now();
@@ -154,6 +157,18 @@ impl<E: ExecutionLayer> H2Service<E> {
             void.in_vain.set((Some(since), tries + 1));
         }
         wrong
+    }
+
+    /// The height a pull has to start at while a left proposal stands in the
+    /// place of the block before the range: until that one is imported.
+    pub(super) fn left_proposal_from(&self) -> Option<u64> {
+        let void = self.void.as_ref().filter(|void| void.left_proposal.get())?;
+        let range = void.gate.range();
+        if self.imported.contains(&range.hash) {
+            void.left_proposal.set(false);
+            return None;
+        }
+        Some(range.number)
     }
 
     /// The certificate in a peer's `view_cert/1` answer or view report.

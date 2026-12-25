@@ -429,18 +429,21 @@ async fn false_certificates_in_messages_are_checked_so_many_times_a_minute() {
 async fn a_pull_replaces_a_left_proposal_at_the_height_of_the_block() {
     use crate::void_views::HeadLook;
     let mut start = Vec::new();
-    for left in [true, false] {
+    for (left, imported) in [(true, false), (true, true), (false, false)] {
         let (mut rig, chains) = rig().await;
         let other = block_with_extra(2, chains.good[0].0, 1, Vec::new());
         for block in [&chains.good[0], &other] {
             rig.el.hold_block(n42_h2_execution::ChainBlock { header: block.1.clone(), transactions: Vec::new(), withdrawals: None });
         }
         rig.svc = rig.svc.with_void_views(left.then_some(HeadLook::LeftProposal(other.0)));
+        if imported {
+            rig.svc.remember_imported(chains.good[1].0);
+        }
         rig.svc.note_peer_height(PeerId::random(), 5);
         within(rig.svc.consider_catch_up(&mut Vec::new())).await;
         start.push(rig.svc.catch_up.as_ref().expect("a pull").next);
     }
-    assert_eq!(start, [2, 3]);
+    assert_eq!(start, [2, 3, 3], "once the block is here the pull goes on above it");
 }
 
 /// The block before the range is itself of a later view than the last that

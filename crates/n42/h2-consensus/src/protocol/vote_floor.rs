@@ -226,6 +226,7 @@ impl ConsensusEngine {
             VoteFloor::Handed(_) => VoteFloor::Handed(floor),
             _ => VoteFloor::Collected(floor),
         };
+        self.end_loss();
         tracing::info!(target: "n42::cl::vote_floor", floor, "vote floor collected: nothing is signed until a commit above it is durable");
         Ok(floor)
     }
@@ -245,6 +246,8 @@ impl ConsensusEngine {
     /// that is recorded, so that a restart without a floor does not bring it
     /// back ([`Self::record_floor_bar`]). Returns whether there was one.
     pub fn drop_collected_floor(&mut self) -> bool {
+        // Where no floor is in force either.
+        self.note_loss();
         let (VoteFloor::Collected(floor) | VoteFloor::Given(floor) | VoteFloor::Handed(floor)) = *self.vote_floor() else { return false };
         if matches!(self.vote_floor(), VoteFloor::Given(_) | VoteFloor::Handed(_)) {
             self.entry.floor_bar_unwritten = true;
@@ -358,6 +361,7 @@ impl ConsensusEngine {
     /// the own key is judged on by what the member had on record as it signed.
     pub fn sign_nothing_in_this_run(&mut self) {
         self.hold_abstention();
+        self.note_loss();
         if !self.vote_floor().is_abstaining() {
             self.listen_while_halted(None);
             *self.round_state.vote_floor_mut() = VoteFloor::Abstaining;

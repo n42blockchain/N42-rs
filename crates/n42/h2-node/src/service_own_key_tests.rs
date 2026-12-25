@@ -329,7 +329,7 @@ async fn a_halt_that_is_cut_off_is_finished_by_the_next_start() {
 }
 
 /// A member without a floor yet: old messages of its key raise the least floor
-/// on the disk and are not counted.
+/// on the disk, the member waits above them, and they are not counted.
 #[tokio::test]
 async fn without_a_floor_old_messages_raise_the_least_one() {
     let dir = tempfile::tempdir().expect("a dir");
@@ -337,7 +337,8 @@ async fn without_a_floor_old_messages_raise_the_least_one() {
     for message in [timeout(&rig, 0, 0, 40, genesis_qc()), commit_vote(&rig, 36), vote(&rig, 0, 0, 44, BLOCK, None)] {
         hears(&mut rig, message).await;
     }
-    assert_eq!((heard(dir.path()), rig.svc.engine.vote_floor()), (None, &VoteFloor::Abstaining));
+    assert_eq!((heard(dir.path()), rig.svc.engine.vote_floor()), (Some((OwnKeyState::Waits, 44)), &VoteFloor::Abstaining));
+    assert!(!looked_at(dir.path(), |store| store.start_evidence().expect("readable").own_key.expect("a record")).counted);
     let plan = looked_at(dir.path(), |store| store.check_start_rules(None, ElHead::GENESIS).expect("starts"));
     assert_eq!((plan.floor, plan.least_floor()), (FloorStart::Abstain, 44));
     assert_eq!(rig.svc.engine.take_collected_floor(10).expect("a floor"), 44);
@@ -758,7 +759,7 @@ async fn a_certificate_that_lists_this_key_counts_while_the_member_signs_or_has_
         certificate_comes(&mut rig, Brings::Vote, [1, 2, 3], 45, true).await;
         assert_eq!(!ended(&rig), !signs);
         certificate_comes(&mut rig, Brings::Vote, [0, 1, 2], 50, true).await;
-        let expected = if signs { (VoteFloor::Given(50), Some((OwnKeyState::Waits, 50))) } else { (VoteFloor::Abstaining, None) };
+        let expected = if signs { (VoteFloor::Given(50), Some((OwnKeyState::Waits, 50))) } else { (VoteFloor::Abstaining, Some((OwnKeyState::Waits, 50))) };
         assert_eq!((*rig.svc.engine.vote_floor(), heard(dir.path())), expected);
         let least = looked_at(dir.path(), |store| store.start_evidence().expect("readable").least_floor(ElHead::GENESIS));
         assert!(least >= 50, "{least}");

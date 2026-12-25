@@ -389,3 +389,19 @@ async fn a_broken_check_asks_the_tc_of_every_copy() {
         }
     }
 }
+
+/// The loss on the disk outlasts a restart and what is heard of the key after it.
+#[tokio::test]
+async fn a_loss_is_kept_over_a_restart_and_a_further_message() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = waiting(dir.path(), Has::Collected, false, false).await;
+    lose(&mut rig, Way::Check).await;
+    let keys = rig.keys.clone();
+    drop(rig);
+    let mut rig = started_with(dir.path(), &keys, None).await.expect("starts").0;
+    let own = vote(&rig, 0, 0, 61, B256::repeat_byte(0xB1), None);
+    hears(&mut rig, own).await;
+    let record = looked_at(dir.path(), |store| store.start_evidence().expect("readable")).own_key.expect("a record");
+    assert_eq!((record.state, record.view, record.floor_lost), (OwnKeyState::Waits, 61, true));
+    assert_eq!(start(dir.path(), Some(70)).expect("starts"), FloorStart::Abstain);
+}

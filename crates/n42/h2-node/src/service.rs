@@ -120,7 +120,7 @@ fn halt_on_commit_invalid_from_env() -> bool {
 
 /// Who sent what `event` brings, where it can bring a block or a certificate.
 /// Every event is named, so that a new one has to say which it is.
-fn sender_of(event: &TransportEvent) -> Option<PeerId> {
+const fn sender_of(event: &TransportEvent) -> Option<PeerId> {
     match event {
         TransportEvent::Block { from, .. } => *from,
         TransportEvent::BodyChecked { road, .. } => road.sender(),
@@ -135,9 +135,9 @@ fn sender_of(event: &TransportEvent) -> Option<PeerId> {
         | TransportEvent::Envelope { .. }
         | TransportEvent::Native { .. }
         | TransportEvent::DirectVote { .. }
-        | TransportEvent::ConsensusMsgRequest { .. } => None,
+        | TransportEvent::ConsensusMsgRequest { .. }
         // Neither. A phone's packet has its own look (`PacketCache`).
-        TransportEvent::Rejected { .. }
+        | TransportEvent::Rejected { .. }
         | TransportEvent::Transactions { .. }
         | TransportEvent::BlockRequest { .. }
         | TransportEvent::BlockFetchFailed { .. }
@@ -9280,7 +9280,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.sync_anchor_qcs.borrow_mut().insert(key, (*qc).clone());
                 Ok(Some(*qc))
             }
-            n42_h2_consensus::SyncQcVerdict::Genesis => Ok(None),
+            n42_h2_consensus::SyncQcVerdict::Genesis | n42_h2_consensus::SyncQcVerdict::Void => Ok(None),
             n42_h2_consensus::SyncQcVerdict::PrepareDomain => {
                 debug!(target: "n42.h2.node", qc_view = wire.view, number = header.number, "header QC verifies only in the prepare domain: not a sync anchor");
                 Ok(None)
@@ -9294,7 +9294,6 @@ impl<E: ExecutionLayer> H2Service<E> {
                 );
                 Ok(None)
             }
-            n42_h2_consensus::SyncQcVerdict::Void => Ok(None),
             n42_h2_consensus::SyncQcVerdict::Invalid(reason) => Err(format!("header QC does not verify: {reason}")),
         }
     }

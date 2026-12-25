@@ -6,7 +6,7 @@
 //! headers and blocks on every road, and the peers whose answers it refuses.
 
 use std::collections::{HashMap, HashSet};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,11 +38,14 @@ pub(super) struct VoidRoads {
     /// The peers set aside, and until when.
     aside: HashMap<PeerId, Instant>,
     counted: u64,
+    /// The view of the commit certificate on the block before the range was
+    /// compared with the setting.
+    pub(super) head_checked: Cell<bool>,
 }
 
 impl VoidRoads {
-    pub(super) fn new(gate: Arc<VoidGate>) -> Self {
-        Self { gate, blocks: RefCell::default(), wrong: RefCell::default(), aside: HashMap::new(), counted: 0 }
+    pub(super) fn new(gate: Arc<VoidGate>, head_checked: bool) -> Self {
+        Self { gate, blocks: RefCell::default(), wrong: RefCell::default(), aside: HashMap::new(), counted: 0, head_checked: Cell::new(head_checked) }
     }
 }
 
@@ -76,17 +79,9 @@ impl<E: ExecutionLayer> H2Service<E> {
                 return Some("void views: the setting does not go with this block".to_owned());
             }
         }
-        // One of a view inside the range says nothing about the setting: it is
-        // refused below.
         if let Some(qc) = header_qc(header)
-            && qc.block_hash == range.hash
-            && qc.view < range.after
-            && self.is_a_commit(&qc)
+            && self.shows_a_wrong_last_view(&qc)
         {
-            self.void_views_are_wrong(format!(
-                "the commit certificate on block {}:{:#x} is of view {}, not {} as --consensus.void-views says",
-                range.number, range.hash, qc.view, range.after
-            ));
             return Some("void views: the setting does not go with the certificate on its block".to_owned());
         }
         if let Some(view) = void_view_of_header(range, header) {
@@ -99,6 +94,29 @@ impl<E: ExecutionLayer> H2Service<E> {
             return refuse(own_view, format!("void views: built on the refused block {:#x}", header.parent_hash));
         }
         None
+    }
+
+    /// Whether `qc` is a commit of the block before the range in another view than
+    /// the setting's last one that counts: then the setting is wrong and the run
+    /// ends. It is asked of every commit certificate that comes, until one of
+    /// the right view was seen: the start may have had none to compare
+    /// (`head_checked`). After that a second one is only refused, or left alone.
+    pub(super) fn shows_a_wrong_last_view(&self, qc: &n42_h2_wire::h2_wire::H2QuorumCertificate) -> bool {
+        let Some(void) = &self.void else { return false };
+        let range = void.gate.range();
+        // Above the range nothing is said of it.
+        if void.head_checked.get() || qc.block_hash != range.hash || qc.view > range.to || !self.is_a_commit(qc) {
+            return false;
+        }
+        if qc.view == range.after {
+            void.head_checked.set(true);
+            return false;
+        }
+        self.void_views_are_wrong(format!(
+            "the commit certificate on block {}:{:#x} is of view {}, not {} as --consensus.void-views says",
+            range.number, range.hash, qc.view, range.after
+        ));
+        true
     }
 
     /// Whether `qc` holds as a commit of its view, asked past the range.
@@ -136,6 +154,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         high_tc: Option<&n42_h2_wire::h2_wire::H2TimeoutCertificate>,
     ) -> bool {
         self.void.as_ref().is_some_and(|void| {
+            if let n42_h2_wire::h2_wire::H2Message::Decide(decide) = message
+                && self.shows_a_wrong_last_view(&decide.commit_qc)
+            {
+                return true;
+            }
             let view = crate::void_views::void_view_of_wire(void.gate.range(), message, high_tc);
             void.gate.refuse(view).is_some()
         })

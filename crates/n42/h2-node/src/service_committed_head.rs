@@ -1299,7 +1299,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
         };
         let verdict = self.engine.verify_sync_anchor_qc(&checked.qc);
-        if verdict == n42_h2_consensus::SyncQcVerdict::Void || checked.headers.iter().any(|(_, header)| self.void_header_refusal(header).is_some()) {
+        if self.shows_a_wrong_last_view(&checked.qc)
+            || verdict == n42_h2_consensus::SyncQcVerdict::Void
+            || checked.headers.iter().any(|(_, header)| self.void_header_refusal(header).is_some()) {
             return self.set_peer_aside(peer);
         }
         let n42_h2_consensus::SyncQcVerdict::Anchor(qc) = verdict else {

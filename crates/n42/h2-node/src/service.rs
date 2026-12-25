@@ -2996,8 +2996,10 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// Puts `--consensus.void-views` in force on the node's own roads; the
     /// engine has it already ([`ConsensusEngine::set_void_views`]).
-    pub fn with_void_views(mut self) -> Self {
-        self.void = self.engine.void_gate().cloned().map(void_views::VoidRoads::new);
+    /// `head_checked`: the start found the commit certificate on the block before
+    /// the range ([`crate::void_views::HeadLook::Holds`]).
+    pub fn with_void_views(mut self, head_checked: bool) -> Self {
+        self.void = self.engine.void_gate().cloned().map(|gate| void_views::VoidRoads::new(gate, head_checked));
         self
     }
 
@@ -11309,7 +11311,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                     CommitQcAsk::Answered
                 }
                 Ok(checked)
-                    if self.engine.refuses_view(checked.qc.view)
+                    if self.shows_a_wrong_last_view(&checked.qc)
+                        || self.engine.refuses_view(checked.qc.view)
                         || checked.headers.iter().any(|(_, header)| self.void_header_refusal(header).is_some()) =>
                 {
                     self.set_peer_aside(peer);

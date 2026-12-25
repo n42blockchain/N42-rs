@@ -369,7 +369,7 @@ async fn member_with(
         .with_checkpoint(move |engine| store.save(&checkpoint_from(engine)).map_err(|e| e.to_string()))
         .with_gov5_h2_profile(key)
         .with_payload_attributes(attributes)
-        .with_void_views();
+        .with_void_views(false);
     if service.engine().waits_for_handed_lock() {
         service = service.with_handed_blocks(HandedBlocks::load(dir, &handover_member));
     }

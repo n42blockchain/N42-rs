@@ -957,8 +957,13 @@ Exit 1, nothing signed and nothing cleaned up:
 | `the members start new at block ...` | `--consensus.first-start-head` is below the block, or another one at its height |
 | `it does not read as a range of void views` | the file is damaged: keep the directory as it is and report it |
 
-Exit 3 with `void_views_wrong`: the block arrived later and shows that `<L>` is
-not the view of its certificate.
+A block of another hash at the height of `<number>` does not stop the start when
+nothing certifies it or what follows it: a proposal that was run and never
+committed. The line then says that the head is not here yet.
+
+Exit 3 with `void_views_wrong`: the block or a commit certificate on it arrived
+later and shows that `<L>` is not the view of its certificate. A node that began
+without the block compares the first such certificate it sees, by whatever road.
 
 ## Exit codes
 

@@ -148,9 +148,16 @@ pub struct LayerView {
     pub at_head: Option<N42Header>,
     /// The one after it.
     pub child: Option<N42Header>,
+    /// Those after it, at most [`UNCERTIFIED_AT_MOST`], when it is another
+    /// block than the one before the range.
+    pub above: Vec<N42Header>,
     /// The lowest header that is a block's, when the one asked for is none.
     pub lowest: Option<N42Header>,
 }
+
+/// How many blocks a chain that nothing certifies can have from the height of the
+/// block before the range on. A longer one is another chain.
+const UNCERTIFIED_AT_MOST: u64 = 8;
 
 /// Whether `header` only fills a place below an imported snapshot.
 fn is_filler(header: &N42Header) -> bool {
@@ -169,6 +176,11 @@ impl LayerView {
         if latest > range.number {
             view.child = el.header_by_number(range.number + 1).await?.filter(|header| !is_filler(header));
         }
+        if view.at_head.as_ref().is_some_and(|header| !is_filler(header) && header.hash_slow() != range.hash) {
+            for number in range.number + 1..=latest.min(range.number + UNCERTIFIED_AT_MOST) {
+                view.above.extend(el.header_by_number(number).await?);
+            }
+        }
         if view.at_head.as_ref().is_some_and(is_filler) {
             // Fillers below, blocks above: the first block by halves.
             let (mut filler, mut block) = (range.number, latest);
@@ -183,6 +195,19 @@ impl LayerView {
         }
         Ok(view)
     }
+
+    /// Whether the layer's chain leaves this one below the block before the
+    /// range, and nothing certifies a block of it from there on: a proposal that
+    /// was run and never committed, which the next commit replaces.
+    fn only_a_left_proposal(&self, range: &VoidViews, commits: &[(B256, u64)]) -> bool {
+        let Some(at_head) = &self.at_head else { return false };
+        if self.latest - range.number > UNCERTIFIED_AT_MOST || self.above.len() as u64 != self.latest - range.number {
+            return false;
+        }
+        let blocks: Vec<B256> = std::iter::once(at_head).chain(&self.above).map(|header| header.hash_slow()).collect();
+        let in_headers = self.above.iter().filter_map(header_qc).map(|qc| qc.block_hash);
+        !in_headers.chain(commits.iter().map(|(block, _)| *block)).any(|block| blocks.contains(&block))
+    }
 }
 
 /// What the store shows of the block before the range.
@@ -194,7 +219,8 @@ pub enum HeadLook {
     NoCertificate,
     /// Everything here begins above it, and above the range.
     Below,
-    /// The store ends below it: only this block is taken at its height.
+    /// The store ends below it, or has only an uncertified proposal at its
+    /// height: only this block is taken there.
     NotYet,
 }
 
@@ -218,7 +244,12 @@ pub fn settle_head(range: &VoidViews, layer: &LayerView, anchor: Option<&Anchor>
     let in_bundle = |height: u64| headers.iter().find(|(_, header)| header.number == height);
     let wrong = |there: B256, what: &str| Err(format!("block {number} of {what} is {there:#x}, not {hash:#x}"));
 
-    if layer.latest >= number {
+    // The commit certificates by their block, the anchor's among them.
+    let commits: Vec<(B256, u64)> = commits.iter().copied().chain(anchor.map(|anchor| (anchor.qc.block_hash, anchor.qc.view))).collect();
+    let left_proposal = layer.latest >= number
+        && layer.at_head.as_ref().is_some_and(|header| !is_filler(header) && header.hash_slow() != hash)
+        && layer.only_a_left_proposal(range, &commits);
+    if layer.latest >= number && !left_proposal {
         match &layer.at_head {
             None => return Err(format!("the execution layer does not serve its block {number}")),
             // Looked at once; the bundle's files need not be there later.
@@ -257,9 +288,8 @@ pub fn settle_head(range: &VoidViews, layer: &LayerView, anchor: Option<&Anchor>
         .into_iter()
         .flatten()
         .filter_map(header_qc)
-        .chain(anchor.map(|anchor| anchor.qc.clone()))
         .map(|qc| (qc.block_hash, qc.view))
-        .chain(commits.iter().copied())
+        .chain(commits)
         // Above the range nothing is said of it.
         .filter_map(|(block, view)| (block == hash && view <= to).then_some(view))
         .collect();
@@ -345,6 +375,9 @@ pub fn held_in_range(
 ) -> Result<Option<String>, VoidViewsStartError> {
     let mut held: Vec<(String, u64)> = Vec::new();
     let of_header = |what: String, header: &N42Header| void_view_of_header(range, header).map(|view| (what, view));
+    if let Some(other) = layer.at_head.as_ref().filter(|header| header.number == range.number && header.hash_slow() != range.hash) {
+        held.extend(of_header(format!("block {} of the execution layer's chain", other.number), other));
+    }
     if let Some(child) = &layer.child {
         held.extend(of_header(format!("block {} of the execution layer's chain", child.number), child));
     }

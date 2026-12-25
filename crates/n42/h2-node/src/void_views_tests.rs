@@ -166,7 +166,9 @@ async fn the_block_before_the_range_is_looked_for_at_the_first_start() {
     assert_eq!(taken(&on_chain(&[])).await, Ok(HeadLook::NotYet));
     let err = taken(&on_chain(std::slice::from_ref(&block))).await.expect_err("no certificate");
     assert!(err.contains("cannot be checked"), "{err}");
-    let err = taken(&on_chain(&[header(H, B256::repeat_byte(8), L, None)])).await.expect_err("another block");
+    let other = header(H, B256::repeat_byte(8), L, None);
+    let certified = header(H + 1, other.hash_slow(), F + 1, Some((L, other.hash_slow())));
+    let err = taken(&on_chain(&[other, certified])).await.expect_err("another block");
     assert!(err.contains(&format!("not {:#x}", range.hash)), "{err}");
     let err = taken(&on_chain(&[block.clone(), after(F + 1, Some((L - 1, range.hash)))])).await.expect_err("a wrong view");
     assert!(err.contains(&format!("is of view {}, not {L}", L - 1)), "{err}");
@@ -183,6 +185,47 @@ async fn the_block_before_the_range_is_looked_for_at_the_first_start() {
     assert_eq!((start.look, start.first), (HeadLook::Holds, true));
 }
 
+/// A crash can leave a proposal of the block's height that was run and never
+/// committed. The store is right; one with a certificate on it is not.
+#[tokio::test]
+async fn an_uncertified_other_block_of_its_height_does_not_stop_the_start() {
+    let (_, range) = head();
+    let other = header(H, B256::repeat_byte(2), L - 1, Some((L - 2, B256::repeat_byte(2))));
+    let hash = other.hash_slow();
+    let on_it = |qc| header(H + 1, hash, L, qc);
+    let mut long = vec![other.clone()];
+    for number in H + 1..=H + 9 {
+        long.push(header(number, long.last().expect("one").hash_slow(), L, None));
+    }
+    let marker = Marker { hash, height: Some(H), qc: encode_h2_qc(&wire_qc(L - 1, hash)).expect("encodes") };
+    let third = on_it(None);
+    let above = header(H + 2, third.hash_slow(), L, Some((L, third.hash_slow())));
+    for (what, chain, marked, fits) in [
+        ("alone", vec![other.clone()], false, true),
+        ("with a child", vec![other.clone(), on_it(None)], false, true),
+        ("a child that certifies it", vec![other.clone(), on_it(Some((L - 1, hash)))], false, false),
+        ("its child certified", vec![other.clone(), third, above], false, false),
+        ("a commit on record", vec![other.clone()], true, false),
+        ("a long chain", long, false, false),
+        ("of the range", vec![header(H, B256::repeat_byte(2), L + 1, None)], false, false),
+    ] {
+        for first in [true, false] {
+            let dir = tempfile::tempdir().expect("a dir");
+            if marked {
+                committed_head_marker::write(&committed_head_marker::marker_path(dir.path()), &marker).expect("a marker");
+            }
+            if !first {
+                write_range(dir.path(), &range).expect("written");
+            }
+            let start = check(dir.path(), first.then_some(range), &on_chain(&chain)).await;
+            assert_eq!(start.is_ok(), fits, "{what}, first {first}: {start:?}");
+            if let Ok(start) = start {
+                assert_eq!(start.expect("a range").look, HeadLook::NotYet, "{what}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_store_that_begins_above_the_block_needs_an_anchor_above_the_range() {
     let (_, range) = head();
@@ -190,6 +233,7 @@ fn a_store_that_begins_above_the_block_needs_an_anchor_above_the_range() {
         latest: H + 5,
         at_head: Some(filler(H)),
         child: None,
+        above: Vec::new(),
         lowest: Some(header(H + 5, B256::repeat_byte(1), view, None)),
     };
     let anchor = |view| Anchor { qc: wire_qc(view, B256::repeat_byte(1)), headers: Vec::new() };

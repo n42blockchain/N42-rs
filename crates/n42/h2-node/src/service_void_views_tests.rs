@@ -44,7 +44,7 @@ async fn rig() -> (Rig, Chains) {
     let chains = chains(&rig);
     let range = VoidViews::new(2, chains.good[1].0, L, F).expect("a range");
     rig.svc.engine.set_void_views(Arc::new(VoidGate::new(range))).expect("nothing is held");
-    rig.svc = rig.svc.with_void_views();
+    rig.svc = rig.svc.with_void_views(false);
     (rig, chains)
 }
 
@@ -222,30 +222,145 @@ async fn a_message_of_the_range_ends_before_its_check() {
     }
 }
 
-/// A block or a certificate that this chain's rules prove, and that the setting
-/// contradicts, ends the run with a text.
+/// Member 0 of four that has nothing of the chain, with a range whose last view
+/// that counts is `after`; the block before it, and a child of it with the
+/// commit certificate of view `certified`.
+async fn new_node(after: u64, certified: u64, head_checked: bool) -> (Rig, Block, Block) {
+    let (keys, set) = keys(4);
+    let mut rig = node_in(&keys, &set, 0, None).await;
+    rig.svc.sync_lazy_verify = false;
+    let one = block_with_extra(1, B256::ZERO, 1, Vec::new());
+    let two = next(&rig, &one, 1, 2);
+    let child = next(&rig, &two, certified, F + 1);
+    let range = VoidViews::new(2, two.0, after, F).expect("a range");
+    rig.svc.engine.set_void_views(Arc::new(VoidGate::new(range))).expect("nothing is held");
+    rig.svc = rig.svc.with_void_views(head_checked);
+    (rig, two, child)
+}
+
+/// The start had no certificate on the block before the range to compare. The
+/// first one that comes, in the header of a child or by itself, ends the run
+/// with a text when it is of another view, below the setting's or above it.
 #[tokio::test]
-async fn a_wrong_last_view_ends_the_run() {
-    for (after, wrong) in [(L - 1, true), (L, false), (L + 1, true)] {
-        let (keys, set) = keys(4);
-        let mut rig = node_in(&keys, &set, 0, None).await;
-        let chains = chains(&rig);
-        let range = VoidViews::new(2, chains.good[1].0, after, F).expect("a range");
-        rig.svc.engine.set_void_views(Arc::new(VoidGate::new(range))).expect("nothing is held");
-        rig.svc = rig.svc.with_void_views();
-        for block in &chains.good[1..3] {
-            let _ = rig.svc.void_header_refusal(&block.1);
+async fn the_first_certificate_on_the_block_before_the_range_shows_a_wrong_last_view() {
+    use n42_h2_net::sync_v11::commit_qc::CommitQcRequest;
+    use n42_h2_wire::h2_wire::{decode_h2_qc, H2Decide};
+    let roads = ["pushed", "fetched", "gossiped", "checked", "direct", "compact", "range", "commit_qc", "commit_qc header", "highest", "highest header", "decide"];
+    // The block's own view is 2: the setting names 3 in the end, or 4.
+    for (after, certified, wrong) in [(3, 3, false), (3, 4, true), (3, F, true), (4, 3, true)] {
+        for road in roads {
+            let (mut rig, two, child) = new_node(after, certified, false).await;
+            let peer = PeerId::random();
+            let mut events = Vec::new();
+            match road {
+                "pushed" => rig.svc.handle_transport_event(TransportEvent::BlockPushed { peer, chunk: chunk(&child.2) }).expect("ok"),
+                "fetched" => {
+                    rig.svc.awaiting_bodies.insert(child.0);
+                    let event = TransportEvent::BlockFetched { peer, hash: child.0, reply: Ok(chunk(&child.2)) };
+                    rig.svc.handle_transport_event(event).expect("ok");
+                }
+                "gossiped" => {
+                    let data = compress_block_rlp(&child.2).expect("snappy");
+                    rig.svc.handle_transport_event(TransportEvent::Block { from: Some(peer), data }).expect("ok");
+                }
+                "checked" => {
+                    let block = rig.svc.decode_body_shared(&child.2).expect("reads");
+                    let body = n42_h2_net::CheckedBody { block, rlp: child.2.clone() };
+                    rig.svc.keep_checked_body(n42_h2_net::BodyRoad::Push { peer }, body, false);
+                }
+                "direct" => rig.svc.handle_direct_body(child.2.clone().into()),
+                "compact" => {
+                    let compact = n42_h2_consensus::encode_compact_body(&child.2, &[], HeaderProfile::Ethereum).expect("compact");
+                    let _ = rig.svc.accept_compact_body(compact.into(), Some(peer));
+                }
+                "range" => {
+                    catching_up(&mut rig, peer, 2, 3);
+                    let request = RangeRequest { start: 2, count: 2, step: 1 };
+                    rig.svc.pending_imports.push((peer, request, chunks(&[two.clone(), child.clone()])));
+                    within(rig.svc.import_ranges(&mut events)).await;
+                }
+                "decide" => {
+                    let qc = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], certified, two.0, two.0);
+                    let commit_qc = decode_h2_qc(&qc).expect("decodes");
+                    let message = H2Message::Decide(H2Decide { view: certified, block_hash: two.0, commit_qc });
+                    let envelope = H2V4Envelope { identity: ID, changes_hash: B256::ZERO, message };
+                    rig.svc.message_arrived(peer, checks::Road::Direct, envelope);
+                }
+                _ => {
+                    // The certificate itself is on the block, or on its child
+                    // whose header carries the one on the block.
+                    let named = if road.ends_with("header") { &child } else { &two };
+                    let view = if road.ends_with("header") { F + 1 } else { certified };
+                    let qc = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], view, named.0, named.0);
+                    let qc = wire_bridge::qc_to_engine(&decode_h2_qc(&qc).expect("decodes"), 4, "test").expect("a QC");
+                    let mut rlps: Vec<alloy_primitives::Bytes> = vec![alloy_rlp::encode(&named.1).into()];
+                    if road.ends_with("header") {
+                        rlps.push(alloy_rlp::encode(&two.1).into());
+                    }
+                    let answer = crate::cp1_anchor::encode_anchor_payload(&qc, rlps).expect("payload");
+                    let request = if road.starts_with("highest") {
+                        rig.svc = rig.svc.with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1);
+                        let _ = rig.svc.engine.await_first_commit();
+                        CommitQcRequest::HIGHEST
+                    } else {
+                        CommitQcRequest { number: 2, hash: two.0 }
+                    };
+                    catching_up(&mut rig, peer, 1, 3);
+                    rig.svc.catch_up.as_mut().expect("a pull").commit_qc = CommitQcAsk::Waiting(peer, request);
+                    rig.svc.commit_qc_fetched(peer, request, Ok(answer));
+                }
+            }
+            rig.svc.report_void_views();
+            let what = format!("{road}: view {certified}, the setting says {after}");
+            assert_eq!(rig.svc.fatal.as_ref().map(|(reason, _)| *reason), wrong.then_some(VOID_VIEWS_WRONG), "{what}");
+            assert_eq!(rig.svc.void.as_ref().expect("set").head_checked.get(), !wrong, "{what}");
+            if wrong {
+                let text = &rig.svc.fatal.as_ref().expect("the end").1;
+                assert!(text.contains(&format!("is of view {certified}, not {after}")), "{text}");
+                assert!(!rig.svc.imported.contains(&child.0), "{what}");
+            }
+        }
+    }
+}
+
+/// Once compared, at the start or by a child, another one ends nothing. Nor does
+/// one that nobody signed as a commit.
+#[tokio::test]
+async fn a_checked_last_view_is_not_questioned_again() {
+    for (at_start, by_child) in [(true, false), (false, true), (false, false)] {
+        let (mut rig, two, _) = new_node(3, 3, at_start).await;
+        if by_child {
+            assert_eq!(rig.svc.void_header_refusal(&next(&rig, &two, 3, F + 1).1), None);
+        }
+        for view in [2, 4] {
+            let child = if at_start || by_child {
+                next(&rig, &two, view, F + 1)
+            } else {
+                let qc = prepare_qc(&rig.svc, &rig.keys, &[0, 1, 2], view, two.0);
+                block_with_extra(3, two.0, F + 1, qc)
+            };
+            assert_eq!(rig.svc.void_header_refusal(&child.1).is_some(), view == 4, "view {view}");
         }
         rig.svc.report_void_views();
-        assert_eq!(rig.svc.fatal.as_ref().map(|(reason, _)| *reason), wrong.then_some(VOID_VIEWS_WRONG), "last view {after}");
+        assert!(rig.svc.fatal.is_none());
     }
+}
+
+/// The block before the range is itself of a later view than the last that
+/// counts.
+#[tokio::test]
+async fn a_block_of_a_later_view_than_its_certificates_ends_the_run() {
+    let (mut rig, two, _) = new_node(1, 3, false).await;
+    assert!(rig.svc.void_header_refusal(&two.1).is_some());
+    rig.svc.report_void_views();
+    assert_eq!(rig.svc.fatal.as_ref().map(|(reason, _)| *reason), Some(VOID_VIEWS_WRONG));
 }
 
 #[tokio::test]
 async fn without_the_setting_every_header_goes_on() {
     let mut rig = node(4, 0, None).await;
     let chains = chains(&rig);
-    rig.svc = rig.svc.with_void_views();
+    rig.svc = rig.svc.with_void_views(false);
     assert!(rig.svc.void.is_none());
     assert!(chains.left.iter().all(|block| rig.svc.void_header_refusal(&block.1).is_none()));
 }

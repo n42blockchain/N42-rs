@@ -183,7 +183,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         self.await_body(wish.hash);
         for peer in peers {
-            self.transport.request_block(peer, wish.hash);
+            self.request_body(peer, wish.hash);
         }
         let lock_view = self.engine.locked_qc().view;
         let Some(wish) = self.restored_lock_block.as_mut() else { return };

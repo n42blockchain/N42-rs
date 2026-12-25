@@ -120,6 +120,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.void.as_ref().is_some_and(|void| void.blocks.borrow().contains(hash))
     }
 
+    /// Asks `peer` for the body of `hash`: the one way out of this node, so that
+    /// no road asks for a refused block.
+    pub(super) fn request_body(&mut self, peer: PeerId, hash: B256) {
+        if !self.is_void_block(&hash) {
+            self.transport.request_block(peer, hash);
+        }
+    }
+
     /// Whether a message, or the TC beside it, is refused. Before anything of it
     /// is checked, and no word on who sent it.
     pub(super) fn refuses_wire_message(
@@ -145,7 +153,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     pub(super) fn set_peer_aside(&mut self, peer: PeerId) {
         if let Some(void) = self.void.as_mut() {
             debug!(target: "n42.h2.node", %peer, "void views: this peer's blocks are refused; others are asked");
-            void.aside.insert(peer, Instant::now() + SET_ASIDE_FOR);
+            let now = Instant::now();
+            void.aside.retain(|_, until| now < *until);
+            void.aside.insert(peer, now + SET_ASIDE_FOR);
         }
     }
 

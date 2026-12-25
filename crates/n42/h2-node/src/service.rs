@@ -6932,7 +6932,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             warn!(target: "n42.h2.node", view, certified = ?head, imported = ?self.driver.head(), "the block our highest QC certifies is not imported; asking for it before proposing");
             if self.await_body(head) {
                 for peer in self.transport.connected_peer_ids() {
-                    self.transport.request_block(peer, head);
+                    self.request_body(peer, head);
                 }
             }
             self.defer_reason = Some("the QC's block is not imported here");
@@ -7514,7 +7514,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 } else if self.body_request_due(block_hash) {
                     self.await_body(block_hash);
                     for peer in self.transport.connected_peer_ids() {
-                        self.transport.request_block(peer, block_hash);
+                        self.request_body(peer, block_hash);
                     }
                     events.push(ServiceEvent::PayloadMissing { block_hash });
                 }
@@ -10232,7 +10232,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 info!(target: "n42.h2.node", ?block_hash, grace_ms = grace.as_millis() as u64, "body did not arrive within the grace; asking peers");
                 self.await_body(block_hash);
                 for peer in self.transport.connected_peer_ids() {
-                    self.transport.request_block(peer, block_hash);
+                    self.request_body(peer, block_hash);
                 }
                 events.push(ServiceEvent::PayloadMissing { block_hash });
             }
@@ -10830,7 +10830,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.body_wait.remove(&block_hash);
         self.await_body(block_hash);
         for peer in peers {
-            self.transport.request_block(peer, block_hash);
+            self.request_body(peer, block_hash);
         }
         info!(target: "n42.h2.node", ?block_hash, view = self.engine.current_view(),
               "standing proposal: its body is gone; asking peers by hash (AM42 item 3)");
@@ -10846,7 +10846,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         self.await_body(block_hash);
         for peer in peers {
-            self.transport.request_block(peer, block_hash);
+            self.request_body(peer, block_hash);
         }
         true
     }
@@ -10863,7 +10863,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         *last = Some(peer);
         self.await_body(block_hash);
-        self.transport.request_block(peer, block_hash);
+        self.request_body(peer, block_hash);
         true
     }
 
@@ -10971,7 +10971,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         self.await_body(parent);
         for peer in peers {
-            self.transport.request_block(peer, parent);
+            self.request_body(peer, parent);
         }
         info!(target: "n42.h2.node", block_hash = ?parent, tip,
               "held child is missing its parent; asking peers by hash");
@@ -11309,15 +11309,15 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.refused_range_peers.insert(peer, request.number);
                     CommitQcAsk::Answered
                 }
-                Ok(checked) if checked.headers.is_empty() => {
-                    info!(target: "n42.h2.node", %peer, number = request.number, "commit QC too far above the pulled tail to link; it stays unexecuted");
-                    CommitQcAsk::Answered
-                }
                 Ok(checked)
                     if self.engine.refuses_view(checked.qc.view)
                         || checked.headers.iter().any(|(_, header)| self.void_header_refusal(header).is_some()) =>
                 {
                     self.set_peer_aside(peer);
+                    CommitQcAsk::Answered
+                }
+                Ok(checked) if checked.headers.is_empty() => {
+                    info!(target: "n42.h2.node", %peer, number = request.number, "commit QC too far above the pulled tail to link; it stays unexecuted");
                     CommitQcAsk::Answered
                 }
                 Ok(checked) => match self.engine.verify_sync_anchor_qc(&checked.qc) {
@@ -11528,7 +11528,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 .copied()
                 .or_else(|| self.transport.connected_peer_ids().first().copied());
             if let Some(peer) = peer {
-                self.transport.request_block(peer, block_hash);
+                self.request_body(peer, block_hash);
             }
         }
     }

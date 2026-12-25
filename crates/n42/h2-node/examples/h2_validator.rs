@@ -695,7 +695,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The directory's own, or the command's for the first time; one count for
     // the engine, the node and the phones' packets.
-    let void_gate = n42_h2_node::void_views::range_of_start(datadir.as_deref().map(Path::new), void_views)?
+    let void_gate = n42_h2_node::void_views::range_of_start(datadir.as_deref().map(Path::new), void_views)
+        .map_err(|err| {
+            tracing::error!(target: "n42.h2.node", %err, "refusing to start; nothing was signed");
+            eprintln!("FATAL {err}");
+            err.to_string()
+        })?
         .map(|(range, _)| std::sync::Arc::new(n42_h2_consensus::VoidGate::new(range)));
 
     if first_start_head.is_some() && (observer || datadir.is_none()) {

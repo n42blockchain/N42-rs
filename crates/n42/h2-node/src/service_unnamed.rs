@@ -563,7 +563,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.unnamed.note_asked(&hash, now);
             self.await_body(hash);
             for peer in peers {
-                self.transport.request_block(peer, hash);
+                self.request_body(peer, hash);
             }
             info!(target: "n42.h2.node", block_hash = ?hash, "a named block is not here; asking peers by hash");
             events.push(ServiceEvent::PayloadMissing { block_hash: hash });

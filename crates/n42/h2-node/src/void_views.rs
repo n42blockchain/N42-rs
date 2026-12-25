@@ -321,7 +321,7 @@ pub fn void_view_of_wire(range: &VoidViews, message: &H2Message, high_tc: Option
 /// The commit certificates on record in `store`, as block and view.
 pub fn commits_on_record(store: &ConsensusStore) -> Result<Vec<(B256, u64)>, VoidViewsStartError> {
     let mut commits = Vec::new();
-    if let (_, Some(held)) = store.raw_records()? {
+    if let (_, Some(held)) = store.records_at_start()? {
         commits.push((held.last_committed_qc.block_hash, held.last_committed_qc.view));
     }
     if let Ok(Some(marker)) = committed_head_marker::read(&committed_head_marker::marker_path(store.dir()))
@@ -334,8 +334,8 @@ pub fn commits_on_record(store: &ConsensusStore) -> Result<Vec<(B256, u64)>, Voi
 
 /// What `store` and the chain hold of the range, named: a certificate or a
 /// block. A `Timeout`, a `NewView` and the view entered may be in it. At the
-/// `first` taking a vote on record may not either; its mark is the same as a
-/// Timeout's, so the start does not guess.
+/// `first` taking a vote on record may not, where the record tells it from a
+/// Timeout.
 pub fn held_in_range(
     range: &VoidViews,
     store: Option<&ConsensusStore>,
@@ -353,26 +353,25 @@ pub fn held_in_range(
         held.extend(anchor.headers.iter().filter_map(|(_, header)| of_header(format!("block {} of the bundle", header.number), header)));
     }
     if let Some(store) = store {
-        let (record, checkpoint) = store.raw_records()?;
+        let (record, checkpoint) = store.records_at_start()?;
         let of_qc = |what: &str, qc: &QuorumCertificate| (what.to_owned(), qc.view);
-        if let Some(record) = &record {
-            held.extend(record.locked_qc.as_ref().map(|qc| of_qc("the lock in the vote log", qc)));
-            held.extend(record.entry_certificates().iter().filter_map(|cert| match cert {
-                EntryCertificate::Qc(qc) => Some(of_qc("an entry certificate", qc)),
-                EntryCertificate::Tc(tc) => Some(of_qc("the high QC of an entry certificate", &tc.high_qc)),
-                EntryCertificate::Jc(_) => None,
-            }));
-            if first {
-                held.push(("a vote or a Timeout on record".to_owned(), record.last_vote_view));
-                held.push(("a commit vote or a Timeout on record".to_owned(), record.last_commit_vote_view));
-            }
+        held.extend(record.locked_qc.as_ref().map(|qc| of_qc("the lock in the vote log", qc)));
+        held.extend(record.entry_certificates().iter().filter_map(|cert| match cert {
+            EntryCertificate::Qc(qc) => Some(of_qc("an entry certificate", qc)),
+            EntryCertificate::Tc(tc) => Some(of_qc("the high QC of an entry certificate", &tc.high_qc)),
+            EntryCertificate::Jc(_) => None,
+        }));
+        // A Timeout raises both marks to its view, so a vote shows only where
+        // they differ; a commit vote shows by its lock, looked at above.
+        let vote = |what: &str, vote: u64, commit: u64| (vote != commit).then(|| (what.to_owned(), vote));
+        if first {
+            held.extend(vote("a vote on record", record.last_vote_view, record.last_commit_vote_view));
         }
         if let Some(checkpoint) = &checkpoint {
             held.push(of_qc("the checkpoint's lock", &checkpoint.locked_qc));
             held.push(of_qc("the checkpoint's last commit", &checkpoint.last_committed_qc));
             if first {
-                held.push(("a vote or a Timeout in the checkpoint".to_owned(), checkpoint.last_voted_view));
-                held.push(("a commit vote or a Timeout in the checkpoint".to_owned(), checkpoint.last_commit_voted_view));
+                held.extend(vote("a vote in the checkpoint", checkpoint.last_voted_view, checkpoint.last_commit_voted_view));
             }
         }
         let marker_path = committed_head_marker::marker_path(store.dir());

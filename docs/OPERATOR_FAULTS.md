@@ -951,7 +951,7 @@ Exit 1, nothing signed and nothing cleaned up:
 | `block <n> of ... is <hash>, not <hash>` | this store is on another chain than the setting names |
 | `the commit certificate on block <n> is of view <v>, not <L>` | the setting's `<L>` is wrong |
 | `no commit certificate on block <n> is here` | the block is here, what shows `<L>` is not |
-| `... is of view <v>, inside the void views ...` | the directory or the execution layer holds a certificate or a block of the range; at the first start also a vote, a commit vote or a Timeout on record, which the record does not tell apart |
+| `... is of view <v>, inside the void views ...` | the directory or the execution layer holds a certificate or a block of the range; at the first start also a vote on record, where the record tells it from a Timeout |
 | `this directory has taken <value>` | the flag names another value than the one kept |
 | `the vote floor <n> is below the last void view` | give a floor of `<F>` or above |
 | `the members start new at block ...` | `--consensus.first-start-head` is below the block, or another one at its height |

@@ -2027,6 +2027,12 @@ impl ConsensusStore {
         }
     }
 
+    /// The record and the checkpoint as the start reads them: a part of the
+    /// record that a cut left torn is absent, and nobody restores it either.
+    pub(crate) fn records_at_start(&self) -> Result<(VoteRecord, Option<ConsensusCheckpoint>), StoreError> {
+        Ok((self.read_log()?, self.read_checkpoint()?))
+    }
+
     /// The checkpoint file, `None` when there is none.
     fn read_checkpoint(&self) -> Result<Option<ConsensusCheckpoint>, StoreError> {
         let path = self.checkpoint_path();

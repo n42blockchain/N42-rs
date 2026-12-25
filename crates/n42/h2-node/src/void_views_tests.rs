@@ -255,14 +255,16 @@ async fn a_store_that_holds_one_of_the_range_does_not_start() {
         }
     }
 
-    // A vote of the range at the first taking only: later a Timeout may have
-    // left the mark. A view entered never counts.
+    // A vote of the range at the first taking only. A view entered and a
+    // Timeout never count.
     let dir = tempfile::tempdir().expect("a dir");
     store(dir.path()).vote_log().expect("log").record_view(F - 1).expect("a view");
     assert!(check(dir.path(), Some(range), &el).await.is_ok());
-    store(dir.path()).vote_log().expect("log").record_vote(F - 1, &QuorumCertificate::genesis()).expect("a vote");
+    store(dir.path()).vote_log().expect("log").record_timeout(F - 1, &QuorumCertificate::genesis()).expect("a Timeout");
+    assert!(check(dir.path(), Some(range), &el).await.is_ok());
+    store(dir.path()).vote_log().expect("log").record_vote(F, &QuorumCertificate::genesis()).expect("a vote");
     let err = check(dir.path(), Some(range), &el).await.expect_err("a vote on record");
-    assert!(err.contains("a vote or a Timeout on record"), "{err}");
+    assert!(err.contains("a vote on record is of view"), "{err}");
     write_range(dir.path(), &range).expect("written");
     assert!(check(dir.path(), None, &el).await.is_ok());
 
@@ -274,6 +276,37 @@ async fn a_store_that_holds_one_of_the_range_does_not_start() {
     std::fs::write(handed.join("one.block"), n42_h2_net::encode_block_rlp_raw(&block, &[], &[], None)).expect("a block");
     let err = check(dir.path(), Some(range), &el).await.expect_err("a handed block");
     assert!(err.contains("handed block 9"), "{err}");
+}
+
+/// A record that a power cut left torn, or empty, is read as the start reads
+/// it: the setting alone does not keep the member from coming back.
+#[tokio::test]
+async fn a_torn_record_does_not_keep_the_start_from_going_on() {
+    let (block, range) = head();
+    let el = on_chain(&[block, header(H + 1, range.hash, F + 1, Some((L, range.hash)))]);
+    let entry = |view| EntryCertificate::Qc(QuorumCertificate { view, ..QuorumCertificate::genesis() });
+    type Harm = fn(&mut Vec<u8>);
+    let harms: [(&str, Harm); 4] = [
+        ("whole", |_| {}),
+        ("the last bytes flipped", |raw| {
+            let end = raw.iter().rposition(|byte| *byte != 0).expect("bytes");
+            raw[end] ^= 0xff;
+        }),
+        ("cut short", |raw| raw.truncate(raw.len() - 1)),
+        ("empty", Vec::clear),
+    ];
+    for (what, harm) in harms {
+        let dir = tempfile::tempdir().expect("a dir");
+        let log = store(dir.path()).vote_log().expect("log");
+        log.record_view_entry(F + 2, &entry(F + 1)).expect("an entry");
+        drop(log);
+        let path = dir.path().join("vote-log.bin");
+        let mut raw = std::fs::read(&path).expect("bytes");
+        harm(&mut raw);
+        std::fs::write(&path, raw).expect("write");
+        write_range(dir.path(), &range).expect("written");
+        assert!(check(dir.path(), None, &el).await.is_ok(), "{what}");
+    }
 }
 
 #[test]

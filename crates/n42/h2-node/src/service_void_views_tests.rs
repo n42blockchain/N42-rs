@@ -138,11 +138,85 @@ async fn a_pull_goes_on_with_the_others_after_a_refused_answer() {
 /// The certificate behind a pull, and the highest one a new member asks for.
 #[tokio::test]
 async fn a_void_commit_answer_sets_the_peer_aside_only() {
-    let (rig, chains) = rig().await;
-    let named = chains.left[2].0;
-    let qc = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], L + 1, named, named);
-    let wire = n42_h2_wire::h2_wire::decode_h2_qc(&qc).expect("decodes");
-    assert_eq!(rig.svc.engine.verify_sync_anchor_qc(&wire), n42_h2_consensus::SyncQcVerdict::Void);
+    use n42_h2_net::sync_v11::commit_qc::CommitQcRequest;
+    for highest in [false, true] {
+        let (mut rig, chains) = rig().await;
+        let peer = PeerId::random();
+        let left = &chains.left[2];
+        let qc = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], L + 1, left.0, left.0);
+        let qc = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&qc).expect("decodes"), 4, "test").expect("a QC");
+        let rlps = chains.left[1..3].iter().rev().map(|block| alloy_rlp::encode(&block.1).into()).collect();
+        let answer = crate::cp1_anchor::encode_anchor_payload(&qc, rlps).expect("payload");
+        let request = if highest {
+            rig.svc = rig.svc.with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1);
+            let _ = rig.svc.engine.await_first_commit();
+            CommitQcRequest::HIGHEST
+        } else {
+            CommitQcRequest { number: 2, hash: chains.left[1].0 }
+        };
+        catching_up(&mut rig, peer, 1, 3);
+        rig.svc.catch_up.as_mut().expect("a pull").commit_qc = CommitQcAsk::Waiting(peer, request);
+        rig.svc.commit_qc_fetched(peer, request, Ok(answer));
+        assert!(rig.svc.is_set_aside(&peer), "highest {highest}");
+        assert!(rig.svc.refused_range_peers.is_empty() && rig.svc.sync_faults.is_empty());
+        assert_eq!(rig.svc.engine.locked_qc().view, 0);
+    }
+}
+
+/// The bodies that reach the node by other ways than an event with its bytes:
+/// checked on their way here, on the direct channel, and as a compact body.
+#[tokio::test]
+async fn no_checked_direct_or_compact_body_of_the_range_is_taken() {
+    let (mut rig, chains) = rig().await;
+    let (left, peer) = (chains.left[2].clone(), PeerId::random());
+    for once in [false, true] {
+        let block = rig.svc.decode_body_shared(&left.2).expect("reads");
+        let body = n42_h2_net::CheckedBody { block, rlp: left.2.clone() };
+        rig.svc.keep_checked_body(n42_h2_net::BodyRoad::Topic { peer, from: Some(peer) }, body, once);
+    }
+    assert_eq!(refused(&rig), 2);
+    rig.svc.handle_direct_body(left.2.clone().into());
+    assert_eq!(refused(&rig), 3);
+    let compact = n42_h2_consensus::encode_compact_body(&left.2, &[], HeaderProfile::Ethereum).expect("compact");
+    assert!(rig.svc.accept_compact_body(compact.into(), Some(peer)).is_err());
+    assert!(rig.svc.received_bodies.is_empty() && rig.svc.ready_bodies.is_empty());
+    assert!(!rig.svc.driver.has_payload(&left.0) && !rig.svc.driver.has_body(&left.0));
+}
+
+/// One function asks peers for a block, and it asks for no refused one.
+#[test]
+fn every_ask_for_a_block_goes_through_the_check() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let asks: Vec<String> = std::fs::read_dir(dir)
+        .expect("the sources")
+        .flatten()
+        .filter_map(|file| {
+            let name = file.file_name().into_string().ok()?;
+            let text = std::fs::read_to_string(file.path()).ok()?;
+            (!name.ends_with("_tests.rs")).then(|| vec![name; text.matches("transport.request_block(").count()])
+        })
+        .flatten()
+        .collect();
+    assert_eq!(asks, ["service_void_views.rs"]);
+}
+
+/// Blocks of an earlier view above the range on another branch, imported and
+/// higher than the next real block, hold up neither its import nor its commit.
+#[tokio::test]
+async fn a_higher_branch_of_an_earlier_view_does_not_hold_up_the_next_block() {
+    let (mut rig, chains) = rig().await;
+    let mut events = Vec::new();
+    let mut side = chains.good.clone();
+    side.push(next(&rig, &chains.good[4], F + 3, F + 4));
+    for block in &side {
+        rig.svc.handle_transport_event(TransportEvent::BlockPushed { peer: PeerId::random(), chunk: chunk(&block.2) }).expect("ok");
+        within(rig.svc.handle_output(EngineOutput::ExecuteBlock(block.0), &mut events)).await.expect("ok");
+    }
+    assert!(side.iter().all(|block| rig.svc.imported.contains(&block.0)), "the branch is here, up to 6");
+    let real = next(&rig, &chains.good[1], L, F + 9);
+    rig.svc.handle_transport_event(TransportEvent::BlockPushed { peer: PeerId::random(), chunk: chunk(&real.2) }).expect("ok");
+    within(rig.svc.handle_output(EngineOutput::ExecuteBlock(real.0), &mut events)).await.expect("ok");
+    assert!(rig.svc.imported.contains(&real.0), "block 3 of the later view is executed at once");
 }
 
 #[tokio::test]

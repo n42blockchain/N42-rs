@@ -519,7 +519,8 @@ heard later on; after the first such message F counts as for any new member). Lo
 until a commit above that view, above its floor, and above what it had on record when it
 signed already, is durable here: the line names the view. No new floor is
 needed, and a floor or a handover file still in the command does nothing (a warning). Beside a
-COLLECTED floor an operator's one is needed and taken, unless a message was lost unchecked since;
+COLLECTED floor, or none, an operator's one is needed and taken, unless a message was lost
+unchecked and no floor was collected after that (`floor_lost` in `own-key.json`);
 then, and beside a BARRED one, nothing ends the wait in this directory without
 `--consensus.floor-from-reports`: the line at the start says which. One more case
 differs: a start with a handover file that is not finished goes on with the same file and an F

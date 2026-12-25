@@ -669,16 +669,15 @@ first such start:
    above it. If any directory shows a round-1 certificate above C, a member that goes on holds
    it too. If one directory cannot be read, or one of these does not hold: no flag, stop and ask.
 2. The members that go on are whole and up, each in its own latest directory, never in a copy,
-   and none is replaced while this phase lasts. On chain 94 these are 0 and 1, both.
+   and none is replaced while this phase lasts.
 3. So few get the flag that no quorum can form without EVERY member that goes on. With seven
-   members, a quorum of five and two that go on, at most three get it (2, 3 and 4). Nobody
-   else signs: the others (5 and 6) are off, or wait with F alone.
+   members, a quorum of five and two that go on, at most three get it. Nobody
+   else signs: the others are off, or wait with F alone.
 4. The old directory of every member that starts new is sealed for good and its process gone.
    One F for all of them, above everything that any key of the set may have signed.
-5. The coordinator's written word names P, C, F and the members (on chain 94 the owner's go
-   covers it).
+5. The coordinator's written word names P, C, F and the members.
 6. The phase ends with the first commit above F that all running members hold. From then on
-   nobody gets the flag. The others (5 and 6) start after it, with F alone.
+   nobody gets the flag. The others start after it, with F alone.
 7. If a member that goes on is lost, or one that started new loses its directory, before that
    end: stop all and ask. The flag is not given a second time, nor to another member in place
    of the lost one.

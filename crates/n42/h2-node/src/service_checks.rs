@@ -665,10 +665,12 @@ impl<E: ExecutionLayer> H2Service<E> {
             error!(target: "n42.h2.node", %peer, ?subject, "the check of a consensus message broke off; the message is lost");
             self.checks.queue.checked(&peer, true);
             let above = self.engine.own_key_news_above();
-            let names_own_key = above.is_some_and(|above| self.may_show_own_key(&arrived, above));
-            self.bar_by_a_loss(&arrived);
-            self.give_back(arrived);
-            for copy in self.checks.under_way.remove(&id).unwrap_or_default() {
+            // The TC beside each copy is its own.
+            let mut lost = self.checks.under_way.remove(&id).unwrap_or_default();
+            lost.insert(0, arrived);
+            let names_own_key = above.is_some_and(|above| lost.iter().any(|copy| self.may_show_own_key(copy, above)));
+            for copy in lost {
+                self.bar_by_a_loss(&copy);
                 self.give_back(copy);
             }
             if names_own_key {

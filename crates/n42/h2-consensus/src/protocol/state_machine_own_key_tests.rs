@@ -374,6 +374,22 @@ fn a_message_is_not_recorded_before_the_least_floor_it_raised() {
     assert_eq!((log.state(), e.own_key_bars_the_end()), (Some((OwnKeyState::Waits, 7)), false));
 }
 
+/// A loss is over with the abstention it came in.
+#[test]
+fn a_loss_from_an_abstention_that_ended_is_not_kept_for_the_next() {
+    let me = follower_of(&[1]);
+    for ended in [false, true] {
+        let (mut e, sks, _rx, log) = watching(me);
+        e.abstain_without_floor();
+        assert!(!e.drop_collected_floor(), "no floor in force");
+        if ended {
+            e.set_vote_floor(0).expect("in force");
+        }
+        e.note_shown(&vote_of(&e, &sks, me, 7, B256::repeat_byte(0xC0)), None);
+        assert_eq!(log.kept.lock().expect("kept").as_ref().map(|record| (record.view, record.floor_lost)), Some((7, !ended)));
+    }
+}
+
 /// The messages of the others are told apart by the index they name: nothing
 /// more is done for them, whatever they carry. So is one that names this member
 /// under a key that is not its own.

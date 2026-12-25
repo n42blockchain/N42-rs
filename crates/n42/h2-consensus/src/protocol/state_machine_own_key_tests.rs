@@ -38,8 +38,8 @@ impl VoteLogWriter for OwnLog {
         Ok(())
     }
 
-    fn record_commit_vote(&self, _view: u64, _locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
-        Ok(())
+    fn record_commit_vote(&self, view: u64, locked_qc: &QuorumCertificate) -> ConsensusResult<()> {
+        self.record_vote(view, locked_qc)
     }
 
     fn record_vote_floor(&self, _floor: u64) -> ConsensusResult<()> {
@@ -353,30 +353,184 @@ fn what_a_member_signed_shows_nothing_later() {
         // In a view that it has not signed in.
         enter(&mut e, 12);
         out.extend(sent(&mut rx));
-        let marks = (e.round_state.last_voted_view(), e.round_state.last_commit_voted_view());
-        let next = {
-            let (tx, _) = mpsc::channel(1024);
-            let mut next = ConsensusEngine::with_recovered_state_and_vote_log(
-                me, sks[me as usize].clone(), e.epoch_manager.clone(), 60_000, 120_000, tx, 12, QuorumCertificate::genesis(), QuorumCertificate::genesis(),
-                0, marks.0, marks.1, log.clone(),
-            );
-            next.enable_h2_v4_signing(H2V4ChainIdentity { chain_id: 1144, genesis_hash: B256::repeat_byte(0x44) });
-            next.set_vote_rules(VoteRules::PROFILE1);
-            next.watch_own_key(None, None);
-            next
-        };
-        for mut run in [e, next] {
-            for message in &out {
-                run.note_shown(message, None);
-                if let Some((kind, view)) = match message {
-                    ConsensusMessage::Vote(m) => Some((OwnKind::Vote, m.view)),
-                    ConsensusMessage::Timeout(m) => Some((OwnKind::Timeout, m.view)),
-                    _ => None,
-                } {
-                    shows(&mut run, &sks, me, kind, view, true);
-                }
-                assert_eq!((log.state(), run.vote_floor()), (None, &VoteFloor::Off), "{me}: {message:?}");
+        shows_nothing_later(e, &sks, me, &out, &log);
+    }
+}
+
+/// Every message of `out`, which `e` has sent, comes back to it, alone and in a
+/// certificate made of it, and to the next run of the member, which has the marks
+/// and the floor alone.
+fn shows_nothing_later(e: ConsensusEngine, sks: &Keys, me: u32, out: &[ConsensusMessage], log: &Arc<OwnLog>) {
+    let marks = (e.round_state.last_voted_view(), e.round_state.last_commit_voted_view());
+    let (tx, _next_rx) = mpsc::channel(1024);
+    let mut next = ConsensusEngine::with_recovered_state_and_vote_log(
+        me, sks[me as usize].clone(), e.epoch_manager.clone(), 60_000, 120_000, tx, e.current_view(), e.locked_qc().clone(),
+        e.last_committed_qc().clone(), 0, marks.0, marks.1, log.clone(),
+    );
+    next.enable_h2_v4_signing(H2V4ChainIdentity { chain_id: 1144, genesis_hash: B256::repeat_byte(0x44) });
+    next.set_vote_rules(VoteRules::PROFILE1);
+    next.watch_own_key(None, None);
+    let floor = *e.vote_floor();
+    if let VoteFloor::At(at) = floor {
+        if e.floor_is_from_reports() {
+            next.note_floor_from_reports(at);
+        }
+        next.set_vote_floor(at).expect("in force");
+    }
+    for mut run in [e, next] {
+        for message in out {
+            run.note_shown(message, None);
+            if let Some((kind, view)) = match message {
+                ConsensusMessage::Vote(m) => Some((OwnKind::Vote, m.view)),
+                ConsensusMessage::CommitVote(m) => Some((OwnKind::CommitVote, m.view)),
+                ConsensusMessage::Timeout(m) => Some((OwnKind::Timeout, m.view)),
+                _ => None,
+            } {
+                shows(&mut run, sks, me, kind, view, true);
             }
+            assert_eq!((log.state(), run.vote_floor()), (None, &floor), "{me}: {message:?}");
+        }
+    }
+}
+
+/// The kinds of `out`, once each.
+fn kinds_of(out: &[ConsensusMessage]) -> std::collections::BTreeSet<String> {
+    out.iter().map(|message| format!("{message:?}").split('(').next().expect("a name").to_owned()).collect()
+}
+
+/// So it is for a commit vote and the certificate made of it, also where the first
+/// write of each signature has failed and it was given with a later one.
+#[test]
+fn a_commit_vote_and_a_signature_written_again_show_nothing_later() {
+    let block = B256::repeat_byte(0xA1);
+    for me in 0..4 {
+        for fails in [false, true] {
+            let (mut e, sks, mut rx, log) = watching(me);
+            let leads = e.leader_index_for_view(1) == me;
+            // The write fails, then an event of another block has it tried again.
+            let written = |e: &mut ConsensusEngine, event: ConsensusEvent| {
+                log.fail_votes.store(fails, Ordering::Relaxed);
+                let _ = e.process_event(event);
+                log.fail_votes.store(false, Ordering::Relaxed);
+                let _ = e.process_event(ConsensusEvent::BlockImported(B256::repeat_byte(0x99)));
+            };
+            e.remember_test_block(block, B256::ZERO, 1);
+            if leads {
+                written(&mut e, ConsensusEvent::BlockReady(block, None));
+            } else {
+                propose(&mut e, &sks, 1, block, QuorumCertificate::genesis()).expect("the proposal");
+            }
+            written(&mut e, ConsensusEvent::BlockImported(block));
+            assert_eq!(e.round_state.last_voted_view(), 1, "{me}, {fails}");
+            if leads {
+                for voter in (0..4).filter(|voter| *voter != me) {
+                    let vote = vote_of(&e, &sks, voter, 1, block);
+                    let _ = e.process_event(ConsensusEvent::Message(vote));
+                }
+            } else {
+                let set = e.epoch_manager.current_validator_set().clone();
+                let qc = super::profile1_tests::prepare_qc(&e, &sks, &set, 1, block);
+                let prepared = n42_h2_primitives::consensus::PrepareQC { view: 1, block_hash: block, qc };
+                e.process_event(ConsensusEvent::Message(ConsensusMessage::PrepareQC(prepared))).expect("the PrepareQC");
+            }
+            written(&mut e, ConsensusEvent::BlockDurable(block));
+            assert_eq!(e.round_state.last_commit_voted_view(), 1, "{me}, {fails}");
+            let mut out = sent(&mut rx);
+            if leads {
+                // Its own votes are counted here and not sent.
+                out.push(vote_of(&e, &sks, me, 1, block));
+                let signature = e.signing_profile.sign(&sks[me as usize], &e.signing_profile.commit_message(1, block, B256::ZERO));
+                out.push(ConsensusMessage::CommitVote(CommitVote { view: 1, block_hash: block, voter: me, signature }));
+            }
+            // The Timeout of the next view, its write failing first.
+            enter(&mut e, 2);
+            log.fail_votes.store(fails, Ordering::Relaxed);
+            assert_eq!(e.on_timeout().is_err(), fails);
+            log.fail_votes.store(false, Ordering::Relaxed);
+            e.on_timeout().expect("the timer again");
+            enter(&mut e, 9);
+            out.extend(sent(&mut rx));
+            let kinds = kinds_of(&out);
+            assert!(["Vote", "CommitVote", "Timeout"].iter().all(|kind| kinds.contains(*kind)), "{me}, {fails}: {kinds:?}");
+            shows_nothing_later(e, &sks, me, &out, &log);
+        }
+    }
+}
+
+/// So it is for a Timeout of a view behind, given when another member asks for it.
+#[test]
+fn a_timeout_for_a_view_behind_shows_nothing_later() {
+    for me in 0..4 {
+        let (mut e, sks, mut rx, log) = watching(me);
+        enter(&mut e, 6);
+        e.on_timeout().expect("the timer");
+        let asks = timeout(&e, &sks, 4, (me + 1) % 4, QuorumCertificate::genesis());
+        e.process_event(asks).expect("a member behind");
+        enter(&mut e, 9);
+        let out = sent(&mut rx);
+        assert!(out.iter().any(|message| matches!(message, ConsensusMessage::Timeout(m) if m.view == 4)), "{me}: {out:?}");
+        shows_nothing_later(e, &sks, me, &out, &log);
+    }
+}
+
+/// So it is for what a member signs after a floor has come into force: at once at a
+/// first start, or with a commit above a floor that was given or collected. That is
+/// Timeouts and NewViews up to the floor, and votes above it.
+#[test]
+fn what_is_signed_after_the_end_of_a_floor_shows_nothing_later() {
+    let block = B256::repeat_byte(0xA9);
+    for me in 0..4 {
+        for floor in ["at once", "given", "collected"] {
+            let (mut e, sks, mut rx, log) = watching(me);
+            let mut out = Vec::new();
+            match floor {
+                "at once" => e.set_vote_floor(8).expect("in force"),
+                "given" => {
+                    e.abstain_without_floor();
+                    e.abstain_under_given_floor(8).expect("recorded");
+                }
+                _ => {
+                    e.abstain_without_floor();
+                    e.take_collected_floor(8).expect("recorded");
+                }
+            }
+            e.on_timeout().expect("the timer");
+            assert_eq!(sent(&mut rx).is_empty(), floor != "at once", "{me}, {floor}");
+            let others: Vec<u32> = (0..4).filter(|sender| *sender != me).collect();
+            let signatures: Vec<_> = others.iter().map(|i| e.signing_profile.sign(&sks[*i as usize], &e.signing_profile.commit_message(9, block, B256::ZERO))).collect();
+            let commit_qc = QuorumCertificate {
+                view: 9,
+                block_hash: block,
+                aggregate_signature: n42_h2_primitives::bls::AggregateSignature::aggregate(&signatures.iter().collect::<Vec<_>>()).expect("aggregate"),
+                signers: (0..4).map(|i| others.contains(&i)).collect(),
+            };
+            let decide = n42_h2_primitives::consensus::Decide { view: 9, block_hash: block, commit_qc, validator_changes_hash: B256::ZERO };
+            e.process_event(ConsensusEvent::Message(ConsensusMessage::Decide(decide))).expect("the commit");
+            e.process_event(ConsensusEvent::BlockDurable(block)).expect("durable");
+            e.settle_collected_floor().expect("written");
+            assert!(matches!(e.vote_floor(), VoteFloor::At(_)), "{me}, {floor}: {:?}", e.vote_floor());
+            assert_eq!(e.floor_is_from_reports(), floor == "collected");
+            for view in 10..15 {
+                assert_eq!(e.current_view(), view, "{me}, {floor}");
+                e.on_timeout().expect("the timer");
+                enter_by_timeouts(&mut e, &sks, me, view + 1);
+                out.extend(sent(&mut rx));
+            }
+            // A vote above the floor.
+            let view = e.current_view();
+            let (parent, voted) = (e.locked_qc().block_hash, B256::repeat_byte(0xA1));
+            if e.leader_index_for_view(view) != me {
+                e.remember_test_block(voted, parent, view);
+                let justify = e.locked_qc().clone();
+                propose(&mut e, &sks, view, voted, justify).expect("the proposal");
+                e.process_event(ConsensusEvent::BlockImported(voted)).expect("the import");
+                assert_eq!(e.round_state.last_voted_view(), view, "{me}, {floor}");
+            }
+            out.extend(sent(&mut rx));
+            let kinds = kinds_of(&out);
+            assert!(kinds.contains("Timeout") && kinds.contains("NewView"), "{me}, {floor}: {kinds:?}");
+            enter(&mut e, 30);
+            shows_nothing_later(e, &sks, me, &out, &log);
         }
     }
 }

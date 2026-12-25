@@ -33,7 +33,7 @@ fn commit_vote(rig: &Rig, view: u64) -> H2V4Envelope {
     super::checks_tests::envelope(H2Message::CommitVote(message))
 }
 
-async fn hears(rig: &mut Rig, envelope: H2V4Envelope) {
+pub(super) async fn hears(rig: &mut Rig, envelope: H2V4Envelope) {
     let peer = member(rig);
     arrives(rig, peer, envelope).await;
 }
@@ -42,11 +42,11 @@ fn ended(rig: &Rig) -> bool {
     !rig.svc.engine.vote_floor().is_abstaining()
 }
 
-fn start(dir: &std::path::Path, floor: Option<u64>) -> Result<FloorStart, StoreError> {
+pub(super) fn start(dir: &std::path::Path, floor: Option<u64>) -> Result<FloorStart, StoreError> {
     looked_at(dir, |store| store.check_start_rules(floor, ElHead::GENESIS).map(|plan| plan.floor))
 }
 
-fn heard(dir: &std::path::Path) -> Option<(OwnKeyState, u64)> {
+pub(super) fn heard(dir: &std::path::Path) -> Option<(OwnKeyState, u64)> {
     let evidence = looked_at(dir, |store| store.start_evidence().expect("readable"));
     evidence.own_key.map(|record| (record.state, record.view))
 }
@@ -673,7 +673,7 @@ fn aggregate(rig: &Rig, signers: [usize; 3], message: &[u8]) -> (Vec<u8>, Vec<u8
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Brings {
+pub(super) enum Brings {
     /// A round-1 certificate, as the high QC of a Timeout.
     Vote,
     /// A round-2 certificate, in a Decide.
@@ -685,7 +685,7 @@ enum Brings {
 }
 
 /// Certificate of `view` signed by `signers`, brought to the member.
-async fn certificate_comes(rig: &mut Rig, brings: Brings, signers: [usize; 3], view: u64, sound: bool) {
+pub(super) async fn certificate_comes(rig: &mut Rig, brings: Brings, signers: [usize; 3], view: u64, sound: bool) {
     use n42_h2_wire::h2_v4::{timeout_signing_message, vote_signing_message};
     use n42_h2_wire::h2_wire::{H2Decide, H2QuorumCertificate, H2TimeoutCertificate};
     let message = match brings {

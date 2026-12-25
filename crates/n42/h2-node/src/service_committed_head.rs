@@ -1298,7 +1298,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                 return;
             }
         };
-        let n42_h2_consensus::SyncQcVerdict::Anchor(qc) = self.engine.verify_sync_anchor_qc(&checked.qc) else {
+        let verdict = self.engine.verify_sync_anchor_qc(&checked.qc);
+        if verdict == n42_h2_consensus::SyncQcVerdict::Void || checked.headers.iter().any(|(_, header)| self.void_header_refusal(header).is_some()) {
+            return self.set_peer_aside(peer);
+        }
+        let n42_h2_consensus::SyncQcVerdict::Anchor(qc) = verdict else {
             warn!(target: "n42.h2.node", %peer, "the highest commit a peer named does not verify");
             return;
         };

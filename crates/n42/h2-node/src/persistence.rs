@@ -2802,7 +2802,7 @@ fn floor_file(state: u8, floor: u64) -> Vec<u8> {
 
 /// Puts `bytes` at `path`: a temporary file, synced, renamed, and the
 /// directory synced, so a crash leaves the old file (or none) or the new one.
-fn replace_durably(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+pub(crate) fn replace_durably(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     #[cfg(test)]
     write_cut::next(path)?;
     replace_whole(path, bytes)?;

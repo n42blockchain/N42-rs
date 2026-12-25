@@ -467,6 +467,10 @@ impl ConsensusEngine {
             self.signing_profile,
         )?;
 
+        // Of votes that are refused one by one already.
+        if self.refuses_view(qc.view) {
+            return Ok(());
+        }
         tracing::debug!(target: "n42::cl::voting", view, signers = qc.signer_count(), "QC formed, entering pre-commit");
 
         self.view_timing.prepare_qc_formed = Some(std::time::Instant::now());
@@ -696,6 +700,9 @@ impl ConsensusEngine {
         let votes = collector.vote_count();
         let commit_qc =
             collector.build_qc_with_profile_message(view_set, &commit_msg, self.signing_profile)?;
+        if self.refuses_view(commit_qc.view) {
+            return Ok(());
+        }
         self.note_qc_domain(&commit_qc, self.signing_profile.commit_domain(changes_hash));
         // The committed-head rule first: a commit on another chain moves
         // nothing, the staged validator changes included.

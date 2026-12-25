@@ -1293,6 +1293,9 @@ async fn a_rejected_body_is_forgotten_so_the_next_copy_is_taken() {
     assert!(fresh, "the next copy is imported");
 }
 
+#[path = "service_void_views_tests.rs"]
+mod void_views_tests;
+
 #[path = "service_checks_tests.rs"]
 mod checks_tests;
 

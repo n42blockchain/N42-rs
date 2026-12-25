@@ -296,6 +296,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut operator_vote_floor: Option<u64> = None;
     let mut floor_from_reports = false;
     let mut first_start_head: Option<n42_h2_node::first_start::FirstStartHead> = None;
+    let mut void_views: Option<n42_h2_consensus::VoidViews> = None;
     let mut handover_file: Option<std::path::PathBuf> = None;
     let mut handover_sealed: Option<std::path::PathBuf> = None;
     let mut handover_qc: Option<Vec<u8>> = None;
@@ -361,6 +362,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--consensus.first-start-head" => {
                 let head = args.next().ok_or("--consensus.first-start-head needs <number>:<hash>")?;
                 first_start_head = Some(head.parse().map_err(|err| format!("--consensus.first-start-head {head}: {err}"))?);
+            }
+            "--consensus.void-views" => {
+                let range = args.next().ok_or("--consensus.void-views needs <number>:<hash>:<last view that counts>:<last void view>")?;
+                void_views = Some(range.parse().map_err(|err| format!("--consensus.void-views {range}: {err}"))?);
             }
             "--node-key" => node_key = Some(args.next().ok_or("--node-key needs a hex secret")?),
             "--direct-block-push" => direct_push = true,
@@ -688,6 +693,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // reads either.
     let keypair = load_or_create_identity(node_key.as_deref(), datadir.as_deref())?;
 
+    // The directory's own, or the command's for the first time; one count for
+    // the engine, the node and the phones' packets.
+    let void_gate = n42_h2_node::void_views::range_of_start(datadir.as_deref().map(Path::new), void_views)?
+        .map(|(range, _)| std::sync::Arc::new(n42_h2_consensus::VoidGate::new(range)));
+
     if first_start_head.is_some() && (observer || datadir.is_none()) {
         return Err("--consensus.first-start-head is for a validator with --datadir".into());
     }
@@ -743,6 +753,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 collect_window: Duration::from_secs(mobile_collect_window_sec.max(1)),
                 cert_blocks: mobile_cert_blocks,
                 datadir: datadir.as_ref().map(std::path::PathBuf::from),
+                void_views: void_gate.clone(),
                 self_reporter: entry.address.0.0,
             })
             .await?;
@@ -798,6 +809,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             frame_blocks,
         };
         let el = EngineApiClient::new(HttpTransport::new(el_url.clone(), jwt, Duration::from_secs(8))?);
+        // What the range asks of the store and the chain, before anything is
+        // written (n42_h2_node::void_views).
+        let void_start = if void_gate.is_some() {
+            n42_h2_node::settlement_start::read_start_head(&el, n42_h2_node::settlement_start::StartRetry::default()).await?;
+            n42_h2_node::void_views::VoidStart::check(
+                datadir.as_deref().map(std::path::Path::new),
+                store.as_ref(),
+                void_views,
+                operator_vote_floor,
+                first_start_head.as_ref(),
+                &el,
+            )
+            .await
+            .inspect_err(|err| {
+                tracing::error!(target: "n42.h2.node", %err, "refusing to start; nothing was signed");
+                eprintln!("FATAL {err}");
+            })?
+        } else {
+            None
+        };
+        if let Some(start) = &void_start {
+            println!("{}", start.range.start_line());
+            tracing::info!(target: "n42.h2.node", "{}", start.range.start_line());
+            if let Some(line) = start.look.line(&start.range) {
+                println!("{line}");
+                tracing::info!(target: "n42.h2.node", "{line}");
+            }
+        }
         let mut engine = match &store {
             None => {
                 println!("state        : in memory only (do not restart into a live fleet)");
@@ -873,6 +912,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tracing::error!(target: "n42.h2.node", why, "the vote log is an older one; it counts as lost");
                     eprintln!("vote record  : the vote log is an older one: {why}");
                 }
+                if let Some(void) = &void_start {
+                    let held = start.handed().map(|handed| n42_h2_node::void_views::handed_in_range(&void.range, &handover_member, handed)).transpose()?.flatten();
+                    if let Some(held) = held {
+                        eprintln!("FATAL --consensus.void-views: {held}");
+                        return Err(format!("--consensus.void-views: {held}").into());
+                    }
+                    // Durable before the record is begun, so that no later start is without it.
+                    n42_h2_node::void_views::write_range(store.dir(), &void.range)?;
+                }
                 // The checkpoint's last committed QC is checked before anything
                 // is written (the vote floor, the journal, the checkpoint): one
                 // that does not verify is corrupt local consensus state, and
@@ -927,9 +975,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // It signs nothing and asks for no vote floor.
         let halted = member_start.as_ref().is_some_and(|start| start.plan().is_halted());
         let profile1 = hotstuff_config.as_ref().is_some_and(|config| config.profile1().is_some());
+        if let Some(gate) = &void_gate {
+            engine.set_void_views(std::sync::Arc::clone(gate)).map_err(|held| format!("--consensus.void-views: {held}"))?;
+        }
         if let Some(start) = &member_start {
             start.set_floor(&mut engine)?;
-        } else if let Some(floor) = operator_vote_floor.filter(|_| !observer) {
+        } else if let Some(floor) = operator_vote_floor.or_else(|| void_gate.as_ref().map(|gate| gate.range().to)).filter(|_| !observer) {
             // Nothing was checked: the operator's floor is all there is. Without
             // a datadir an observer still signs nothing.
             engine.set_vote_floor(floor)?;
@@ -1306,7 +1357,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .into());
         }
-        service = service.with_header_rules(header_rules.clone());
+        service = service.with_header_rules(header_rules.clone()).with_void_views();
         if let Some(channels) = mobile_gossip {
             service = service.with_mobile_gossip(channels.inbound, channels.outbound);
         }
@@ -1895,6 +1946,20 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             Ignored with a warning when this member has started or
                             signed here before or abstains, refused beside a record that
                             is lost or shows no signature. Remove it after the first start
+  --consensus.void-views <number>:<hash>:<L>:<F>
+                            the views above <L> up to and with <F> certify nothing on this
+                            chain; <number>:<hash> is the last block before them and <L> the
+                            view of the commit certificate on it. A certificate, a block or
+                            a proposal of such a view, and any message that carries such a
+                            certificate, is refused, whoever sends it. The same value on
+                            every node of the chain, members and followers alike.
+                            Checked at the first start with it against the block and the
+                            certificate here, then kept in <datadir>: later starts hold it
+                            without the flag, another value is refused, and nothing removes
+                            it. Refused when <datadir> or the execution layer already holds
+                            such a certificate or block; nothing is cleaned up. The vote
+                            floor in force is at least <F>, and a lower
+                            --consensus.vote-floor is refused
   --node-key <0x…|path>     libp2p secp256k1 identity; without it, <datadir>/network-key; on profile 1
                             only the path of a file of mode 0600 owned by the validator's user
   --direct-block-push       hand each block body straight to every member as

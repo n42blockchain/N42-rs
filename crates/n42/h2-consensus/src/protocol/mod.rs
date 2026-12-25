@@ -30,6 +30,7 @@ pub mod view_cert_limit;
 pub mod view_report;
 pub mod view_report_limit;
 pub mod vote_hello;
+pub mod void_views;
 mod voting;
 
 pub use pacemaker::{

@@ -308,6 +308,9 @@ pub enum SyncQcVerdict {
     /// No validator set is known for the QC's view: fails closed (not an
     /// anchor), without blaming the peer that served it.
     UnknownSet,
+    /// Of a view inside `--consensus.void-views`: no anchor, whatever it
+    /// says, and not a fault of the peer that served it.
+    Void,
     /// Decodes but does not verify against a known set (bitmap length,
     /// quorum, signature in either domain): a provable fault of its server.
     Invalid(String),
@@ -773,6 +776,8 @@ pub struct ConsensusEngine {
     pub(super) entry: super::entry_cert::EntryState,
     /// The blocks consensus messages have named (see `named_blocks`).
     pub(super) names: std::sync::Mutex<super::named_blocks::NamedBlocks>,
+    /// `--consensus.void-views` (see `void_views`); `None` without it.
+    pub(super) void_views: Option<Arc<super::void_views::VoidGate>>,
 }
 
 /// Consecutive vote-log failures that make the engine stop, by default.
@@ -910,6 +915,7 @@ impl ConsensusEngine {
             stale_timeout_answered: std::collections::HashSet::new(),
             entry: Default::default(),
             names: Default::default(),
+            void_views: None,
         }
     }
 
@@ -1065,6 +1071,7 @@ impl ConsensusEngine {
             stale_timeout_answered: std::collections::HashSet::new(),
             entry: Default::default(),
             names: Default::default(),
+            void_views: None,
         }
     }
 
@@ -1569,7 +1576,7 @@ impl ConsensusEngine {
     /// A commit of `hash` verified on the commit domain by the caller
     /// (`qc` names `hash`, or a descendant hash-linked down to it).
     pub fn note_verified_commit(&mut self, hash: B256, qc: QuorumCertificate) -> ConsensusResult<()> {
-        if !self.committed_head.active || hash == B256::ZERO {
+        if !self.committed_head.active || hash == B256::ZERO || self.is_void_qc(&qc) {
             return Ok(());
         }
         self.note_commit(hash, qc);
@@ -2232,7 +2239,9 @@ impl ConsensusEngine {
         self.header_views
             .get(block_hash)
             .copied()
-            .filter(|header_view| !(justify_view < *header_view && *header_view <= proposal_view))
+            .filter(|header_view| {
+                !(justify_view < *header_view && *header_view <= proposal_view) || self.is_void_view(*header_view)
+            })
     }
 
     /// AM38 item 6, proposer binding: when `block_hash`'s header view is
@@ -2619,6 +2628,10 @@ impl ConsensusEngine {
         msg: ConsensusMessage,
         authenticated_proof: Option<AuthenticatedVoteProof>,
     ) -> ConsensusResult<()> {
+        // Before anything of it is used or kept for later.
+        if self.refuses_message(&msg) {
+            return Ok(());
+        }
         self.name_known_certificates(&msg);
         // AM36 item 5 (n42-52 ruling, 2026-12-09): a proposal whose justify
         // QC view is not below its view is refused here, before the future
@@ -3266,6 +3279,9 @@ impl ConsensusEngine {
         if qc.view == 0 || qc.view.saturating_add(1) <= current_view {
             return Ok(CertAdoption::NotAhead);
         }
+        if self.is_void_qc(qc) {
+            return Ok(CertAdoption::Void);
+        }
 
         let already_verified =
             qc == self.round_state.locked_qc() || self.is_trusted_committed_qc(qc);
@@ -3615,6 +3631,9 @@ impl ConsensusEngine {
         &self,
         qc: &n42_h2_primitives::consensus::QuorumCertificate,
     ) -> ConsensusResult<&ValidatorSet> {
+        if self.is_void_qc(qc) {
+            return Err(ConsensusError::InvalidQC { view: qc.view, reason: "its view is void on this chain".into() });
+        }
         let Some(authorized) = self.epoch_manager.known_validator_set_for_view(qc.view) else {
             return Err(ConsensusError::InvalidQC {
                 view: qc.view,
@@ -3748,6 +3767,9 @@ impl ConsensusEngine {
                 .map(Some)
                 .map_err(|err| invalid(err.to_string()));
         }
+        if self.refuses_view(wire.view) {
+            return Err(invalid("its view is void on this chain".to_owned()));
+        }
         let Some(set) = self.epoch_manager.known_validator_set_for_view(wire.view) else {
             return Ok(None);
         };
@@ -3788,6 +3810,9 @@ impl ConsensusEngine {
         if qc.view == 0 {
             return Err("the genesis QC commits nothing".to_owned());
         }
+        if self.refuses_view(qc.view) {
+            return Err(format!("view {} is void on this chain", qc.view));
+        }
         let set = self
             .epoch_manager
             .known_validator_set_for_view(qc.view)
@@ -3810,6 +3835,9 @@ impl ConsensusEngine {
     pub fn sync_anchor_qc_job(&self, wire: &n42_h2_wire::h2_wire::H2QuorumCertificate) -> SyncQcJob<'_> {
         if wire.view == 0 {
             return SyncQcJob::Done(SyncQcVerdict::Genesis);
+        }
+        if self.refuses_view(wire.view) {
+            return SyncQcJob::Done(SyncQcVerdict::Void);
         }
         let Some(set) = self.epoch_manager.known_validator_set_for_view(wire.view) else {
             return SyncQcJob::Done(SyncQcVerdict::UnknownSet);
@@ -9340,6 +9368,10 @@ mod p1_effective_timer_tests;
 #[cfg(test)]
 #[path = "state_machine_rebroadcast_tests.rs"]
 mod rebroadcast_tests;
+
+#[cfg(test)]
+#[path = "state_machine_void_views_tests.rs"]
+mod void_views_tests;
 
 #[cfg(test)]
 #[path = "state_machine_message_check_tests.rs"]

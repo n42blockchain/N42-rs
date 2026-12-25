@@ -54,6 +54,7 @@ pub mod tx_source;
 pub mod unnamed_gate;
 pub mod view_certs;
 pub mod view_reports;
+pub mod void_views;
 
 pub mod block_journal;
 pub mod first_start;

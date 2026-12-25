@@ -208,6 +208,8 @@ impl MemberStart {
             engine.hold_abstention();
         }
         match self.plan.floor {
+            // The range is no place to sign in for a member with a whole record either.
+            FloorStart::None if !self.observer && engine.void_gate().is_some() => engine.set_vote_floor(0)?,
             FloorStart::None => {}
             FloorStart::Floor(floor) => engine.set_vote_floor(floor)?,
             floor if self.observer && floor.abstains() => engine.abstain_without_floor(),

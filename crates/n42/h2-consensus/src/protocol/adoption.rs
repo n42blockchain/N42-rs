@@ -80,6 +80,9 @@ impl ConsensusEngine {
         if qc.view == 0 || !self.qc_would_act(qc, carrier) {
             return Ok(QcAdoption::Unchanged);
         }
+        if self.refuses_view(qc.view) {
+            return Ok(QcAdoption::Unverified);
+        }
         let held = qc == self.round_state.locked_qc() || self.is_trusted_committed_qc(qc);
         if !held && let Err(err) = self.verify_qc_any_domain_or_known(qc) {
             tracing::debug!(target: "n42::cl::adopt", qc_view = qc.view, ?carrier, %err,
@@ -94,7 +97,7 @@ impl ConsensusEngine {
     /// node enters `q.view + 1` ([`Self::enter_after_verified_qc`]), the lock
     /// raised only after the entry is journalled.
     pub fn adopt_verified_qc_by(&mut self, qc: &QuorumCertificate, carrier: QcCarrier) -> ConsensusResult<QcAdoption> {
-        if qc.view == 0 {
+        if qc.view == 0 || self.is_void_qc(qc) {
             return Ok(QcAdoption::Unchanged);
         }
         self.note_own_quorum(qc);
@@ -181,6 +184,9 @@ impl ConsensusEngine {
     /// otherwise follows the entry's journal write. Returns `T`.
     pub(super) fn enter_by_tc(&mut self, tc: &TimeoutCertificate) -> ConsensusResult<ViewNumber> {
         let view = self.round_state.current_view();
+        if self.is_void_qc(&tc.high_qc) {
+            return Ok(view);
+        }
         // Its HighQC may be a commit QC: a commit like any other.
         self.note_carried_commit(&tc.high_qc);
         if self.offer_verified_commits() {

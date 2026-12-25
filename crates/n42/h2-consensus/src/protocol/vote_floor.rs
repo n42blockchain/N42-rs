@@ -132,6 +132,7 @@ impl ConsensusEngine {
         if let Some(view) = self.own_key_waits() {
             return Err(crate::ConsensusError::VoteLogFsync(format!("no vote floor ends the wait for a commit above view {view}")));
         }
+        let floor = self.floor_over_void_views(floor);
         self.end_abstention(floor).map(drop)
     }
 
@@ -140,6 +141,7 @@ impl ConsensusEngine {
     /// first, as given, so that a restart without the flag does the same. A
     /// floor in force is raised and stays in force.
     pub fn abstain_under_given_floor(&mut self, floor: ViewNumber) -> crate::ConsensusResult<()> {
+        let floor = self.floor_over_void_views(floor);
         if matches!(self.vote_floor(), VoteFloor::At(_)) {
             return self.end_abstention(floor).map(drop);
         }
@@ -191,6 +193,7 @@ impl ConsensusEngine {
     /// member whose lock is restored from its store.
     pub fn wait_for_handed_lock(&mut self, floor: ViewNumber) -> crate::ConsensusResult<()> {
         self.no_handed_lock_while_waiting()?;
+        let floor = self.floor_over_void_views(floor);
         self.vote_log.record_handed_floor(floor)?;
         *self.round_state.vote_floor_mut() = VoteFloor::Handed(floor);
         Ok(())
@@ -213,7 +216,7 @@ impl ConsensusEngine {
         if self.own_key_has_halted() {
             return Err(crate::ConsensusError::VoteLogFsync("this member is halted and takes no vote floor".to_owned()));
         }
-        let floor = floor.max(self.least_vote_floor());
+        let floor = self.floor_over_void_views(floor.max(self.least_vote_floor()));
         if matches!(self.vote_floor(), VoteFloor::At(_)) {
             let from_reports = self.floor_is_from_reports();
             return self.end_abstention_with(floor, from_reports);
@@ -287,6 +290,10 @@ impl ConsensusEngine {
     /// of this key is looked at also while the member signs
     /// ([`super::own_key`]).
     pub fn note_shown(&mut self, message: &ConsensusMessage, high_tc: Option<&TimeoutCertificate>) {
+        if self.void_gate().is_some_and(|gate| gate.range().in_message(message).is_some()) {
+            return;
+        }
+        let high_tc = high_tc.filter(|tc| !self.is_void_qc(&tc.high_qc));
         if self.names_own_key(message) {
             self.judge_own_message(message);
         }

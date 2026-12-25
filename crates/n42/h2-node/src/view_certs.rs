@@ -270,7 +270,7 @@ impl ViewCerts {
                     "view_cert: left the view on a peer's certificate");
             }
             // UnknownSet: cannot be checked yet; dropped, never a penalty.
-            CertAdoption::NotAhead | CertAdoption::UnknownSet => {
+            CertAdoption::NotAhead | CertAdoption::UnknownSet | CertAdoption::Void => {
                 self.stats.not_ahead += 1;
                 debug!(target: "n42.h2.node", %peer, view, ?adoption, "view_cert: reply does not enter above the view");
             }

@@ -118,6 +118,52 @@ fn halt_on_commit_invalid_from_env() -> bool {
     n42_env::flag("N42_HALT_ON_COMMIT_INVALID", true)
 }
 
+/// Who sent what `event` brings, where it can bring a block or a certificate.
+/// Every event is named, so that a new one has to say which it is.
+fn sender_of(event: &TransportEvent) -> Option<PeerId> {
+    match event {
+        TransportEvent::Block { from, .. } => *from,
+        TransportEvent::BodyChecked { road, .. } => road.sender(),
+        TransportEvent::BlockFetched { peer, .. }
+        | TransportEvent::BlockPushed { peer, .. }
+        | TransportEvent::CommitQcFetched { peer, .. }
+        | TransportEvent::RangeFetched { peer, .. }
+        | TransportEvent::ViewReportFetched { peer, .. }
+        | TransportEvent::ViewCertFetched { peer, .. } => Some(*peer),
+        // Named again where a message is looked at (`message_arrived`).
+        TransportEvent::Held { .. }
+        | TransportEvent::Envelope { .. }
+        | TransportEvent::Native { .. }
+        | TransportEvent::DirectVote { .. }
+        | TransportEvent::ConsensusMsgRequest { .. } => None,
+        // Neither. A phone's packet has its own look (`PacketCache`).
+        TransportEvent::Rejected { .. }
+        | TransportEvent::Transactions { .. }
+        | TransportEvent::BlockRequest { .. }
+        | TransportEvent::BlockFetchFailed { .. }
+        | TransportEvent::CommitQcRequest { .. }
+        | TransportEvent::RangeRequest { .. }
+        | TransportEvent::RangeV2Request { .. }
+        | TransportEvent::RangeNoRoom { .. }
+        | TransportEvent::BlockTxnsRequested { .. }
+        | TransportEvent::BlockTxnsFetched { .. }
+        | TransportEvent::BodyDropped { .. }
+        | TransportEvent::BodyRefused { .. }
+        | TransportEvent::MobilePacket { .. }
+        | TransportEvent::MobileRegistration { .. }
+        | TransportEvent::Subscribed
+        | TransportEvent::PeerConnected(_)
+        | TransportEvent::PeerDisconnected(_)
+        | TransportEvent::Listening(_)
+        | TransportEvent::StatusExchanged { .. }
+        | TransportEvent::VoteHello { .. }
+        | TransportEvent::ViewReportRequest { .. }
+        | TransportEvent::ViewCertRequest { .. }
+        | TransportEvent::ConsensusMsgSent { .. }
+        | TransportEvent::DialFailed { .. } => None,
+    }
+}
+
 /// Logs an engine error by whose fault it is: a refused peer message stays
 /// at debug, a local fault (vote-log fsync, lost output, the key leaving the
 /// set) is logged at error and counted, because it means this node may have
@@ -994,6 +1040,8 @@ pub struct H2Service<E> {
     timestamp_order: Vec<B256>,
     /// A fatal engine fault seen this step, `(reason, detail)`.
     fatal: Option<(&'static str, String)>,
+    /// `--consensus.void-views`; `None` without it.
+    void: Option<void_views::VoidRoads>,
     /// Whether a commit forkchoice answered `Invalid` stops this node's
     /// voting (`N42_HALT_ON_COMMIT_INVALID`).
     halt_on_commit_invalid: bool,
@@ -2815,6 +2863,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             block_seen: std::collections::HashMap::new(),
             timestamp_order: Vec::new(),
             fatal: None,
+            void: None,
             halt_on_commit_invalid: halt_on_commit_invalid_from_env(),
             refused_own: std::collections::VecDeque::new(),
             vote_log_failures_exported: 0,
@@ -2943,6 +2992,13 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.refused_blocks.insert(block_hash) {
             crate::ops::note_block_refused(reason);
         }
+    }
+
+    /// Puts `--consensus.void-views` in force on the node's own roads; the
+    /// engine has it already ([`ConsensusEngine::set_void_views`]).
+    pub fn with_void_views(mut self) -> Self {
+        self.void = self.engine.void_gate().cloned().map(void_views::VoidRoads::new);
+        self
     }
 
     /// Sets the chain gauges and the TC counter of J2.
@@ -3647,6 +3703,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.vote_log_failures_exported = failures;
         }
         self.export_chain_metrics();
+        self.report_void_views();
         self.halt_on_commit_refusal();
         if self.safety_halt.is_some()
             && self.safety_halt_logged.is_none_or(|at| at.elapsed() >= crate::safety_halt::HALT_LOG_EVERY)
@@ -4847,7 +4904,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             TransportEvent::Native { .. } | TransportEvent::Rejected { .. } => "consensus_msg",
             _ => "transport_other",
         };
+        if self.void.is_some() {
+            self.void_source(sender_of(&event));
+        }
         let answer = self.handle_transport_event_inner(event);
+        self.void_source(None);
         self.loop_spend.note(kind, at);
         answer
     }
@@ -5639,6 +5700,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     fn accept_envelope(&mut self, envelope: &H2V4Envelope) {
+        if self.refuses_wire_message(&envelope.message, None) {
+            return;
+        }
         // gov5's SyncInfo TC, before the message itself as gov5 orders it;
         // translated only when the view it leads to is ahead of this node
         // (R2-C1). Under rotate-on-timeout a TC for a view this node already
@@ -7862,6 +7926,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let now = std::time::Instant::now();
         self.asked_last.retain(|_, until| now < *until);
         let refused = &self.refused_range_peers;
+        let aside: HashSet<PeerId> = self.peer_heights.keys().filter(|peer| self.is_set_aside(peer)).copied().collect();
         let (last, tip) = (&self.asked_last, self.imported_height);
         let in_turn = |peer: &PeerId, height: u64| {
             last.is_empty() || (!last.contains_key(peer) && tip.is_none_or(|tip| height > tip))
@@ -7870,7 +7935,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.peer_heights
                 .iter()
                 .filter(|(peer, height)| {
-                    Some(**peer) != exclude && !refused.contains_key(*peer) && (any || in_turn(peer, **height))
+                    Some(**peer) != exclude && !refused.contains_key(*peer) && !aside.contains(*peer) && (any || in_turn(peer, **height))
                 })
                 .max_by_key(|(_, height)| **height)
                 .map(|(peer, height)| (*peer, *height))
@@ -8182,6 +8247,13 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
                 if let Some(reason) = self.pulled_body_unbound(&block, &chunk.rlp) {
                     self.range_body_wrong(peer, expected, chunks.len() as u64 + 1, reason, replies.collect(), events);
+                    return;
+                }
+                self.void_source(Some(peer));
+                if self.void_header_refusal(&block.header).is_some() {
+                    if self.pulled_void_block(peer, events) {
+                        self.requeue_after_fault(peer, chunks.len() as u64, replies.collect());
+                    }
                     return;
                 }
                 let hash = block.block_hash;
@@ -8761,7 +8833,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let cap = self.quorum_height().unwrap_or(0);
         self.peer_heights
             .iter()
-            .filter(|(peer, _)| !self.refused_range_peers.contains_key(*peer))
+            .filter(|(peer, _)| !self.refused_range_peers.contains_key(*peer) && !self.is_set_aside(peer))
             .map(|(peer, height)| (*peer, (*height).min(cap)))
             .collect()
     }
@@ -8775,7 +8847,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let mut heights: Vec<u64> = self
             .peer_heights
             .iter()
-            .filter(|(peer, _)| !self.refused_range_peers.contains_key(*peer))
+            .filter(|(peer, _)| !self.refused_range_peers.contains_key(*peer) && !self.is_set_aside(peer))
             .map(|(_, height)| *height)
             .collect();
         heights.sort_unstable_by(|a, b| b.cmp(a));
@@ -9222,6 +9294,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                 );
                 Ok(None)
             }
+            n42_h2_consensus::SyncQcVerdict::Void => Ok(None),
             n42_h2_consensus::SyncQcVerdict::Invalid(reason) => Err(format!("header QC does not verify: {reason}")),
         }
     }
@@ -9653,6 +9726,10 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// [`Self::profile1_import_refusal`], the seal left out when
     /// `check_seal` is false.
     fn profile1_header_refusal(&self, header: &Header, block_bytes: Option<usize>, check_seal: bool) -> Option<String> {
+        // On every chain, and before a signature is looked at.
+        if let Some(reason) = self.void_header_refusal(header) {
+            return Some(reason);
+        }
         let rules = &self.header_rules;
         if !rules.is_profile1() {
             return None;
@@ -10764,7 +10841,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// [`BODY_REQUEST_INTERVAL`]. Returns whether they were asked now.
     fn ask_all_peers_by_hash(&mut self, block_hash: B256, now: std::time::Instant) -> bool {
         let peers = self.transport.connected_peer_ids();
-        if peers.is_empty() || !self.body_request_due_at(block_hash, now) {
+        if peers.is_empty() || self.is_void_block(&block_hash) || !self.body_request_due_at(block_hash, now) {
             return false;
         }
         self.await_body(block_hash);
@@ -10886,6 +10963,10 @@ impl<E: ExecutionLayer> H2Service<E> {
             || (self.unnamed.is_refused(&parent) && !self.unnamed.start_due(parent, std::time::Instant::now()))
             || !self.body_request_due(parent)
         {
+            return;
+        }
+        // Its child came first: nobody is asked for a refused block.
+        if self.is_void_block(&parent) {
             return;
         }
         self.await_body(parent);
@@ -11230,6 +11311,13 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
                 Ok(checked) if checked.headers.is_empty() => {
                     info!(target: "n42.h2.node", %peer, number = request.number, "commit QC too far above the pulled tail to link; it stays unexecuted");
+                    CommitQcAsk::Answered
+                }
+                Ok(checked)
+                    if self.engine.refuses_view(checked.qc.view)
+                        || checked.headers.iter().any(|(_, header)| self.void_header_refusal(header).is_some()) =>
+                {
+                    self.set_peer_aside(peer);
                     CommitQcAsk::Answered
                 }
                 Ok(checked) => match self.engine.verify_sync_anchor_qc(&checked.qc) {
@@ -12883,6 +12971,10 @@ mod bodies;
 #[path = "service_range_room.rs"]
 mod range_room;
 use range_room::Unserved;
+
+#[path = "service_void_views.rs"]
+mod void_views;
+pub use void_views::VOID_VIEWS_WRONG;
 
 #[path = "service_vote_floor.rs"]
 mod vote_floor;

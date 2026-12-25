@@ -1,0 +1,370 @@
+{
+ "format": "n42-void-views-vectors/1",
+ "setting": {
+  "good": [
+   "7:0xabababababababababababababababababababababababababababababababab:10:20",
+   "1:0xabababababababababababababababababababababababababababababababab:1:2",
+   "1000007:0xabababababababababababababababababababababababababababababababab:1000007:1000900"
+  ],
+  "bad": [
+   "",
+   "7:0xabababababababababababababababababababababababababababababababab:10",
+   "7:0xabababababababababababababababababababababababababababababababab:10:20:1",
+   "7:abababababababababababababababababababababababababababababababab:10:20",
+   "7:0xab:10:20",
+   "7:0xabababababababababababababababababababababababababababababababab00:10:20",
+   "0:0xabababababababababababababababababababababababababababababababab:10:20",
+   "7:0xabababababababababababababababababababababababababababababababab:0:20",
+   "7:0xabababababababababababababababababababababababababababababababab:10:10",
+   "7:0xabababababababababababababababababababababababababababababababab:10:9",
+   "07:0xabababababababababababababababababababababababababababababababab:10:20",
+   "+7:0xabababababababababababababababababababababababababababababababab:10:20",
+   "7:0xabababababababababababababababababababababababababababababababab: 10:20",
+   "-7:0xabababababababababababababababababababababababababababababababab:10:20",
+   "7:0x0000000000000000000000000000000000000000000000000000000000000000:10:20",
+   "7:0xabababababababababababababababababababababababababababababababab:10:18446744073709551616"
+  ]
+ },
+ "L": 10,
+ "F": 20,
+ "views": [
+  {
+   "view": 9,
+   "void": false
+  },
+  {
+   "view": 10,
+   "void": false
+  },
+  {
+   "view": 11,
+   "void": true
+  },
+  {
+   "view": 15,
+   "void": true
+  },
+  {
+   "view": 20,
+   "void": true
+  },
+  {
+   "view": 21,
+   "void": false
+  }
+ ],
+ "messages": [
+  {
+   "name": "proposal of 10",
+   "kind": "proposal",
+   "view": 10,
+   "justify": 9,
+   "refused": false
+  },
+  {
+   "name": "vote of 10",
+   "kind": "vote",
+   "view": 10,
+   "refused": false
+  },
+  {
+   "name": "commit vote of 10",
+   "kind": "commit_vote",
+   "view": 10,
+   "refused": false
+  },
+  {
+   "name": "Decide of 10",
+   "kind": "decide",
+   "view": 10,
+   "qc": 10,
+   "refused": false
+  },
+  {
+   "name": "PrepareQC of 10",
+   "kind": "prepare_qc",
+   "view": 10,
+   "qc": 10,
+   "refused": false
+  },
+  {
+   "name": "Timeout above F, high QC 10",
+   "kind": "timeout",
+   "view": 25,
+   "high_qc": 10,
+   "refused": false
+  },
+  {
+   "name": "NewView above F, TC of 24 with high QC 10",
+   "kind": "new_view",
+   "view": 25,
+   "tc": 24,
+   "tc_high_qc": 10,
+   "refused": false
+  },
+  {
+   "name": "proposal above F, justify 10",
+   "kind": "proposal",
+   "view": 25,
+   "justify": 10,
+   "refused": false
+  },
+  {
+   "name": "vote above F, TC of 24 with high QC 10",
+   "kind": "vote",
+   "view": 25,
+   "tc": 24,
+   "tc_high_qc": 10,
+   "refused": false
+  },
+  {
+   "name": "proposal of 11",
+   "kind": "proposal",
+   "view": 11,
+   "justify": 9,
+   "refused": true
+  },
+  {
+   "name": "vote of 11",
+   "kind": "vote",
+   "view": 11,
+   "refused": true
+  },
+  {
+   "name": "commit vote of 11",
+   "kind": "commit_vote",
+   "view": 11,
+   "refused": true
+  },
+  {
+   "name": "Decide of 11",
+   "kind": "decide",
+   "view": 11,
+   "qc": 11,
+   "refused": true
+  },
+  {
+   "name": "PrepareQC of 11",
+   "kind": "prepare_qc",
+   "view": 11,
+   "qc": 11,
+   "refused": true
+  },
+  {
+   "name": "Timeout above F, high QC 11",
+   "kind": "timeout",
+   "view": 25,
+   "high_qc": 11,
+   "refused": true
+  },
+  {
+   "name": "NewView above F, TC of 24 with high QC 11",
+   "kind": "new_view",
+   "view": 25,
+   "tc": 24,
+   "tc_high_qc": 11,
+   "refused": true
+  },
+  {
+   "name": "proposal above F, justify 11",
+   "kind": "proposal",
+   "view": 25,
+   "justify": 11,
+   "refused": true
+  },
+  {
+   "name": "vote above F, TC of 24 with high QC 11",
+   "kind": "vote",
+   "view": 25,
+   "tc": 24,
+   "tc_high_qc": 11,
+   "refused": true
+  },
+  {
+   "name": "proposal of 20",
+   "kind": "proposal",
+   "view": 20,
+   "justify": 9,
+   "refused": true
+  },
+  {
+   "name": "vote of 20",
+   "kind": "vote",
+   "view": 20,
+   "refused": true
+  },
+  {
+   "name": "commit vote of 20",
+   "kind": "commit_vote",
+   "view": 20,
+   "refused": true
+  },
+  {
+   "name": "Decide of 20",
+   "kind": "decide",
+   "view": 20,
+   "qc": 20,
+   "refused": true
+  },
+  {
+   "name": "PrepareQC of 20",
+   "kind": "prepare_qc",
+   "view": 20,
+   "qc": 20,
+   "refused": true
+  },
+  {
+   "name": "Timeout above F, high QC 20",
+   "kind": "timeout",
+   "view": 25,
+   "high_qc": 20,
+   "refused": true
+  },
+  {
+   "name": "NewView above F, TC of 24 with high QC 20",
+   "kind": "new_view",
+   "view": 25,
+   "tc": 24,
+   "tc_high_qc": 20,
+   "refused": true
+  },
+  {
+   "name": "proposal above F, justify 20",
+   "kind": "proposal",
+   "view": 25,
+   "justify": 20,
+   "refused": true
+  },
+  {
+   "name": "vote above F, TC of 24 with high QC 20",
+   "kind": "vote",
+   "view": 25,
+   "tc": 24,
+   "tc_high_qc": 20,
+   "refused": true
+  },
+  {
+   "name": "proposal of 21",
+   "kind": "proposal",
+   "view": 21,
+   "justify": 9,
+   "refused": false
+  },
+  {
+   "name": "vote of 21",
+   "kind": "vote",
+   "view": 21,
+   "refused": false
+  },
+  {
+   "name": "commit vote of 21",
+   "kind": "commit_vote",
+   "view": 21,
+   "refused": false
+  },
+  {
+   "name": "Decide of 21",
+   "kind": "decide",
+   "view": 21,
+   "qc": 21,
+   "refused": false
+  },
+  {
+   "name": "PrepareQC of 21",
+   "kind": "prepare_qc",
+   "view": 21,
+   "qc": 21,
+   "refused": false
+  },
+  {
+   "name": "Timeout above F, high QC 21",
+   "kind": "timeout",
+   "view": 25,
+   "high_qc": 21,
+   "refused": false
+  },
+  {
+   "name": "NewView above F, TC of 24 with high QC 21",
+   "kind": "new_view",
+   "view": 25,
+   "tc": 24,
+   "tc_high_qc": 21,
+   "refused": false
+  },
+  {
+   "name": "proposal above F, justify 21",
+   "kind": "proposal",
+   "view": 25,
+   "justify": 21,
+   "refused": false
+  },
+  {
+   "name": "vote above F, TC of 24 with high QC 21",
+   "kind": "vote",
+   "view": 25,
+   "tc": 24,
+   "tc_high_qc": 21,
+   "refused": false
+  },
+  {
+   "name": "Timeout of 11, high QC 10",
+   "kind": "timeout",
+   "view": 11,
+   "high_qc": 10,
+   "refused": false
+  },
+  {
+   "name": "Timeout of 11, high QC 11",
+   "kind": "timeout",
+   "view": 11,
+   "high_qc": 11,
+   "refused": true
+  },
+  {
+   "name": "NewView of 11, TC with high QC 10",
+   "kind": "new_view",
+   "view": 11,
+   "tc": 10,
+   "tc_high_qc": 10,
+   "refused": false
+  },
+  {
+   "name": "NewView of 11, TC with high QC 11",
+   "kind": "new_view",
+   "view": 11,
+   "tc": 10,
+   "tc_high_qc": 11,
+   "refused": true
+  },
+  {
+   "name": "Timeout of 20, high QC 10",
+   "kind": "timeout",
+   "view": 20,
+   "high_qc": 10,
+   "refused": false
+  },
+  {
+   "name": "Timeout of 20, high QC 11",
+   "kind": "timeout",
+   "view": 20,
+   "high_qc": 11,
+   "refused": true
+  },
+  {
+   "name": "NewView of 20, TC with high QC 10",
+   "kind": "new_view",
+   "view": 20,
+   "tc": 19,
+   "tc_high_qc": 10,
+   "refused": false
+  },
+  {
+   "name": "NewView of 20, TC with high QC 11",
+   "kind": "new_view",
+   "view": 20,
+   "tc": 19,
+   "tc_high_qc": 11,
+   "refused": true
+  }
+ ]
+}

@@ -547,6 +547,9 @@ impl ConsensusEngine {
     /// whether the QC was taken (raised the lock, or is now the highest
     /// held).
     pub fn adopt_verified_qc(&mut self, qc: &n42_h2_primitives::consensus::QuorumCertificate) -> bool {
+        if self.is_void_qc(qc) {
+            return false;
+        }
         self.note_own_quorum(qc);
         if qc.view == 0 || qc.view <= self.round_state.locked_qc().view {
             return false;
@@ -1186,6 +1189,9 @@ impl ConsensusEngine {
     /// is a 1.2 source, verified only when it would act. `Ok(true)` also
     /// when that HighQC moved the node.
     pub fn adopt_embedded_tc(&mut self, tc: &TimeoutCertificate) -> ConsensusResult<bool> {
+        if self.refuses_view(tc.high_qc.view) {
+            return Ok(false);
+        }
         self.name_if_known(&tc.high_qc);
         match self.adopt_tc_certificate(tc, None, "piggybacked TC")? {
             super::view_cert::CertAdoption::Entered => Ok(true),
@@ -1220,6 +1226,9 @@ impl ConsensusEngine {
         let target_view = self.view_after_tc(tc.view);
         if tc.view == 0 || target_view <= current_view {
             return Ok(CertAdoption::NotAhead);
+        }
+        if self.is_void_qc(&tc.high_qc) {
+            return Ok(CertAdoption::Void);
         }
         let Some(tc_set) = self.epoch_manager.known_validator_set_for_view(tc.view) else {
             tracing::debug!(target: "n42::cl::timeout", tc_view = tc.view, source, "TC for a view with no known set; ignored");

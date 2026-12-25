@@ -59,6 +59,9 @@ pub struct MobileVerifyConfig {
     pub cert_blocks: usize,
     /// Where the registry snapshot lives; `None` keeps it in memory only.
     pub datadir: Option<PathBuf>,
+    /// `--consensus.void-views`: a packet of a refused block is not taken,
+    /// not served and not passed on.
+    pub void_views: Option<Arc<n42_h2_consensus::VoidGate>>,
     /// This node's reporter identity for the cohort (its validator address).
     pub self_reporter: [u8; 20],
 }
@@ -167,6 +170,9 @@ impl MobileVerify {
             }
         }
         let packets = Arc::new(PacketCache::new(cfg.packet_window));
+        if let Some(gate) = cfg.void_views.clone() {
+            packets.refuse_headers(Arc::new(move |header| crate::void_views::refuses_packet(&gate, header)));
+        }
         let certs = Arc::new(CertStore::new(cfg.cert_blocks));
         let head = Arc::new(CommittedHead::new(
             usize::try_from(cfg.packet_window).unwrap_or(usize::MAX).saturating_add(cfg.cert_blocks),
@@ -324,7 +330,11 @@ pub fn write_snapshot(path: &Path, data: &[u8]) -> std::io::Result<()> {
 
 /// The verdict on one gossiped packet against the head `at`.
 fn packet_verdict(packets: &PacketCache, at: Option<u64>, data: &[u8]) -> n42_h2_net::GossipVerdict {
-    match n42_mobileverify::packet::validate_packet_bytes(data) {
+    match packets.check_packet(data) {
+        // Not the sender's fault.
+        Err(n42_mobileverify::packet::PacketValidationError::Refused(_)) => {
+            n42_h2_net::GossipVerdict::Ignore("packet of a block this node does not take")
+        }
         Err(err) => n42_h2_net::GossipVerdict::Reject(err.to_string()),
         Ok((_, number)) if !packets.accepts_peer_number(number, at) => {
             n42_h2_net::GossipVerdict::Ignore("packet outside the head window")

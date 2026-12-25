@@ -764,3 +764,46 @@ async fn a_members_pull_waits_at_a_full_server_and_goes_through() {
     let hashes: Vec<B256> = blocks[..count as usize - 1].iter().map(|b| b.0).collect();
     assert_eq!(executed(&a), hashes, "each block once, in order");
 }
+
+/// `--consensus.void-views` in the default pull: a peer whose chain lies in
+/// the range announces the highest height and answers first; the pull still
+/// ends with the other peer's chain, and nobody is charged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_default_pull_goes_past_a_peer_inside_the_void_views() {
+    use n42_h2_consensus::{VoidGate, VoidViews};
+    let (keys, set) = keys(1);
+    let builder = node_in(&keys, &set, 0, None).await;
+    let (head, last_void) = (20usize, 1_000u64);
+    let shared = anchored_chain(&builder, head as u64);
+    let branch = |first: u64, count: u64| {
+        let mut blocks = shared.clone();
+        for step in 0..count {
+            let parent = blocks.last().expect("a parent");
+            let (number, hash) = (parent.1.number, parent.0);
+            let view = if step == 0 { head as u64 } else { first + step - 1 };
+            let qc = header_qc(&builder.svc, &builder.keys, &[0], view, hash, hash);
+            blocks.push(block_with_extra(number + 1, hash, first + step, qc));
+        }
+        blocks
+    };
+    let left = branch(head as u64 + 1, 380);
+    let good = branch(last_void + 1, 280);
+    drop(builder);
+    let mut servers = vec![server_with(&keys, &set, &left).await, server_with(&keys, &set, &good).await];
+    let left_peer = peer_of(&servers[0]);
+    let mut a = default_puller(&keys, &set, &mut servers).await;
+    let range = VoidViews::new(head as u64, shared[head - 1].0, head as u64, last_void).expect("a range");
+    a.svc.engine.set_void_views(Arc::new(VoidGate::new(range))).expect("nothing is held");
+    a.svc = a.svc.with_void_views();
+    let mut events = Vec::new();
+    let want = good.len() as u64 - 1;
+    pump_many(&mut a, &mut servers, &mut events, 60, |_, _| false, |a, _| {
+        executed(a).contains(&good[want as usize - 1].0)
+    })
+    .await;
+    let hashes: Vec<B256> = good[..want as usize].iter().map(|b| b.0).collect();
+    assert_eq!(executed_once(&a), hashes, "the other peer's chain, in order, and nothing of the range");
+    assert!(a.svc.is_set_aside(&left_peer), "the first peer was asked");
+    assert!(a.svc.sync_faults.is_empty() && a.svc.refused_range_peers.is_empty(), "and not charged");
+    assert!(a.svc.transport.connected_peer_ids().contains(&left_peer), "nor disconnected");
+}

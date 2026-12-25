@@ -278,6 +278,7 @@ pub fn seed_from_anchor(
         SyncQcVerdict::UnknownSet => {
             return AnchorSeed::Refused(format!("no validator set is known for view {}", checked.qc.view))
         }
+        SyncQcVerdict::Void => return AnchorSeed::Refused(format!("view {} is void on this chain", checked.qc.view)),
         SyncQcVerdict::Invalid(err) => return AnchorSeed::Refused(format!("does not verify: {err}")),
     };
     match engine.adopt_verified_qc_and_enter(&qc, Some(QcDomain::Commit(B256::ZERO))) {

@@ -78,6 +78,9 @@ pub enum ViewReportRefusal {
     /// Check 4, kind 4: the JC's aggregate.
     #[error("JC aggregate")]
     JcAggregate,
+    /// Its QC (a TC's HighQC) is of a view inside `--consensus.void-views`.
+    #[error("certificate of view {0}, which is void on this chain")]
+    VoidView(ViewNumber),
     /// Check 5: `enter(cert) < v_m`.
     #[error("{}", bound_text(*cert_view, *enter, *v_m))]
     Bound {
@@ -105,7 +108,7 @@ impl ViewReportRefusal {
     /// the weight of one gossip Reject. Checks 2 and 5 are stale or
     /// misaddressed, not forged.
     pub const fn is_forged(&self) -> bool {
-        !matches!(self, Self::NotMember(_) | Self::OwnIndex(_) | Self::Bound { .. })
+        !matches!(self, Self::NotMember(_) | Self::OwnIndex(_) | Self::VoidView(_) | Self::Bound { .. })
     }
 
     /// The draft's check id.
@@ -118,6 +121,7 @@ impl ViewReportRefusal {
             Self::TcAggregate => "tc_aggregate",
             Self::TcHighQc => "tc_high_qc",
             Self::JcAggregate => "jc_aggregate",
+            Self::VoidView(_) => "void_view",
             Self::Bound { .. } => "bound",
         }
     }
@@ -398,6 +402,19 @@ impl ConsensusEngine {
     /// `ViewAfterTimeout`.
     pub fn check_view_report(&self, body: &[u8], nonce: B256) -> Result<CountedViewReport, ViewReportRefusal> {
         let identity = self.h2_v4_identity().ok_or(ViewReportRefusal::Signature)?;
+        // Before a signature is looked at, and so no word on the sender.
+        if self.void_gate().is_some()
+            && let Ok(cert) = ViewReport::decode(body).and_then(|report| report.decode_cert(self.validator_set().len() as usize))
+        {
+            let named = match &cert {
+                ViewReportCert::VoteQc(qc) | ViewReportCert::CommitQc(qc) => qc.view,
+                ViewReportCert::Tc(tc) => tc.high_qc.view,
+                ViewReportCert::Jc(_) => 0,
+            };
+            if self.refuses_view(named) {
+                return Err(ViewReportRefusal::VoidView(named));
+            }
+        }
         check_view_report(body, nonce, identity, self.validator_set(), Some(self.my_index), |t| self.view_after_tc(t))
     }
 

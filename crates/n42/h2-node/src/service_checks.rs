@@ -284,6 +284,10 @@ impl<E: ExecutionLayer> H2Service<E> {
         if bytes.is_err() || arrived.envelope.changes_hash != B256::ZERO {
             return self.refuse_message(arrived, GossipCheck::Unjudged);
         }
+        self.void_source(Some(peer));
+        if self.refuses_wire_message(&arrived.envelope.message, arrived.high_tc.as_ref()) {
+            return self.refuse_message(arrived, GossipCheck::Unjudged);
+        }
         if self.names_own_key(&arrived.subject) {
             let len = bytes.map_or(0, |bytes| bytes.len());
             let beside = arrived.high_tc.as_ref().map_or(0, |tc| {

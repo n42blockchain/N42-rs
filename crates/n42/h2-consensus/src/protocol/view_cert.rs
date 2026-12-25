@@ -60,6 +60,9 @@ pub enum CertAdoption {
     /// No validator set is known for its view: unchecked, not the sender's
     /// fault.
     UnknownSet,
+    /// Its QC (a TC's HighQC) is of a view inside `--consensus.void-views`:
+    /// unused, and not the sender's fault.
+    Void,
     /// It does not decode canonically, or does not verify against its
     /// view's known set: one misbehaviour of the sender.
     Forged(String),
@@ -138,6 +141,14 @@ impl ConsensusEngine {
             Ok(decoded) => decoded,
             Err(err) => return Ok(CertAdoption::Forged(format!("{}: {err}", err.check()))),
         };
+        let named = match &cert {
+            ViewReportCert::VoteQc(qc) | ViewReportCert::CommitQc(qc) => qc.view,
+            ViewReportCert::Tc(tc) => tc.high_qc.view,
+            ViewReportCert::Jc(_) => 0,
+        };
+        if self.refuses_view(named) {
+            return Ok(CertAdoption::Void);
+        }
         let adoption = match &cert {
             ViewReportCert::VoteQc(wire) | ViewReportCert::CommitQc(wire) => {
                 // Decoded against the set of the QC's own view; with none

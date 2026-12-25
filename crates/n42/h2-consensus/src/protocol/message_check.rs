@@ -173,7 +173,7 @@ impl ConsensusEngine {
         let mut quorum = |qc: &QuorumCertificate, domain: Domain| -> Option<()> {
             // The genesis sentinel certifies nothing and is not signed.
             if qc.view > 0 {
-                check.certificates.push(Certificate::Quorum(Box::new(qc.clone()), domain, self.set_known_at(qc.view)?.clone()));
+                check.certificates.push(Certificate::Quorum(Box::new(qc.clone()), domain, self.set_of_qc(qc.view)?.clone()));
             }
             Some(())
         };
@@ -241,14 +241,15 @@ impl ConsensusEngine {
     /// The check of the certificates in `message` alone, for one whose
     /// sender's set is not known: those of a view whose set is not known
     /// either are left out, and with none left there is nothing to check.
+    /// None of a message that is refused as a whole is looked at.
     pub fn certificates_check(&self, message: &ConsensusMessage) -> Option<MessageCheck> {
-        if !self.checks_messages() {
+        if !self.checks_messages() || self.void_gate().is_some_and(|gate| gate.range().in_message(message).is_some()) {
             return None;
         }
         let mut certificates = Vec::new();
         let mut quorum = |qc: &QuorumCertificate, domain: Domain| {
             if qc.view > 0
-                && let Some(set) = self.set_known_at(qc.view)
+                && let Some(set) = self.set_of_qc(qc.view)
             {
                 certificates.push(Certificate::Quorum(Box::new(qc.clone()), domain, set.clone()));
             }
@@ -295,7 +296,7 @@ impl ConsensusEngine {
         }
         let mut certificates = vec![Certificate::Timeout(Box::new(tc.clone()), self.set_known_at(tc.view)?.clone())];
         if tc.high_qc.view > 0 {
-            certificates.push(Certificate::Quorum(Box::new(tc.high_qc.clone()), Domain::Any, self.set_known_at(tc.high_qc.view)?.clone()));
+            certificates.push(Certificate::Quorum(Box::new(tc.high_qc.clone()), Domain::Any, self.set_of_qc(tc.high_qc.view)?.clone()));
         }
         Some(MessageCheck { profile: self.signing_profile, sender: None, certificates, refused: None })
     }
@@ -323,6 +324,12 @@ impl ConsensusEngine {
             return false;
         }
         links.is_off_chain(certified, parent, &self.imported_parents)
+    }
+
+    /// The set of a quorum certificate's view: none for a void one, which is
+    /// not checked and not used.
+    fn set_of_qc(&self, view: ViewNumber) -> Option<&ValidatorSet> {
+        if self.is_void_view(view) { None } else { self.set_known_at(view) }
     }
 
     fn set_known_at(&self, view: ViewNumber) -> Option<&ValidatorSet> {

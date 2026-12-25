@@ -395,6 +395,22 @@ pub fn store_blocks(handover: &Handover, member: &Member, dir: &Path) -> Result<
     Ok(handover.file.blocks.len())
 }
 
+/// The headers of the handed blocks in `dir`, as far as they read.
+pub(crate) fn handed_headers(dir: &Path) -> Vec<n42_h2_consensus::N42Header> {
+    let Ok(files) = std::fs::read_dir(dir.join(HANDED_DIR)) else { return Vec::new() };
+    files
+        .flatten()
+        .filter(|file| file.file_name().to_str().is_some_and(|name| name.ends_with(".block")))
+        .filter_map(|file| {
+            use alloy_rlp::Decodable as _;
+            let raw = std::fs::read(file.path()).ok()?;
+            let mut body = raw.as_slice();
+            alloy_rlp::Header::decode(&mut body).ok().filter(|head| head.list)?;
+            n42_h2_consensus::N42Header::decode(&mut body).ok()
+        })
+        .collect()
+}
+
 fn file_name(hash: &B256) -> String {
     format!("{hash:x}.block")
 }

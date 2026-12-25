@@ -90,6 +90,9 @@ impl ConsensusEngine {
         if !self.vote_aggregate {
             return Some(message);
         }
+        if self.refuses_message(&message) {
+            return None;
+        }
         let view = self.round_state.current_view();
         match message {
             ConsensusMessage::Vote(vote) => {

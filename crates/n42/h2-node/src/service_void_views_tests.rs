@@ -200,25 +200,6 @@ fn every_ask_for_a_block_goes_through_the_check() {
     assert_eq!(asks, ["service_void_views.rs"]);
 }
 
-/// Blocks of an earlier view above the range on another branch, imported and
-/// higher than the next real block, hold up neither its import nor its commit.
-#[tokio::test]
-async fn a_higher_branch_of_an_earlier_view_does_not_hold_up_the_next_block() {
-    let (mut rig, chains) = rig().await;
-    let mut events = Vec::new();
-    let mut side = chains.good.clone();
-    side.push(next(&rig, &chains.good[4], F + 3, F + 4));
-    for block in &side {
-        rig.svc.handle_transport_event(TransportEvent::BlockPushed { peer: PeerId::random(), chunk: chunk(&block.2) }).expect("ok");
-        within(rig.svc.handle_output(EngineOutput::ExecuteBlock(block.0), &mut events)).await.expect("ok");
-    }
-    assert!(side.iter().all(|block| rig.svc.imported.contains(&block.0)), "the branch is here, up to 6");
-    let real = next(&rig, &chains.good[1], L, F + 9);
-    rig.svc.handle_transport_event(TransportEvent::BlockPushed { peer: PeerId::random(), chunk: chunk(&real.2) }).expect("ok");
-    within(rig.svc.handle_output(EngineOutput::ExecuteBlock(real.0), &mut events)).await.expect("ok");
-    assert!(rig.svc.imported.contains(&real.0), "block 3 of the later view is executed at once");
-}
-
 #[tokio::test]
 async fn a_message_of_the_range_ends_before_its_check() {
     let (mut rig, chains) = rig().await;

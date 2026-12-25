@@ -914,6 +914,41 @@ async fn the_asking_ends_with_a_commit_at_the_height() {
     assert!(!stage.rig.svc.unnamed.wanted().contains(&block.0));
 }
 
+/// Four executed blocks of earlier views on another branch, higher than the
+/// next real blocks, hold up neither those blocks' fetch and execution nor
+/// the vote and the commit.
+#[tokio::test]
+async fn a_higher_branch_of_earlier_views_holds_up_no_block_vote_or_commit() {
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    // As a real layer: no verdict on a block whose parent it has not run.
+    stage.rig.el.set_behaviour(MockBehaviour { needs_parent_result: true, ..Default::default() });
+    stage.rig.el.note_executed(stage.base.0);
+    let side = chain_of(&stage, 4, false);
+    for block in &side {
+        stage.deliver(block).await;
+        let named = qc_for(&stage, block.1.number, block.0);
+        stage.rig.svc.engine.name_certified(&named);
+        stage.drain().await;
+        assert!(stage.rig.svc.imported.contains(&block.0), "block {}", block.1.number);
+    }
+    assert_eq!(stage.rig.svc.imported_height, Some(5));
+    let base = (1, stage.base.0);
+    stage.time_out(9, base).await;
+
+    let two = stage.block_on(&stage.base.1, 10, 0);
+    let three = stage.block_on(&two.1, 11, 0);
+    // The second one's proposal comes first here: its parent is fetched.
+    let mut peer = server(&mut stage, &[two.clone(), three.clone()]).await;
+    stage.propose(11, three.0, (10, two.0)).await;
+    until_imported(&mut stage, &mut peer, three.0).await;
+    stage.drain().await;
+    assert!(stage.executed().contains(&two.0));
+    assert_eq!(stage.rig.svc.engine.last_voted_view(), 11);
+    stage.decide(11, three.0).await;
+    assert_eq!(stage.rig.svc.committed_height, Some(3));
+    assert!(stage.rig.svc.safety_halt().is_none());
+}
+
 /// `count` blocks on the base, one a view from view 2 on; each embeds the
 /// commit certificate of its parent when `committed`.
 fn chain_of(stage: &Stage, count: u64, committed: bool) -> Vec<Block> {

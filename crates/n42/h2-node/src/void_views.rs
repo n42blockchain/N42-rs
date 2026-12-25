@@ -362,8 +362,9 @@ pub fn held_in_range(
             EntryCertificate::Jc(_) => None,
         }));
         // A Timeout raises both marks to its view, so a vote shows only where
-        // they differ; a commit vote shows by its lock, looked at above.
-        let vote = |what: &str, vote: u64, commit: u64| (vote != commit).then(|| (what.to_owned(), vote));
+        // its mark is the higher one; a commit vote shows by its lock, looked
+        // at above.
+        let vote = |what: &str, vote: u64, commit: u64| (vote > commit).then(|| (what.to_owned(), vote));
         if first {
             held.extend(vote("a vote on record", record.last_vote_view, record.last_commit_vote_view));
         }

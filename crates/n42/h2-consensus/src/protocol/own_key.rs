@@ -213,6 +213,9 @@ pub(super) struct OwnKey {
     unwritten: bool,
     /// A floor that is barred: what counts is still what is above it.
     barred_floor: Option<BarredFloor>,
+    /// A message was lost unchecked in this abstention, and no floor was collected
+    /// since.
+    lost: bool,
     /// The views of the start with a handover file, over every later start.
     handed: Option<HandedRange>,
     /// What was on record when a member that signed was halted, or `None`.
@@ -377,10 +380,12 @@ impl ConsensusEngine {
     }
 
     /// A message was lost unchecked: that is kept beside a message of the own key
-    /// that this member waits above, whatever floor it has.
+    /// that this member waits above, whatever floor it has, and for one that it
+    /// hears later.
     pub(super) fn note_loss(&mut self) {
         let abstains = self.vote_floor().is_abstaining();
         let own = &mut self.entry.own_key;
+        own.lost |= abstains;
         if let Some(record) = own.record.as_mut().filter(|record| abstains && record.state == OwnKeyState::Waits && !record.floor_lost) {
             record.floor_lost = true;
             own.unwritten = true;
@@ -395,7 +400,7 @@ impl ConsensusEngine {
             return;
         }
         let own = &mut self.entry.own_key;
-        own.barred_floor = None;
+        (own.barred_floor, own.lost) = (None, false);
         if let Some(record) = own.record.as_mut().filter(|record| record.floor_lost) {
             record.floor_lost = false;
             own.unwritten = true;
@@ -408,6 +413,7 @@ impl ConsensusEngine {
     /// the first one leaves no such views.
     pub(super) fn note_end_of_the_wait(&mut self, floor: ViewNumber, by_lock: bool) {
         let own = &mut self.entry.own_key;
+        own.lost = false;
         own.handed = own.handed.and_then(|handed| match handed.up_to {
             _ if by_lock => Some(HandedRange { up_to: Some(floor), ..handed }),
             Some(_) => Some(handed),
@@ -766,7 +772,7 @@ impl ConsensusEngine {
         let before = own.record.take();
         let view = before.as_ref().map_or(view, |record| record.view.max(view));
         let counted = counts || before.as_ref().is_some_and(|record| record.counted);
-        let floor_lost = own.barred_floor.is_some_and(|barred| !barred.given) || before.as_ref().is_some_and(|record| record.state == OwnKeyState::Waits && record.floor_lost);
+        let floor_lost = own.lost || before.as_ref().is_some_and(|record| record.state == OwnKeyState::Waits && record.floor_lost);
         let mut messages = before.map(|record| record.messages).unwrap_or_default();
         messages.extend(heard);
         messages.drain(..messages.len().saturating_sub(KEPT_MESSAGES));

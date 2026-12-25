@@ -80,9 +80,11 @@ struct Heads {
 }
 
 /// Hands each request on to the layer, but for a forkchoice to a new head while
-/// those are refused.
-fn forward(listen: usize, layer: usize, heads: Arc<Mutex<Heads>>) {
-    let listener = TcpListener::bind(("127.0.0.1", listen as u16)).expect("the forwarder's port");
+/// those are refused. Returns the port it listens on, a free one: it listens until
+/// the process ends, and each test has its own.
+fn forward(layer: usize, heads: Arc<Mutex<Heads>>) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a port for the forwarder");
+    let port = listener.local_addr().expect("the forwarder's port").port();
     std::thread::spawn(move || {
         for client in listener.incoming().flatten() {
             let heads = Arc::clone(&heads);
@@ -91,6 +93,7 @@ fn forward(listen: usize, layer: usize, heads: Arc<Mutex<Heads>>) {
             });
         }
     });
+    port
 }
 
 fn one_request(mut client: TcpStream, layer: usize, heads: &Mutex<Heads>) -> std::io::Result<()> {
@@ -147,6 +150,8 @@ struct Nodes {
     dir: PathBuf,
     children: Vec<(String, Child)>,
     heads: Arc<Mutex<Heads>>,
+    /// The port of the forwarder before the layer of each member.
+    forwarders: Vec<u16>,
 }
 
 impl Drop for Nodes {
@@ -173,15 +178,16 @@ impl Nodes {
         std::fs::write(dir.join("genesis.json"), genesis.to_string()).expect("genesis");
         std::fs::write(dir.join("jwt.hex"), JWT).expect("jwt");
         let heads = Arc::new(Mutex::new(Heads::default()));
+        let mut forwarders = Vec::new();
         for member in 0..MEMBERS {
             let home = dir.join(format!("m{member}"));
             std::fs::create_dir_all(&home).expect("member dir");
             let bls = Sha256::digest(format!("n42-profile1-test-validator-{member}"));
             private(&home.join("bls.key"), &format!("0x00{}", alloy_primitives::hex::encode(&bls[1..])));
             private(&home.join("node.key"), &alloy_primitives::hex::encode(node_key(member)));
-            forward(port(member, 4), port(member, 2), Arc::clone(&heads));
+            forwarders.push(forward(port(member, 2), Arc::clone(&heads)));
         }
-        Self { dir, children: Vec::new(), heads }
+        Self { dir, children: Vec::new(), heads, forwarders }
     }
 
     fn home(&self, member: usize) -> PathBuf {
@@ -233,7 +239,7 @@ impl Nodes {
             v.arg("--datadir").arg(self.consensus(member)).arg("--chain").arg(self.dir.join("genesis.json"));
             v.args(["--index", &member.to_string(), "--bls-key-file"]).arg(home.join("bls.key"));
             v.arg("--node-key").arg(home.join("node.key"));
-            v.args(["--el", &format!("http://127.0.0.1:{}", port(member, 4))]);
+            v.args(["--el", &format!("http://127.0.0.1:{}", self.forwarders[member])]);
             v.args(["--el-rpc", &format!("http://127.0.0.1:{}", port(member, 1)), "--jwt"]).arg(self.dir.join("jwt.hex"));
             v.args(["--listen", &format!("/ip4/127.0.0.1/tcp/{}", port(member, 0)), "--propose"]);
             for other in (0..MEMBERS).filter(|other| *other != member) {

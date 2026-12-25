@@ -822,7 +822,10 @@ lock. Both certificates are in the log and in the evidence file. Keep everything
 **No other version on such a directory before its abstention has ended.** An older build
 refuses a floor file it does not know, but not every build can see what it would have to
 refuse. The abstention has ended when the log says so (`vote floor   : <F> (no vote at or
-below it)` at a later start).
+below it)` at a later start). Where the floor came from view reports
+(`--consensus.floor-from-reports`) that is not enough: the earlier versions refuse the
+directory also after the abstention has ended. That member stays on this version, or starts
+in a new directory.
 
 `h2_handover export` refuses while `first-commit.bin` is there (`the member's first commit is
 still compared with a lock`, section 11): start the member again and let it run until it has removed the

@@ -249,3 +249,37 @@ async fn the_tc_beside_a_copy_is_looked_at_where_the_message_says_nothing() {
         assert_ne!(rig.svc.checks.ledger.verdict(&alloy_primitives::keccak256(bytes)), Some(false));
     }
 }
+
+/// A run whose own look broke off says so on the disk whatever it collects: only
+/// the next start looks anew.
+#[tokio::test]
+async fn a_held_run_keeps_its_loss() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let mut rig = waiting(dir.path(), Has::Given, false, true).await;
+    lose(&mut rig, Way::OwnCheck).await;
+    let lost = || looked_at(dir.path(), |store| store.start_evidence().expect("readable")).own_key.expect("a record").floor_lost;
+    assert!(rig.svc.engine.is_held() && lost());
+    let _ = rig.svc.engine.take_collected_floor(60);
+    assert!(lost());
+}
+
+/// The record of a wait that is over has no say in the next one, also where it
+/// was written without the field.
+#[tokio::test]
+async fn the_record_of_an_earlier_wait_is_no_loss_in_the_next() {
+    let dir = tempfile::tempdir().expect("a dir");
+    let rig = waiting(dir.path(), Has::Collected, false, false).await;
+    let keys = rig.keys.clone();
+    drop(rig);
+    let path = dir.path().join("own-key.json");
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).expect("a record")).expect("JSON");
+    let fields = record.as_object_mut().expect("an object");
+    fields.remove("floor_lost");
+    fields.insert("state".to_owned(), serde_json::to_value(OwnKeyState::CameBack).expect("a state"));
+    std::fs::write(&path, record.to_string()).expect("written");
+    let mut rig = started_with(dir.path(), &keys, None).await.expect("starts").0;
+    let own = vote(&rig, 0, 0, 61, B256::repeat_byte(0xB1), None);
+    hears(&mut rig, own).await;
+    let record = looked_at(dir.path(), |store| store.start_evidence().expect("readable")).own_key.expect("a record");
+    assert_eq!((record.state, record.view, record.floor_lost), (OwnKeyState::Waits, 61, false));
+}

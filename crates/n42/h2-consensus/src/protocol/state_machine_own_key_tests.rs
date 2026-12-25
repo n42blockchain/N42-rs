@@ -21,6 +21,7 @@ struct OwnLog {
     kept: Mutex<Option<OwnKeyRecord>>,
     fail: AtomicBool,
     fail_votes: AtomicBool,
+    fail_least: AtomicBool,
 }
 
 impl OwnLog {
@@ -50,6 +51,13 @@ impl VoteLogWriter for OwnLog {
     }
 
     fn record_floor_barred(&self) -> ConsensusResult<()> {
+        Ok(())
+    }
+
+    fn record_collected_floor(&self, _floor: u64) -> ConsensusResult<()> {
+        if self.fail_least.load(Ordering::Relaxed) {
+            return Err(ConsensusError::VoteLogFsync("disk full".into()));
+        }
         Ok(())
     }
 
@@ -345,6 +353,23 @@ fn a_record_that_cannot_be_written_stops_signing_until_it_is() {
     assert!(e.own_key_bars_the_end(), "nor does any commit end it");
     log.fail.store(false, Ordering::Relaxed);
     assert_eq!(log.state(), None);
+    e.record_floor_bar();
+    assert_eq!((log.state(), e.own_key_bars_the_end()), (Some((OwnKeyState::Waits, 7)), false));
+}
+
+/// A member without a floor keeps the least one first: the message that raised it
+/// is not on the disk without it.
+#[test]
+fn a_message_is_not_recorded_before_the_least_floor_it_raised() {
+    let me = follower_of(&[1]);
+    let (mut e, sks, _rx, log) = watching(me);
+    e.abstain_without_floor();
+    log.fail_least.store(true, Ordering::Relaxed);
+    e.note_shown(&vote_of(&e, &sks, me, 7, B256::repeat_byte(0xC0)), None);
+    assert_eq!((log.state(), e.own_key_bars_the_end()), (None, true));
+    e.record_floor_bar();
+    assert_eq!(log.state(), None, "still not written");
+    log.fail_least.store(false, Ordering::Relaxed);
     e.record_floor_bar();
     assert_eq!((log.state(), e.own_key_bars_the_end()), (Some((OwnKeyState::Waits, 7)), false));
 }

@@ -13,6 +13,8 @@
 //! * three that start new with the flag beside two that go on in their old
 //!   directories, two others being off, go on as well, and with the floor alone
 //!   those three sign nothing;
+//! * where the two that go on hold commits above P + 1, the new ones take those
+//!   over, and the last two join later with the floor alone: one chain;
 //! * members of that chain that go on and new ones that abstain under a floor
 //!   run together, and the new ones sign after a commit above it;
 //! * members that all move to new directories with their handover files go on
@@ -568,6 +570,149 @@ async fn three_new_members_beside_two_that_go_on() {
         if !flag {
             assert!(views[..2].iter().all(|signed| first_view(signed).is_some()), "the two that go on sign Timeouts");
         }
+    }
+}
+
+/// The blocks above the pivot from the lowest one up to `tip`, as this layer holds them.
+async fn chain_to(layer: &MockExecutionLayer, replay: &Replay, tip: B256) -> Vec<B256> {
+    let (mut chain, mut next) = (Vec::new(), tip);
+    while next != replay.pivot.hash_slow() {
+        let block = layer.block_by_hash(next).await.expect("answers").unwrap_or_else(|| panic!("block {next} is missing"));
+        assert!(block.header.number > PIVOT, "{next} is beside the pivot");
+        chain.push(next);
+        next = block.header.parent_hash;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Members 0 and 1 go on in their old directories, which hold commits above the
+/// block P + 1 of the bundle: all seven made them. Members 2, 3 and 4 start in new
+/// directories from the bundle, with the flag and one floor above every signature.
+/// When all five hold commits above that floor, 5 and 6 start in new directories
+/// with the floor alone. The last block of the old directories stays on every
+/// member's chain, the chain is one, and no certificate names a block beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_members_take_over_the_blocks_above_the_bundle_from_those_that_go_on() {
+    let replay = replay();
+    let root = tempfile::tempdir().expect("a dir");
+    let mut dirs: Vec<_> = (0..VALIDATORS).map(|i| root.path().join(format!("old{i}"))).collect();
+    let mut layers: Vec<_> = dirs.iter().map(|dir| replay.import(dir, true)).collect();
+
+    // The old set runs on above the bundle's block, and is stopped one after the other.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (mut handles, mut addrs) = (Vec::new(), Vec::new());
+    for index in 0..VALIDATORS {
+        let (service, addr, ..) =
+            member(&replay, index, &addrs, &dirs[index], layers[index].clone(), Start::AllNew(FLOOR)).await.expect("starts");
+        addrs.push(addr);
+        handles.push(run(index, service, tx.clone()));
+    }
+    let commits = commits_above(&mut rx, FLOOR).await;
+    assert!(commits.iter().all(|count| *count >= 2), "the old set commits: {commits:?}");
+    for index in [4, 3, 2, 6, 5, 1, 0] {
+        handles[index].abort();
+        let _ = (&mut handles[index]).await;
+        if index == 2 {
+            // Four are left: what is on its way arrives, nothing new is certified.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    }
+
+    // What all seven old directories show.
+    let (mut signed, mut committed, mut locks) = (0, Vec::new(), Vec::new());
+    for dir in &dirs {
+        let store = ConsensusStore::open(dir).expect("store");
+        let record = store.load().expect("reads").expect("a record");
+        signed = signed.max(store.start_evidence().expect("reads").signed).max(record.view);
+        committed.push((record.last_committed_qc.view, record.last_committed_qc.block_hash));
+        locks.push(record.locked_qc.view);
+    }
+    let last = *committed.iter().max().expect("seven");
+    let last_number = layers[0].block_by_hash(last.1).await.expect("answers").expect("member 0 holds the last commit").header.number;
+    assert!(last_number > replay.head.number, "the old directories hold commits above the bundle's block: {committed:?}");
+    assert!(locks[..2].iter().all(|lock| *lock >= last.0), "0 and 1 are locked at or above the last commit {last:?}: {locks:?}");
+    assert!(locks[2..].iter().all(|lock| *lock <= locks[0].max(locks[1])), "no other lock is higher: {locks:?}");
+    let old_chain = chain_to(&layers[0], &replay, last.1).await;
+    assert_eq!(chain_to(&layers[1], &replay, last.1).await, old_chain, "0 and 1 hold one chain");
+    let floor = signed + 6;
+
+    for index in 2..VALIDATORS {
+        dirs[index] = root.path().join(format!("new{index}"));
+        layers[index] = replay.import(&dirs[index], true);
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (mut handles, mut addrs, mut views) = (Vec::new(), Vec::new(), Vec::new());
+    let mut by_view = std::collections::BTreeMap::new();
+    let mut tips = [B256::ZERO; VALIDATORS];
+    for (from, to) in [(0, QUORUM), (QUORUM, VALIDATORS)] {
+        for index in from..to {
+            let (how, expected) = match index {
+                0 | 1 => (Start::Plain, FloorStart::Floor(FLOOR)),
+                2..QUORUM => (Start::AllNew(floor), FloorStart::Floor(floor)),
+                _ => (Start::Given(floor), FloorStart::AbstainUnder(floor)),
+            };
+            let (service, addr, signed, start) =
+                member(&replay, index, &addrs, &dirs[index], layers[index].clone(), how).await.expect("starts");
+            assert_eq!(start, expected, "member {index}");
+            addrs.push(addr);
+            views.push(signed);
+            handles.push(run(index, service, tx.clone()));
+        }
+        let mut commits = vec![0usize; to];
+        let _ = tokio::time::timeout(Duration::from_secs(120), async {
+            while let Some((index, view, hash)) = rx.recv().await {
+                assert_eq!(*by_view.entry(view).or_insert(hash), hash, "one block for each view");
+                commits[index] += usize::from(view > floor);
+                tips[index] = hash;
+                if commits.iter().all(|count| *count >= 3) {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(commits.iter().all(|count| *count >= 3), "{to} members run; commits above {floor} per member {commits:?}");
+    }
+    // The first signature of 5 and 6 may follow the commit that ends their wait.
+    for _ in 0..200 {
+        if views[QUORUM..].iter().all(|signed| first_view(signed).is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for handle in handles {
+        assert!(!handle.is_finished(), "a member's task ended");
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    // One chain, with the old one below it.
+    let mut chains = Vec::new();
+    for (index, layer) in layers.iter().enumerate() {
+        let chain = chain_to(layer, &replay, tips[index]).await;
+        assert!(chain.starts_with(&old_chain), "member {index} has another chain than the old directories: {chain:?}");
+        chains.push(chain);
+    }
+    let longest = chains.iter().max_by_key(|chain| chain.len()).expect("seven").clone();
+    assert!(chains.iter().all(|chain| longest.starts_with(chain)), "one chain: {chains:?}");
+    // Every certificate the members hold names a block of the old chain or one above it.
+    let mut certificates = 0;
+    for (index, dir) in dirs.iter().enumerate() {
+        let store = ConsensusStore::open(dir).expect("store");
+        let entries = store.entry_certificates().expect("reads").into_iter().filter_map(|entry| match entry {
+            EntryCertificate::Qc(qc) => Some(qc),
+            _ => None,
+        });
+        for qc in entries.chain(store.recorded_locks().expect("reads")).filter(|qc| qc.view > V) {
+            let chain = chain_to(&layers[index], &replay, qc.block_hash).await;
+            assert!(chain.starts_with(&old_chain) || old_chain.starts_with(&chain), "member {index} holds {qc:?} beside the chain");
+            certificates += 1;
+        }
+    }
+    assert!(certificates >= VALIDATORS, "certificates were looked at: {certificates}");
+    for (index, signed) in views.iter().enumerate().skip(2) {
+        let first = if index < QUORUM { first_vote(signed) } else { first_view(signed) };
+        assert!(first.is_some_and(|view| view > floor), "new member {index} signed in {first:?}, its floor is {floor}");
     }
 }
 

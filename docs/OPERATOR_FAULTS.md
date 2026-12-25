@@ -637,7 +637,7 @@ Upgrade and downgrade:
 - A new vote log has 20 bytes, not 0: `[ -s vote-log.bin ]` is true from the first
   start on.
 
-### New directories: a given floor, a first start of all members, a handover file
+### New directories: a given floor, a first start while the chain stands, a handover file
 
 Profile 1. `--consensus.vote-floor <F>` says where signing may begin, not when. With it
 alone a member in a new directory signs nothing until a commit above F is durable there
@@ -648,13 +648,35 @@ Three cases:
 | Case | Flags of the first start | The member signs |
 |---|---|---|
 | It joins a running set | `--consensus.vote-floor` | after a commit above F |
-| Every member starts new from one bundle | the same, and `--consensus.first-start-head <number>:<hash>` | above F, from this start on |
+| It starts new from a bundle at whose head the chain stands | the same, and `--consensus.first-start-head <number>:<hash>` | above F, from this start on |
 | It moves to a new directory, its old one whole and sealed | the same, and `--consensus.handover <handover.json>` | above F, once its lock's block is durable here |
 
-**Every member new.** `<number>:<hash>` is the block after the bundle's pivot, the same
-for all. The bundle has to bring that block's body (`next-block.rlp`): import it with
-`n42-init-snapshot init --all-members-new`, which refuses a bundle without it. F is the
-same rule for all members: above every view any of these keys signed in. The start is
+**While the chain stands.** `--consensus.first-start-head <number>:<hash>` is for members
+that start new while fewer than a quorum run, so that nobody makes a commit above F: all
+members, or some beside others that go on in their old directories. `<number>:<hash>` is the
+block after the bundle's pivot, the head that the chain stands at. The program sees one
+directory and cannot check the rest. All of this is shown and written down BEFORE the first
+such start:
+
+- the old directory of every key was read, the running members' too. None shows a
+  certificate, a vote, a commit vote or an own proposal for a block above the head. Timeouts
+  and NewViews may be of higher views. If one directory cannot be read: no flag, stop and ask;
+- the old directory of every member that starts new is sealed for good and its process gone;
+- the members that run are fewer than a quorum, stay so until the new ones start, and have
+  committed and certified nothing above the head;
+- one F for all that start new, above everything that any key of the set may have signed;
+- the coordinator's written word names the head, F and the members (on chain 94 the owner's
+  go as well).
+
+Once for each KEY: a key that has signed anything after such a start never gets the flag
+again, in no directory. Its next new directory starts with F alone and waits for a commit
+above F. And as soon as the chain has committed one block above the head, nobody gets the flag
+any more: a member that starts later has F alone. If the chain stands again before such a
+member has started: stop and ask.
+
+The bundle has to bring that block's body (`next-block.rlp`): import it with
+`n42-init-snapshot init --all-members-new`, which refuses a bundle without it, also where
+only some members start new. The start is
 refused with nothing written (`--consensus.first-start-head refused …`) when the
 directory is not as the import left it, or the head, the certificate or the body does not
 fit. The flag counts once. The same command may be given again after a crash: once this
@@ -665,15 +687,15 @@ own lock. A member that abstains goes on abstaining. The warning names the highe
 signed on the record and F: if the directory is an older copy, or the key has signed
 elsewhere since, stop the member, because its record counts as LOST. Take the flag out all
 the same. A record that is lost, or that moved without a signature, refuses the start; the
-program does not start without the flag instead. Never use it where a member goes on in its
-old directory.
+program does not start without the flag instead. A member that goes on in its old directory
+never gets the flag.
 
-The flag works once for each DIRECTORY, not once for each key. Never put a copy of the
-unused replay output back for a key that has started. After ALL members have
+The program can tell a directory that has started, not a key that has. Never put a copy of the
+unused replay output back for a key that has started. After the members that start new have
 started delete every copy of that output, or name it as unused output that is not to be started.
 
-**A floor is for a member's own, latest record, or for the common start state of all
-members** (one stopped state that all of them start from). An older copy of a record is a lost
+**A floor is for a member's own, latest record, or for the start state at which the chain
+stands** (one stopped state that all new members start from). An older copy of a record is a lost
 record: its lock is stale, and the program cannot see that. Declare it lost and go the way
 for lost records above; never just give it a floor. A key that has moved is started with
 its handover file, never with F alone on a directory that was there before. Where F binds

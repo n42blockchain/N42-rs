@@ -1,14 +1,19 @@
 // Copyright (c) 2017-2025 N42 Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The first start of a chain's members from one replay output, all of them
-//! with new directories.
+//! The first start of members with new directories from one replay output, while
+//! the chain stands at its head: of all members, or of some beside others that go
+//! on in their directories.
 //!
 //! A floor above 0 from the operator leaves a member of a profile 1 chain
 //! abstaining until a commit above it is durable here ([`crate::start_rules`]).
-//! Where every member starts new, nobody makes that commit.
+//! Where the members that run are fewer than a quorum, nobody makes that commit.
 //! `--consensus.first-start-head <number>:<hash>` says so: the member signs
-//! above its floor from this start on. It counts when all of these hold
+//! above its floor from this start on. A program sees one directory only. What the
+//! other members' directories show, that those that run are fewer than a quorum,
+//! and that the key gets the flag once, in whatever directory, is for the operator
+//! to see to (`docs/OPERATOR_FAULTS.md`, section 10). The flag counts when all of
+//! these hold
 //! ([`ConsensusStore::check_first_start`]):
 //!
 //! * the consensus directory is the one the bundle's import wrote: no vote log
@@ -18,7 +23,7 @@
 //! * the bundle's `CommitQC` verifies and names exactly the block after the
 //!   execution layer's head P, and that block, H = P + 1, is the head the
 //!   operator gives, number and hash;
-//! * the body of H is there: with every member new nobody else can serve it;
+//! * the body of H is there: it may be that nobody else can serve it;
 //! * the floor is given, and not below the view that a timeout of the
 //!   `CommitQC`'s view leads to.
 //!
@@ -52,7 +57,7 @@ use crate::start_rules::{decide, ElHead, LogState};
 /// The bundle's `next-block.rlp` in the consensus datadir, byte for byte.
 pub const NEXT_BLOCK_FILE: &str = "cp1-next-block.rlp";
 
-/// The head all members start from, as the operator gives it: the block after
+/// The head that the chain stands at, as the operator gives it: the block after
 /// the bundle's pivot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FirstStartHead {
@@ -83,7 +88,7 @@ impl std::fmt::Display for FirstStartHead {
 /// What a start with `--consensus.first-start-head` is.
 #[derive(Debug, Clone)]
 pub enum FirstStartPlan {
-    /// The first one of a member among members that all start new.
+    /// The first one of a member, at the head that the chain stands at.
     Counts(StartPlan),
     /// The flag is ignored: the record is an ordinary member's, or it says that
     /// the member abstains.
@@ -116,7 +121,8 @@ impl FirstStartPlan {
         Some(format!(
             "--consensus.first-start-head is ignored: {why}. Highest view signed on this record: {}; vote floor given: \
              {floor}. If this directory is an older copy, or the key has signed elsewhere since, stop this member: its \
-             record counts as LOST. Otherwise remove the flag",
+             record counts as LOST. Otherwise remove the flag. A key gets it once: a further new directory of this key starts with \
+             --consensus.vote-floor alone",
             plan.evidence.signed
         ))
     }
@@ -127,7 +133,11 @@ impl FirstStartPlan {
 #[derive(Debug, thiserror::Error)]
 pub enum FirstStartError {
     /// A condition does not hold.
-    #[error("--consensus.first-start-head refused, nothing was written: {0}")]
+    #[error(
+        "--consensus.first-start-head refused, nothing was written: {0}. The flag is for a key's first start at the head that the chain stands \
+         at, and is given once for each key: a key that has signed since such a start, or one that starts when the chain has committed a block \
+         above that head, starts in a new directory with --consensus.vote-floor alone (docs/OPERATOR_FAULTS.md, section 10)"
+    )]
     Refused(String),
     /// The directory could not be read.
     #[error(transparent)]
@@ -242,7 +252,7 @@ impl ConsensusStore {
             Ok(Some(_)) => {}
             Ok(None) => {
                 return refuse(format!(
-                    "the bundle was imported without the body of block {} ({NEXT_BLOCK_FILE}): with every member new nobody can serve it",
+                    "the bundle was imported without the body of block {} ({NEXT_BLOCK_FILE}): it may be that nobody else can serve it",
                     header.number
                 ))
             }

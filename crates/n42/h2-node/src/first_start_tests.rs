@@ -115,6 +115,9 @@ fn listing(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
 fn refused(dir: &Path, start: &FirstStart<'_>, why: &str) {
     let before = listing(dir);
     let err = store(dir).check_first_start(start).expect_err("refused").to_string();
+    if err.starts_with("--consensus.first-start-head refused") {
+        assert!(err.contains("is given once for each key") && err.contains("--consensus.vote-floor alone"), "{err}");
+    }
     assert!(err.contains(why), "{why:?} is not in {err:?}");
     assert_eq!(listing(dir), before, "{why}: nothing was written");
 }
@@ -496,7 +499,7 @@ fn a_floor_above_the_record_binds_beside_the_ignored_flag() {
         assert_eq!(store(dir.path()).check_start_rules(Some(500), el).expect("starts").floor, FloorStart::Floor(500));
         let first = store(dir.path()).check_first_start(&start).expect("started");
         let warning = first.warning(Some(500)).expect("a warning");
-        for part in ["signed on this record: 100;", "vote floor given: 500.", "stop this member", "LOST"] {
+        for part in ["signed on this record: 100;", "vote floor given: 500.", "stop this member", "LOST", "A key gets it once"] {
             assert!(warning.contains(part), "{part:?} is not in {warning:?}");
         }
         write_cut::after(Some(cuts));

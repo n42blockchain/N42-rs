@@ -854,7 +854,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if start.counts_as_first()
                     && let Some(first) = first_start_head
                 {
-                    println!("first start  : all members start new from block {first}; remove --consensus.first-start-head and --consensus.vote-floor after this start");
+                    println!("first start  : this member starts new at block {first} and signs above its floor without waiting for a commit; remove --consensus.first-start-head and --consensus.vote-floor after this start");
                 }
                 for warning in start.warnings() {
                     tracing::warn!(target: "n42.h2.node", "{warning}");
@@ -1873,13 +1873,21 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             a certificate of the lock's view or a later one to take in
                             place of the file's lock
   --consensus.first-start-head <number>:<hash>
-                            profile 1, every member of the chain starting new from one
-                            snapshot bundle: the block after the bundle's pivot, the
-                            same for all. With --consensus.vote-floor the validator then
-                            signs above that floor from this start on, without waiting
-                            for a commit. Refused unless <datadir> is as the bundle's
-                            import left it, with the block's body. It counts once for
-                            each directory, not for each key: never put a copy of the
+                            profile 1, a member starting new from a snapshot bundle while
+                            the chain stands at the block after the bundle's pivot: that
+                            block. With --consensus.vote-floor the validator then signs
+                            above that floor from this start on, without waiting for a
+                            commit. Allowed on the coordinator's written word only, once
+                            every member's old directory was read and shows no
+                            certificate, vote or proposal for a block above it, the old
+                            directories of those that start new are sealed, and the
+                            members that run are fewer than a quorum. All that start new
+                            get the same block and floor. Once for each key, in whatever
+                            directory, and to nobody after the chain has committed a
+                            block above it: from then on --consensus.vote-floor alone
+                            (docs/OPERATOR_FAULTS.md, section 10). Refused unless <datadir> is as the bundle's
+                            import left it, with the block's body. The program sees this
+                            directory only, not the key's others: never put a copy of the
                             unused replay output back for a key that has started.
                             Ignored with a warning when this member has started or
                             signed here before or abstains, refused beside a record that

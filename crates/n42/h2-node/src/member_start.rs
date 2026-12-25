@@ -65,7 +65,7 @@ pub enum MemberStartError {
     /// By the handover file.
     #[error("handover: {0}")]
     Handover(#[from] HandoverError),
-    /// By the conditions of a first start of all members.
+    /// By the conditions of a first start at the head that the chain stands at.
     #[error("first start: {0}")]
     FirstStart(#[from] FirstStartError),
     /// The last commit on record does not verify: corrupt local state.
@@ -76,7 +76,7 @@ pub enum MemberStartError {
         /// Why.
         reason: String,
     },
-    /// The first start of all members without the bundle's anchor.
+    /// Such a first start without the bundle's anchor.
     #[error("first start: the bundle's anchor was not taken; nothing was signed, and this member does not run without it")]
     NoAnchor,
     /// The engine did not take the floor or the lock.

@@ -648,31 +648,49 @@ Three cases:
 | Case | Flags of the first start | The member signs |
 |---|---|---|
 | It joins a running set | `--consensus.vote-floor` | after a commit above F |
-| It starts new from a bundle at whose head the chain stands | the same, and `--consensus.first-start-head <number>:<hash>` | above F, from this start on |
+| It starts new from a bundle while fewer than a quorum run | the same, and `--consensus.first-start-head <number>:<hash>` | above F, from this start on |
 | It moves to a new directory, its old one whole and sealed | the same, and `--consensus.handover <handover.json>` | above F, once its lock's block is durable here |
 
 **While the chain stands.** `--consensus.first-start-head <number>:<hash>` is for members
 that start new while fewer than a quorum run, so that nobody makes a commit above F: all
 members, or some beside others that go on in their old directories. `<number>:<hash>` is the
-block after the bundle's pivot, the head that the chain stands at. The program sees one
-directory and cannot check the rest. All of this is shown and written down BEFORE the first
-such start:
+block after the bundle's pivot P, the one whose certificate the bundle brings. It need not be
+the last block of the chain: a bundle can only be made once P + 1 is committed, and the
+members go on until they are stopped, so those that go on normally hold commits above it, and
+the sealed directories show votes above it. The new members take these blocks over from them.
 
-- the old directory of every key was read, the running members' too. None shows a
-  certificate, a vote, a commit vote or an own proposal for a block above the head. Timeouts
-  and NewViews may be of higher views. If one directory cannot be read: no flag, stop and ask;
-- the old directory of every member that starts new is sealed for good and its process gone;
-- the members that run are fewer than a quorum, stay so until the new ones start, and have
-  committed and certified nothing above the head;
-- one F for all that start new, above everything that any key of the set may have signed;
-- the coordinator's written word names the head, F and the members (on chain 94 the owner's
-  go as well).
+Let C be the highest block that ANY old directory of the set shows as committed, or as
+certified in round 2 (a `CommitQC`). The program sees one directory and cannot check the rest.
+For some members beside others that go on, all of this is shown and written down BEFORE the
+first such start:
+
+1. The old directories of ALL keys were read, those of the members that go on too. C is P or
+   stands on P. Each member that goes on holds C with its certificate, its lock being at C or
+   above it. If any directory shows a round-1 certificate above C, a member that goes on holds
+   it too. If one directory cannot be read, or one of these does not hold: no flag, stop and ask.
+2. The members that go on are whole and up, each in its own latest directory, never in a copy,
+   and none is replaced while this phase lasts. On chain 94 these are 0 and 1, both.
+3. So few get the flag that no quorum can form without EVERY member that goes on. With seven
+   members, a quorum of five and two that go on, at most three get it (2, 3 and 4). Nobody
+   else signs: the others (5 and 6) are off, or wait with F alone.
+4. The old directory of every member that starts new is sealed for good and its process gone.
+   One F for all of them, above everything that any key of the set may have signed.
+5. The coordinator's written word names P, C, F and the members (on chain 94 the owner's go
+   covers it).
+6. The phase ends with the first commit above F that all running members hold. From then on
+   nobody gets the flag. The others (5 and 6) start after it, with F alone.
+7. If a member that goes on is lost, or one that started new loses its directory, before that
+   end: stop all and ask. The flag is not given a second time, nor to another member in place
+   of the lost one.
+
+Where ALL members start new, nobody goes on who could bring a block above P + 1: C may then not
+be above the block given, no old directory may show a certificate, a vote, a commit vote or a
+proposal for a block above it, and points 4 to 6 hold as well. Otherwise make a later bundle,
+or stop and ask.
 
 Once for each KEY: a key that has signed anything after such a start never gets the flag
 again, in no directory. Its next new directory starts with F alone and waits for a commit
-above F. And as soon as the chain has committed one block above the head, nobody gets the flag
-any more: a member that starts later has F alone. If the chain stands again before such a
-member has started: stop and ask.
+above F.
 
 The bundle has to bring that block's body (`next-block.rlp`): import it with
 `n42-init-snapshot init --all-members-new`, which refuses a bundle without it, also where

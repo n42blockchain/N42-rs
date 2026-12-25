@@ -2,17 +2,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The first start of members with new directories from one replay output, while
-//! the chain stands at its head: of all members, or of some beside others that go
-//! on in their directories.
+//! fewer than a quorum run: of all members, or of some beside others that go on in
+//! their directories and may hold commits above the output's.
 //!
 //! A floor above 0 from the operator leaves a member of a profile 1 chain
 //! abstaining until a commit above it is durable here ([`crate::start_rules`]).
 //! Where the members that run are fewer than a quorum, nobody makes that commit.
 //! `--consensus.first-start-head <number>:<hash>` says so: the member signs
 //! above its floor from this start on. A program sees one directory only. What the
-//! other members' directories show, that those that run are fewer than a quorum,
-//! and that the key gets the flag once, in whatever directory, is for the operator
-//! to see to (`docs/OPERATOR_FAULTS.md`, section 10). The flag counts when all of
+//! other members' directories show, that no quorum forms without every member that
+//! goes on, and that the key gets the flag once, in whatever directory, is for the
+//! operator to see to (`docs/OPERATOR_FAULTS.md`, section 10). The flag counts when all of
 //! these hold
 //! ([`ConsensusStore::check_first_start`]):
 //!
@@ -21,7 +21,7 @@
 //!   checkpoint, no journalled block, no safety halt, and the committed-head
 //!   marker is the bundle's;
 //! * the bundle's `CommitQC` verifies and names exactly the block after the
-//!   execution layer's head P, and that block, H = P + 1, is the head the
+//!   execution layer's head P, and that block, H = P + 1, is the one the
 //!   operator gives, number and hash;
 //! * the body of H is there: it may be that nobody else can serve it;
 //! * the floor is given, and not below the view that a timeout of the
@@ -57,8 +57,7 @@ use crate::start_rules::{decide, ElHead, LogState};
 /// The bundle's `next-block.rlp` in the consensus datadir, byte for byte.
 pub const NEXT_BLOCK_FILE: &str = "cp1-next-block.rlp";
 
-/// The head that the chain stands at, as the operator gives it: the block after
-/// the bundle's pivot.
+/// The block after the bundle's pivot, as the operator gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FirstStartHead {
     /// Its number.
@@ -88,7 +87,7 @@ impl std::fmt::Display for FirstStartHead {
 /// What a start with `--consensus.first-start-head` is.
 #[derive(Debug, Clone)]
 pub enum FirstStartPlan {
-    /// The first one of a member, at the head that the chain stands at.
+    /// The first one of a member, from the bundle's block.
     Counts(StartPlan),
     /// The flag is ignored: the record is an ordinary member's, or it says that
     /// the member abstains.
@@ -134,9 +133,9 @@ impl FirstStartPlan {
 pub enum FirstStartError {
     /// A condition does not hold.
     #[error(
-        "--consensus.first-start-head refused, nothing was written: {0}. The flag is for a key's first start at the head that the chain stands \
-         at, and is given once for each key: a key that has signed since such a start, or one that starts when the chain has committed a block \
-         above that head, starts in a new directory with --consensus.vote-floor alone (docs/OPERATOR_FAULTS.md, section 10)"
+        "--consensus.first-start-head refused, nothing was written: {0}. The flag is for a key's first start from a snapshot bundle while \
+         fewer than a quorum run, and is given once for each key: a key that has signed since such a start, or one that starts when the running \
+         members hold a commit above the floor, starts in a new directory with --consensus.vote-floor alone (docs/OPERATOR_FAULTS.md, section 10)"
     )]
     Refused(String),
     /// The directory could not be read.
@@ -211,7 +210,7 @@ impl ConsensusStore {
             return refuse(format!("{trace} shows an earlier life of this directory"));
         }
 
-        // The bundle's head is the operator's, and the one all others have.
+        // The bundle's block is the operator's, and the one of all that start new.
         let payload = match read_anchor(self.dir()) {
             Ok(Some(payload)) => payload,
             Ok(None) => return refuse("no bundle was imported into this directory: it holds no anchor CommitQC".to_owned()),

@@ -1874,18 +1874,21 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             place of the file's lock
   --consensus.first-start-head <number>:<hash>
                             profile 1, a member starting new from a snapshot bundle while
-                            the chain stands at the block after the bundle's pivot: that
-                            block. With --consensus.vote-floor the validator then signs
-                            above that floor from this start on, without waiting for a
-                            commit. Allowed on the coordinator's written word only, once
-                            every member's old directory was read and shows no
-                            certificate, vote or proposal for a block above it, the old
-                            directories of those that start new are sealed, and the
-                            members that run are fewer than a quorum. All that start new
-                            get the same block and floor. Once for each key, in whatever
-                            directory, and to nobody after the chain has committed a
-                            block above it: from then on --consensus.vote-floor alone
-                            (docs/OPERATOR_FAULTS.md, section 10). Refused unless <datadir> is as the bundle's
+                            fewer than a quorum run: the block after the bundle's pivot.
+                            With --consensus.vote-floor the validator then signs above
+                            that floor from this start on, without waiting for a commit.
+                            Allowed on the coordinator's written word only, once every
+                            member's old directory was read and the old directories of
+                            those that start new are sealed. Members that go on in their
+                            old directories may hold commits above this block: each of
+                            them has to hold the highest one that any old directory
+                            shows, and so few get this flag that no quorum forms without
+                            every one of them. All that start new get the same block and
+                            floor. Once for each key, in whatever directory, and to
+                            nobody after a commit above the floor that all running
+                            members hold: from then on --consensus.vote-floor alone. All
+                            conditions: docs/OPERATOR_FAULTS.md, section 10.
+                            Refused unless <datadir> is as the bundle's
                             import left it, with the block's body. The program sees this
                             directory only, not the key's others: never put a copy of the
                             unused replay output back for a key that has started.

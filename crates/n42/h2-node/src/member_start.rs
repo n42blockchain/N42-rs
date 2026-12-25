@@ -65,7 +65,7 @@ pub enum MemberStartError {
     /// By the handover file.
     #[error("handover: {0}")]
     Handover(#[from] HandoverError),
-    /// By the conditions of a first start at the head that the chain stands at.
+    /// By the conditions of a first start from a bundle's block.
     #[error("first start: {0}")]
     FirstStart(#[from] FirstStartError),
     /// The last commit on record does not verify: corrupt local state.

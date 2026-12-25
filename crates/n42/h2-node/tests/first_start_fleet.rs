@@ -10,6 +10,9 @@
 //! * with `--consensus.first-start-head` and the body of P + 1 the chain goes
 //!   on above the floor;
 //! * without the flag every member abstains and none signs;
+//! * three that start new with the flag beside two that go on in their old
+//!   directories, two others being off, go on as well, and with the floor alone
+//!   those three sign nothing;
 //! * members of that chain that go on and new ones that abstain under a floor
 //!   run together, and the new ones sign after a commit above it;
 //! * members that all move to new directories with their handover files go on
@@ -502,6 +505,69 @@ async fn members_that_all_get_one_later_floor_go_on() {
             views.votes.iter().chain(&views.timeouts).copied().max()
         };
         given = views.iter().filter_map(signed).max().expect("signatures") + 6;
+    }
+}
+
+/// The chain stands at P + 1. Members 0 and 1 go on in their old directories, which
+/// show nothing above that block but Timeouts. Members 2, 3 and 4 start in new ones,
+/// their old ones being sealed, and 5 and 6 are off. With the flag the five go on,
+/// on one chain, and no new member votes at or below its floor. With the floor alone
+/// the three sign nothing and nothing is committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_new_members_beside_two_that_go_on() {
+    let replay = replay();
+    for flag in [true, false] {
+        let root = tempfile::tempdir().expect("a dir");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (mut handles, mut addrs, mut views) = (Vec::new(), Vec::new(), Vec::new());
+        for index in 0..QUORUM {
+            let dir = root.path().join(format!("node{index}"));
+            let el = replay.import(&dir, true);
+            let goes_on = index < 2;
+            if goes_on {
+                let lock = replay.prepare_qc(V, replay.head.hash);
+                let log = ConsensusStore::open(&dir).expect("store").vote_log().expect("log");
+                log.record_view_entry_with_domain(V + 1, &EntryCertificate::Qc(lock.clone()), QcDomain::Vote).expect("entry");
+                log.record_commit_vote(V, &lock).expect("commit vote");
+                log.record_timeout(V + 2, &lock).expect("timeout");
+            }
+            let how = if goes_on { Start::Plain } else if flag { Start::AllNew(FLOOR) } else { Start::Given(FLOOR) };
+            let (service, addr, signed, floor) = member(&replay, index, &addrs, &dir, el, how).await.expect("starts");
+            let expected = if goes_on { FloorStart::None } else if flag { FloorStart::Floor(FLOOR) } else { FloorStart::AbstainUnder(FLOOR) };
+            assert_eq!(floor, expected, "member {index}, the flag {flag}");
+            addrs.push(addr);
+            views.push(signed);
+            handles.push(run(index, service, tx.clone()));
+        }
+        let mut commits = [0usize; QUORUM];
+        let mut chain = std::collections::BTreeMap::new();
+        let wait = Duration::from_secs(if flag { 120 } else { 15 });
+        let _ = tokio::time::timeout(wait, async {
+            while let Some((index, view, hash)) = rx.recv().await {
+                assert_eq!(*chain.entry(view).or_insert(hash), hash, "one block for each view");
+                commits[index] += usize::from(view > V);
+                if commits.iter().all(|count| *count >= 3) {
+                    return;
+                }
+            }
+        })
+        .await;
+        for handle in handles {
+            assert!(!handle.is_finished(), "a member's task ended");
+            handle.abort();
+            let _ = handle.await;
+        }
+        assert_eq!(commits.iter().all(|count| *count >= 3), flag, "commits per member {commits:?}");
+        for (index, signed) in views.iter().enumerate().skip(2) {
+            if flag {
+                assert!(first_vote(signed).is_some_and(|view| view > FLOOR), "member {index} voted at or below the floor: {signed:?}");
+            } else {
+                assert_eq!((first_view(signed), commits[index]), (None, 0), "member {index} signed: {signed:?}");
+            }
+        }
+        if !flag {
+            assert!(views[..2].iter().all(|signed| first_view(signed).is_some()), "the two that go on sign Timeouts");
+        }
     }
 }
 

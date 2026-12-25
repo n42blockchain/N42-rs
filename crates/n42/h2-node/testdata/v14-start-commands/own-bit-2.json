@@ -1,5 +1,5 @@
 {
- "schema": "n42-v14-own-bit-1",
+ "schema": "n42-v14-own-bit-2",
  "adds_to": [
   "n42-v14-own-messages-1",
   "n42-v14-own-messages-2",
@@ -9,7 +9,8 @@
   "A certificate of either round, or a TC, that verifies and has the member's own key among its signers, of a view above all that its data directory knows it signed, counts like a verified own message of that view.",
   "The own key is looked up in the validator set that the certificate was verified against.",
   "A certificate that does not verify shows nothing. One at or below what the directory knows shows nothing.",
-  "Without a floor no commit ends the wait, whatever was heard. With one, a commit above both the floor and every own message heard ends it."
+  "Without a floor no commit ends the wait, whatever was heard. With one, a commit above both the floor and every own message heard ends it.",
+  "A member that signed until it heard its own key waits for a commit above the highest of: the view heard, every view that it signed or has a floor for, the view that it is in, and every commit that it holds then. That is on disk with the wait. A commit that it had before never ends the wait."
  ],
  "steps": {
   "certificate": "the member receives a certificate of the round (prepare, commit or timeout) and view; own_bit says whether its key is among the signers. Without verifies: false the signatures are valid",
@@ -19,7 +20,7 @@
   "start_with_floor": "a restart with the floor in view",
   "then": "waits: it signs nothing. signs: it signs again. It holds after the step"
  },
- "start": "the record is lost, and the member starts with floor, or without one if floor is null",
+ "start": "without record: the record is lost, and the member starts with floor, or without one if floor is null. With record: the member has a whole record and starts without a flag; signed is the highest view of its vote, commit vote and Timeout, view the one it is in, and commit the view of its last commit, which is also its lock, without its own key",
  "vectors": [
   {
    "name": "commit_certificate_with_the_own_key_above_the_floor",
@@ -79,6 +80,52 @@
     {"do": "start_with_floor", "view": 30, "then": "waits"},
     {"do": "commit", "view": 30, "then": "waits"},
     {"do": "commit", "view": 31, "then": "signs"}
+   ]
+  },
+  {
+   "name": "certificate_below_the_view_and_the_commit_of_the_record",
+   "record": {"signed": 2, "view": 11, "commit": 10},
+   "steps": [
+    {"do": "certificate", "round": "commit", "view": 5, "own_bit": true, "then": "waits"},
+    {"do": "commit", "view": 10, "then": "waits"},
+    {"do": "commit", "view": 11, "then": "waits"},
+    {"do": "commit", "view": 12, "then": "signs"}
+   ]
+  },
+  {
+   "name": "certificate_below_the_view_and_the_commit_of_the_record_restarts",
+   "record": {"signed": 2, "view": 11, "commit": 10},
+   "steps": [
+    {"do": "certificate", "round": "commit", "view": 5, "own_bit": true, "then": "waits"},
+    {"do": "restart", "then": "waits"},
+    {"do": "commit", "view": 10, "then": "waits"},
+    {"do": "restart", "then": "waits"},
+    {"do": "commit", "view": 11, "then": "waits"},
+    {"do": "restart", "then": "waits"},
+    {"do": "commit", "view": 12, "then": "signs"}
+   ]
+  },
+  {
+   "name": "own_vote_below_the_view_and_the_commit_of_the_record",
+   "record": {"signed": 2, "view": 11, "commit": 10},
+   "steps": [
+    {"do": "own_vote", "view": 5, "then": "waits"},
+    {"do": "commit", "view": 10, "then": "waits"},
+    {"do": "commit", "view": 11, "then": "waits"},
+    {"do": "commit", "view": 12, "then": "signs"}
+   ]
+  },
+  {
+   "name": "own_vote_below_the_view_and_the_commit_of_the_record_restarts",
+   "record": {"signed": 2, "view": 11, "commit": 10},
+   "steps": [
+    {"do": "own_vote", "view": 5, "then": "waits"},
+    {"do": "restart", "then": "waits"},
+    {"do": "commit", "view": 10, "then": "waits"},
+    {"do": "restart", "then": "waits"},
+    {"do": "commit", "view": 11, "then": "waits"},
+    {"do": "restart", "then": "waits"},
+    {"do": "commit", "view": 12, "then": "signs"}
    ]
   }
  ]

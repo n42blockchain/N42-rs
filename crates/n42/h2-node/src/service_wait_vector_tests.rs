@@ -3,7 +3,7 @@
 
 //! The shared vectors on a member that waits
 //! (`testdata/v14-start-commands/start-commands-3.json`), and those on certificates
-//! with the member's own key (`own-bit-1.json`), on the service with the real store.
+//! with the member's own key (`own-bit-2.json`), on the service with the real store.
 
 use super::checks_tests::{by_gossip, genesis_qc, member, settle, tc, timeout};
 use super::own_queue_tests::flood;
@@ -169,13 +169,44 @@ async fn the_shared_vectors_on_messages_that_give_way_hold() {
     }
 }
 
-/// The cases of `own-bit-1.json`: a certificate that lists this member's key, and a
-/// member without a floor that hears its key. The checksum is that of
+/// Leaves the record of `vector` in `dir`, as a member writes it: a commit and then a
+/// Timeout in the last view signed, and the last commit. Returns the blocks by the
+/// view of their commit, those of the certificates below the last commit too.
+async fn has_a_record(dir: &std::path::Path, keys: &[BlsSecretKey], vector: &serde_json::Value) -> Vec<(u64, B256)> {
+    let record = &vector["record"];
+    let (signed, commit) = (record["signed"].as_u64().expect("a view"), record["commit"].as_u64().expect("a view"));
+    let steps = vector["steps"].as_array().expect("steps").iter();
+    let certified = steps.filter(|step| step["do"] == "certificate").filter_map(|step| step["view"].as_u64()).filter(|view| *view < commit);
+    let views: std::collections::BTreeSet<u64> = certified.chain([signed - 1, commit]).collect();
+    let (mut rig, _) = started_with(dir, keys, None).await.expect("starts");
+    rig.svc.engine.set_vote_floor(0).expect("in force");
+    let (mut chain, mut parent) = (Vec::new(), ID.genesis_hash);
+    for view in views {
+        let (hash, header, body) = block(chain.len() as u64 + 1, parent);
+        rig.svc.remember_block(hash, &header);
+        rig.svc.remember_body(hash, body);
+        rig.svc.remember_imported(hash);
+        if view == signed - 1 || view == commit {
+            commit_in(&mut rig, view, hash);
+        }
+        if view == signed - 1 {
+            rig.svc.engine.on_timeout().expect("a Timeout");
+        }
+        chain.push((view, hash));
+        parent = hash;
+    }
+    steps_for(&mut rig, Duration::from_millis(700), |_| false).await;
+    chain
+}
+
+/// The cases of `own-bit-2.json`: a certificate that lists this member's key, and a
+/// member without a floor that hears its key; a member with a record hears its key in a
+/// view below that record's. The checksum is that of
 /// `tests/v14_start_commands`.
 #[tokio::test]
 async fn the_shared_vectors_on_certificates_with_the_own_key_hold() {
     use super::own_key_tests::{certificate_of, hears, Brings};
-    let file: serde_json::Value = serde_json::from_slice(include_bytes!("../testdata/v14-start-commands/own-bit-1.json")).expect("json");
+    let file: serde_json::Value = serde_json::from_slice(include_bytes!("../testdata/v14-start-commands/own-bit-2.json")).expect("json");
     let names = [
         "commit_certificate_with_the_own_key_above_the_floor",
         "commit_certificate_without_the_own_key",
@@ -183,6 +214,10 @@ async fn the_shared_vectors_on_certificates_with_the_own_key_hold() {
         "timeout_certificate_with_the_own_key_above_the_floor",
         "no_floor_own_message_then_a_commit_above_it",
         "no_floor_own_message_then_a_restart_then_a_commit_above_it",
+        "certificate_below_the_view_and_the_commit_of_the_record",
+        "certificate_below_the_view_and_the_commit_of_the_record_restarts",
+        "own_vote_below_the_view_and_the_commit_of_the_record",
+        "own_vote_below_the_view_and_the_commit_of_the_record_restarts",
     ];
     let vectors = file["vectors"].as_array().expect("vectors");
     assert_eq!(vectors.iter().map(|vector| vector["name"].as_str().expect("a name")).collect::<Vec<_>>(), names);
@@ -190,9 +225,17 @@ async fn the_shared_vectors_on_certificates_with_the_own_key_hold() {
     let mut differences = Vec::new();
     for vector in vectors {
         let dir = tempfile::tempdir().expect("a dir");
-        let (mut rig, _) = started_with(dir.path(), &keys, vector["floor"].as_u64()).await.expect("starts");
         // The blocks by the view of their commit.
         let mut chain: Vec<(u64, B256)> = Vec::new();
+        if vector["record"].is_object() {
+            chain = has_a_record(dir.path(), &keys, vector).await;
+        }
+        let (mut rig, _) = started_with(dir.path(), &keys, vector["floor"].as_u64()).await.expect("starts");
+        if vector["record"].is_object() {
+            let engine = &rig.svc.engine;
+            let record = serde_json::json!({"signed": engine.highest_signed_view(), "view": engine.current_view(), "commit": engine.last_committed_qc().view});
+            assert_eq!((&record, engine.locked_qc().view, ended(&rig)), (&vector["record"], engine.last_committed_qc().view, true), "{}", vector["name"]);
+        }
         for (number, step) in vector["steps"].as_array().expect("steps").iter().enumerate() {
             let view = step["view"].as_u64().unwrap_or(0);
             let what = format!("{}, step {number}: {step}", vector["name"]);

@@ -26,8 +26,8 @@ const OWN_1: &[u8] = include_bytes!("../../testdata/v14-start-commands/own-messa
 const OWN_1_SHA: &str = "616cbeb42b3be464116eeb33c61d33f5c3d05e24361b138c01b3743b01d17f37";
 const OWN_2: &[u8] = include_bytes!("../../testdata/v14-start-commands/own-messages-2.json");
 const OWN_2_SHA: &str = "e72261b7b3aafc4fece767e0f44ceb25371e3e526c30207e99e6cca1f0e4128b";
-const OWN_BIT: &[u8] = include_bytes!("../../testdata/v14-start-commands/own-bit-1.json");
-const OWN_BIT_SHA: &str = "d6582a7633c28b65a9cc24446a4c22d6fbbae274332c628adb8163678c757086";
+const OWN_BIT: &[u8] = include_bytes!("../../testdata/v14-start-commands/own-bit-2.json");
+const OWN_BIT_SHA: &str = "f51a430a08cf7cef05c525134d66d268e8901a80fd48b09895a118d0b64b089c";
 
 const L: B256 = B256::repeat_byte(0x1C);
 const D: B256 = B256::repeat_byte(0x1D);

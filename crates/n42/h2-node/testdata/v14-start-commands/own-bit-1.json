@@ -1,0 +1,85 @@
+{
+ "schema": "n42-v14-own-bit-1",
+ "adds_to": [
+  "n42-v14-own-messages-1",
+  "n42-v14-own-messages-2",
+  "n42-v14-start-commands-3"
+ ],
+ "rules": [
+  "A certificate of either round, or a TC, that verifies and has the member's own key among its signers, of a view above all that its data directory knows it signed, counts like a verified own message of that view.",
+  "The own key is looked up in the validator set that the certificate was verified against.",
+  "A certificate that does not verify shows nothing. One at or below what the directory knows shows nothing.",
+  "Without a floor no commit ends the wait, whatever was heard. With one, a commit above both the floor and every own message heard ends it."
+ ],
+ "steps": {
+  "certificate": "the member receives a certificate of the round (prepare, commit or timeout) and view; own_bit says whether its key is among the signers. Without verifies: false the signatures are valid",
+  "own_vote": "the member hears its own validly signed vote of view, which it has no record of",
+  "commit": "the member receives a valid commit certificate of view without its own key, and has the block",
+  "restart": "a plain restart",
+  "start_with_floor": "a restart with the floor in view",
+  "then": "waits: it signs nothing. signs: it signs again. It holds after the step"
+ },
+ "start": "the record is lost, and the member starts with floor, or without one if floor is null",
+ "vectors": [
+  {
+   "name": "commit_certificate_with_the_own_key_above_the_floor",
+   "floor": 20,
+   "steps": [
+    {"do": "certificate", "round": "commit", "view": 26, "own_bit": true, "then": "waits"},
+    {"do": "restart", "then": "waits"},
+    {"do": "commit", "view": 26, "then": "waits"},
+    {"do": "commit", "view": 27, "then": "signs"}
+   ]
+  },
+  {
+   "name": "commit_certificate_without_the_own_key",
+   "floor": 20,
+   "steps": [
+    {"do": "certificate", "round": "commit", "view": 26, "own_bit": false, "then": "signs"}
+   ]
+  },
+  {
+   "name": "commit_certificate_that_does_not_verify",
+   "floor": 20,
+   "steps": [
+    {"do": "certificate", "round": "commit", "view": 26, "own_bit": true, "verifies": false, "then": "waits"},
+    {"do": "commit", "view": 21, "then": "signs"}
+   ]
+  },
+  {
+   "name": "timeout_certificate_with_the_own_key_above_the_floor",
+   "floor": 20,
+   "steps": [
+    {"do": "certificate", "round": "timeout", "view": 26, "own_bit": true, "then": "waits"},
+    {"do": "restart", "then": "waits"},
+    {"do": "commit", "view": 26, "then": "waits"},
+    {"do": "commit", "view": 27, "then": "signs"}
+   ]
+  },
+  {
+   "name": "no_floor_own_message_then_a_commit_above_it",
+   "floor": null,
+   "steps": [
+    {"do": "own_vote", "view": 26, "then": "waits"},
+    {"do": "commit", "view": 27, "then": "waits"},
+    {"do": "restart", "then": "waits"},
+    {"do": "start_with_floor", "view": 30, "then": "waits"},
+    {"do": "commit", "view": 30, "then": "waits"},
+    {"do": "commit", "view": 31, "then": "signs"}
+   ]
+  },
+  {
+   "name": "no_floor_own_message_then_a_restart_then_a_commit_above_it",
+   "floor": null,
+   "steps": [
+    {"do": "own_vote", "view": 26, "then": "waits"},
+    {"do": "restart", "then": "waits"},
+    {"do": "commit", "view": 27, "then": "waits"},
+    {"do": "restart", "then": "waits"},
+    {"do": "start_with_floor", "view": 30, "then": "waits"},
+    {"do": "commit", "view": 30, "then": "waits"},
+    {"do": "commit", "view": 31, "then": "signs"}
+   ]
+  }
+ ]
+}

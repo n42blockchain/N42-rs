@@ -26,6 +26,8 @@ const OWN_1: &[u8] = include_bytes!("../../testdata/v14-start-commands/own-messa
 const OWN_1_SHA: &str = "616cbeb42b3be464116eeb33c61d33f5c3d05e24361b138c01b3743b01d17f37";
 const OWN_2: &[u8] = include_bytes!("../../testdata/v14-start-commands/own-messages-2.json");
 const OWN_2_SHA: &str = "e72261b7b3aafc4fece767e0f44ceb25371e3e526c30207e99e6cca1f0e4128b";
+const OWN_BIT: &[u8] = include_bytes!("../../testdata/v14-start-commands/own-bit-1.json");
+const OWN_BIT_SHA: &str = "d6582a7633c28b65a9cc24446a4c22d6fbbae274332c628adb8163678c757086";
 
 const L: B256 = B256::repeat_byte(0x1C);
 const D: B256 = B256::repeat_byte(0x1D);
@@ -895,7 +897,7 @@ fn own_messages_for_another_block() {
     notes.end();
 }
 
-/// Every vector of the five files is read, here or where the list says.
+/// Every vector of the six files is read, here or where the list says.
 #[test]
 fn no_vector_of_the_commands_is_left_out() {
     let texts = [
@@ -905,7 +907,7 @@ fn no_vector_of_the_commands_is_left_out() {
         include_str!("../../src/service_wait_vector_tests.rs"),
     ];
     let files =
-        [(COMMANDS_1, COMMANDS_1_SHA), (COMMANDS_2, COMMANDS_2_SHA), (COMMANDS_3, COMMANDS_3_SHA), (OWN_1, OWN_1_SHA), (OWN_2, OWN_2_SHA)];
+        [(COMMANDS_1, COMMANDS_1_SHA), (COMMANDS_2, COMMANDS_2_SHA), (COMMANDS_3, COMMANDS_3_SHA), (OWN_1, OWN_1_SHA), (OWN_2, OWN_2_SHA), (OWN_BIT, OWN_BIT_SHA)];
     for (file, sha) in files {
         for vector in parse(file, sha)["vectors"].as_array().expect("vectors") {
             let name = format!("\"{}\"", vector["name"].as_str().expect("a name"));

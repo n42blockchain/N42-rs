@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The shared vectors on a member that waits
-//! (`testdata/v14-start-commands/start-commands-3.json`), on the service with the
-//! real store.
+//! (`testdata/v14-start-commands/start-commands-3.json`), and those on certificates
+//! with the member's own key (`own-bit-1.json`), on the service with the real store.
 
 use super::checks_tests::{by_gossip, genesis_qc, member, settle, tc, timeout};
 use super::own_queue_tests::flood;
@@ -167,4 +167,82 @@ async fn the_shared_vectors_on_messages_that_give_way_hold() {
         settle(&mut rig).await;
         ends_above(&mut rig, case["a_commit_above_this_view_ends_the_wait"].as_u64(), &what).await;
     }
+}
+
+/// The cases of `own-bit-1.json`: a certificate that lists this member's key, and a
+/// member without a floor that hears its key. The checksum is that of
+/// `tests/v14_start_commands`.
+#[tokio::test]
+async fn the_shared_vectors_on_certificates_with_the_own_key_hold() {
+    use super::own_key_tests::{certificate_of, hears, Brings};
+    let file: serde_json::Value = serde_json::from_slice(include_bytes!("../testdata/v14-start-commands/own-bit-1.json")).expect("json");
+    let names = [
+        "commit_certificate_with_the_own_key_above_the_floor",
+        "commit_certificate_without_the_own_key",
+        "commit_certificate_that_does_not_verify",
+        "timeout_certificate_with_the_own_key_above_the_floor",
+        "no_floor_own_message_then_a_commit_above_it",
+        "no_floor_own_message_then_a_restart_then_a_commit_above_it",
+    ];
+    let vectors = file["vectors"].as_array().expect("vectors");
+    assert_eq!(vectors.iter().map(|vector| vector["name"].as_str().expect("a name")).collect::<Vec<_>>(), names);
+    let (keys, _) = super::view_report_tests::shared_keys();
+    let mut differences = Vec::new();
+    for vector in vectors {
+        let dir = tempfile::tempdir().expect("a dir");
+        let (mut rig, _) = started_with(dir.path(), &keys, vector["floor"].as_u64()).await.expect("starts");
+        // The blocks by the view of their commit.
+        let mut chain: Vec<(u64, B256)> = Vec::new();
+        for (number, step) in vector["steps"].as_array().expect("steps").iter().enumerate() {
+            let view = step["view"].as_u64().unwrap_or(0);
+            let what = format!("{}, step {number}: {step}", vector["name"]);
+            let commits = step["do"] == "commit" || step["round"] == "commit";
+            let sound = step["verifies"] != false;
+            if commits && sound && chain.iter().all(|(at, _)| *at != view) {
+                chain.push((view, B256::ZERO));
+            }
+            let mut parent = ID.genesis_hash;
+            for (number, (_, hash)) in chain.iter_mut().enumerate() {
+                let (this, header, body) = block(number as u64 + 1, parent);
+                rig.svc.remember_block(this, &header);
+                rig.svc.remember_body(this, body);
+                rig.svc.remember_imported(this);
+                (*hash, parent) = (this, this);
+            }
+            let committed = chain.iter().find(|(at, _)| *at == view).map_or(B256::repeat_byte(0x77), |(_, hash)| *hash);
+            match step["do"].as_str().expect("a step") {
+                "certificate" => {
+                    let brings = match step["round"].as_str().expect("a round") {
+                        "commit" => Brings::Commit,
+                        "timeout" => Brings::Timeout,
+                        "prepare" => Brings::Vote,
+                        other => panic!("the round {other}"),
+                    };
+                    let signers = if step["own_bit"] == true { [0, 1, 2] } else { [1, 2, 3] };
+                    certificate_of(&mut rig, brings, signers, view, sound, committed).await;
+                }
+                "own_vote" => {
+                    let message = super::checks_tests::vote(&rig, 0, 0, view, B256::repeat_byte(0x72), None);
+                    hears(&mut rig, message).await;
+                }
+                "commit" => commit_in(&mut rig, view, committed),
+                "restart" => {
+                    drop(rig);
+                    rig = started_with(dir.path(), &keys, None).await.expect("starts").0;
+                }
+                "start_with_floor" => {
+                    drop(rig);
+                    rig = started_with(dir.path(), &keys, Some(view)).await.expect("starts").0;
+                }
+                other => panic!("the step {other}"),
+            }
+            let signs = step["then"] == "signs";
+            assert!(signs || step["then"] == "waits", "{what}");
+            steps_for(&mut rig, if signs { Duration::from_secs(10) } else { Duration::from_millis(700) }, ended).await;
+            if ended(&rig) != signs {
+                differences.push(what);
+            }
+        }
+    }
+    assert!(differences.is_empty(), "{differences:#?}");
 }

@@ -654,7 +654,7 @@ Three cases:
 **While the chain stands.** `--consensus.first-start-head <number>:<hash>` is for members
 that start new while fewer than a quorum run, so that nobody makes a commit above F: all
 members, or some beside others that go on in their old directories. `<number>:<hash>` is the
-block after the bundle's pivot P, the one whose certificate the bundle brings. It need not be
+block H = P + 1 after the bundle's pivot P, the one whose certificate the bundle brings. It need not be
 the last block of the chain: a bundle can only be made once P + 1 is committed, and the
 members go on until they are stopped, so those that go on normally hold commits above it, and
 the sealed directories show votes above it. The new members take these blocks over from them.
@@ -664,8 +664,8 @@ certified in round 2 (a `CommitQC`). The program sees one directory and cannot c
 For some members beside others that go on, all of this is shown and written down BEFORE the
 first such start:
 
-1. The old directories of ALL keys were read, those of the members that go on too. C is P or
-   stands on P. Each member that goes on holds C with its certificate, its lock being at C or
+1. The old directories of ALL keys were read, those of the members that go on too. C is H or
+   stands on H. Each member that goes on holds C with its certificate, its lock being at C or
    above it. If any directory shows a round-1 certificate above C, a member that goes on holds
    it too. If one directory cannot be read, or one of these does not hold: no flag, stop and ask.
 2. The members that go on are whole and up, each in its own latest directory, never in a copy,
@@ -675,7 +675,8 @@ first such start:
    else signs: the others are off, or wait with F alone.
 4. The old directory of every member that starts new is sealed for good and its process gone.
    One F for all of them, above everything that any key of the set may have signed.
-5. The coordinator's written word names P, C, F and the members.
+5. The coordinator's written word names H by number and hash, as it goes into the command, and
+   beside it P, C, F and the members.
 6. The phase ends with the first commit above F that all running members hold. From then on
    nobody gets the flag. The others start after it, with F alone.
 7. If a member that goes on is lost, or one that started new loses its directory, before that

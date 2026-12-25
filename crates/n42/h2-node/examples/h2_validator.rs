@@ -1362,7 +1362,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .into());
         }
-        service = service.with_header_rules(header_rules.clone()).with_void_views(void_start.is_some_and(|start| start.look == n42_h2_node::void_views::HeadLook::Holds));
+        service = service.with_header_rules(header_rules.clone()).with_void_views(void_start.map(|start| start.look));
         if let Some(channels) = mobile_gossip {
             service = service.with_mobile_gossip(channels.inbound, channels.outbound);
         }

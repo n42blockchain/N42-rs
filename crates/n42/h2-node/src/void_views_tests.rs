@@ -199,11 +199,13 @@ async fn an_uncertified_other_block_of_its_height_does_not_stop_the_start() {
     }
     let marker = Marker { hash, height: Some(H), qc: encode_h2_qc(&wire_qc(L - 1, hash)).expect("encodes") };
     let third = on_it(None);
+    let far = header(H + 2, third.hash_slow(), F, None);
     let above = header(H + 2, third.hash_slow(), L, Some((L, third.hash_slow())));
     for (what, chain, marked, fits) in [
         ("alone", vec![other.clone()], false, true),
         ("with a child", vec![other.clone(), on_it(None)], false, true),
         ("a child that certifies it", vec![other.clone(), on_it(Some((L - 1, hash)))], false, false),
+        ("a block of the range above its child", vec![other.clone(), third.clone(), far], false, false),
         ("its child certified", vec![other.clone(), third, above], false, false),
         ("a commit on record", vec![other.clone()], true, false),
         ("a long chain", long, false, false),
@@ -220,7 +222,7 @@ async fn an_uncertified_other_block_of_its_height_does_not_stop_the_start() {
             let start = check(dir.path(), first.then_some(range), &on_chain(&chain)).await;
             assert_eq!(start.is_ok(), fits, "{what}, first {first}: {start:?}");
             if let Ok(start) = start {
-                assert_eq!(start.expect("a range").look, HeadLook::NotYet, "{what}");
+                assert_eq!(start.expect("a range").look, HeadLook::LeftProposal(hash), "{what}");
             }
         }
     }

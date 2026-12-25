@@ -2996,9 +2996,16 @@ impl<E: ExecutionLayer> H2Service<E> {
 
     /// Puts `--consensus.void-views` in force on the node's own roads; the
     /// engine has it already ([`ConsensusEngine::set_void_views`]).
-    /// `head_checked`: the start found the commit certificate on the block before
-    /// the range ([`crate::void_views::HeadLook::Holds`]).
-    pub fn with_void_views(mut self, head_checked: bool) -> Self {
+    /// `look`: what the start found of the block before the range. Another block
+    /// at its height that nothing certifies is unproven: a pull starts below it.
+    pub fn with_void_views(mut self, look: Option<crate::void_views::HeadLook>) -> Self {
+        use crate::void_views::HeadLook;
+        let head_checked = look == Some(HeadLook::Holds);
+        if matches!(look, Some(HeadLook::LeftProposal(_)))
+            && let Some(gate) = self.engine.void_gate()
+        {
+            self.unproven_from = Some(gate.range().number);
+        }
         self.void = self.engine.void_gate().cloned().map(|gate| void_views::VoidRoads::new(gate, head_checked));
         self
     }
@@ -5535,6 +5542,13 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
             }
             TransportEvent::ViewReportFetched { peer, nonce, reply } => {
+                if self.void.is_some()
+                    && let Ok(body) = &reply
+                {
+                    let members = self.engine.epoch_manager().current_validator_set().len() as usize;
+                    let report = n42_h2_wire::view_report::ViewReport::decode(body);
+                    self.look_at_answered_certificate(report.and_then(|report| report.decode_cert(members)).ok());
+                }
                 let _ = self.view_reports.on_reply(&mut self.engine, peer, nonce, reply);
                 self.halt_on_found_conflict();
             }
@@ -5571,6 +5585,12 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.consensus_msgs.on_sent(peer, result.ok(), unsupported, std::time::Instant::now(), retry_after);
             }
             TransportEvent::ViewCertFetched { peer, view, reply } => {
+                if self.void.is_some()
+                    && let Ok(n42_h2_net::view_cert::ViewCertResponse::Cert(body)) = &reply
+                {
+                    let answer = n42_h2_wire::view_cert::ViewCertReply::decode(body);
+                    self.look_at_answered_certificate(answer.and_then(|answer| answer.decode_cert()).ok());
+                }
                 // The engine's outputs (ViewChanged, sync) are drained by the
                 // loop as for a gossip message.
                 if let Err(err) = self.view_certs.on_reply(&mut self.engine, peer, view, reply) {

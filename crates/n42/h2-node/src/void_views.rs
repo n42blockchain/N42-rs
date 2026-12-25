@@ -22,6 +22,7 @@ use n42_h2_consensus::{committed_head_marker, first_commit_file, header_view, He
 use n42_h2_execution::{ElError, ExecutionLayer};
 use n42_h2_net::sync_v11::commit_qc::{check_commit_qc_capped, CommitQcRequest};
 use n42_h2_primitives::consensus::{EntryCertificate, QuorumCertificate};
+use n42_h2_wire::view_report::ViewReportCert;
 use n42_h2_wire::h2_wire::{decode_h2_qc, H2Message, H2QuorumCertificate, H2TimeoutCertificate};
 
 use crate::cp1_anchor::{read_anchor, MAX_BUNDLE_ANCHOR_HEADERS};
@@ -219,9 +220,11 @@ pub enum HeadLook {
     NoCertificate,
     /// Everything here begins above it, and above the range.
     Below,
-    /// The store ends below it, or has only an uncertified proposal at its
-    /// height: only this block is taken there.
+    /// The store ends below it: only this block is taken at its height.
     NotYet,
+    /// As [`Self::NotYet`]; at its height stands this block, which nothing
+    /// certifies.
+    LeftProposal(B256),
 }
 
 impl HeadLook {
@@ -230,6 +233,10 @@ impl HeadLook {
         match self {
             Self::Below => Some(format!("void views: head {} is below this store and was not checked", range.number)),
             Self::NotYet => Some(format!("void views: head {} is not here yet", range.number)),
+            Self::LeftProposal(hash) => Some(format!(
+                "void views: head {} is not here yet; {hash:#x}, which nothing certifies, stands at its height",
+                range.number
+            )),
             Self::Holds | Self::NoCertificate => None,
         }
     }
@@ -275,7 +282,12 @@ pub fn settle_head(range: &VoidViews, layer: &LayerView, anchor: Option<&Anchor>
         }
     } else {
         match in_bundle(number) {
-            None => return Ok(HeadLook::NotYet),
+            None => {
+                return Ok(match &layer.at_head {
+                    Some(other) if left_proposal => HeadLook::LeftProposal(other.hash_slow()),
+                    _ => HeadLook::NotYet,
+                })
+            }
             Some((there, _)) if *there != hash => return wrong(*there, "the bundle"),
             Some(_) => {}
         }
@@ -325,6 +337,29 @@ pub fn refuses_packet(gate: &VoidGate, header: &N42Header) -> bool {
     let other_head = header.number == range.number && header.hash_slow() != range.hash;
     let view = void_view_of_header(range, header).or_else(|| other_head.then(|| header_view(header).unwrap_or(0)));
     gate.refuse(view).is_some()
+}
+
+/// Every quorum certificate in a message and in the TC beside it.
+pub fn certificates_of_wire<'a>(message: &'a H2Message, high_tc: Option<&'a H2TimeoutCertificate>) -> Vec<&'a H2QuorumCertificate> {
+    let mut found = match message {
+        H2Message::Proposal(m) => std::iter::once(&m.justify_qc).chain(&m.prepare_qc).collect(),
+        H2Message::Vote(m) | H2Message::CommitVote(m) => m.high_tc.iter().map(|tc| &tc.high_qc).collect(),
+        H2Message::PrepareQc(m) => vec![&m.qc],
+        H2Message::Decide(m) => vec![&m.commit_qc],
+        H2Message::Timeout(m) => std::iter::once(&m.high_qc).chain(m.high_tc.iter().map(|tc| &tc.high_qc)).collect(),
+        H2Message::NewView(m) => vec![&m.timeout_certificate.high_qc],
+    };
+    found.extend(high_tc.map(|tc| &tc.high_qc));
+    found
+}
+
+/// The quorum certificate in a certificate that a peer answered with.
+pub const fn certificate_of_answer(cert: &ViewReportCert) -> Option<&H2QuorumCertificate> {
+    match cert {
+        ViewReportCert::VoteQc(qc) | ViewReportCert::CommitQc(qc) => Some(qc),
+        ViewReportCert::Tc(tc) => Some(&tc.high_qc),
+        ViewReportCert::Jc(_) => None,
+    }
 }
 
 /// The view in the range for which a message, or the TC beside it, is refused.
@@ -378,7 +413,7 @@ pub fn held_in_range(
     if let Some(other) = layer.at_head.as_ref().filter(|header| header.number == range.number && header.hash_slow() != range.hash) {
         held.extend(of_header(format!("block {} of the execution layer's chain", other.number), other));
     }
-    if let Some(child) = &layer.child {
+    for child in layer.child.iter().chain(&layer.above) {
         held.extend(of_header(format!("block {} of the execution layer's chain", child.number), child));
     }
     if let Some(anchor) = anchor {

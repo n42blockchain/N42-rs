@@ -25,6 +25,10 @@ pub(super) const SET_ASIDE_FOR: Duration = Duration::from_secs(300);
 /// The refused block hashes remembered.
 const REMEMBERED: usize = 4096;
 
+/// How many certificates of messages on the block before the range that hold as
+/// no commit are looked at in a minute. One in a header is always looked at.
+pub(super) const TRIES_A_MINUTE: u32 = 16;
+
 /// The fatal reason of a range that does not go with the chain.
 pub const VOID_VIEWS_WRONG: &str = "void_views_wrong";
 
@@ -41,11 +45,14 @@ pub(super) struct VoidRoads {
     /// The view of the commit certificate on the block before the range was
     /// compared with the setting.
     pub(super) head_checked: Cell<bool>,
+    /// Since when, and how many certificates of messages on that block did not
+    /// hold as commits.
+    in_vain: Cell<(Option<Instant>, u32)>,
 }
 
 impl VoidRoads {
     pub(super) fn new(gate: Arc<VoidGate>, head_checked: bool) -> Self {
-        Self { gate, blocks: RefCell::default(), wrong: RefCell::default(), aside: HashMap::new(), counted: 0, head_checked: Cell::new(head_checked) }
+        Self { gate, blocks: RefCell::default(), wrong: RefCell::default(), aside: HashMap::new(), counted: 0, head_checked: Cell::new(head_checked), in_vain: Cell::default() }
     }
 }
 
@@ -127,6 +134,37 @@ impl<E: ExecutionLayer> H2Service<E> {
         })
     }
 
+    /// [`Self::shows_a_wrong_last_view`] for what anybody can send without being
+    /// asked: at most [`TRIES_A_MINUTE`] that come to nothing.
+    pub(super) fn sent_a_wrong_last_view(&self, qc: &n42_h2_wire::h2_wire::H2QuorumCertificate) -> bool {
+        let Some(void) = &self.void else { return false };
+        if void.head_checked.get() || qc.block_hash != void.gate.range().hash {
+            return false;
+        }
+        let now = Instant::now();
+        let (since, tries) = match void.in_vain.get() {
+            (Some(since), tries) if now.duration_since(since) < Duration::from_secs(60) => (since, tries),
+            _ => (now, 0),
+        };
+        if tries >= TRIES_A_MINUTE {
+            return false;
+        }
+        let wrong = self.shows_a_wrong_last_view(qc);
+        if !wrong && !void.head_checked.get() {
+            void.in_vain.set((Some(since), tries + 1));
+        }
+        wrong
+    }
+
+    /// The certificate in a peer's `view_cert/1` answer or view report.
+    pub(super) fn look_at_answered_certificate(&self, cert: Option<n42_h2_wire::view_report::ViewReportCert>) {
+        if let Some(cert) = cert
+            && let Some(qc) = crate::void_views::certificate_of_answer(&cert)
+        {
+            self.sent_a_wrong_last_view(qc);
+        }
+    }
+
     fn void_views_are_wrong(&self, detail: String) {
         if let Some(void) = &self.void {
             void.wrong.borrow_mut().get_or_insert(detail);
@@ -154,9 +192,8 @@ impl<E: ExecutionLayer> H2Service<E> {
         high_tc: Option<&n42_h2_wire::h2_wire::H2TimeoutCertificate>,
     ) -> bool {
         self.void.as_ref().is_some_and(|void| {
-            if let n42_h2_wire::h2_wire::H2Message::Decide(decide) = message
-                && self.shows_a_wrong_last_view(&decide.commit_qc)
-            {
+            let certificates = crate::void_views::certificates_of_wire(message, high_tc);
+            if certificates.into_iter().any(|qc| self.sent_a_wrong_last_view(qc)) {
                 return true;
             }
             let view = crate::void_views::void_view_of_wire(void.gate.range(), message, high_tc);

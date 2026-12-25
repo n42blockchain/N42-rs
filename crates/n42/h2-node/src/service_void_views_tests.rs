@@ -44,7 +44,7 @@ async fn rig() -> (Rig, Chains) {
     let chains = chains(&rig);
     let range = VoidViews::new(2, chains.good[1].0, L, F).expect("a range");
     rig.svc.engine.set_void_views(Arc::new(VoidGate::new(range))).expect("nothing is held");
-    rig.svc = rig.svc.with_void_views(false);
+    rig.svc = rig.svc.with_void_views(None);
     (rig, chains)
 }
 
@@ -234,8 +234,44 @@ async fn new_node(after: u64, certified: u64, head_checked: bool) -> (Rig, Block
     let child = next(&rig, &two, certified, F + 1);
     let range = VoidViews::new(2, two.0, after, F).expect("a range");
     rig.svc.engine.set_void_views(Arc::new(VoidGate::new(range))).expect("nothing is held");
-    rig.svc = rig.svc.with_void_views(head_checked);
+    rig.svc = rig.svc.with_void_views(head_checked.then_some(crate::void_views::HeadLook::Holds));
     (rig, two, child)
+}
+
+fn commit_on(rig: &Rig, view: u64, block: B256) -> n42_h2_wire::h2_wire::H2QuorumCertificate {
+    let qc = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], view, block, block);
+    n42_h2_wire::h2_wire::decode_h2_qc(&qc).expect("decodes")
+}
+
+/// A TC above the range; only its high QC is signed by a quorum.
+fn tc_with(high_qc: n42_h2_wire::h2_wire::H2QuorumCertificate) -> n42_h2_wire::h2_wire::H2TimeoutCertificate {
+    let (aggregate_signature, signers_bitmap) = (high_qc.aggregate_signature.clone(), high_qc.signers_bitmap.clone());
+    n42_h2_wire::h2_wire::H2TimeoutCertificate { view: F + 1, aggregate_signature, signers_bitmap, high_qc }
+}
+
+/// A message above the range with `qc` in the place that `road` names.
+fn carrying(rig: &Rig, road: &str, qc: n42_h2_wire::h2_wire::H2QuorumCertificate) -> H2Message {
+    use n42_h2_wire::h2_wire::{H2NewView, H2Proposal, H2Timeout, H2Vote};
+    let (view, signature, block_hash) = (F + 1, rig.keys[1].sign(b"not looked at"), B256::repeat_byte(9));
+    match road {
+        "proposal" => H2Message::Proposal(H2Proposal {
+            view,
+            block_hash,
+            justify_qc: qc,
+            proposer: 1,
+            signature,
+            prepare_qc: None,
+            tx_root_hash: B256::ZERO,
+        }),
+        "timeout" => H2Message::Timeout(H2Timeout { view, high_qc: qc, sender: 1, signature, high_tc: None }),
+        "timeout's TC" => {
+            let high_qc = commit_on(rig, F + 1, block_hash);
+            H2Message::Timeout(H2Timeout { view: F + 2, high_qc, sender: 1, signature, high_tc: Some(tc_with(qc)) })
+        }
+        "new view" => H2Message::NewView(H2NewView { view: F + 2, timeout_certificate: tc_with(qc), leader: 1, signature }),
+        "vote's TC" => H2Message::Vote(H2Vote { view: F + 2, block_hash, voter: 1, signature, high_tc: Some(tc_with(qc)) }),
+        other => panic!("{other}"),
+    }
 }
 
 /// The start had no certificate on the block before the range to compare. The
@@ -245,7 +281,7 @@ async fn new_node(after: u64, certified: u64, head_checked: bool) -> (Rig, Block
 async fn the_first_certificate_on_the_block_before_the_range_shows_a_wrong_last_view() {
     use n42_h2_net::sync_v11::commit_qc::CommitQcRequest;
     use n42_h2_wire::h2_wire::{decode_h2_qc, H2Decide};
-    let roads = ["pushed", "fetched", "gossiped", "checked", "direct", "compact", "range", "commit_qc", "commit_qc header", "highest", "highest header", "decide"];
+    let roads = ["pushed", "fetched", "gossiped", "checked", "direct", "compact", "range", "commit_qc", "commit_qc header", "highest", "highest header", "decide", "proposal", "timeout", "timeout's TC", "new view", "vote's TC", "view_cert", "view_cert TC", "view report"];
     // The block's own view is 2: the setting names 3 in the end, or 4.
     for (after, certified, wrong) in [(3, 3, false), (3, 4, true), (3, F, true), (4, 3, true)] {
         for road in roads {
@@ -278,6 +314,25 @@ async fn the_first_certificate_on_the_block_before_the_range_shows_a_wrong_last_
                     let request = RangeRequest { start: 2, count: 2, step: 1 };
                     rig.svc.pending_imports.push((peer, request, chunks(&[two.clone(), child.clone()])));
                     within(rig.svc.import_ranges(&mut events)).await;
+                }
+                "view_cert" | "view_cert TC" | "view report" => {
+                    use n42_h2_wire::view_report::{ViewReport, ViewReportCert};
+                    let commit = commit_on(&rig, certified, two.0);
+                    let cert = if road == "view_cert TC" { ViewReportCert::Tc(tc_with(commit)) } else { ViewReportCert::CommitQc(commit) };
+                    let event = if road == "view report" {
+                        let report = ViewReport::unsigned(1, F, &cert, B256::ZERO).expect("a report");
+                        TransportEvent::ViewReportFetched { peer, nonce: B256::ZERO, reply: Ok(report.encode()) }
+                    } else {
+                        let body = n42_h2_wire::view_cert::ViewCertReply::new(&cert, B256::ZERO).expect("an answer").encode();
+                        TransportEvent::ViewCertFetched { peer, view: 1, reply: Ok(n42_h2_net::view_cert::ViewCertResponse::Cert(body)) }
+                    };
+                    rig.svc.handle_transport_event(event).expect("ok");
+                }
+                "proposal" | "timeout" | "timeout's TC" | "new view" | "vote's TC" => {
+                    let commit = commit_on(&rig, certified, two.0);
+                    let message = carrying(&rig, road, commit);
+                    let envelope = H2V4Envelope { identity: ID, changes_hash: B256::ZERO, message };
+                    rig.svc.message_arrived(peer, checks::Road::Direct, envelope);
                 }
                 "decide" => {
                     let qc = header_qc(&rig.svc, &rig.keys, &[0, 1, 2], certified, two.0, two.0);
@@ -346,6 +401,48 @@ async fn a_checked_last_view_is_not_questioned_again() {
     }
 }
 
+/// Certificates that nobody signed cost a bounded number of checks when they
+/// come in messages; one in a header is looked at after that too.
+#[tokio::test]
+async fn false_certificates_in_messages_are_checked_so_many_times_a_minute() {
+    let (rig, two, child) = new_node(4, 3, false).await;
+    let mut unsigned = commit_on(&rig, 3, two.0);
+    unsigned.block_hash = B256::repeat_byte(1);
+    assert!(!rig.svc.sent_a_wrong_last_view(&unsigned), "another block's");
+    let mut unsigned = commit_on(&rig, 2, two.0);
+    unsigned.view = 3;
+    let real = commit_on(&rig, 3, two.0);
+    for _ in 1..void_views::TRIES_A_MINUTE {
+        assert!(!rig.svc.sent_a_wrong_last_view(&unsigned));
+    }
+    assert!(rig.svc.sent_a_wrong_last_view(&real), "within the bound");
+    assert!(!rig.svc.sent_a_wrong_last_view(&unsigned));
+    assert!(!rig.svc.sent_a_wrong_last_view(&real), "past it, till the minute is over");
+    rig.svc.void.as_ref().expect("set").wrong.borrow_mut().take();
+    assert!(rig.svc.void_header_refusal(&child.1).is_some());
+    assert!(rig.svc.void.as_ref().expect("set").wrong.borrow().is_some(), "the header's ends the run");
+}
+
+/// Another block stands at the height of the one before the range, and nothing
+/// certifies it: the pull starts at that height, not above it.
+#[tokio::test]
+async fn a_pull_replaces_a_left_proposal_at_the_height_of_the_block() {
+    use crate::void_views::HeadLook;
+    let mut start = Vec::new();
+    for left in [true, false] {
+        let (mut rig, chains) = rig().await;
+        let other = block_with_extra(2, chains.good[0].0, 1, Vec::new());
+        for block in [&chains.good[0], &other] {
+            rig.el.hold_block(n42_h2_execution::ChainBlock { header: block.1.clone(), transactions: Vec::new(), withdrawals: None });
+        }
+        rig.svc = rig.svc.with_void_views(left.then_some(HeadLook::LeftProposal(other.0)));
+        rig.svc.note_peer_height(PeerId::random(), 5);
+        within(rig.svc.consider_catch_up(&mut Vec::new())).await;
+        start.push(rig.svc.catch_up.as_ref().expect("a pull").next);
+    }
+    assert_eq!(start, [2, 3]);
+}
+
 /// The block before the range is itself of a later view than the last that
 /// counts.
 #[tokio::test]
@@ -360,7 +457,7 @@ async fn a_block_of_a_later_view_than_its_certificates_ends_the_run() {
 async fn without_the_setting_every_header_goes_on() {
     let mut rig = node(4, 0, None).await;
     let chains = chains(&rig);
-    rig.svc = rig.svc.with_void_views(false);
+    rig.svc = rig.svc.with_void_views(None);
     assert!(rig.svc.void.is_none());
     assert!(chains.left.iter().all(|block| rig.svc.void_header_refusal(&block.1).is_none()));
 }

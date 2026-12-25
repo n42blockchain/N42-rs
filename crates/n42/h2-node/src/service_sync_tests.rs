@@ -794,7 +794,7 @@ async fn the_default_pull_goes_past_a_peer_inside_the_void_views() {
     let mut a = default_puller(&keys, &set, &mut servers).await;
     let range = VoidViews::new(head as u64, shared[head - 1].0, head as u64, last_void).expect("a range");
     a.svc.engine.set_void_views(Arc::new(VoidGate::new(range))).expect("nothing is held");
-    a.svc = a.svc.with_void_views(false);
+    a.svc = a.svc.with_void_views(None);
     let mut events = Vec::new();
     let want = good.len() as u64 - 1;
     pump_many(&mut a, &mut servers, &mut events, 60, |_, _| false, |a, _| {

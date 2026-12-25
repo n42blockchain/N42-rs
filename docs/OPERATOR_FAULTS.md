@@ -959,7 +959,9 @@ Exit 1, nothing signed and nothing cleaned up:
 
 A block of another hash at the height of `<number>` does not stop the start when
 nothing certifies it or what follows it: a proposal that was run and never
-committed. The line then says that the head is not here yet.
+committed. The line then names it: `void views: head <number> is not here yet;
+<hash>, which nothing certifies, stands at its height`. If that line comes again
+at later starts, compare `<number>:<hash>` with the other nodes' start lines.
 
 Exit 3 with `void_views_wrong`: the block or a commit certificate on it arrived
 later and shows that `<L>` is not the view of its certificate. A node that began

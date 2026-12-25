@@ -909,6 +909,57 @@ Copy it with the directory and never delete it by hand. `the record of the first
 unreadable …` (an error at the start): report it and keep the file. Before the member
 writes a new one it moves the unreadable one to `first-commit.bin.damaged`.
 
+## 12. Void views (`--consensus.void-views`)
+
+`--consensus.void-views <number>:<hash>:<L>:<F>` names a range of views, above
+`<L>` up to and with `<F>`, that certify nothing on this chain.
+`<number>:<hash>` is the last block before the range and `<L>` the view of the
+commit certificate on it. Every node of the chain, members and followers alike,
+gets the same value.
+
+What is refused, on every road and before a signature is looked at: a quorum
+certificate of such a view; a vote or a commit vote of it; a block or a proposal
+of it and what builds on one; a message that carries such a certificate, as a
+whole. A Timeout, a NewView and a timeout certificate of such a view are taken
+when their highest quorum certificate is outside the range. A phone packet of a
+refused block is not taken, served or passed on. A refusal is not charged to the
+peer: one whose blocks are refused is left out of catch-up for five minutes.
+
+Every start says
+
+```text
+void views <L+1> to <F> after head <number>:<hash>
+```
+
+and, where it applies, `void views: head <number> is below this store and was
+not checked` or `void views: head <number> is not here yet`. While something is
+refused, once a minute:
+
+```text
+void views: refused <n> certificates or blocks of views <L+1> to <F>, the last of view <v> from <peer>
+```
+
+The first start with the flag looks for the block and its certificate in the
+execution layer's chain, the bundle and the consensus directory, then writes the
+value to `<datadir>/void-views` before the network opens. Later starts hold it
+without the flag. The vote floor in force is at least `<F>`.
+
+Exit 1, nothing signed and nothing cleaned up:
+
+| Text | What it says |
+| --- | --- |
+| `block <n> of ... is <hash>, not <hash>` | this store is on another chain than the setting names |
+| `the commit certificate on block <n> is of view <v>, not <L>` | the setting's `<L>` is wrong |
+| `no commit certificate on block <n> is here` | the block is here, what shows `<L>` is not |
+| `... is of view <v>, inside the void views ...` | the directory or the execution layer holds a certificate or a block of the range; at the first start also a vote, a commit vote or a Timeout on record, which the record does not tell apart |
+| `this directory has taken <value>` | the flag names another value than the one kept |
+| `the vote floor <n> is below the last void view` | give a floor of `<F>` or above |
+| `the members start new at block ...` | `--consensus.first-start-head` is below the block, or another one at its height |
+| `it does not read as a range of void views` | the file is damaged: keep the directory as it is and report it |
+
+Exit 3 with `void_views_wrong`: the block arrived later and shows that `<L>` is
+not the view of its certificate.
+
 ## Exit codes
 
 | Code | Meaning | Restart |
@@ -948,6 +999,7 @@ once a minute at most, and the member goes on.
 |---|---|---|
 | `n42_h2_vote_log_failures_total` | counter | Vote-log write/fsync failures since start. |
 | `n42_h2_fatal{reason}` | gauge | 1 once a fatal fault stopped the validator (`reason="vote_log"`). |
+| `n42_void_views_refused_total` | counter | Certificates and blocks refused by `--consensus.void-views`. |
 | `n42_h2_voting_halted{reason}` | gauge | 1 once the node stopped voting and keeps following (`reason="commit_invalid"`), after a restart too. |
 
 They go through the `metrics` facade; a process without an installed recorder

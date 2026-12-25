@@ -125,7 +125,7 @@ pub(super) struct Checked {
     /// `None`: the message was known to hold, only its TC was checked.
     verdict: Option<MessageVerdict>,
     /// The sender's set is known, so the verdict is on the whole message.
-    whole: bool,
+    pub(super) whole: bool,
     /// The TC beside it and whether it holds.
     high_tc: Option<(TimeoutCertificate, bool)>,
     /// No signature was looked at.
@@ -699,8 +699,10 @@ impl<E: ExecutionLayer> H2Service<E> {
             debug!(target: "n42.h2.node", %peer, ?subject, ?verdict, "a consensus message failed its check");
             self.refuse_message(arrived, GossipCheck::Forged);
         }
+        let abstaining = self.engine.vote_floor().is_abstaining();
         for copy in self.checks.under_way.remove(&id).unwrap_or_default() {
-            if whole {
+            // The TC beside a copy is its own, and a floor has to cover it.
+            if whole || (abstaining && copy.high_tc.is_some()) {
                 self.route_message(copy);
             } else {
                 self.give_back(copy);

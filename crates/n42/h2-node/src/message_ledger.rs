@@ -129,7 +129,8 @@ pub(crate) fn subject_of(message: &H2Message) -> (Subject, B256, Rank) {
 
 #[derive(Debug, Default, Clone, Copy)]
 struct Verdict {
-    holds: bool,
+    /// `None` for one of which only the certificates could be checked.
+    holds: Option<bool>,
     /// Sent on by gossip.
     sent_on: bool,
     /// When the engine was last given it.
@@ -217,14 +218,14 @@ pub(crate) struct Ledger {
 impl Ledger {
     /// The verdict on these bytes, if they were checked.
     pub(crate) fn verdict(&self, id: &B256) -> Option<bool> {
-        self.verdicts.map.get(id).map(|verdict| verdict.holds)
+        self.verdicts.map.get(id).and_then(|verdict| verdict.holds)
     }
 
     /// Keeps the verdict on a message; one that holds with its signed part.
     /// `lock`: before the message is used.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn note(&mut self, id: B256, subject: Subject, block: B256, rank: Rank, justify: B256, lock: u64, holds: bool) {
-        self.verdicts.entry(id).holds = holds;
+        self.verdicts.entry(id).holds = Some(holds);
         if !holds {
             return;
         }
@@ -303,7 +304,7 @@ impl Ledger {
         let verdict = self.verdicts.entry(id);
         let held = self.held.entry(subject);
         let Some(part) = held.signed.iter_mut().find(|part| part.block == block) else { return false };
-        if !verdict.holds || verdict.sent_on {
+        if verdict.holds != Some(true) || verdict.sent_on {
             return false;
         }
         if !part.may_go(&subject, rank, &justify) {

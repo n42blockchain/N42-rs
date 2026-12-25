@@ -17,6 +17,7 @@ use parking_lot::RwLock;
 
 use super::header::unmarshal_header;
 use super::stream::StreamPacket;
+use n42_header::N42Header;
 
 /// Default `packet_window`.
 pub const DEFAULT_PACKET_WINDOW: u64 = 256;
@@ -37,6 +38,9 @@ pub enum PacketValidationError {
     /// The header does not hash to the packet's block hash.
     #[error("mobileverify: packet block hash does not match its header")]
     HashMismatch,
+    /// The node does not take this block ([`PacketCache::refuse_headers`]).
+    #[error("mobileverify: the node does not take block {0}")]
+    Refused(u64),
     /// The number is outside the local head's window.
     #[error("mobileverify: packet number {number} outside the local head window (head {head})")]
     OutsideWindow {
@@ -50,12 +54,31 @@ pub enum PacketValidationError {
 /// Decodes `data`, decodes its header and checks that the header hashes to
 /// the packet's block hash (gov5 `ValidatePacketBytes`). Returns `(hash, number)`.
 pub fn validate_packet_bytes(data: &[u8]) -> Result<(B256, u64), PacketValidationError> {
+    let (hash, header) = packet_header(data)?;
+    Ok((hash, header.number))
+}
+
+/// The header of an encoded packet, which hashes to the packet's block hash.
+fn packet_header(data: &[u8]) -> Result<(B256, N42Header), PacketValidationError> {
     let pkt = StreamPacket::decode(data)?;
     let header = unmarshal_header(&pkt.header)?;
     if header.hash_slow() != pkt.block_hash {
         return Err(PacketValidationError::HashMismatch);
     }
-    Ok((pkt.block_hash, header.number))
+    Ok((pkt.block_hash, header))
+}
+
+/// Whether a packet of this header is refused.
+pub type RefusesHeader = std::sync::Arc<dyn Fn(&N42Header) -> bool + Send + Sync>;
+
+/// The check the node put in front of the cache, if any.
+#[derive(Default)]
+struct HeaderCheck(std::sync::OnceLock<RefusesHeader>);
+
+impl std::fmt::Debug for HeaderCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HeaderCheck").field(&self.0.get().is_some()).finish()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -70,6 +93,7 @@ struct Inner {
 pub struct PacketCache {
     window: u64,
     inner: RwLock<Inner>,
+    check: HeaderCheck,
 }
 
 impl Default for PacketCache {
@@ -81,7 +105,22 @@ impl Default for PacketCache {
 impl PacketCache {
     /// A cache for blocks within `window` of the highest seen (0 means 256).
     pub fn new(window: u64) -> Self {
-        Self { window: if window == 0 { DEFAULT_PACKET_WINDOW } else { window }, inner: RwLock::default() }
+        Self { window: if window == 0 { DEFAULT_PACKET_WINDOW } else { window }, inner: RwLock::default(), check: HeaderCheck::default() }
+    }
+
+    /// Refuses packets by their header from now on, whoever brings them. Set
+    /// once.
+    pub fn refuse_headers(&self, check: RefusesHeader) {
+        let _ = self.check.0.set(check);
+    }
+
+    /// [`validate_packet_bytes`], and the node's own look at the header.
+    pub fn check_packet(&self, data: &[u8]) -> Result<(B256, u64), PacketValidationError> {
+        let (hash, header) = packet_header(data)?;
+        if self.check.0.get().is_some_and(|refuses| refuses(&header)) {
+            return Err(PacketValidationError::Refused(header.number));
+        }
+        Ok((hash, header.number))
     }
 
     /// The window in blocks.
@@ -172,7 +211,7 @@ impl PacketCache {
         data: Bytes,
         head: Option<u64>,
     ) -> Result<(B256, u64, bool), PacketValidationError> {
-        let (hash, number) = validate_packet_bytes(&data)?;
+        let (hash, number) = self.check_packet(&data)?;
         if !self.accepts_peer_number(number, head) {
             return Err(PacketValidationError::OutsideWindow { number, head: head.unwrap_or(0) });
         }

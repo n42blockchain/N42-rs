@@ -75,7 +75,7 @@ use crate::cohort::{ALARMS_SERVED, AlarmBuffer, CohortCoordinator, HeadSource};
 use crate::deadline_io::{DeadlineIo, Deadlines};
 use crate::error::MobileVerifyError;
 use crate::gojson::{self, Obj};
-use crate::packet::{PacketCache, validate_packet_bytes};
+use crate::packet::PacketCache;
 use crate::pow::{MAX_POW_BITS, verify_pow};
 use crate::receipt::{ReceiptRequestError, parse_receipt_request};
 use crate::registry::Registry;
@@ -472,7 +472,7 @@ impl Service {
         let Some(body) = read_body(req.into_body(), self.cfg.ingest_limit).await else {
             return error(StatusCode::PAYLOAD_TOO_LARGE, "packet body unreadable or too large");
         };
-        match validate_packet_bytes(&body) {
+        match self.packets.check_packet(&body) {
             Ok((hash, number)) => {
                 let new = self.packets.put(hash, number, body.clone());
                 debug!(target: "mobileverify", %hash, number, new, "ingested packet");

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use super::profile1_tests::{engine, follower_of, key, outputs, propose, timeout, Keys};
 use super::*;
-use crate::protocol::own_key::{HandedRange, OwnKeyRecord, OwnKeyState, OwnKind, OwnMessage};
+use crate::protocol::own_key::{HandedRange, OnRecord, OwnKeyRecord, OwnKeyState, OwnKind, OwnMessage};
 use crate::protocol::vote_floor::VoteFloor;
 use crate::{ValidatorInfo, VoteRules};
 use alloy_primitives::Address;
@@ -164,6 +164,223 @@ fn what_a_member_sent_itself_shows_nothing() {
     assert_eq!(kinds.iter().map(String::as_str).collect::<Vec<_>>(), expected);
 }
 
+/// Entry into `view` by a certificate, without a signature of this member.
+fn enter(e: &mut ConsensusEngine, view: u64) {
+    e.round_state.advance_view(view);
+    assert_eq!(e.current_view(), view);
+}
+
+/// Entry into `view` by the Timeouts of the others.
+fn enter_by_timeouts(e: &mut ConsensusEngine, sks: &Keys, me: u32, view: u64) {
+    for sender in (0..4).filter(|sender| *sender != me) {
+        let _ = e.process_event(timeout(e, sks, view - 1, sender, QuorumCertificate::genesis()));
+    }
+    assert_eq!(e.current_view(), view);
+}
+
+/// A certificate of `view` for `kind` that this member's key and two others have
+/// signed.
+fn certificate_with(e: &ConsensusEngine, sks: &Keys, me: u32, kind: OwnKind, view: u64) -> (n42_h2_primitives::bls::BlsSignature, bitvec::vec::BitVec<u8, bitvec::order::Msb0>) {
+    let block = B256::repeat_byte(0xA1);
+    let bytes = match kind {
+        OwnKind::Timeout => e.signing_profile.timeout_message(view),
+        OwnKind::CommitVote => e.signing_profile.commit_message(view, block, B256::ZERO),
+        _ => e.signing_profile.vote_message(view, block),
+    };
+    let signers: Vec<u32> = std::iter::once(me).chain((0..4).filter(|sender| *sender != me)).take(3).collect();
+    let signatures: Vec<_> = signers.iter().map(|i| e.signing_profile.sign(&sks[*i as usize], &bytes)).collect();
+    let aggregate = n42_h2_primitives::bls::AggregateSignature::aggregate(&signatures.iter().collect::<Vec<_>>()).expect("aggregate");
+    (aggregate, (0..4).map(|i| signers.contains(&i)).collect())
+}
+
+/// Every way in which `view` comes back as one that this key has signed in.
+fn shows(e: &mut ConsensusEngine, sks: &Keys, me: u32, kind: OwnKind, view: u64, certificate: bool) {
+    let block = B256::repeat_byte(0xA1);
+    if !certificate {
+        let message = match (kind, vote_of(e, sks, me, view, block)) {
+            (OwnKind::Timeout, _) => timeout_of(e, sks, me, view, QuorumCertificate::genesis()),
+            (OwnKind::NewView, _) => new_view_of(e, sks, me, view),
+            (OwnKind::CommitVote, ConsensusMessage::Vote(Vote { view, block_hash, voter, .. })) => {
+                let signature = e.signing_profile.sign(&sks[me as usize], &e.signing_profile.commit_message(view, block, B256::ZERO));
+                ConsensusMessage::CommitVote(CommitVote { view, block_hash, voter, signature })
+            }
+            (_, vote) => vote,
+        };
+        return e.note_shown(&message, None);
+    }
+    let (aggregate_signature, signers) = certificate_with(e, sks, me, kind, view);
+    if kind == OwnKind::Timeout {
+        return e.note_own_timeouts(&TimeoutCertificate { view, aggregate_signature, signers, high_qc: QuorumCertificate::genesis() });
+    }
+    let commit_qc = QuorumCertificate { view, block_hash: block, aggregate_signature, signers };
+    if kind == OwnKind::Vote {
+        return e.note_own_quorum(&commit_qc);
+    }
+    let decide = n42_h2_primitives::consensus::Decide { view, block_hash: block, commit_qc, validator_changes_hash: B256::ZERO };
+    e.note_shown(&ConsensusMessage::Decide(decide), None);
+}
+
+/// A signature of this key in a view above every mark of a signature here, and at or
+/// below the view that this member has entered: it waits for a commit above that
+/// view, and signs nothing until then. Marks and the floor in force cover the
+/// views up to them.
+#[test]
+fn a_signature_above_the_marks_counts_below_the_view_entered() {
+    let me = follower_of(&[1]);
+    for (floor, on_record) in [(None, 1), (Some(0), 1), (Some(4), 4)] {
+        for kind in [OwnKind::Vote, OwnKind::CommitVote, OwnKind::Timeout] {
+            for certificate in [false, true] {
+                for view in [on_record + 1, 9] {
+                    let what = format!("{floor:?} {kind:?} {certificate} {view}");
+                    let (mut e, sks, mut rx, log) = watching(me);
+                    votes_in_view_1(&mut e, &sks);
+                    if let Some(floor) = floor {
+                        e.set_vote_floor(floor).expect("in force");
+                    }
+                    enter(&mut e, 9);
+                    let _ = sent(&mut rx);
+                    assert_eq!(e.highest_signed_view(), 1);
+                    shows(&mut e, &sks, me, kind, on_record, certificate);
+                    assert_eq!((log.state(), e.vote_floor().is_abstaining()), (None, false), "{what}: on record");
+                    shows(&mut e, &sks, me, kind, view, certificate);
+                    assert_eq!((log.state(), counted(&log)), (Some((OwnKeyState::Waits, 9)), Some(true)), "{what}");
+                    assert_eq!((e.vote_floor(), e.collected_floor()), (&VoteFloor::Given(9), Some(9)), "{what}");
+                    let _ = e.on_timeout();
+                    assert!(sent(&mut rx).is_empty(), "{what}: nothing is signed");
+                    // Once it has come back the next one above its marks halts it.
+                    e.own_key_came_back().expect("written");
+                    *e.round_state.vote_floor_mut() = VoteFloor::At(10);
+                    enter(&mut e, 15);
+                    shows(&mut e, &sks, me, kind, 10, certificate);
+                    assert_eq!(log.state(), Some((OwnKeyState::CameBack, 9)), "{what}");
+                    shows(&mut e, &sks, me, kind, 11, certificate);
+                    assert_eq!(log.state(), Some((OwnKeyState::SecondSigner, 11)), "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// An own NewView of a view above the marks that this member has entered shows
+/// nothing, while it signs and while it is halted; one of a later view counts.
+#[test]
+fn an_own_new_view_of_a_view_entered_shows_nothing() {
+    let me = follower_of(&[1]);
+    for halted in [false, true] {
+        for floor in [None, Some(3)] {
+            let (mut e, sks, _rx, log) = watching(me);
+            votes_in_view_1(&mut e, &sks);
+            if let Some(floor) = floor {
+                e.set_vote_floor(floor).expect("in force");
+            }
+            enter(&mut e, 9);
+            if halted {
+                e.listen_while_halted(None);
+                e.halt_voting("commit_invalid");
+                enter(&mut e, 20);
+            }
+            for view in [5, 9] {
+                shows(&mut e, &sks, me, OwnKind::NewView, view, false);
+                assert_eq!(log.state(), None, "{halted} {floor:?} {view}");
+            }
+            let base = e.own_key_news_above();
+            assert_eq!(base.map(|base| (base.covers(OwnKind::NewView), base.covers(OwnKind::Vote))), Some((e.current_view(), floor.unwrap_or(1))));
+            let later = e.current_view() + 1;
+            shows(&mut e, &sks, me, OwnKind::NewView, later, false);
+            assert_eq!(log.state(), Some((OwnKeyState::Waits, later)), "{halted} {floor:?}");
+        }
+    }
+}
+
+/// Under a floor that came from view reports every view entered is on record, until
+/// an operator raises it. A given one has no such views, also where it was raised by
+/// reports.
+#[test]
+fn a_floor_from_reports_covers_the_views_entered() {
+    let me = follower_of(&[1]);
+    for (name, wide) in [("ended", true), ("kept", true), ("raised by reports", true), ("raised", false), ("given", false), ("given, then reports", false)] {
+        let (mut e, sks, _rx, log) = watching(me);
+        match name {
+            "ended" | "given" => {
+                *e.round_state.vote_floor_mut() = if wide { VoteFloor::Collected(4) } else { VoteFloor::Given(4) };
+                e.settle_for_test(4);
+            }
+            "given, then reports" => {
+                e.set_vote_floor(4).expect("in force");
+                e.take_collected_floor(5).expect("raised");
+            }
+            _ => {
+                e.note_floor_from_reports(4);
+                e.set_vote_floor(if name == "raised" { 5 } else { 4 }).expect("in force");
+                if name == "raised by reports" {
+                    e.take_collected_floor(5).expect("raised");
+                }
+            }
+        }
+        enter(&mut e, 9);
+        for certificate in [false, true] {
+            shows(&mut e, &sks, me, OwnKind::Vote, 9, certificate);
+            assert_eq!(log.state(), (!wide).then_some((OwnKeyState::Waits, 9)), "{name}");
+        }
+        if wide {
+            shows(&mut e, &sks, me, OwnKind::Vote, 10, false);
+            assert_eq!(log.state(), Some((OwnKeyState::Waits, 10)), "{name}");
+        }
+    }
+}
+
+/// Whatever a member has signed shows nothing when it comes back later: after the
+/// views have passed, in the certificates made of it, and in the next run, which has
+/// the marks alone.
+#[test]
+fn what_a_member_signed_shows_nothing_later() {
+    for me in 0..4 {
+        let (mut e, sks, mut rx, log) = watching(me);
+        let mut out = Vec::new();
+        if e.leader_index_for_view(1) == me {
+            let block = B256::repeat_byte(0xA1);
+            e.remember_test_block(block, B256::ZERO, 1);
+            e.process_event(ConsensusEvent::BlockReady(block, None)).expect("the block");
+        } else {
+            votes_in_view_1(&mut e, &sks);
+        }
+        for view in 1..6 {
+            e.on_timeout().expect("the timer");
+            enter_by_timeouts(&mut e, &sks, me, view + 1);
+            e.on_timeout().expect("the timer");
+            out.extend(sent(&mut rx));
+        }
+        // In a view that it has not signed in.
+        enter(&mut e, 12);
+        out.extend(sent(&mut rx));
+        let marks = (e.round_state.last_voted_view(), e.round_state.last_commit_voted_view());
+        let next = {
+            let (tx, _) = mpsc::channel(1024);
+            let mut next = ConsensusEngine::with_recovered_state_and_vote_log(
+                me, sks[me as usize].clone(), e.epoch_manager.clone(), 60_000, 120_000, tx, 12, QuorumCertificate::genesis(), QuorumCertificate::genesis(),
+                0, marks.0, marks.1, log.clone(),
+            );
+            next.enable_h2_v4_signing(H2V4ChainIdentity { chain_id: 1144, genesis_hash: B256::repeat_byte(0x44) });
+            next.set_vote_rules(VoteRules::PROFILE1);
+            next.watch_own_key(None, None);
+            next
+        };
+        for mut run in [e, next] {
+            for message in &out {
+                run.note_shown(message, None);
+                if let Some((kind, view)) = match message {
+                    ConsensusMessage::Vote(m) => Some((OwnKind::Vote, m.view)),
+                    ConsensusMessage::Timeout(m) => Some((OwnKind::Timeout, m.view)),
+                    _ => None,
+                } {
+                    shows(&mut run, &sks, me, kind, view, true);
+                }
+                assert_eq!((log.state(), run.vote_floor()), (None, &VoteFloor::Off), "{me}: {message:?}");
+            }
+        }
+    }
+}
+
 /// Two blocks of one view under one key: both messages are kept, and nothing is
 /// signed any more, not even a Timeout.
 #[test]
@@ -272,7 +489,7 @@ fn a_halted_member_listens_from_where_it_halted() {
         e.note_own_signature(OwnKind::Vote, 1, block);
         if started_halted {
             e.abstain_without_floor();
-            e.listen_while_halted(Some(3));
+            e.listen_while_halted(Some(OnRecord { signed: 3, entered: 3 }));
         } else {
             e.set_vote_floor(3).expect("in force");
             e.listen_while_halted(None);
@@ -285,7 +502,7 @@ fn a_halted_member_listens_from_where_it_halted() {
         }
         assert_eq!(e.current_view(), 9, "it follows on");
         // A later base changes nothing.
-        e.listen_while_halted(Some(100));
+        e.listen_while_halted(Some(OnRecord { signed: 100, entered: 100 }));
         e.listen_while_halted(None);
         e.note_shown(&vote_of(&e, &sks, me, 3, block), None);
         assert_eq!(log.state(), None, "on record when it halted");
@@ -690,10 +907,9 @@ fn own_timeouts_below_the_floor_show_nothing() {
             }
         }
         assert_eq!(e.current_view(), 32);
-        // Entered: signed in by its leader alone, whose NewView it is.
+        // Entered, and no Timeout signed in it.
         e.note_shown(&timeout_of(&e, &sks, me, 32, QuorumCertificate::genesis()), None);
-        let leads = e.leader_index_for_view(32) == me;
-        assert_eq!(log.state(), (!leads).then_some((OwnKeyState::Waits, 32)), "{me}");
+        assert_eq!(log.state(), Some((OwnKeyState::Waits, 32)), "{me}");
     }
     assert_eq!(kinds.into_iter().collect::<Vec<_>>(), ["NewView", "Timeout"]);
 }
@@ -715,7 +931,7 @@ fn a_halted_member_hears_a_message_between_the_file_and_its_floor() {
             e.note_handed_range(HANDED);
             if started_halted {
                 e.abstain_without_floor();
-                e.listen_while_halted(Some(40));
+                e.listen_while_halted(Some(OnRecord { signed: 40, entered: 40 }));
             } else {
                 e.set_vote_floor(40).expect("in force");
                 e.listen_while_halted(None);
@@ -802,19 +1018,26 @@ fn one_that_counted_counts_on() {
     assert_eq!((log.state(), counted(&log)), (Some((OwnKeyState::Waits, 25)), Some(true)));
 }
 
-/// The commit on record counts for what an old message is, also where the member
-/// is in no view above it.
+/// The commit on record counts for what an old message is under a floor from view
+/// reports, also where the member is in no view above it. Under another floor the
+/// wait is for a commit above it.
 #[test]
 fn a_message_up_to_the_last_commit_is_an_old_one() {
     let me = follower_of(&[1]);
-    let (mut e, sks, _rx, log) = watching(me);
-    e.set_vote_floor(3).expect("in force");
-    e.round_state.commit(QuorumCertificate { view: 50, ..QuorumCertificate::genesis() });
-    assert!(e.current_view() < 50);
-    e.note_shown(&vote_of(&e, &sks, me, 50, B256::repeat_byte(0xB0)), None);
-    assert_eq!((log.state(), e.vote_floor()), (None, &VoteFloor::At(3)));
-    e.note_shown(&vote_of(&e, &sks, me, 51, B256::repeat_byte(0xB0)), None);
-    assert_eq!(log.state(), Some((OwnKeyState::Waits, 51)));
+    for from_reports in [true, false] {
+        let (mut e, sks, _rx, log) = watching(me);
+        if from_reports {
+            e.note_floor_from_reports(3);
+        }
+        e.set_vote_floor(3).expect("in force");
+        e.round_state.commit(QuorumCertificate { view: 50, ..QuorumCertificate::genesis() });
+        assert!(e.current_view() < 50);
+        e.note_shown(&vote_of(&e, &sks, me, 40, B256::repeat_byte(0xB0)), None);
+        let expected = if from_reports { (None, &VoteFloor::At(3)) } else { (Some((OwnKeyState::Waits, 50)), &VoteFloor::Given(50)) };
+        assert_eq!((log.state(), e.vote_floor()), expected);
+        e.note_shown(&vote_of(&e, &sks, me, 51, B256::repeat_byte(0xB0)), None);
+        assert_eq!(log.state(), Some((OwnKeyState::Waits, 51)));
+    }
 }
 
 /// Until the lock's block ends the wait the views of a handover file have no
@@ -825,7 +1048,7 @@ fn before_the_end_the_views_of_the_file_are_open() {
     let (mut e, sks, _rx, log) = watching(me);
     e.note_handed_range(HandedRange { signed_up_to: 20, up_to: None });
     e.abstain_without_floor();
-    e.listen_while_halted(Some(40));
+    e.listen_while_halted(Some(OnRecord { signed: 40, entered: 40 }));
     e.note_shown(&vote_of(&e, &sks, me, 20, B256::repeat_byte(0xB0)), None);
     assert_eq!(log.state(), None);
     e.note_shown(&vote_of(&e, &sks, me, 30, B256::repeat_byte(0xB0)), None);

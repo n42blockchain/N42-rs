@@ -29,11 +29,16 @@
 //! and kind (after a restart, or in a new directory) an old message of the key
 //! says nothing new.
 //!
-//! A view on record is one signed in or entered, the last one heard, or one not
-//! above the last commit. While the member abstains under
-//! a floor it is one signed in, or not above the floor. While it has no floor
-//! yet its earlier life is all it can hear of: such a message raises the least
-//! floor, on the disk too, and is not counted.
+//! On record is every view up to the highest one signed in, by the marks of votes,
+//! commit votes, own proposals and seals, and Timeouts, up to the last one heard,
+//! and up to the floor in force. A view that was only entered is on record for a
+//! NewView alone, which has no mark of its own ([`OnRecord`]). Under a floor that
+//! was collected from view reports every view entered, and every one up to the
+//! last commit, is on record for all kinds. A member that signs waits above all of
+//! these. While it abstains under
+//! a floor, a view on record is one signed in, or not above the floor. While it has
+//! no floor yet its earlier life is all it can hear of: such a message raises the
+//! least floor, on the disk too, and is not counted.
 //!
 //! A handover file names how far the key had signed when its member left the old
 //! directory ([`HandedRange`]). The floor in force when the handed lock's block ends
@@ -48,8 +53,7 @@
 //! judged like one above everything on record, and the commit then has to be above
 //! that. A Timeout or a NewView may be this member's own there, since no floor bars
 //! them: a Timeout counts above the highest view signed in, a NewView above the view
-//! entered. Of an own NewView only the view entered is on record, so the last view
-//! up to it that this member leads is taken for one it signed in. This ends with the
+//! entered. This ends with the
 //! first message that is counted ([`OwnKeyRecord::counted`], in the same write): the
 //! commit that the member then waits for brings a lock above the floor, so what
 //! comes from between the two later on is old, and the floor counts like any other.
@@ -203,6 +207,26 @@ impl HandedRange {
     }
 }
 
+/// What a member that signs, or signed until it was halted, has on record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnRecord {
+    /// The highest view signed in or heard of, or the floor in force where that is
+    /// higher.
+    pub signed: ViewNumber,
+    /// The highest view, one that was only entered included.
+    pub entered: ViewNumber,
+}
+
+impl OnRecord {
+    /// The view above which a message of `kind` is news.
+    pub const fn covers(&self, kind: OwnKind) -> ViewNumber {
+        match kind {
+            OwnKind::NewView => self.entered,
+            OwnKind::Proposal | OwnKind::Vote | OwnKind::CommitVote | OwnKind::Timeout => self.signed,
+        }
+    }
+}
+
 /// The engine's part.
 #[derive(Debug, Default)]
 pub(super) struct OwnKey {
@@ -219,7 +243,9 @@ pub(super) struct OwnKey {
     /// The views of the start with a handover file, over every later start.
     handed: Option<HandedRange>,
     /// What was on record when a member that signed was halted, or `None`.
-    halted_from: Option<ViewNumber>,
+    halted_from: Option<OnRecord>,
+    /// The last floor that came from view reports, with the commit above it.
+    collected: Option<ViewNumber>,
     /// What this process signed, by view and kind.
     signed: BTreeMap<(ViewNumber, OwnKind), B256>,
     /// The least floor by what was heard without a floor, and the one of it that
@@ -303,16 +329,24 @@ impl ConsensusEngine {
         self.entry.own_key.handed = Some(handed);
     }
 
+    /// Tells this node that the floor its record holds came from view reports.
+    /// Beside [`Self::watch_own_key`], at every start of the directory.
+    pub const fn note_floor_from_reports(&mut self, floor: ViewNumber) {
+        self.entry.own_key.collected = Some(floor);
+    }
+
+    /// Whether the floor in force came from view reports. One that an operator has
+    /// raised since did not.
+    pub(super) fn floor_is_from_reports(&self) -> bool {
+        matches!(*self.vote_floor(), VoteFloor::At(floor) if self.entry.own_key.collected == Some(floor))
+    }
+
     /// Goes on looking at messages of its own key while this member is halted and
     /// only follows. A message then has to be above `base`, or above what is on
     /// record now where none is given and the member signed until now; one that
     /// waits or abstains goes on by its floor. The first call decides.
-    pub fn listen_while_halted(&mut self, base: Option<ViewNumber>) {
-        let base = base.or_else(|| match *self.vote_floor() {
-            VoteFloor::Off => Some(self.entered_on_record()),
-            VoteFloor::At(floor) => Some(self.entered_on_record().max(floor)),
-            VoteFloor::Abstaining | VoteFloor::Collected(_) | VoteFloor::Given(_) | VoteFloor::Handed(_) => None,
-        });
+    pub fn listen_while_halted(&mut self, base: Option<OnRecord>) {
+        let base = base.or_else(|| self.on_record_while_signing());
         let own = &mut self.entry.own_key;
         own.halted_from = own.halted_from.or(base);
     }
@@ -328,11 +362,16 @@ impl ConsensusEngine {
         self.signed_on_record().max(self.current_view()).max(self.journalled_enter()).max(self.last_committed_qc().view)
     }
 
-    /// The last view up to `view` that this member leads, 0 for none in one round
-    /// of leaders.
-    fn led_up_to(&self, view: ViewNumber) -> ViewNumber {
-        let round = self.leader_tenure.saturating_mul(self.validator_set_for_view(view).len() as u64);
-        (view.saturating_sub(round)..=view).rev().find(|view| self.is_leader_for_view(*view)).unwrap_or(0)
+    /// What a member that signs has on record; `None` for one that does not sign.
+    fn on_record_while_signing(&self) -> Option<OnRecord> {
+        let floor = match *self.vote_floor() {
+            VoteFloor::Off => 0,
+            VoteFloor::At(floor) => floor,
+            VoteFloor::Abstaining | VoteFloor::Collected(_) | VoteFloor::Given(_) | VoteFloor::Handed(_) => return None,
+        };
+        let entered = self.entered_on_record().max(floor);
+        let signed = if self.floor_is_from_reports() { entered } else { self.signed_on_record().max(floor) };
+        Some(OnRecord { signed, entered })
     }
 
     /// The record of the own key's messages from elsewhere.
@@ -527,13 +566,11 @@ impl ConsensusEngine {
     /// The view above which a message of this key, or a certificate that lists
     /// it, is news to a member that signs or that waits under an operator's
     /// floor; `None` for any other member.
-    pub fn own_key_news_above(&self) -> Option<ViewNumber> {
-        let own = &self.entry.own_key;
-        match *self.vote_floor() {
-            VoteFloor::Off => own.watched.then(|| self.entered_on_record()),
-            VoteFloor::At(floor) => own.watched.then(|| self.entered_on_record().max(floor)),
-            _ => self.own_message_counts_above(),
+    pub fn own_key_news_above(&self) -> Option<OnRecord> {
+        if let Some(on_record) = self.on_record_while_signing() {
+            return self.entry.own_key.watched.then_some(on_record);
         }
+        self.own_message_counts_above().map(|above| OnRecord { signed: above, entered: above })
     }
 
     /// Takes the certificates in `message`, and `high_tc` beside it, which hold:
@@ -637,15 +674,15 @@ impl ConsensusEngine {
     fn judge_heard(&mut self, kind: OwnKind, view: ViewNumber, block_hash: Option<B256>, message: Option<&ConsensusMessage>) {
         let handed = self.entry.own_key.handed().filter(|handed| handed.holds(view));
         // What was heard and is on record already is no news.
-        let (signed_in, entered) = (self.signed_on_record(), self.entered_on_record());
+        let signed_in = self.signed_on_record();
+        let signing = self.on_record_while_signing();
         let own = &self.entry.own_key;
         let halted_from = own.halted_from.filter(|_| matches!(self.vote_floor(), VoteFloor::Off | VoteFloor::At(_) | VoteFloor::Abstaining));
         // Whether the member signs, whether a message counts, and what is on
         // record.
         let (signs, counts, on_record) = match *self.vote_floor() {
-            _ if halted_from.is_some() => (false, true, signed_in.max(halted_from.unwrap_or(0))),
-            VoteFloor::Off => (true, true, entered),
-            VoteFloor::At(floor) => (true, true, entered.max(floor)),
+            _ if halted_from.is_some() => (false, true, signed_in.max(halted_from.map_or(0, |base| base.covers(kind)))),
+            VoteFloor::Off | VoteFloor::At(_) => (true, true, signing.map_or(0, |base| base.covers(kind))),
             VoteFloor::Given(floor) | VoteFloor::Handed(floor) => (false, true, signed_in.max(own.covered_by(floor))),
             VoteFloor::Collected(floor) => (false, false, signed_in.max(floor)),
             VoteFloor::Abstaining => match own.barred_floor {
@@ -659,15 +696,15 @@ impl ConsensusEngine {
         // only what no floor bars.
         let own_here = match kind {
             OwnKind::Proposal | OwnKind::Vote | OwnKind::CommitVote => false,
-            OwnKind::Timeout => {
-                let signed = self.round_state.last_voted_view().max(self.round_state.last_commit_voted_view());
-                view <= signed || (handed.is_some() && view <= self.led_up_to(entered))
-            }
-            OwnKind::NewView => view <= entered,
+            OwnKind::Timeout => view <= self.round_state.last_voted_view().max(self.round_state.last_commit_voted_view()),
+            OwnKind::NewView => view <= self.entered_on_record(),
         };
+        // All that a member has on record that signs, or signed when it was halted:
+        // only a commit above that ends its wait.
+        let all = halted_from.or(signing).map(|base| base.entered.max(signed_in));
         let between = handed.is_some()
             && !own_here
-            && (signs || halted_from.is_some())
+            && all.is_some()
             && !own.names(kind, view, block_hash);
         if view <= on_record && !between {
             if signs && block_hash.is_some() && !std::mem::replace(&mut self.entry.own_key.said_old, true) {
@@ -689,7 +726,7 @@ impl ConsensusEngine {
                  looked. Look for a second process or a copied directory");
             return self.halt_own_key(OwnKeyState::SecondSigner, vec![heard]);
         }
-        let above = view.max(if between { on_record } else { 0 });
+        let above = view.max(all.unwrap_or(0));
         self.say_waiting(signs, counts, kind, view, above);
         self.wait_above(heard, above, counts);
     }

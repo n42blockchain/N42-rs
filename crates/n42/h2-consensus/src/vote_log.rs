@@ -41,6 +41,12 @@ pub trait VoteLogWriter: Send + Sync + std::fmt::Debug {
         Ok(())
     }
 
+    /// As [`Self::record_vote_floor`], for a floor that was collected from view
+    /// reports: the record says so as well, until an operator raises the floor.
+    fn record_vote_floor_from_reports(&self, floor: u64) -> ConsensusResult<()> {
+        self.record_vote_floor(floor)
+    }
+
     /// As [`Self::record_vote_floor`], for a floor collected from view
     /// reports: the floor is recorded, and a record that the member abstains
     /// MUST stay beside it, so that a restart abstains and collects anew.

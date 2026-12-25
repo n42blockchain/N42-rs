@@ -200,6 +200,35 @@ fn a_new_key_that_only_followed_is_no_loss() {
     assert_eq!(start(dir.path(), None).expect("kept"), FloorStart::Floor(20));
 }
 
+/// A floor that came from view reports is known as such after every start, until a
+/// higher one is given. One that an operator gave never is, also where reports have
+/// raised it.
+#[test]
+fn a_floor_from_reports_is_known_as_one_until_it_is_raised() {
+    let from_reports = |dir: &std::path::Path| store(dir).start_evidence().expect("readable").from_reports;
+    let log = |dir: &std::path::Path| store(dir).vote_log().expect("log");
+    let dir = new_dir();
+    assert_eq!(start(dir.path(), None).expect("starts"), FloorStart::Abstain);
+    log(dir.path()).record_collected_floor(20).expect("collected");
+    assert_eq!(from_reports(dir.path()), None, "not in force");
+    log(dir.path()).record_vote_floor_from_reports(21).expect("in force");
+    log(dir.path()).record_vote(30, &QuorumCertificate::genesis()).expect("a vote");
+    for floor in [None, None, Some(21), Some(5)] {
+        assert_eq!(start(dir.path(), floor).expect("goes on"), FloorStart::Floor(21));
+        log(dir.path()).record_vote_floor(21).expect("again, as at every start");
+        assert_eq!(from_reports(dir.path()), Some(21), "{floor:?}");
+        assert_eq!(store(dir.path()).vote_floor().expect("record"), VoteFloorRecord::Set(21));
+    }
+    assert_eq!(start(dir.path(), Some(40)).expect("raised"), FloorStart::Floor(40));
+    assert_eq!((from_reports(dir.path()), store(dir.path()).vote_floor().expect("record")), (None, VoteFloorRecord::Set(40)));
+
+    let dir = new_dir();
+    assert_eq!(start(dir.path(), Some(9)).expect("given"), FloorStart::AbstainUnder(9));
+    log(dir.path()).record_collected_floor(11).expect("raised by reports");
+    log(dir.path()).record_vote_floor(12).expect("in force");
+    assert_eq!((from_reports(dir.path()), store(dir.path()).vote_floor().expect("record")), (None, VoteFloorRecord::Set(12)));
+}
+
 /// A floor of an earlier build says nothing of a lock. Beside a signature of
 /// this key the record is an ordinary one, whichever came first; without one a
 /// floor above 0 is a loss, and the floor 0 of a member that followed abstains.
@@ -596,7 +625,7 @@ fn the_states_without_a_floor_read_as_before() {
         write_floor_state(&path, state, 7).expect("written");
         assert!(matches!(read_vote_floor(&path), Err(StoreError::CorruptVoteFloor { .. })), "{state} with a floor");
     }
-    write_floor_state(&path, 12, 0).expect("written");
+    write_floor_state(&path, 13, 0).expect("written");
     assert!(matches!(read_vote_floor(&path), Err(StoreError::CorruptVoteFloor { .. })));
 
     // Beside no log only a start begun in an empty directory shows no earlier life.

@@ -215,7 +215,8 @@ impl ConsensusEngine {
         }
         let floor = floor.max(self.least_vote_floor());
         if matches!(self.vote_floor(), VoteFloor::At(_)) {
-            return self.end_abstention(floor);
+            let from_reports = self.floor_is_from_reports();
+            return self.end_abstention_with(floor, from_reports);
         }
         let floor = self.vote_floor().floor().map_or(floor, |held| held.max(floor));
         self.vote_log.record_collected_floor(floor)?;
@@ -439,16 +440,33 @@ impl ConsensusEngine {
     /// Puts `floor` in force: the one place where an abstention ends.
     /// Persisted before it takes effect; on a failed write nothing changes.
     fn end_abstention(&mut self, floor: ViewNumber) -> crate::ConsensusResult<ViewNumber> {
+        self.end_abstention_with(floor, matches!(self.vote_floor(), VoteFloor::Collected(_)))
+    }
+
+    /// The same with a floor that came from view reports, or did not.
+    fn end_abstention_with(&mut self, floor: ViewNumber, from_reports: bool) -> crate::ConsensusResult<ViewNumber> {
         if self.entry.held || self.own_key_bars_the_end() {
             return Err(crate::ConsensusError::VoteLogFsync("the abstention of this start does not end".to_owned()));
         }
         let floor = self.round_state.vote_floor().floor().map_or(floor, |held| held.max(floor));
-        self.vote_log.record_vote_floor(floor)?;
+        if from_reports {
+            self.vote_log.record_vote_floor_from_reports(floor)?;
+        } else {
+            self.vote_log.record_vote_floor(floor)?;
+        }
         self.own_key_came_back()?;
+        if from_reports {
+            self.note_floor_from_reports(floor);
+        }
         self.note_end_of_the_wait(floor, matches!(self.vote_floor(), VoteFloor::Handed(_)));
         *self.round_state.vote_floor_mut() = VoteFloor::At(floor);
         tracing::info!(target: "n42::cl::vote_floor", floor, "vote floor set: no vote or proposal at or below it");
         Ok(floor)
+    }
+
+    #[cfg(test)]
+    pub(super) fn settle_for_test(&mut self, floor: ViewNumber) {
+        self.end_abstention(floor).expect("in force");
     }
 
     /// The AM43 vote floor state.

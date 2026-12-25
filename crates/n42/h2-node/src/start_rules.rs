@@ -128,6 +128,8 @@ pub struct StartEvidence {
     pub record: VoteFloorRecord,
     /// A floor that was in force once, also under a later abstention.
     pub floor: Option<u64>,
+    /// The floor in force that came from view reports.
+    pub from_reports: Option<u64>,
     /// The files, besides the floor record, that show an earlier life.
     pub traces: Vec<&'static str>,
     /// The highest view each file names.

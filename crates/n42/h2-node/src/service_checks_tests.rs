@@ -1286,6 +1286,20 @@ pub(super) fn proposal(rig: &Rig, view: u64, justify_qc: H2QuorumCertificate, pr
     }))
 }
 
+/// The NewView of this member, which leads `view`.
+pub(super) fn own_new_view(rig: &Rig, view: u64) -> H2V4Envelope {
+    assert_eq!(view % 4, 0);
+    let signers: Vec<_> = (1..4).map(|i: usize| rig.keys[i].sign_h2_v4(&n42_h2_wire::h2_v4::timeout_signing_message(ID, view - 1))).collect();
+    let aggregate = n42_h2_primitives::bls::AggregateSignature::aggregate(&signers.iter().collect::<Vec<_>>()).expect("aggregate");
+    let tc = H2TimeoutCertificate {
+        view: view - 1,
+        aggregate_signature: aggregate.to_bytes().to_vec(),
+        signers_bitmap: vec![4, 0, 0b1110],
+        high_qc: genesis_qc(),
+    };
+    new_view(rig, view, tc)
+}
+
 fn new_view(rig: &Rig, view: u64, timeout_certificate: H2TimeoutCertificate) -> H2V4Envelope {
     let leader = (view % 4) as u32;
     let signature = rig.keys[leader as usize].sign_h2_v4(&n42_h2_wire::h2_v4::new_view_signing_message(ID, view));

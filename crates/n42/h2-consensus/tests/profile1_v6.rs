@@ -652,11 +652,13 @@ fn v6_timeout_certificate_verdicts() {
     let (mut engine, mut rx) = v6.engine(after.proposer);
     assert_eq!((nv.view % 4) as u32, after.proposer);
     // It enters by the TC before its own NewView comes back to it. The TC lists
-    // its own Timeout, which this engine did not sign: it looks from then on.
+    // its own Timeout and the QC in it its own vote, which this engine did not sign:
+    // a floor stands for their marks.
     let ConsensusMessage::NewView(own) = new_view_with(&v6, |_| {}) else { panic!("a NewView") };
     engine.adopt_embedded_tc(&own.timeout_cert).expect("the TC");
     assert_eq!(engine.current_view(), nv.view);
     engine.watch_own_key(None, None);
+    engine.set_vote_floor(own.timeout_cert.view).expect("in force");
     let back = ConsensusMessage::NewView(own);
     engine.note_shown(&back, None);
     engine.process_event(ConsensusEvent::Message(back)).expect("the NewView");

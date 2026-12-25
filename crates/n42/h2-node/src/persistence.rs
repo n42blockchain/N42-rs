@@ -111,7 +111,7 @@ use std::sync::Arc;
 use alloy_primitives::B256;
 use n42_h2_consensus::dir_lock::DirLock;
 use n42_h2_consensus::{
-    committed_head_marker, first_commit_file, BarredFloor, ConsensusError, ConsensusResult, HandedRange, OwnKeyRecord, OwnKeyState, VoteLogWriter,
+    committed_head_marker, first_commit_file, BarredFloor, ConsensusError, ConsensusResult, HandedRange, OnRecord, OwnKeyRecord, OwnKeyState, VoteLogWriter,
 };
 use n42_h2_primitives::bls::BlsPublicKey;
 use n42_h2_primitives::consensus::{EntryCertificate, QcDomain, QuorumCertificate};
@@ -423,8 +423,8 @@ const VOTE_ABSTAIN_FILE: &str = "vote-abstain.bin";
 /// States: 0 no floor, 1 settled by an earlier build, 2 lost, 3 collected, 4 collected after a loss,
 /// 5 given by the operator, 6 given and barred, 7 handed over (3 to 7 in the vote-floor file only), 8 settled together with
 /// the lock, 9 a vote log with records and no floor, 10 no floor (as 0, which only earlier builds write), 11 a start has begun where
-/// there was no record. 9 and 11 are in the vote-floor file only and read as no file does; without its log a directory with 9 has
-/// lost it, one with 11 is still empty. Every start of this build leaves one of 2 to 10 there. A build that does not know a state
+/// there was no record, 12 as 8 with a floor that came from view reports. 9 and 11 are in the vote-floor file only and read as no file does; without its log a directory with 9 has
+/// lost it, one with 11 is still empty. Every start of this build leaves one of 2 to 10, or 12, there. A build that does not know a state
 /// refuses to start on it.
 const VOTE_FLOOR_MAGIC: &[u8; 8] = b"N42VFLR1";
 /// The first write of a start on a vote log with records, beside no floor file.
@@ -434,6 +434,8 @@ const STATE_ORDINARY: u8 = 9;
 const STATE_BEGUN: u8 = 11;
 /// A floor in force together with its lock.
 const STATE_SET: u8 = 8;
+/// The same with a floor that came from view reports.
+const STATE_SET_FROM_REPORTS: u8 = 12;
 /// The highest state that an earlier build knows.
 const STATE_OF_EARLIER_BUILDS: u8 = 1;
 const VOTE_FLOOR_LEN: usize = 8 + 1 + 8 + 4;
@@ -1142,6 +1144,9 @@ impl StartPlan {
     /// directory was started with.
     fn listen(&self, engine: &mut n42_h2_consensus::ConsensusEngine, barred: Option<BarredFloor>) {
         engine.watch_own_key(self.evidence.own_key.clone(), barred);
+        if let Some(floor) = self.evidence.from_reports {
+            engine.note_floor_from_reports(floor);
+        }
         if let Some(handed) = self.evidence.handed {
             engine.note_handed_range(handed);
         }
@@ -1189,7 +1194,11 @@ impl StartPlan {
         };
         self.listen(engine, barred);
         if !self.floor.abstains() {
-            engine.listen_while_halted(Some(self.evidence.least_floor(ElHead::GENESIS)));
+            let entered = self.evidence.least_floor(ElHead::GENESIS);
+            let floor = self.evidence.record.in_force();
+            let collected = floor.is_some() && floor == self.evidence.from_reports;
+            let signed = if collected { entered } else { self.evidence.signed.max(floor.unwrap_or(0)) };
+            engine.listen_while_halted(Some(OnRecord { signed, entered }));
         }
     }
 
@@ -1590,6 +1599,7 @@ impl ConsensusStore {
             log,
             record,
             floor,
+            from_reports: floor_from_reports(&self.dir.join(VOTE_FLOOR_FILE))?,
             traces,
             views,
             unreadable,
@@ -1835,7 +1845,7 @@ impl ConsensusStore {
                     self.begin_vote_floor_request(plan.operator)?;
                 }
                 create_vote_log(&self.dir.join(VOTE_LOG_FILE))?;
-                settle_vote_floor(&self.dir, at)?;
+                settle_vote_floor(&self.dir, at, false)?;
                 // Amendment O: the floor is durable now; a request it covers goes.
                 self.finish_vote_floor_request()?;
             }
@@ -2726,7 +2736,7 @@ pub(crate) fn read_vote_floor(path: &Path) -> Result<VoteFloorRecord, StoreError
         3 | 4 => Ok(VoteFloorRecord::Collected { floor, lost: state == 4 }),
         5 | 6 => Ok(VoteFloorRecord::Given { floor, barred: state == 6 }),
         7 => Ok(VoteFloorRecord::Handed(floor)),
-        8 => Ok(VoteFloorRecord::Set(floor)),
+        STATE_SET | STATE_SET_FROM_REPORTS => Ok(VoteFloorRecord::Set(floor)),
         _ => Err(StoreError::CorruptVoteFloor { path: path.to_path_buf() }),
     }
 }
@@ -2915,9 +2925,13 @@ fn create_vote_log(path: &Path) -> Result<(), StoreError> {
 /// follows it, so a handover started here is finished before: whatever is lost
 /// later, its file is not taken a second time. One that has only begun settles
 /// nothing.
-fn settle_vote_floor(dir: &Path, floor: u64) -> Result<(), StoreError> {
+///
+/// `from_reports` is kept with the floor, until a higher one comes that is not from
+/// reports.
+fn settle_vote_floor(dir: &Path, floor: u64, from_reports: bool) -> Result<(), StoreError> {
     let path = dir.join(VOTE_FLOOR_FILE);
     let held = read_vote_floor(&path)?;
+    let kept = floor_from_reports(&path)?.is_some_and(|held| held >= floor);
     let floor = held.floor().map_or(floor, |held| held.max(floor));
     match read_handover_mark(dir)? {
         Some(HandoverMark { step: HandoverStep::Begun, .. }) => {
@@ -2941,12 +2955,18 @@ fn settle_vote_floor(dir: &Path, floor: u64) -> Result<(), StoreError> {
         }
         _ => {}
     }
-    let settled = VoteFloorRecord::Set(floor);
-    if held != settled {
-        write_vote_floor(&path, settled)?;
+    let settled = (if from_reports || kept { STATE_SET_FROM_REPORTS } else { STATE_SET }, floor);
+    for file in [path, dir.join(VOTE_ABSTAIN_FILE)] {
+        if read_floor_state(&file)? != Some(settled) {
+            write_floor_state(&file, settled.0, settled.1)?;
+        }
     }
-    let mark = dir.join(VOTE_ABSTAIN_FILE);
-    if read_vote_floor(&mark)? == settled { Ok(()) } else { write_vote_floor(&mark, settled) }
+    Ok(())
+}
+
+/// The floor in force in the file at `path`, if it came from view reports.
+fn floor_from_reports(path: &Path) -> Result<Option<u64>, StoreError> {
+    Ok(read_floor_state(path)?.filter(|(state, _)| *state == STATE_SET_FROM_REPORTS).map(|(_, floor)| floor))
 }
 
 /// Records a floor collected from view reports in the vote-floor file of
@@ -3055,8 +3075,15 @@ impl VoteLogWriter for FileVoteLog {
         // Beside the log, in the same directory. Rare (once per journal-less
         // start), so always synced.
         let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
-        settle_vote_floor(dir, floor).map_err(to_consensus_error).inspect_err(|error| {
+        settle_vote_floor(dir, floor, false).map_err(to_consensus_error).inspect_err(|error| {
             warn!(target: "n42.h2.store", %error, floor, "could not record the vote floor; it does not take effect");
+        })
+    }
+
+    fn record_vote_floor_from_reports(&self, floor: u64) -> ConsensusResult<()> {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        settle_vote_floor(dir, floor, true).map_err(to_consensus_error).inspect_err(|error| {
+            warn!(target: "n42.h2.store", %error, floor, "could not record the collected vote floor; it does not take effect");
         })
     }
 

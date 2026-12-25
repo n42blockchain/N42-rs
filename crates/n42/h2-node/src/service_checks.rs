@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 
 use alloy_primitives::B256;
 use n42_h2_consensus::protocol::message_check::MessageVerdict;
+use n42_h2_consensus::OnRecord;
 use n42_h2_execution::ExecutionLayer;
 use n42_h2_net::validate::{consensus_verdict_for, drop_bad_high_tc};
 use n42_h2_net::{ConsensusMsgChannel, GossipCheck, GossipDelivery, GossipVerdict, PeerId};
@@ -502,12 +503,16 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.refuse_message(arrived, GossipCheck::Unjudged);
     }
 
-    /// Whether `arrived` may show that this member's key signed above `above`: by
-    /// its sender, or by a certificate in it or beside it. Nothing is verified here.
-    fn may_show_own_key(&self, arrived: &Arrived, above: u64) -> bool {
+    /// Whether `arrived` may show that this member's key signed above what is on
+    /// record: by its sender, or by a certificate in it or beside it. Nothing is
+    /// verified here.
+    fn may_show_own_key(&self, arrived: &Arrived, on_record: OnRecord) -> bool {
         let subject = arrived.subject;
+        let above = on_record.signed;
+        // A NewView has no mark of its own.
+        let sent_above = if subject.kind == H2MessageKind::NewView { on_record.entered } else { above };
         let beside = arrived.high_tc.as_ref().and_then(|tc| wire_bridge::tc_to_engine(tc, self.validator_count).ok());
-        (subject.view > above && self.engine.may_be_own_key(subject.sender, subject.view))
+        (subject.view > sent_above && self.engine.may_be_own_key(subject.sender, subject.view))
             || wire_bridge::to_engine(&arrived.envelope, self.validator_count)
                 .is_ok_and(|message| self.engine.certificates_name_own_key_above(&message, beside.as_ref(), above))
     }
@@ -516,7 +521,8 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// it is barred for the time after the halt, if the message may be news of this
     /// member's key.
     fn bar_by_a_loss(&mut self, arrived: &Arrived) {
-        if self.engine.own_message_bars_above().is_some_and(|above| self.may_show_own_key(arrived, above)) {
+        let above = self.engine.own_message_bars_above().map(|above| OnRecord { signed: above, entered: above });
+        if above.is_some_and(|above| self.may_show_own_key(arrived, above)) {
             self.engine.bar_given_floor();
         }
     }

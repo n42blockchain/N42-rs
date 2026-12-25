@@ -137,7 +137,7 @@ async fn a_member_halted_on_a_refused_commit_goes_on_listening() {
     rig.svc.halt_commit_invalid(B256::repeat_byte(0x33), Some(1), "refused".to_owned(), false);
     let a = committed(&mut rig, 1, ID.genesis_hash, 39);
     assert_eq!(rig.svc.engine.current_view(), 40, "it follows on");
-    for (view, highest) in [(1, 0), (20, 20), (50, 50), (60, 60), (55, 60)] {
+    for (view, highest) in [(0, 0), (20, 20), (50, 50), (60, 60), (55, 60)] {
         let message = commit_vote(&rig, view);
         hears(&mut rig, message).await;
         let expected = if highest == 0 { (None, None) } else { (Some((OwnKeyState::Waits, highest)), Some(true)) };
@@ -686,11 +686,16 @@ pub(super) enum Brings {
 
 /// Certificate of `view` signed by `signers`, brought to the member.
 pub(super) async fn certificate_comes(rig: &mut Rig, brings: Brings, signers: [usize; 3], view: u64, sound: bool) {
+    certificate_of(rig, brings, signers, view, sound, BLOCK).await;
+}
+
+/// The same for `block`.
+pub(super) async fn certificate_of(rig: &mut Rig, brings: Brings, signers: [usize; 3], view: u64, sound: bool, block: B256) {
     use n42_h2_wire::h2_v4::{timeout_signing_message, vote_signing_message};
     use n42_h2_wire::h2_wire::{H2Decide, H2QuorumCertificate, H2TimeoutCertificate};
     let message = match brings {
-        Brings::Vote | Brings::Pulled => vote_signing_message(ID, view, BLOCK).to_vec(),
-        Brings::Commit => commit_signing_message(ID, view, BLOCK, B256::ZERO).to_vec(),
+        Brings::Vote | Brings::Pulled => vote_signing_message(ID, view, block).to_vec(),
+        Brings::Commit => commit_signing_message(ID, view, block, B256::ZERO).to_vec(),
         Brings::Timeout => timeout_signing_message(ID, view).to_vec(),
     };
     let (mut aggregate_signature, signers_bitmap) = aggregate(rig, signers, &message);
@@ -699,12 +704,12 @@ pub(super) async fn certificate_comes(rig: &mut Rig, brings: Brings, signers: [u
     }
     if brings == Brings::Timeout {
         let tc = H2TimeoutCertificate { view, aggregate_signature, signers_bitmap, high_qc: genesis_qc() };
-        let beside = vote(rig, 1, 1, view + 1, BLOCK, Some(tc));
+        let beside = vote(rig, 1, 1, view + 1, block, Some(tc));
         return hears(rig, beside).await;
     }
-    let qc = H2QuorumCertificate { view, block_hash: BLOCK, aggregate_signature, signers_bitmap };
+    let qc = H2QuorumCertificate { view, block_hash: block, aggregate_signature, signers_bitmap };
     match brings {
-        Brings::Commit => hears(rig, super::checks_tests::envelope(H2Message::Decide(H2Decide { view, block_hash: BLOCK, commit_qc: qc }))).await,
+        Brings::Commit => hears(rig, super::checks_tests::envelope(H2Message::Decide(H2Decide { view, block_hash: block, commit_qc: qc }))).await,
         Brings::Pulled => {
             if let Ok(Some(qc)) = rig.svc.engine.verify_header_qc(&qc) {
                 rig.svc.engine.adopt_verified_qc(&qc);
@@ -763,6 +768,75 @@ async fn a_certificate_that_lists_this_key_counts_while_the_member_signs_or_has_
         assert_eq!((*rig.svc.engine.vote_floor(), heard(dir.path())), expected);
         let least = looked_at(dir.path(), |store| store.start_evidence().expect("readable").least_floor(ElHead::GENESIS));
         assert!(least >= 50, "{least}");
+    }
+}
+
+/// The next start after a floor from view reports, after an operator's one and after
+/// none: a certificate with this key's signature from a view that the member has only
+/// entered counts, but for the first. So it does for a member that starts halted.
+#[tokio::test]
+async fn the_next_start_knows_what_the_member_has_signed_in() {
+    for halted in [false, true] {
+        for (from_reports, floor) in [(true, 4), (false, 4), (false, 0)] {
+            let dir = tempfile::tempdir().expect("a dir");
+            let in_force = |rig: &mut Rig| rig.svc.engine.set_vote_floor(floor).expect("in force");
+            {
+                let (mut rig, _) = on_a_store(dir.path()).await;
+                if from_reports {
+                    rig.svc.engine.take_collected_floor(floor).expect("recorded");
+                }
+                in_force(&mut rig);
+                let a = committed(&mut rig, 1, ID.genesis_hash, 1);
+                rig.svc.engine.on_timeout().expect("a Timeout of view 2");
+                committed(&mut rig, 2, a, 39);
+                within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drain");
+                assert_eq!((rig.svc.engine.current_view(), rig.svc.engine.highest_signed_view()), (40, 2));
+            }
+            let store = ConsensusStore::open(dir.path()).expect("open");
+            if halted {
+                std::fs::write(dir.path().join("execution-halt.json"), "{}").expect("written");
+            }
+            let plan = store.check_plain_start(None, ElHead::GENESIS).expect("starts");
+            store.begin_start(&plan).expect("written");
+            let (keys, set) = shared_keys();
+            let held = store.load().expect("load").expect("a checkpoint");
+            assert_eq!((held.view, held.last_voted_view), (40, 2));
+            let mut rig = super::view_report_tests::recovered_node_from(&keys, &set, 0, held, Arc::new(store.vote_log().expect("log"))).await;
+            if !plan.halt(&mut rig.svc.engine) {
+                plan.watch_own_key(&mut rig.svc.engine);
+                in_force(&mut rig);
+            }
+            let what = format!("halted {halted}, from reports {from_reports}, floor {floor}");
+            certificate_comes(&mut rig, Brings::Vote, [0, 1, 2], floor.max(2), true).await;
+            assert_eq!(heard(dir.path()), None, "{what}: on record");
+            certificate_comes(&mut rig, Brings::Vote, [0, 1, 2], 30, true).await;
+            let waits = heard(dir.path());
+            assert_eq!(waits.is_none(), from_reports, "{what}: {waits:?}");
+            if let Some((state, view)) = waits {
+                assert!(state == OwnKeyState::Waits && view >= 30 && !ended(&rig), "{what}: {waits:?}");
+            }
+        }
+    }
+}
+
+/// A check breaks off beside a message of the own key from between the last view
+/// signed in and the one entered: the member's own NewView may be that, a
+/// certificate that lists the key may not.
+#[tokio::test]
+async fn a_check_that_breaks_off_goes_by_the_kind_of_the_message() {
+    for new_view in [true, false] {
+        let dir = tempfile::tempdir().expect("a dir");
+        let mut rig = signing(dir.path()).await;
+        committed(&mut rig, 1, ID.genesis_hash, 39);
+        rig.svc.checks.break_next = true;
+        if new_view {
+            let message = super::checks_tests::own_new_view(&rig, 36);
+            hears(&mut rig, message).await;
+        } else {
+            certificate_comes(&mut rig, Brings::Vote, [0, 1, 2], 36, true).await;
+        }
+        assert!(!rig.svc.checks.break_next, "it was looked at");
+        assert_eq!(ended(&rig), new_view);
     }
 }
 

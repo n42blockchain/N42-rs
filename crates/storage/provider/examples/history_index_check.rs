@@ -4,6 +4,7 @@
 //! history_index_check check <copy> <through> [--seed <n>] [--contract <address>]
 //! history_index_check light <copy> <through> [--seed <n>] [--contract <address>]
 //! history_index_check reads <copy> --contract <address> [--seed <n>]
+//! history_index_check answers <copy> <queries>
 //! history_index_check spoil <copy> drop|add|stray|marker|slot <n>
 //! ```
 //!
@@ -34,6 +35,11 @@
 //! first change from that block on replaced, or the latest value. It needs a copy whose index is
 //! behind (a killed node's, taken before its restart) and a contract that changed on both sides of
 //! the marker, and fails without either.
+//!
+//! `answers` asks for the accounts a serial replay named (`serial_replay --queries`): what each was
+//! at a block's start. The index must name the block the replay saw it change in next, below the
+//! gap marker, and the value there must be the replay's own. Nothing is taken from the changesets
+//! without the index.
 //!
 //! `spoil` puts one fault into a copy, to show that the check finds it (`slot`: the entry of block
 //! `<n>` goes from one slot's row).
@@ -580,6 +586,59 @@ fn reads(copy: &Path, contract: Address, seed: u64) -> Result<bool> {
         start.elapsed().as_secs_f64()
     );
     Ok(differences == 0)
+}
+
+fn answers(copy: &Path, queries: &Path) -> Result<bool> {
+    let start = Instant::now();
+    let marker = Reach::read(copy)?.marker();
+    let config = ReadOnlyConfig::from_datadir(copy)
+        .no_watch()
+        .disable_long_read_transaction_safety();
+    // The chain specification is not consulted by a history read.
+    let factory = ProviderFactoryBuilder::<MockNodeTypes>::default().open_read_only(
+        reth_chainspec::MAINNET.clone(),
+        config,
+        reth_tasks::Runtime::test(),
+    )?;
+    let provider = factory.provider()?;
+    let (mut asked, mut wrong, mut earlier) = (0u64, 0u64, 0u64);
+    let mut last = 0;
+    for line in std::fs::read_to_string(queries)?.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let [block, address, nonce, balance, changed_in] = fields[..] else {
+            bail!("not a query: {line}")
+        };
+        let (block, changed_in): (BlockNumber, BlockNumber) = (block.parse()?, changed_in.parse()?);
+        let address: Address = address.parse()?;
+        let expected = match (nonce, balance) {
+            ("-", "-") => None,
+            _ => Some((nonce.parse::<u64>()?, balance.parse::<U256>()?)),
+        };
+        let info = provider.account_history_info(address, block, None)?;
+        let found = match &info {
+            HistoryInfo::InChangeset(named) if *named == changed_in && *named < marker => provider
+                .get_account_before_block(*named, address)?
+                .map(|row| row.info.map(|account| (account.nonce, account.balance))),
+            _ => None,
+        };
+        if found != Some(expected) {
+            wrong += 1;
+            if wrong <= SHOWN {
+                println!("DIFFERENCE {line}: {found:?} by {info:?}, marker {marker}");
+            }
+        }
+        asked += 1;
+        earlier += u64::from(block < changed_in);
+        last = last.max(changed_in);
+    }
+    ensure!(asked > 0, "no query");
+    println!(
+        "HISTORY ANSWERS {} {asked} queries, {earlier} of them at a block that did not change the account, \
+         the last change in block {last}, marker {marker}; {wrong} differences, {:.1} s",
+        if wrong == 0 { "PASS" } else { "FAIL" },
+        start.elapsed().as_secs_f64()
+    );
+    Ok(wrong == 0)
 }
 
 fn check(copy: &Path, through: BlockNumber, seed: u64, contract: Option<Address>) -> Result<bool> {
@@ -1158,7 +1217,7 @@ fn run() -> Result<bool> {
         copy.display()
     );
     let (mut through, mut seed, mut contract) = (None, 20_261_224, None);
-    if *command != "spoil" {
+    if !matches!(*command, "spoil" | "answers") {
         let mut rest = rest.iter();
         while let Some(arg) = rest.next() {
             let mut value = || rest.next().ok_or_else(|| eyre!("{arg} needs a value"));
@@ -1181,6 +1240,7 @@ fn run() -> Result<bool> {
             let contract = contract.ok_or_else(|| eyre!("reads needs --contract"))?;
             reads(copy, contract, seed)
         }
+        ("answers", [queries]) => answers(copy, Path::new(queries)),
         ("spoil", [fault, n]) => spoil(copy, fault, n.parse()?).map(|()| true),
         _ => bail!("see the head of the source"),
     }

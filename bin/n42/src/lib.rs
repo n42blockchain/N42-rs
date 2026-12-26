@@ -43,6 +43,8 @@ pub mod cli;
 pub mod answer_at_insert;
 #[cfg(test)]
 mod block_hash_tests;
+/// The blocks below the head a started node files again.
+pub mod below_head;
 pub mod catchup_import;
 /// The RPC namespaces served on the public and authenticated transports.
 pub mod consensus_ext;

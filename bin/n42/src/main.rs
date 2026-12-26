@@ -628,6 +628,40 @@ fn main() {
                         }
                         qmdb.initialize((info.best_number, head_hash))?;
                         info!(target: "reth::cli", block = info.best_number, %head_hash, "QMDB state ready");
+                        // The blocks from the head down to the database's safe one are
+                        // filed, so that a block of the head's height can be executed.
+                        if n42_qmdb_reth::HotStuffGenesisConfig::from_genesis(genesis).is_ok() && qmdb.entries_in_file() {
+                            use reth_provider::{BlockHashReader, ChainStateBlockReader, DatabaseProviderFactory};
+                            let started = std::time::Instant::now();
+                            let database = node.provider.database_provider_ro()?;
+                            let safe = database.last_safe_block_number()?;
+                            let header = |number: u64| node.provider.sealed_header(number).ok().flatten();
+                            let (below, mut missing) = n42::below_head::to_file(
+                                info.best_number,
+                                safe,
+                                |number| database.block_hash(number).ok().flatten(),
+                                |number| {
+                                    let own = header(number)?;
+                                    if number == 0 || !reth_chainspec::qmdb::deferred_execution_active_at(genesis, own.timestamp) {
+                                        return Some(own.state_root);
+                                    }
+                                    let depth = reth_chainspec::qmdb::deferred_execution_depth_at(genesis, own.timestamp);
+                                    match header(number + depth).filter(|_| number + depth <= info.best_number) {
+                                        Some(carrying) => Some(carrying.state_root),
+                                        None => qmdb.persisted_state_root(number, own.hash()).ok(),
+                                    }
+                                },
+                            );
+                            let blocks: Vec<_> = below.iter().map(|block| (block.number, block.hash, block.root)).collect();
+                            let (filed, left_out) = qmdb.restore_below_head(&blocks);
+                            if let Some(((number, hash), why)) = left_out {
+                                missing = Some((number, hash, why));
+                            }
+                            info!(target: "reth::cli", head = info.best_number, safe, filed, took_ms = started.elapsed().as_millis() as u64, "blocks below the head filed");
+                            if let Some((block, hash, why)) = missing {
+                                tracing::error!(target: "reth::cli", block, %hash, head = info.best_number, %head_hash, %why, "BLOCK BELOW THE HEAD NOT FILED: a block that replaces one at this height or below cannot be executed");
+                            }
+                        }
                         // A lagging CL may re-submit persisted blocks below this EL's
                         // recovered frontier. Their deferred results are committed in
                         // canonical depth-D descendant headers, not in their own header.
@@ -648,7 +682,7 @@ fn main() {
                             if !(1..=2).contains(&depth) { return None; }
                             let mut descendants = Vec::with_capacity(usize::from(depth));
                             for step in 1..=depth {
-                                descendants.push(database.header_by_number(ancestor.number.checked_add(u64::from(step))?).ok()??.into_inner());
+                                descendants.push(database.header_by_number(ancestor.number.checked_add(u64::from(step))?).ok()??);
                             }
                             let carrying = descendants.last()?;
                             if reth_chainspec::qmdb::deferred_execution_depth_at(&historical_genesis, carrying.timestamp) != u64::from(depth) { return None; }

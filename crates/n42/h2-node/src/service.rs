@@ -6651,6 +6651,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         let on_seal = on_seal && self.build_on_seal;
         info!(target: "n42.h2.node", ?parent, next, on_seal, chain = chain.is_some(), "build ahead requested");
+        // Else the driver would keep a build of a past view for this one, where
+        // parent and attributes are the same.
+        self.drop_builds_of_past_views();
         self.prepared_view = Some(next);
         let started = if on_seal {
             self.driver.prepare_build_on_sealed_for_view(parent, header, attrs, chain, SEAL_AHEAD.then_some(next)).await

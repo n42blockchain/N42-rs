@@ -997,12 +997,27 @@ fn main() {
                             add
                         })
                     };
+                    // What a build started now would draw on: the queue when
+                    // it feeds the builder, the pool's pending ones otherwise.
+                    let ready_pool = ctx.pool().clone();
+                    // The queue gives a count only, no name for the set.
+                    let ready_transactions: n42::engine_ext::ReadyTransactionsRead = std::sync::Arc::new(move || {
+                        match n42_tx_queue::global::<n42_engine_types::N42PooledTransaction>() {
+                            Some(queue) => n42::engine_ext::ReadyTransactions { count: queue.usable() as u64, state: None },
+                            None => n42::engine_ext::ReadyTransactions::of(
+                                reth_transaction_pool::TransactionPool::pending_transactions(&ready_pool)
+                                    .iter()
+                                    .map(|transaction| *transaction.hash()),
+                            ),
+                        }
+                    });
                     let engine_ext = N42EngineExt {
                         payloads: ctx.node().payload_builder_handle().clone(),
                         raw_endpoint,
                         in_memory_blocks: Some(in_memory_blocks),
                         persisted_block: Some(persisted_block),
                         room: port_room,
+                        ready_transactions: Some(ready_transactions),
                         committed: Some(committed),
                         blocks_by_range: Some(blocks_by_range),
                         import_range,

@@ -687,6 +687,49 @@ struct AheadBuild {
     /// When it was asked for and why; what the "proposal sent" line reports
     /// when the build itself does not say (a chained build does).
     requested: crate::el::BuildStart,
+    /// What the block holds, once it is built.
+    size: std::sync::Arc<std::sync::OnceLock<BuiltSize>>,
+}
+
+/// What a built block holds.
+#[derive(Debug, Clone, Copy)]
+struct BuiltSize {
+    transactions: usize,
+    gas_used: u64,
+    gas_limit: u64,
+}
+
+impl BuiltSize {
+    fn of(built: &BuiltBlock) -> Self {
+        let payload = built.execution_data.payload.as_v1();
+        Self { transactions: built.tx_count, gas_used: payload.gas_used, gas_limit: payload.gas_limit }
+    }
+}
+
+/// The gas of the smallest transaction: a block with less left is full.
+const SMALLEST_TRANSACTION: u64 = 21_000;
+
+/// The longest a second build waits to hear which transactions are ready: one
+/// answer from memory on a local connection.
+const READY_LIMIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The block built ahead, built once more with the transactions that came
+/// since ([`ExecutionDriver::start_second_build`]). It belongs to one view:
+/// dropped, its task resolves the payload job and throws the block away.
+#[derive(Debug)]
+struct SecondBuild {
+    parent: B256,
+    attrs: PayloadAttributes,
+    view: u64,
+    /// The block, or why there is none.
+    task: tokio::task::JoinHandle<Result<BuiltBlock, String>>,
+    give_up: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for SecondBuild {
+    fn drop(&mut self) {
+        self.give_up.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// A build ahead waiting for its parent's commit
@@ -803,6 +846,13 @@ pub struct ExecutionDriver<E> {
     /// [`Self::prepare_build_on`]), so the forkchoice that starts it never
     /// names an uncommitted block as the head.
     deferred_ahead: Option<DeferredAhead>,
+    /// The second build of the block prepared ahead, for one view.
+    second: Option<SecondBuild>,
+    /// The ready transactions ([`crate::ReadyTransactions::state`]) over which
+    /// the last second build brought no more than the first. The builder
+    /// leaves the difference out, so there is no other second build until the
+    /// set changes. Written by the build's task.
+    nothing_over: std::sync::Arc<std::sync::Mutex<Option<B256>>>,
     /// The blocks consensus has committed that this driver has heard of
     /// (commits and pulled heads), newest last, bounded: what
     /// [`Self::is_committed`] reads besides the last landed commit.
@@ -1218,6 +1268,8 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             head: genesis,
             finalized: genesis,
             deferred_ahead: None,
+            second: None,
+            nothing_over: Default::default(),
             committed_heard: std::collections::VecDeque::new(),
             executing: std::collections::HashSet::new(),
             imports_awaited: 0,
@@ -1603,6 +1655,15 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         *block_hash == self.finalized || self.committed_heard.contains(block_hash)
     }
 
+    /// Whether the execution layer has `block_hash`: its import ended VALID
+    /// here, or it is the head this driver was started on or moved to, and no
+    /// import of it is still open.
+    fn landed_here(&self, block_hash: &B256) -> bool {
+        (self.imported.contains(block_hash) || self.head == *block_hash)
+            && !self.is_importing(block_hash)
+            && !self.is_importing_own_block(block_hash)
+    }
+
     /// Records a block consensus committed, bounded to the last 256. Called
     /// for every commit heard; a caller outside the driver calls it only for
     /// a block a verified commit QC proves (a pulled head below the unproven
@@ -1737,6 +1798,8 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         info!(target: "n42.h2.el", ?parent, "starting a build ahead of leading");
         let give_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let given_up = std::sync::Arc::clone(&give_up);
+        let size = std::sync::Arc::new(std::sync::OnceLock::new());
+        let measured = std::sync::Arc::clone(&size);
         let task = tokio::spawn(async move {
             // Given up before it started: no forkchoice, so no job to end.
             if given_up.load(std::sync::atomic::Ordering::Acquire) {
@@ -1769,6 +1832,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                 build_ms = (started.elapsed() - after_fcu).as_millis() as u64,
                 "built a block ahead of leading"
             );
+            let _ = measured.set(BuiltSize::of(&built));
             Ok(built)
         });
         let requested = crate::el::BuildStart { at: std::time::Instant::now(), trigger: crate::el::BuildTrigger::Other };
@@ -1780,6 +1844,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             presealed: Default::default(),
             give_up: Some(give_up),
             requested,
+            size,
         });
         Ok(())
     }
@@ -1854,6 +1919,8 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         let seal_ahead = view.zip(self.normalizer.clone());
         let encoder = self.body_encoder.clone();
         let slot = std::sync::Arc::clone(&presealed);
+        let size = std::sync::Arc::new(std::sync::OnceLock::new());
+        let measured = std::sync::Arc::clone(&size);
         info!(target: "n42.h2.el", ?parent, "starting a build ahead on the sealed block");
         let task = tokio::spawn(async move {
             let started = std::time::Instant::now();
@@ -1873,6 +1940,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                     if let Some((view, normalizer)) = &seal_ahead {
                         preseal(&built, *view, normalizer, encoder.as_ref().map(|encoder| &*encoder.0), &slot);
                     }
+                    let _ = measured.set(BuiltSize::of(&built));
                     Ok(built)
                 }
                 // No forkchoice fallback here: the parent's import is still in
@@ -1893,7 +1961,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             }
         });
         let requested = crate::el::BuildStart { at: std::time::Instant::now(), trigger };
-        self.prepared = Some(AheadBuild { parent, attrs, task, refused, presealed, give_up: None, requested });
+        self.prepared = Some(AheadBuild { parent, attrs, task, refused, presealed, give_up: None, requested, size });
         Ok(())
     }
 
@@ -1937,6 +2005,132 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         let view = chain.map(|chain| chain.view);
         self.prepare_on_sealed(parent, header, attrs, chain, view, crate::el::BuildTrigger::Commit).await?;
         Ok("requested")
+    }
+
+    /// Builds the block prepared ahead on `parent` once more, for the proposal
+    /// of `view`: same parent, same attributes, with the transactions that
+    /// came since. Returns at once; [`Self::build_block_on`] takes the block
+    /// if it is there by then and holds more than the first, and otherwise
+    /// the first. `Err` says why there is no second build.
+    ///
+    /// Nothing waits for it, whatever the execution layer does with it. No
+    /// forkchoice is sent, so it cannot move the head, however late it is
+    /// answered. Neither block has a view or a seal before one of them is
+    /// taken, and one sealed already is not built again.
+    pub fn start_second_build(&mut self, parent: B256, view: u64) -> Result<(), &'static str> {
+        if self.halted {
+            return Err("halted");
+        }
+        if self.second.as_ref().is_some_and(|second| second.parent == parent && second.view == view) {
+            return Err("already started");
+        }
+        self.second = None;
+        let Some(first) = self.prepared.as_ref().filter(|first| {
+            first.parent == parent && !first.refused.load(std::sync::atomic::Ordering::Acquire)
+        }) else {
+            return Err("no block is prepared ahead on this parent");
+        };
+        // Its payload job has the same id: the first has to be resolved.
+        let (true, Some(size)) = (first.task.is_finished(), first.size.get().copied()) else {
+            return Err("the block prepared ahead is not built yet");
+        };
+        if first.presealed.lock().is_ok_and(|slot| slot.is_some()) {
+            return Err("the block prepared ahead is sealed");
+        }
+        if size.gas_limit.saturating_sub(size.gas_used) < SMALLEST_TRANSACTION {
+            return Err("the block prepared ahead is full");
+        }
+        if !self.is_committed(&parent) || !self.landed_here(&parent) {
+            return Err("the parent is not committed and imported here");
+        }
+        let attrs = first.attrs.clone();
+        let task_attrs = attrs.clone();
+        let el = std::sync::Arc::clone(&self.el);
+        let nothing_over = std::sync::Arc::clone(&self.nothing_over);
+        let give_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let given_up = std::sync::Arc::clone(&give_up);
+        let task = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            // Read before the build: what comes during it changes the next answer.
+            let ready = tokio::time::timeout(READY_LIMIT, el.ready_transactions())
+                .await
+                .map_err(|_| "asking for the ready transactions took too long".to_owned())?
+                .map_err(|err| format!("asking for the ready transactions failed: {err}"))?;
+            // Without a name for the set (the builder's own queue) the count
+            // may leave out what the first build took.
+            let Some((count, state)) = ready.and_then(|ready| Some((ready.count, ready.state?))) else {
+                return Err("the execution layer does not name its ready transactions".to_owned());
+            };
+            let ready_us = started.elapsed().as_micros() as u64;
+            if count <= size.transactions as u64 {
+                return Err("nothing came since".to_owned());
+            }
+            let nothing_over = || nothing_over.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *nothing_over() == Some(state) {
+                return Err("the last second build brought nothing over the same transactions".to_owned());
+            }
+            if given_up.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("given up before it started".to_owned());
+            }
+            let id = el
+                .start_build(parent, task_attrs)
+                .await
+                .map_err(|err| format!("the second build did not start: {err}"))?
+                .ok_or("the execution layer starts no build without a forkchoice")?;
+            // Resolved also when it was given up: a payload job lives until then.
+            let built = el
+                .resolve_payload_for(ExecutionPath::LIVE_SEQUENTIAL, id, ResolveKind::WaitForPending)
+                .await
+                .ok_or_else(|| format!("no payload build for id {id}"))?
+                .map_err(|err| format!("the second build failed: {err}"))?;
+            if built.execution_data.payload.parent_hash() != parent {
+                return Err("the second build extends another parent".to_owned());
+            }
+            let second = BuiltSize::of(&built);
+            if second.gas_used <= size.gas_used {
+                *nothing_over() = Some(state);
+                return Err("the second build holds no more than the first".to_owned());
+            }
+            info!(target: "n42.h2.el", view, number = built.number, first_txs = size.transactions, txs = second.transactions,
+                ready_us, total_ms = started.elapsed().as_millis() as u64, "built the next block again");
+            Ok(built)
+        });
+        self.second = Some(SecondBuild { parent, attrs, view, task, give_up });
+        Ok(())
+    }
+
+    /// Drops what is prepared ahead, the first build and the second: the view
+    /// they were made for is over.
+    pub fn drop_builds_ahead(&mut self) {
+        self.second = None;
+        self.deferred_ahead = None;
+        if let Some(stale) = self.prepared.take() {
+            stale.discard();
+        }
+    }
+
+    /// The second build for `view` on `parent`, if it is there now: asked
+    /// once, at the choice. One that is not there yet is given up.
+    async fn take_second_build(&mut self, parent: B256, attrs: &PayloadAttributes, view: u64) -> Option<BuiltBlock> {
+        let mut second = self.second.take()?;
+        if second.parent != parent || second.attrs != *attrs || second.view != view {
+            return None;
+        }
+        if !second.task.is_finished() {
+            debug!(target: "n42.h2.el", view, "the second build is not ready; the first goes out");
+            return None;
+        }
+        match (&mut second.task).await {
+            Ok(Ok(built)) => Some(built),
+            Ok(Err(why)) => {
+                debug!(target: "n42.h2.el", view, %why, "no second build");
+                None
+            }
+            Err(err) => {
+                debug!(target: "n42.h2.el", view, %err, "the second build was lost");
+                None
+            }
+        }
     }
 
     /// Whether the last [`Self::build_block_on`] took a build prepared ahead,
@@ -2110,6 +2304,19 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                 None
             }
             None => None,
+        };
+        // The one choice between the two builds. Below, the taken one gets its
+        // view and seal, and the other is gone.
+        let second = self.take_second_build(parent, &attrs, view).await;
+        let ahead = match (ahead, second) {
+            (Some(first), Some(second))
+                if !preseal_slot.as_ref().is_some_and(|slot| slot.lock().is_ok_and(|slot| slot.is_some()))
+                    && BuiltSize::of(&second).gas_used > BuiltSize::of(&first).gas_used =>
+            {
+                info!(target: "n42.h2.el", view, number = second.number, first_txs = first.tx_count, txs = second.tx_count, "taking the second build");
+                Some(BuiltBlock { started: second.started.or(first.started), ..second })
+            }
+            (first, _) => first,
         };
         self.last_build = (ahead.is_some(), miss);
         let (mut built, after_fcu, after_resolve, ahead) = match ahead {

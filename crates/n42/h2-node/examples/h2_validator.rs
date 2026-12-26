@@ -1448,7 +1448,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // imports its own block. With round-robin it stays behind the
             // switch, because measured there it was a loss (see the service).
             service = service
-                .with_build_ahead(n42_env::flag("N42_BUILD_AHEAD", false) || leader_tenure > 1);
+                .with_build_ahead(n42_env::flag("N42_BUILD_AHEAD", false) || leader_tenure > 1)
+                .with_late_rebuild(n42_env::flag("N42_LATE_REBUILD", false));
             // The leader names its committed registry root; the builder stamps
             // it where the chain's schedule carries `mobileRegistryRoot`.
             let registry_root = mobile.clone();

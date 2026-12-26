@@ -338,6 +338,16 @@ pub enum ResolveKind {
     WaitForPending,
 }
 
+/// [`ExecutionLayer::ready_transactions`]'s answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadyTransactions {
+    /// How many transactions are ready.
+    pub count: u64,
+    /// A value that stays the same while the same transactions are ready.
+    /// `None` when the layer does not tell one set from another.
+    pub state: Option<B256>,
+}
+
 /// The execution layer, as consensus sees it.
 #[async_trait::async_trait]
 pub trait ExecutionLayer: Send + Sync + 'static {
@@ -453,6 +463,23 @@ pub trait ExecutionLayer: Send + Sync + 'static {
     /// VALID without one -- or the question is not offered (the default).
     async fn executed_ago(&self, block_hash: B256) -> Result<Option<std::time::Duration>, ElError> {
         let _ = block_hash;
+        Ok(None)
+    }
+
+    /// How many transactions a build started now could take
+    /// (`n42Engine_readyTransactions`): executable ones, not those behind a
+    /// nonce gap or under the base fee. `Ok(None)` when the question is not
+    /// offered (the default). A hint, not a promise: the build decides.
+    async fn ready_transactions(&self) -> Result<Option<ReadyTransactions>, ElError> {
+        Ok(None)
+    }
+
+    /// Starts a build on `parent` without a forkchoice (`n42Engine_startBuild`):
+    /// the head stays where it is, whenever the request arrives. `Ok(None)`
+    /// when the layer does not offer it (the default). The build is resolved
+    /// as one a forkchoice started, and has to be.
+    async fn start_build(&self, parent: B256, attrs: PayloadAttributes) -> Result<Option<PayloadId>, ElError> {
+        let _ = (parent, attrs);
         Ok(None)
     }
 

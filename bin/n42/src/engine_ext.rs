@@ -18,14 +18,14 @@
 //! On the authenticated transport, like the Engine API it stands beside.
 
 use alloy_primitives::Bytes;
-use alloy_rpc_types_engine::PayloadId;
+use alloy_rpc_types_engine::{PayloadAttributes, PayloadId};
 use jsonrpsee::{
     core::RpcResult,
     proc_macros::rpc,
     types::{error::INTERNAL_ERROR_CODE, ErrorObject},
 };
 use n42_engine_types::{gossip_admission::MAX_GOSSIP_BATCH, N42BuiltPayload};
-use reth_payload_builder::PayloadBuilderHandle;
+use reth_payload_builder::{BuildNewPayload, PayloadBuilderHandle};
 use reth_payload_primitives::{BuiltPayload, PayloadKind, PayloadTypes};
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +53,29 @@ pub struct IncludabilityVerdict {
     pub check: Option<String>,
     /// The refusal, as text.
     pub reason: Option<String>,
+}
+
+/// `n42Engine_readyTransactions`'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadyTransactions {
+    /// How many transactions are ready.
+    pub count: u64,
+    /// The same as long as the same transactions are ready; `null` when the
+    /// node does not tell one set from another.
+    pub state: Option<alloy_primitives::B256>,
+}
+
+impl ReadyTransactions {
+    /// The answer for the transactions named by `hashes`, in any order.
+    pub fn of(hashes: impl IntoIterator<Item = alloy_primitives::B256>) -> Self {
+        let mut ready = Self { count: 0, state: None };
+        for hash in hashes {
+            ready.count += 1;
+            ready.state = Some(ready.state.unwrap_or_default() ^ hash);
+        }
+        ready
+    }
 }
 
 /// The `n42Engine` namespace.
@@ -107,6 +130,21 @@ pub trait N42EngineApi {
     /// checked (the gate takes that as a refusal).
     #[method(name = "includability")]
     async fn includability(&self, block_hash: alloy_primitives::B256) -> RpcResult<Option<IncludabilityVerdict>>;
+
+    /// How many transactions a build started now could take: the pool's
+    /// executable ones, or the builder's queue's where that queue feeds the
+    /// builder (`N42_TX_QUEUE`); `null` when the node does not say. Read by a
+    /// leader whose block built ahead is empty, to decide on a second build.
+    #[method(name = "readyTransactions")]
+    async fn ready_transactions(&self) -> RpcResult<Option<ReadyTransactions>>;
+
+    /// Starts a build on `parent` and answers its payload id, as a forkchoice
+    /// with `attributes` does, without a forkchoice: the head stays where it
+    /// is. For a leader that builds its block a second time on the same
+    /// parent, with the same attributes; the payload is resolved as any other
+    /// is.
+    #[method(name = "startBuild")]
+    async fn start_build(&self, parent: alloy_primitives::B256, attributes: PayloadAttributes) -> RpcResult<PayloadId>;
 
     /// Milliseconds since this process last executed the block in full and
     /// accepted it (rounded up), `null` when it has no such execution on
@@ -180,6 +218,10 @@ pub type InMemoryBlocks = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
 /// Reads the last persisted block number; see [`N42EngineApi::persisted_block`].
 pub type PersistedBlock = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// Reads the transactions a build could take; see
+/// [`N42EngineApi::ready_transactions`].
+pub type ReadyTransactionsRead = std::sync::Arc<dyn Fn() -> ReadyTransactions + Send + Sync>;
+
 /// Advances the committed marker; see [`N42EngineApi::committed`]. Answers
 /// the marker's number after the call.
 pub type CommittedAdvance = std::sync::Arc<dyn Fn(u64, alloy_primitives::B256) -> Option<u64> + Send + Sync>;
@@ -220,6 +262,8 @@ pub struct N42EngineExt<T: PayloadTypes> {
     /// The free-space guard, when it is on; the validator's polls keep the
     /// node up while it waits for them to end.
     pub room: Option<std::sync::Arc<crate::room::LayerRoom>>,
+    /// The ready transactions, when the node can read it.
+    pub ready_transactions: Option<ReadyTransactionsRead>,
     /// The committed marker's writer, when the node keeps one.
     pub committed: Option<CommittedAdvance>,
     /// The canonical block reader by range, when the node offers it.
@@ -258,7 +302,7 @@ impl<T: PayloadTypes> std::fmt::Debug for N42EngineExt<T> {
 #[jsonrpsee::core::async_trait]
 impl<T> N42EngineApiServer for N42EngineExt<T>
 where
-    T: PayloadTypes<BuiltPayload = N42BuiltPayload> + 'static,
+    T: PayloadTypes<BuiltPayload = N42BuiltPayload, PayloadAttributes = PayloadAttributes> + 'static,
 {
     async fn get_payload_raw(&self, id: PayloadId) -> RpcResult<Option<RawBuiltPayload>> {
         // WaitForPending, as `engine_getPayload` does: a build in progress is
@@ -293,6 +337,27 @@ where
     async fn disk_room(&self) -> RpcResult<Option<n42_disk_room::Room>> {
         self.called();
         Ok(self.room.as_ref().and_then(|room| room.last()))
+    }
+
+    async fn ready_transactions(&self) -> RpcResult<Option<ReadyTransactions>> {
+        let Some(read) = self.ready_transactions.clone() else { return Ok(None) };
+        // A walk of the ready transactions: off the RPC's async workers.
+        tokio::task::spawn_blocking(move || read())
+            .await
+            .map(Some)
+            .map_err(|err| ErrorObject::owned(INTERNAL_ERROR_CODE, err.to_string(), Option::<()>::None))
+    }
+
+    async fn start_build(&self, parent: alloy_primitives::B256, attributes: PayloadAttributes) -> RpcResult<PayloadId> {
+        let refused = |why: String| ErrorObject::owned(INTERNAL_ERROR_CODE, why, Option::<()>::None);
+        // No resources of the engine's tree are lent to this job, so the tree
+        // never waits for its end.
+        let input = BuildNewPayload { attributes, parent_hash: parent, resources: Default::default() };
+        match self.payloads.send_new_payload(input).await {
+            Ok(Ok(id)) => Ok(id),
+            Ok(Err(err)) => Err(refused(err.to_string())),
+            Err(_) => Err(refused("the payload service has ended".to_owned())),
+        }
     }
 
     async fn committed(&self, hash: alloy_primitives::B256, number: u64) -> RpcResult<Option<u64>> {

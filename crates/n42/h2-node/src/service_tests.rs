@@ -1308,6 +1308,9 @@ mod unwoken_tests;
 #[path = "service_loop_tests.rs"]
 mod loop_tests;
 
+#[path = "service_late_rebuild_tests.rs"]
+mod late_rebuild_tests;
+
 #[path = "service_refused_commit_tests.rs"]
 mod refused_commit_tests;
 

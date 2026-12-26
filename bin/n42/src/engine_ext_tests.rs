@@ -66,7 +66,7 @@ fn ext(script: Script, raw_endpoint: Option<std::net::SocketAddr>) -> N42EngineE
             }
         }
     });
-    N42EngineExt { payloads: PayloadBuilderHandle::new(tx), raw_endpoint, in_memory_blocks: None, persisted_block: None, room: None, committed: None, blocks_by_range: None, import_range: None, includability: None, add_gossiped: None }
+    N42EngineExt { payloads: PayloadBuilderHandle::new(tx), raw_endpoint, in_memory_blocks: None, persisted_block: None, room: None, ready_transactions: None, committed: None, blocks_by_range: None, import_range: None, includability: None, add_gossiped: None }
 }
 
 #[tokio::test]
@@ -139,6 +139,30 @@ async fn the_room_on_the_disk_is_served_when_the_node_looks() {
         }
         assert!(shared.was_called(), "poll {poll}");
     }
+}
+
+#[tokio::test]
+async fn the_ready_transaction_count_is_null_until_the_node_reads_it() {
+    let mut ext = ext(Script::Unknown, None);
+    assert_eq!(ext.ready_transactions().await.unwrap(), None);
+    let ready = crate::engine_ext::ReadyTransactions { count: 27, state: None };
+    ext.ready_transactions = Some(Arc::new(move || ready));
+    assert_eq!(ext.ready_transactions().await.unwrap(), Some(ready));
+}
+
+#[test]
+fn the_ready_state_follows_the_set_and_not_its_order_or_size() {
+    use crate::engine_ext::ReadyTransactions;
+    use alloy_primitives::B256;
+    let [a, b, c] = [1, 2, 4].map(B256::repeat_byte);
+    assert_eq!(ReadyTransactions::of([]), ReadyTransactions { count: 0, state: None });
+    assert_eq!(ReadyTransactions::of([a, b]), ReadyTransactions::of([b, a]));
+    assert_eq!(ReadyTransactions::of([a, b]).count, 2);
+    assert_ne!(ReadyTransactions::of([a, b]).state, ReadyTransactions::of([a, c]).state, "one left, one came");
+    assert_ne!(ReadyTransactions::of([a]).state, ReadyTransactions::of([a, b]).state);
+    // The names the validator reads (`ready_transactions_from`).
+    let value = serde_json::to_value(ReadyTransactions::of([a])).unwrap();
+    assert_eq!(value, serde_json::json!({"count": 1, "state": a}));
 }
 
 #[tokio::test]

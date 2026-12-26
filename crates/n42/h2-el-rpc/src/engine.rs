@@ -876,6 +876,9 @@ pub struct EngineApiClient<T> {
     /// Whether the execution layer answers `n42Engine_importRange`, assumed
     /// until it says "method not found" or `null` once.
     range_imports: std::sync::atomic::AtomicBool,
+    /// Whether the execution layer answers `n42Engine_readyTransactions`,
+    /// assumed until it says it has no such method.
+    ready_transactions: std::sync::atomic::AtomicBool,
     /// The execution layer's `n42_lowestAvailableBlock` number, once it has
     /// answered (fixed for its life: the snapshot it was initialised from).
     lowest_available: std::sync::OnceLock<u64>,
@@ -924,6 +927,7 @@ impl<T: JsonRpcTransport> EngineApiClient<T> {
             raw_payloads: std::sync::atomic::AtomicBool::new(true),
             raw_ranges: std::sync::atomic::AtomicBool::new(true),
             range_imports: std::sync::atomic::AtomicBool::new(true),
+            ready_transactions: std::sync::atomic::AtomicBool::new(true),
             lowest_available: std::sync::OnceLock::new(),
             raw_channel: tokio::sync::Mutex::new(RawChannel::default()),
             raw_import: tokio::sync::Mutex::new(RawChannel::default()),
@@ -1611,6 +1615,37 @@ impl<T: JsonRpcTransport> ExecutionLayer for EngineApiClient<T> {
     async fn executed_ago(&self, block_hash: B256) -> Result<Option<std::time::Duration>, ElError> {
         match self.transport.call("n42Engine_executedAgo", vec![json!(block_hash)]).await {
             Ok(value) => Ok(value.as_u64().map(std::time::Duration::from_millis)),
+            Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => Ok(None),
+            Err(err) => Err(ElError::new(err)),
+        }
+    }
+
+    async fn ready_transactions(&self) -> Result<Option<n42_h2_execution::ReadyTransactions>, ElError> {
+        if !self.ready_transactions.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(None);
+        }
+        match self.transport.call("n42Engine_readyTransactions", Vec::new()).await {
+            Ok(Value::Null) => Ok(None),
+            Ok(value) => ready_transactions_from(&value).map(Some),
+            Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => {
+                debug!(target: "n42.h2.el", "execution layer has no n42Engine_readyTransactions; not asked again");
+                self.ready_transactions.store(false, std::sync::atomic::Ordering::Relaxed);
+                Ok(None)
+            }
+            Err(err) => Err(ElError::new(err)),
+        }
+    }
+
+    async fn start_build(&self, parent: B256, attrs: PayloadAttributes) -> Result<Option<PayloadId>, ElError> {
+        let beacon_root = attrs.parent_beacon_block_root;
+        match self.transport.call("n42Engine_startBuild", vec![json!(parent), json!(attrs)]).await {
+            Ok(value) => {
+                let id: PayloadId = serde_json::from_value(value).map_err(ElError::new)?;
+                if let Some(root) = beacon_root {
+                    self.remember_build(id, root);
+                }
+                Ok(Some(id))
+            }
             Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => Ok(None),
             Err(err) => Err(ElError::new(err)),
         }
@@ -3508,5 +3543,58 @@ mod range_import_tests {
             assert_eq!(client.import_range(Vec::new()).await.expect("an answer"), None);
         }
         assert_eq!(transport.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+}
+
+/// An `n42Engine_readyTransactions` answer (`{count, state}`).
+fn ready_transactions_from(value: &Value) -> Result<n42_h2_execution::ReadyTransactions, ElError> {
+    let count = value
+        .get("count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| ElError::new(format!("unusable readyTransactions answer: {value}")))?;
+    let state = value.get("state").and_then(Value::as_str).and_then(|state| state.parse().ok());
+    Ok(n42_h2_execution::ReadyTransactions { count, state })
+}
+
+#[cfg(test)]
+mod ready_transactions_tests {
+    use super::*;
+    use n42_h2_execution::ReadyTransactions;
+
+    #[test]
+    fn a_ready_transactions_answer_is_read() {
+        let state = B256::repeat_byte(7);
+        let read = |value: Value| ready_transactions_from(&value);
+        assert_eq!(read(json!({"count": 3, "state": state})).expect("read"), ReadyTransactions { count: 3, state: Some(state) });
+        assert_eq!(read(json!({"count": 3, "state": null})).expect("read"), ReadyTransactions { count: 3, state: None });
+        assert!(read(json!({"state": state})).is_err(), "no count is not an answer");
+    }
+
+    /// Answers with a count, or as a layer without the method; counts the calls.
+    #[derive(Debug)]
+    struct Pool(Option<u64>, std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl JsonRpcTransport for &'static Pool {
+        async fn call(&self, method: &str, params: Vec<Value>) -> Result<Value, TransportError> {
+            assert_eq!((method, params.len()), ("n42Engine_readyTransactions", 0));
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.map(|count| json!({"count": count, "state": null})).ok_or_else(|| {
+                TransportError::Rpc(crate::transport::RpcError { code: METHOD_NOT_FOUND, message: "no such method".into() })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_ready_count_is_read_and_a_layer_without_the_method_is_asked_once() {
+        for (answer, calls) in [(Some(3), 3), (None, 1)] {
+            let pool: &'static Pool = Box::leak(Box::new(Pool(answer, Default::default())));
+            let client = EngineApiClient::new(pool);
+            for _ in 0..3 {
+                let read = client.ready_transactions().await.expect("an answer");
+                assert_eq!(read, answer.map(|count| ReadyTransactions { count, state: None }));
+            }
+            assert_eq!(pool.1.load(std::sync::atomic::Ordering::Relaxed), calls);
+        }
     }
 }

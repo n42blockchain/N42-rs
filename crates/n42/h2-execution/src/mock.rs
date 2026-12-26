@@ -27,6 +27,8 @@ pub enum ElCall {
     ForkchoiceUpdated(ForkchoiceState),
     /// `forkchoiceUpdated` with attributes (a build request).
     ForkchoiceUpdatedWithAttrs(ForkchoiceState),
+    /// `n42Engine_startBuild` on this parent.
+    StartBuild(B256),
     /// A build being resolved.
     ResolvePayload(PayloadId),
     /// A foreign block handed over as its gossip body
@@ -133,6 +135,13 @@ pub struct MockBehaviour {
     /// What `lowest_available_block` answers (H+1 of a snapshot-initialised
     /// layer; 0 by default).
     pub lowest_available: u64,
+    /// What `ready_transactions` answers; `None` is a layer without it, and
+    /// without `start_build`.
+    pub ready: Option<crate::ReadyTransactions>,
+    /// When set, `ready_transactions` waits for a permit before it answers.
+    pub ready_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// When set, `start_build` is recorded and then waits for a permit.
+    pub start_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Default for MockBehaviour {
@@ -164,6 +173,9 @@ impl Default for MockBehaviour {
             bulk_range_bytes: None,
             range_imports: false,
             lowest_available: 0,
+            ready: None,
+            ready_gate: None,
+            start_gate: None,
         }
     }
 }
@@ -199,6 +211,11 @@ struct MockState {
     failing_head_reads: usize,
     /// How many of the next reads by hash find no block.
     missing_block_reads: usize,
+    /// The transaction counts of the next builds, in order
+    /// ([`MockExecutionLayer::script_builds`]).
+    build_txs: std::collections::VecDeque<usize>,
+    /// How often `ready_transactions` was asked.
+    ready_asked: usize,
 }
 
 impl MockState {
@@ -261,6 +278,18 @@ impl MockExecutionLayer {
     /// The runs `import_range` took so far, by length, in order.
     pub fn range_imports(&self) -> Vec<usize> {
         self.state.lock().expect("mock state lock").range_imports.clone()
+    }
+
+    /// Sets how many transactions each of the next builds reports, in the
+    /// order they are resolved. The bodies list none; the count is also in the
+    /// header's gas used, so two builds on one parent differ in hash.
+    pub fn script_builds(&self, txs: impl IntoIterator<Item = usize>) {
+        self.state.lock().expect("mock state lock").build_txs = txs.into_iter().collect();
+    }
+
+    /// How often this mock was asked for its ready transactions.
+    pub fn ready_asked(&self) -> usize {
+        self.state.lock().expect("mock state lock").ready_asked
     }
 
     /// Every Engine API call made so far, in order.
@@ -369,11 +398,17 @@ impl MockExecutionLayer {
 
     /// [`Self::built_block_on`] with this timestamp.
     pub fn built_block_at(number: u64, parent: B256, timestamp: u64) -> BuiltBlock {
+        Self::built_block_with(number, parent, timestamp, 0)
+    }
+
+    /// [`Self::built_block_at`] reporting `txs` transactions.
+    fn built_block_with(number: u64, parent: B256, timestamp: u64, txs: usize) -> BuiltBlock {
         let header = alloy_consensus::Header {
             number,
             parent_hash: parent,
             timestamp,
             gas_limit: 30_000_000,
+            gas_used: 21_000 * txs as u64,
             base_fee_per_gas: Some(7),
             transactions_root: alloy_consensus::EMPTY_ROOT_HASH,
             receipts_root: alloy_consensus::EMPTY_ROOT_HASH,
@@ -394,7 +429,7 @@ impl MockExecutionLayer {
             hash,
             number,
             timestamp: block.header.timestamp,
-            tx_count: 0,
+            tx_count: txs,
             execution_data: ExecutionData::from_block_unchecked(hash, &block),
             blob_tx_hashes: Vec::new(),
             header: None,
@@ -671,6 +706,37 @@ impl ExecutionLayer for MockExecutionLayer {
         })
     }
 
+    async fn ready_transactions(&self) -> Result<Option<crate::ReadyTransactions>, ElError> {
+        self.state.lock().expect("mock state lock").ready_asked += 1;
+        let (ready, gate) = {
+            let behaviour = self.behaviour.lock().expect("mock behaviour lock");
+            (behaviour.ready, behaviour.ready_gate.clone())
+        };
+        if let Some(gate) = gate
+            && let Ok(permit) = gate.acquire().await
+        {
+            permit.forget();
+        }
+        Ok(ready)
+    }
+
+    async fn start_build(&self, parent: B256, attrs: PayloadAttributes) -> Result<Option<PayloadId>, ElError> {
+        self.record(ElCall::StartBuild(parent));
+        let (offered, gate) = {
+            let behaviour = self.behaviour.lock().expect("mock behaviour lock");
+            (behaviour.ready.is_some(), behaviour.start_gate.clone())
+        };
+        if let Some(gate) = gate
+            && let Ok(permit) = gate.acquire().await
+        {
+            permit.forget();
+        }
+        let mut held = self.state.lock().expect("mock state lock");
+        held.next_parent = parent;
+        held.next_timestamp = attrs.timestamp;
+        Ok(offered.then(|| PayloadId::new([1, 2, 3, 4, 5, 6, 7, 8])))
+    }
+
     async fn latest_block_number(&self) -> Result<Option<u64>, ElError> {
         let mut state = self.state.lock().expect("mock state lock");
         if state.failing_head_reads > 0 {
@@ -760,7 +826,7 @@ impl ExecutionLayer for MockExecutionLayer {
             permit.forget();
         }
         self.record(ElCall::ResolvePayload(id));
-        let (number, parent, timestamp) = {
+        let (number, parent, timestamp, txs) = {
             // One past the highest block this mock has built or accepted, so
             // a fleet of mocks numbers one chain rather than one per builder.
             let mut state = self.state.lock().expect("mock state lock");
@@ -770,14 +836,12 @@ impl ExecutionLayer for MockExecutionLayer {
             // real execution layer's does; otherwise the running count.
             let parent = state.next_parent;
             let number = state.by_hash.get(&parent).map_or(state.next_block, |block| block.header.number + 1);
-            (number, parent, state.next_timestamp)
+            let txs = state.build_txs.pop_front().unwrap_or(0);
+            (number, parent, state.next_timestamp, txs)
         };
         let stamped = self.behaviour.lock().expect("mock behaviour lock").stamp_attributes;
-        let mut built = if stamped {
-            Self::built_block_at(number, parent, timestamp)
-        } else {
-            Self::built_block_on(number, parent)
-        };
+        let timestamp = if stamped { timestamp } else { 1_700_000_000 + number };
+        let mut built = Self::built_block_with(number, parent, timestamp, txs);
         built.elided = self.behaviour.lock().expect("mock behaviour lock").elide_builds;
         if let Ok(block) = built.execution_data.clone().into_block_raw() {
             let block = n42_h2_consensus::header_engine::block_with_payload_root(block, &built.execution_data.payload);

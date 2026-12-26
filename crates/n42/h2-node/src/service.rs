@@ -405,6 +405,13 @@ pub struct H2Service<E> {
     /// declines until this long after the head was seen, which puts the
     /// pacing tick at `block_seen[head] + pacing`. `None`: not known here.
     block_pacing: Option<Duration>,
+    /// Whether a leader builds its block once more shortly before its tick
+    /// ([`Self::with_late_rebuild`]).
+    late_rebuild: bool,
+    /// The last view a second build was asked for: at most one a view.
+    late_asked: Option<u64>,
+    /// The view the block prepared ahead is for.
+    prepared_view: Option<u64>,
     /// The view the attribute builder last declined for: a proposal for it
     /// then waited for the pacing tick, and its line says how late the loop
     /// woke after the tick.
@@ -2368,6 +2375,13 @@ fn build_chain() -> bool {
     *ON.get_or_init(|| n42_env::flag("N42_BUILD_CHAIN", false))
 }
 
+/// The longest before its tick a leader starts the second build of its block
+/// ([`H2Service::with_late_rebuild`]).
+const LATE_REBUILD_MAX: Duration = Duration::from_millis(500);
+
+/// The shortest block interval with a second build.
+const LATE_REBUILD_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
 /// The "view timed out" line's reason. `proposed`: this node broadcast its
 /// own proposal in the view; `builds`: it is configured to propose at all;
 /// `may_propose`: the engine would sign a proposal in the view (no vote
@@ -2653,6 +2667,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             proposal_slots: ProposalSlots::default(),
             propose_retry: PROPOSE_RETRY,
             block_pacing: None,
+            late_rebuild: false,
+            late_asked: None,
+            prepared_view: None,
             declined_view: None,
             straggler_grace: None,
             straggler_rule: crate::straggler::StragglerRule::from_env(),
@@ -4376,6 +4393,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         let tick = self.deferred_pacing_tick();
         let propose_at = tick.map_or(retry_at, |tick| retry_at.min(tick));
         let on_tick = tick.is_some_and(|tick| tick <= retry_at);
+        let late_at = self.late_rebuild_at().map(tokio::time::Instant::from_std);
+        let (propose_at, on_tick) = match late_at {
+            Some(late) if late < propose_at => (late, false),
+            _ => (propose_at, on_tick),
+        };
         let retry_import_at = self.retry_wake().map(tokio::time::Instant::from_std);
         let retry_durable_at = self.durability_wake(std::time::Instant::now()).map(tokio::time::Instant::from_std);
         // What the last drain left can go, one import a drain.
@@ -6436,6 +6458,75 @@ impl<E: ExecutionLayer> H2Service<E> {
         self
     }
 
+    /// Whether a leader builds the block it prepared ahead once more shortly
+    /// before its tick, with the transactions that came since (off by
+    /// default). The proposal goes out at its tick with whichever block is
+    /// there: nothing waits for the second
+    /// ([`n42_h2_execution::ExecutionDriver::start_second_build`]).
+    pub const fn with_late_rebuild(mut self, enabled: bool) -> Self {
+        self.late_rebuild = enabled;
+        self
+    }
+
+    /// When the second build of `view`'s block on `head` starts, and the tick
+    /// it is for: a sixteenth of the block interval before the tick, at most
+    /// [`LATE_REBUILD_MAX`]. `None` when it is off, was asked for already, the
+    /// tick is not known here, or the interval is under
+    /// [`LATE_REBUILD_MIN_INTERVAL`] (the next block is near enough).
+    fn late_rebuild_window(&self, head: &B256, view: u64) -> Option<(std::time::Instant, std::time::Instant)> {
+        if !self.late_rebuild || self.late_asked == Some(view) {
+            return None;
+        }
+        let interval = match self.header_rules.slot_grid {
+            Some(grid) => Duration::from_millis(grid.interval_ms),
+            None => self.block_pacing?,
+        };
+        if interval < LATE_REBUILD_MIN_INTERVAL {
+            return None;
+        }
+        let tick = self.pacing_tick(head, view)?;
+        Some((tick.checked_sub((interval / 16).min(LATE_REBUILD_MAX))?, tick))
+    }
+
+    /// The wake for the second build, while the proposal waits for its tick.
+    fn late_rebuild_at(&self) -> Option<std::time::Instant> {
+        let view = self.engine.current_view();
+        // Only while the proposal waits for its tick: then every step ends in
+        // `ask_late_rebuild`, and the wake is not armed again.
+        if !self.proposal_deferred
+            || self.declined_view != Some(view)
+            || self.defer_reason != Some("the attribute builder declined")
+        {
+            return None;
+        }
+        self.late_rebuild_window(&self.proposal_parent(), view).map(|(start, _)| start)
+    }
+
+    /// Asks for the second build when its time has come. Never waits.
+    fn ask_late_rebuild(&mut self, head: B256, view: u64) {
+        let Some((start, tick)) = self.late_rebuild_window(&head, view) else { return };
+        let now = std::time::Instant::now();
+        if now < start {
+            return;
+        }
+        self.late_asked = Some(view);
+        if now >= tick {
+            return;
+        }
+        if let Err(why) = self.driver.start_second_build(head, view) {
+            debug!(target: "n42.h2.node", view, why, "no second build of the next block");
+        }
+    }
+
+    /// With the second build on, a block prepared for a view that is over is
+    /// not used in a later one.
+    fn drop_builds_of_past_views(&mut self) {
+        if self.late_rebuild && self.prepared_view.is_some_and(|view| view < self.engine.current_view()) {
+            self.prepared_view = None;
+            self.driver.drop_builds_ahead();
+        }
+    }
+
     /// Starts the execution layer assembling the block this node will propose
     /// next, while the fleet is still voting on the one it just imported.
     ///
@@ -6560,6 +6651,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         };
         let on_seal = on_seal && self.build_on_seal;
         info!(target: "n42.h2.node", ?parent, next, on_seal, chain = chain.is_some(), "build ahead requested");
+        self.prepared_view = Some(next);
         let started = if on_seal {
             self.driver.prepare_build_on_sealed_for_view(parent, header, attrs, chain, SEAL_AHEAD.then_some(next)).await
         } else {
@@ -6841,6 +6933,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if self.payload_attributes.is_none() || self.halt_on_found_conflict() {
             return Ok(());
         }
+        self.drop_builds_of_past_views();
         let view = self.engine.current_view();
         if self.proposed_view == Some(view) || !self.engine.is_current_leader() {
             self.proposal_deferred = false;
@@ -6987,6 +7080,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.proposal_deferred = true;
             self.defer_reason = Some("the attribute builder declined");
             self.declined_view = Some(view);
+            self.ask_late_rebuild(head, view);
             return Ok(());
         };
         // The build throttle: a leader whose execution layer carries too many

@@ -324,13 +324,10 @@ impl ConsensusStore {
     ) -> Result<PathBuf, HandoverError> {
         let refuse = |reason: &str| Err(HandoverError::Start(reason.to_owned()));
         let looked = second_look(handover, sealed)?;
-        if looked.not_inspected > 0 {
-            tracing::warn!(
-                target: "n42.h2.node",
-                processes = looked.not_inspected,
-                sealed = %sealed.display(),
-                "processes of other users could not be looked into: make sure that none of them uses the old directory"
-            );
+        if !looked.nodes.is_empty() {
+            let nodes = looked.nodes.join(", ");
+            tracing::warn!(target: "n42.h2.node", %nodes, sealed = %sealed.display(), "NODES OF ANOTHER USER could not be looked into: make sure that none of them uses the old directory");
+            eprintln!("WARN nodes of another user could not be looked into: {nodes}. Make sure that none of them uses {}", sealed.display());
         }
         let used = read_used(sealed)?;
         let taken = mark.map(|mark| Used { file: mark.file, token: mark.token });

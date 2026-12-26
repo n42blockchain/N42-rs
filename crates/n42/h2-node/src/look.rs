@@ -205,7 +205,7 @@ fn not_read(err: impl std::fmt::Display) -> LookError {
 pub fn look(dir: &Path, member: &Member, follower: bool) -> Result<Look, LookError> {
     let dir = &std::fs::canonicalize(dir).map_err(|err| not_read(format!("{}: {err}", dir.display())))?;
     // Also a version that does not take the locks.
-    let Unused { not_inspected } = check_unused(dir, None).map_err(|err| match err {
+    let Unused { not_inspected, .. } = check_unused(dir, None).map_err(|err| match err {
         HandoverError::InUse { dir, holders } => LookError::Running(format!("{} is in use: {holders}", dir.display())),
         err => not_read(err),
     })?;

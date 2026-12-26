@@ -20,6 +20,8 @@ pub struct Unused {
     /// Processes of other users whose open files could not be read; their
     /// arguments name nothing of the directory.
     pub not_inspected: usize,
+    /// Those of them that are programs of this chain by their name.
+    pub nodes: Vec<String>,
 }
 
 type FileId = (u64, u64);
@@ -50,7 +52,7 @@ pub fn check_unused(dir: &Path, held: Option<&DirLock>) -> Result<Unused, Handov
     }
     let held: Vec<String> = held.into_iter().flat_map(DirLock::descriptors).map(|fd| fd.to_string()).collect();
     let mut holders = Vec::new();
-    let mut not_inspected = 0;
+    let (mut not_inspected, mut nodes) = (0, Vec::new());
     for pid in pids {
         let home = proc.join(pid.to_string());
         let mut found = Vec::new();
@@ -62,7 +64,12 @@ pub fn check_unused(dir: &Path, held: Option<&DirLock>) -> Result<Unused, Handov
                     found.push(format!("{open} open files"));
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => not_inspected += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                not_inspected += 1;
+                if let Some(program) = node_program(&home) {
+                    nodes.push(format!("pid {pid} ({program})"));
+                }
+            }
             // It has ended.
             Err(_) => continue,
         }
@@ -81,7 +88,7 @@ pub fn check_unused(dir: &Path, held: Option<&DirLock>) -> Result<Unused, Handov
         }
     }
     if holders.is_empty() {
-        Ok(Unused { not_inspected })
+        Ok(Unused { not_inspected, nodes })
     } else {
         Err(HandoverError::InUse { dir: dir.to_owned(), holders: holders.join("; ") })
     }
@@ -132,8 +139,21 @@ fn names(home: &Path, ids: &HashSet<FileId>) -> bool {
     })
 }
 
-/// Where n42-26 has its data directory from; the records are in `consensus`
-/// below it.
+/// The program of a process, where its name is one of this chain's clients or of
+/// their validators.
+fn node_program(home: &Path) -> Option<String> {
+    let line = std::fs::read(home.join("cmdline")).ok()?;
+    is_node_program(&line)
+}
+
+pub(super) fn is_node_program(line: &[u8]) -> Option<String> {
+    let program = String::from_utf8_lossy(line.split(|byte| *byte == 0).next()?).into_owned();
+    let name = program.rsplit('/').next()?.to_owned();
+    (name.starts_with("n42") || name.starts_with("h2_validator")).then_some(name)
+}
+
+/// Where n42-26 has its data directory from. The records are in it, or in
+/// `consensus` below it.
 const DATA_DIR_26: &str = "N42_DATA_DIR";
 
 /// Whether the process was started with [`DATA_DIR_26`] at one of `ids`.

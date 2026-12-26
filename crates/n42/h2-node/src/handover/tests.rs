@@ -1052,6 +1052,20 @@ fn the_directory_is_looked_at_before_and_after() {
 /// The tool names the directory in its own arguments: this test, run again with
 /// the directory as an argument, looks at it.
 #[test]
+fn a_node_is_known_by_the_name_of_its_program() {
+    use super::holders::is_node_program;
+    for (line, name) in [
+        (&b"/opt/n42-node\0--x\0"[..], Some("n42-node")),
+        (b"h2_validator\0", Some("h2_validator")),
+        (b"./n42\0node\0", Some("n42")),
+        (b"/usr/bin/tail\0/opt/n42-node.log\0", None),
+        (b"", None),
+    ] {
+        assert_eq!(is_node_program(line).as_deref(), name);
+    }
+}
+
+#[test]
 fn the_own_arguments_are_no_user() {
     const NAME: &str = "handover::tests::the_own_arguments_are_no_user";
     let last = PathBuf::from(std::env::args().next_back().expect("an argument"));

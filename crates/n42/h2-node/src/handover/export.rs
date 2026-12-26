@@ -48,12 +48,12 @@ use super::format::{
     RecordHash, SignedParts, FILE_NAME, FORMAT, MAX_BLOCKS, MAX_TOTAL_BLOCK_BYTES, VERSION,
 };
 use super::holders::{check_unused, Unused};
-use super::seal::{given_sha256, Given, VOTE_LOG_26};
+use super::seal::{given_sha256, Given};
 use super::verify::check_body;
 use super::{io, sha256, Domain, Handover, HandoverError, HandoverFile, Member};
 use crate::block_journal::{header_views, JournalReader, JOURNAL_DIR};
 use crate::persistence::{
-    take_as_it_is, ConsensusCheckpoint, ConsensusStore, VoteFloorRecord, VoteRecord, FIRST_COMMIT_FILE, HANDED_OVER_FILE, RECORD_FILES, VOTE_FLOOR_FILE,
+    take_as_it_is, ConsensusCheckpoint, ConsensusStore, VoteFloorRecord, VoteRecord, FIRST_COMMIT_FILE, RECORD_FILES, VOTE_FLOOR_FILE, VOTE_LOG_26,
 };
 use crate::start_rules::LogState;
 
@@ -115,7 +115,7 @@ pub fn export_halted(
     let dir = &std::fs::canonicalize(dir).map_err(io(dir))?;
     let mut notes = Vec::new();
     // Who uses it, by name, and then that nobody can begin to.
-    let Unused { not_inspected } = check_unused(dir, None)?;
+    let Unused { not_inspected, .. } = check_unused(dir, None)?;
     let store = ConsensusStore::existing(dir)?.for_member(member.store_member()?);
     if not_inspected > 0 {
         notes.push(format!(

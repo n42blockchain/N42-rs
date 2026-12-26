@@ -210,6 +210,9 @@ fn run(command: &str, mut args: impl Iterator<Item = String>) -> Result<u8, Erro
             if looked.not_inspected > 0 {
                 println!("NOTE         : {} processes of other users could not be looked into; none names the directory in its arguments", looked.not_inspected);
             }
+            if !looked.nodes.is_empty() {
+                println!("LOOK AT      : {}: nodes of another user", looked.nodes.join(", "));
+            }
         }
         "look" => {
             if given.observer == given.index.is_some() {

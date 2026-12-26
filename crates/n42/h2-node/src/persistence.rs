@@ -214,6 +214,9 @@ pub(crate) const FIRST_COMMIT_FILE: &str = "first-commit.bin";
 pub(crate) const HANDED_OVER_FILE: &str = "handed-over";
 /// The mark that the client n42-26 leaves in the directory it retired.
 pub(crate) const HANDED_OVER_FILE_26: &str = "handed_over";
+/// The record that every directory of n42-26 has. No file of this client has the
+/// name.
+pub(crate) const VOTE_LOG_26: &str = "vote_log.bin";
 
 /// Names the handover file that a start in this directory took, from before
 /// anything of it is taken over.
@@ -554,6 +557,14 @@ pub enum StoreError {
     )]
     HandedOver {
         /// The mark.
+        path: PathBuf,
+    },
+    /// The directory is another client's.
+    #[error(
+        "{path} is there: this is the directory of an n42-26 member. Give this one a directory of its own; a member moves over with a handover file only"
+    )]
+    OtherClient {
+        /// The record.
         path: PathBuf,
     },
     /// The old directory took no note that its file is in use here.
@@ -1257,11 +1268,12 @@ impl ConsensusStore {
     }
 
     /// Refuses a directory that a handover file was written from, by this client
-    /// or by n42-26.
+    /// or by n42-26, and one that holds the vote log of n42-26.
     pub(crate) fn check_not_handed_over(&self) -> Result<(), StoreError> {
-        for mark in [HANDED_OVER_FILE, HANDED_OVER_FILE_26] {
-            let path = self.dir.join(mark);
+        for name in [HANDED_OVER_FILE, HANDED_OVER_FILE_26, VOTE_LOG_26] {
+            let path = self.dir.join(name);
             match std::fs::symlink_metadata(&path) {
+                Ok(_) if name == VOTE_LOG_26 => return Err(StoreError::OtherClient { path }),
                 Ok(_) => return Err(StoreError::HandedOver { path }),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(io(&path)(error)),

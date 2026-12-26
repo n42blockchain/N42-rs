@@ -261,6 +261,19 @@ async fn the_first_block_of_a_store_is_found_above_its_fillers() {
 }
 
 #[test]
+fn the_head_cannot_be_newer_than_its_configured_commit_view() {
+    for view in [L + 1, F + 1] {
+        let block = header(H, B256::repeat_byte(2), view, None);
+        let range = VoidViews::new(H, block.hash_slow(), L, F).expect("a range");
+        assert!(refuses_packet(&VoidGate::new(range), &block));
+        let layer = LayerView { latest: H, at_head: Some(block.clone()), ..LayerView::default() };
+        assert!(settle_head(&range, &layer, None, &[], false).is_err());
+        let anchor = Anchor { qc: wire_qc(F + 2, B256::repeat_byte(1)), headers: vec![(range.hash, block)] };
+        assert!(settle_head(&range, &LayerView::default(), Some(&anchor), &[], false).is_err());
+    }
+}
+
+#[test]
 fn the_block_is_found_in_the_bundle() {
     let (block, range) = head();
     let child = header(H + 1, range.hash, F + 1, Some((L, range.hash)));
@@ -375,9 +388,11 @@ fn a_phone_packet_of_the_range_is_not_taken() {
     let child = |view, qc| header(H + 1, range.hash, view, Some((qc, range.hash)));
     assert_eq!(packet(&block), Ok(()));
     assert_eq!(packet(&child(F + 1, L)), Ok(()));
-    for refused in [child(L + 1, L), child(F, L), child(F + 1, L + 1), header(H, B256::repeat_byte(8), L, None)] {
+    let other = header(H, B256::repeat_byte(8), L, None);
+    let fork = header(H + 1, other.hash_slow(), F + 1, Some((L, other.hash_slow())));
+    for refused in [child(L + 1, L), child(F, L), child(F + 1, L + 1), other, fork] {
         assert_eq!(packet(&refused), Err(PacketValidationError::Refused(refused.number)));
         assert!(cache.get(&refused.hash_slow()).is_none(), "not served");
     }
-    assert_eq!(gate.refused(), 4);
+    assert_eq!(gate.refused(), 5);
 }

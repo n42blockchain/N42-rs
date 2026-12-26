@@ -256,7 +256,7 @@ pub fn settle_head(range: &VoidViews, layer: &LayerView, anchor: Option<&Anchor>
     let left_proposal = layer.latest >= number
         && layer.at_head.as_ref().is_some_and(|header| !is_filler(header) && header.hash_slow() != hash)
         && layer.only_a_left_proposal(range, &commits);
-    if layer.latest >= number && !left_proposal {
+    let head = if layer.latest >= number && !left_proposal {
         match &layer.at_head {
             None => return Err(format!("the execution layer does not serve its block {number}")),
             // Looked at once; the bundle's files need not be there later.
@@ -278,7 +278,7 @@ pub fn settle_head(range: &VoidViews, layer: &LayerView, anchor: Option<&Anchor>
                 return Ok(HeadLook::Below);
             }
             Some(header) if header.hash_slow() != hash => return wrong(header.hash_slow(), "the execution layer's chain"),
-            Some(_) => {}
+            Some(header) => header,
         }
     } else {
         match in_bundle(number) {
@@ -289,8 +289,12 @@ pub fn settle_head(range: &VoidViews, layer: &LayerView, anchor: Option<&Anchor>
                 })
             }
             Some((there, _)) if *there != hash => return wrong(*there, "the bundle"),
-            Some(_) => {}
+            Some((_, header)) => header,
         }
+    };
+    let own_view = header_view(head).unwrap_or(0);
+    if own_view > after {
+        return Err(format!("block {number}:{hash:#x} is of view {own_view}, above view {after}, the last that counts by --consensus.void-views"));
     }
 
     // The commit certificates on it: in the block after it, on record, and the
@@ -334,8 +338,10 @@ pub fn void_view_of_header(range: &VoidViews, header: &N42Header) -> Option<u64>
 /// Whether a phone packet of `header` is refused; counted.
 pub fn refuses_packet(gate: &VoidGate, header: &N42Header) -> bool {
     let range = gate.range();
-    let other_head = header.number == range.number && header.hash_slow() != range.hash;
-    let view = void_view_of_header(range, header).or_else(|| other_head.then(|| header_view(header).unwrap_or(0)));
+    let wrong_head = header.number == range.number
+        && (header.hash_slow() != range.hash || header_view(header).is_ok_and(|view| view > range.after));
+    let other_parent = header.number.checked_sub(1) == Some(range.number) && header.parent_hash != range.hash;
+    let view = void_view_of_header(range, header).or_else(|| (wrong_head || other_parent).then(|| header_view(header).unwrap_or(0)));
     gate.refuse(view).is_some()
 }
 

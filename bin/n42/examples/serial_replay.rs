@@ -11,7 +11,7 @@
 //!   [--full-blocks 256] [--min-compared 256] [--full-txs 100000]
 //!   [--max-block N] [--tamper-at N] [--root-path small|pooled] [--tsv <file>]
 //!   [--max-mismatches 16] [--frame-sizes 500[,n...]] [--layouts <file>]
-//!   [--queries <file> --query-blocks <from>-<to> [--query-count 1000] [--query-seed n]]`
+//!   [--entry-file <new file>] [--queries <file> --query-blocks <from>-<to> [--query-count 1000] [--query-seed n]]`
 //!
 //! What it trusts from the kept datadir: the canonical blocks (headers and
 //! bodies) and nothing else. Every block is read, sealed again (its hash
@@ -53,6 +53,9 @@
 //! On a `frameLayoutCommitted` chain the layout is stored beside the block and
 //! the header's root commits it: root, layout and body must agree
 //! (`FrameLayout::check_body`), and nothing is searched.
+//!
+//! `--entry-file <new file>` keeps the tree's entries there and not in
+//! memory, for a long chain (about 11 MB a block of 326,000 transfers).
 //!
 //! `--queries <file>` writes what this replay knows of accounts at block
 //! starts, a sample drawn by the seed over the changes of `--query-blocks`,
@@ -220,6 +223,8 @@ struct Args {
     frame_sizes: Vec<usize>,
     tx_root_only: Vec<u64>,
     layouts: Layouts,
+    /// Where the tree keeps its entries, instead of in memory.
+    entry_file: Option<PathBuf>,
     queries: Option<PathBuf>,
     query_blocks: (u64, u64),
     query_count: usize,
@@ -268,6 +273,7 @@ fn parse_args() -> Result<Args> {
         frame_sizes: vec![500],
         tx_root_only: Vec::new(),
         layouts: Layouts::new(),
+        entry_file: None,
         queries: None,
         query_blocks: (0, 0),
         query_count: 1_000,
@@ -294,6 +300,7 @@ fn parse_args() -> Result<Args> {
             "--tx-root-only" => {
                 args.tx_root_only = value()?.split(',').map(str::parse).collect::<Result<_, _>>()?;
             }
+            "--entry-file" => args.entry_file = Some(PathBuf::from(value()?)),
             "--queries" => args.queries = Some(PathBuf::from(value()?)),
             "--query-blocks" => {
                 let blocks = value()?;
@@ -686,6 +693,10 @@ fn main() -> Result<()> {
         "the serial genesis tree disagrees with qmdb_genesis_root"
     );
     ensure!(B256::from(tree.root_full()) == genesis_root, "the genesis tree's full fold disagrees with its root");
+    if let Some(path) = &args.entry_file {
+        ensure!(!path.exists(), "--entry-file {} exists", path.display());
+        tree.set_entry_file(path)?;
+    }
 
     // The blocks: read-only, from the kept datadir.
     let kept = N42Node::provider_factory_builder().open_read_only(
@@ -960,6 +971,9 @@ fn main() -> Result<()> {
         let at = Instant::now();
         let upper_full_ok = B256::from(tree.root_full()) == root;
         let full_ms = at.elapsed().as_millis() as u64;
+        // A full twig's leaf nodes are never read again here: nothing is
+        // rewound and nothing proved. The roots need its root and bits only.
+        tree.evict_twig_nodes(tree.next_slot());
         let (receipts_root, logs_bloom) = gov5_receipt_root_bloom(&output.result.receipts);
         let requests_ok = profile1
             || own_requests_header

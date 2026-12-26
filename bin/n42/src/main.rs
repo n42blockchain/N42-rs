@@ -42,6 +42,12 @@ struct N42Args {
     /// Needs a QMDB chain with the entry file (`docs/QMDB_HISTORY.md`).
     #[arg(long = "qmdb.history", value_name = "N|all|off", value_parser = parse_history_mode)]
     qmdb_history: Option<n42_qmdb_reth::history::HistoryMode>,
+    /// Profile 1: run without a validator, for an explorer. Serves `debug`
+    /// (reading only) and `trace` when --http.api or --ws.api name them,
+    /// builds no block, listens for HTTP and WS on loopback only, and is
+    /// driven by an `h2_validator --observer`. Refused in a member's directory.
+    #[arg(long = "n42.explorer-node")]
+    explorer_node: bool,
     /// TEST ONLY: with `N42_TEST_QMDB_MISLABEL_AT=<block>`, file that
     /// block's QMDB root with one bit flipped, once (a test chain only;
     /// `n42_qmdb_reth::test_mislabel`). Exists only in a `test-hooks` build.
@@ -310,6 +316,20 @@ fn main() {
         }
     }
     reth_cli_util::sigsegv_handler::install();
+
+    // A member's directory does not become an explorer node's.
+    if let Some(node) = cli.as_node_command_mut().filter(|node| node.ext.explorer_node) {
+        let datadir = node.datadir.clone().resolve_datadir(node.chain.chain());
+        let refusal = match n42_qmdb_reth::explorer_node::member_file_near(datadir.data_dir()) {
+            Ok(None) => None,
+            Ok(Some(found)) => Some(format!("this is a member's directory: {}", found.display())),
+            Err(err) => Some(format!("the directory cannot be checked for a member's files: {err}")),
+        };
+        if let Some(why) = refusal {
+            eprintln!("error: {} refused: {why}", n42_qmdb_reth::explorer_node::FLAG);
+            std::process::exit(2);
+        }
+    }
 
     // Too little room on a disk refuses the start before a database is opened.
     let log_dir = (cli.logs.log_file_max_files != Some(0)).then(|| cli.logs.log_file_directory.as_ref().to_path_buf());
@@ -1262,6 +1282,10 @@ fn main() {
                     ctx.auth_module.merge_auth_methods(ext.into_rpc())?;
                     ctx.auth_module.merge_auth_methods(engine_ext.into_rpc())?;
                     ctx.modules.merge_configured(beacon_ext.into_rpc())?;
+                    if n42_args.explorer_node {
+                        n42::explorer_node::install(ctx.modules, ctx.auth_module)?;
+                        info!(target: "reth::cli", debug = ?n42::explorer_node::DEBUG_METHODS, "explorer node: builds nothing, debug reads only");
+                    }
 
                     info!(target: "reth::cli", "consensus rpc extension enabled");
 
@@ -1511,7 +1535,8 @@ fn main() {
             // The raw payload channel for the validator, loopback only (a
             // non-loopback address is refused unless
             // `N42_PAYLOAD_SERVE_ALLOW_REMOTE=1`). See `payload_serve`.
-            if let Ok(addr) = std::env::var("N42_PAYLOAD_SERVE") {
+            // An explorer node has none: it builds nothing.
+            if let Some(addr) = std::env::var("N42_PAYLOAD_SERVE").ok().filter(|_| !n42_args.explorer_node) {
                 // Several keys on this execution layer share each import
                 // (`N42_IMPORT_ONCE`); a held execution cannot be shared.
                 n42::import_once::check_startup().map_err(|err| eyre::eyre!(err))?;

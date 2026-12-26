@@ -51,6 +51,8 @@ pub mod consensus_ext;
 /// Log queries on a deferred-execution chain: header `N + d` carries block `N`'s bloom.
 pub mod deferred_logs;
 pub mod engine_ext;
+/// The RPC of an explorer node (`--n42.explorer-node`).
+pub mod explorer_node;
 pub mod follower_import;
 pub mod import_once;
 pub mod native_rpc;

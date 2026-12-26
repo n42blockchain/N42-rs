@@ -1984,6 +1984,18 @@ impl<T: JsonRpcTransport> ExecutionLayer for EngineApiClient<T> {
 }
 
 impl<T: JsonRpcTransport> EngineApiClient<T> {
+    /// The role the execution layer names (`n42Engine_nodeRole`); `None` for
+    /// one that has no such method, as any without a role.
+    pub async fn node_role(&self) -> Result<Option<String>, ElError> {
+        match self.transport.call("n42Engine_nodeRole", Vec::new()).await {
+            Ok(Value::Null) => Ok(None),
+            Ok(Value::String(role)) => Ok(Some(role)),
+            Ok(other) => Err(ElError::new(format!("unusable role: {other}"))),
+            Err(TransportError::Rpc(err)) if err.code == METHOD_NOT_FOUND => Ok(None),
+            Err(err) => Err(ElError::new(err)),
+        }
+    }
+
     /// Learns the raw channel's address once, from `n42Engine_payloadEndpoint`.
     async fn raw_endpoint(&self, channel: &mut RawChannel) -> Option<std::net::SocketAddr> {
         if channel.endpoint.is_none() {

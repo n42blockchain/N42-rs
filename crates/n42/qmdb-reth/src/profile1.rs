@@ -933,6 +933,12 @@ pub const RPC_API_FLAGS: &[&str] = &["--http.api", "--ws.api"];
 /// case-insensitively; `all` turns every one of them on).
 pub const REFUSED_RPC_MODULES: &[&str] = &["admin", "debug", "trace", "all"];
 
+/// Those of [`REFUSED_RPC_MODULES`] an explorer node serves.
+pub const EXPLORER_RPC_MODULES: &[&str] = &["debug", "trace"];
+
+/// The addresses the public RPC listens on.
+const RPC_ADDR_FLAGS: [&str; 2] = ["--http.addr", "--ws.addr"];
+
 /// The value of `rule`'s flag at `args[position]`, when that argument is the
 /// flag: `--flag value` (or no value at the end), `--flag=value`, and for a
 /// family (`--debug.*`) any member of it.
@@ -952,11 +958,36 @@ fn flag_value<'a>(rule: &Rule, args: &'a [String], position: usize) -> Option<(&
 /// Refuses, when `is_p1`, any of [`FORBIDDEN_FLAGS`] in `args` (both
 /// `--flag value` and `--flag=value`) and any of [`REFUSED_RPC_MODULES`] in
 /// [`RPC_API_FLAGS`]. The refusal names the flag and never its value.
+///
+/// An explorer node ([`crate::explorer_node`]) may serve
+/// [`EXPLORER_RPC_MODULES`]; its HTTP and WS addresses are loopback ones.
+/// Its flag is refused on any other genesis.
 pub fn refuse_flags(is_p1: bool, args: &[String]) -> Result<(), Profile1Error> {
+    let explorer = args.iter().any(|arg| arg.split('=').next() == Some(crate::explorer_node::FLAG));
     if !is_p1 {
-        return Ok(());
+        return if explorer {
+            Err(Profile1Error::Override {
+                name: crate::explorer_node::FLAG.to_owned(),
+                detail: String::new(),
+                reason: "only a profile-1 chain has explorer nodes; any other serves debug and trace without it",
+            })
+        } else {
+            Ok(())
+        };
     }
     for position in 0..args.len() {
+        for flag in RPC_ADDR_FLAGS.into_iter().filter(|_| explorer) {
+            let rule = Rule { name: flag, when: When::Set, reason: "" };
+            if let Some((name, value)) = flag_value(&rule, args, position)
+                && !value.parse::<std::net::IpAddr>().is_ok_and(|addr| addr.is_loopback())
+            {
+                return Err(Profile1Error::Override {
+                    name: name.to_owned(),
+                    detail: " to an address other than loopback".to_owned(),
+                    reason: "an explorer node (--n42.explorer-node) serves its own machine only",
+                });
+            }
+        }
         for rule in FORBIDDEN_FLAGS {
             if let Some((name, value)) = flag_value(rule, args, position)
                 && rule.when.refuses(value)
@@ -970,6 +1001,7 @@ pub fn refuse_flags(is_p1: bool, args: &[String]) -> Result<(), Profile1Error> {
                 && let Some(module) = value
                     .split(',')
                     .map(str::trim)
+                    .filter(|module| !(explorer && EXPLORER_RPC_MODULES.iter().any(|served| served.eq_ignore_ascii_case(module))))
                     .find(|module| REFUSED_RPC_MODULES.iter().any(|refused| refused.eq_ignore_ascii_case(module)))
             {
                 return Err(Profile1Error::Override {
@@ -1622,6 +1654,33 @@ mod tests {
             assert!(!text.contains(SECRET), "{flags:?} shows its value: {text}");
             refuse_flags(false, &args(flags)).expect("off profile 1");
         }
+    }
+
+    #[test]
+    fn an_explorer_node_serves_traces_on_loopback_only() {
+        let refused = |flags: &[&str]| refuse_flags(true, &args(flags)).expect_err(flags[flags.len() - 1]).to_string();
+        let node = "--n42.explorer-node";
+        for ok in [
+            &["node", node, "--http.api", "eth,net,web3,debug,trace", "--ws.api=eth,Debug"][..],
+            &["node", "--http.api=debug", "--http.addr", "127.0.0.1", "--ws.addr=::1", node],
+        ] {
+            refuse_flags(true, &args(ok)).expect(ok[ok.len() - 1]);
+        }
+        for (flags, named) in [
+            (&["node", node, "--http.api", "eth,admin"][..], "--http.api"),
+            (&["node", node, "--ws.api", "all"], "--ws.api"),
+            (&["node", node, "--http.addr", "0.0.0.0"], "--http.addr"),
+            (&["node", node, "--http.addr=::"], "--http.addr"),
+            (&["node", node, "--ws.addr", "192.0.2.1", "--http.api", "debug"], "--ws.addr"),
+            (&["node", node, "--ws.addr"], "--ws.addr"),
+            (&["node", node, "--dev"], "--dev"),
+            // Without the flag as before.
+            (&["node", "--http.api", "debug"], "--http.api"),
+        ] {
+            assert!(refused(flags).contains(named), "{flags:?}");
+        }
+        refuse_flags(true, &args(&["node", "--http.addr", "0.0.0.0"])).expect("a member's address is its own matter");
+        assert!(refuse_flags(false, &args(&["node", node])).is_err());
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub mod import_sign;
 pub mod node_state;
 mod recovery_frontier;
 pub mod occupancy;
+pub mod explorer_node;
 pub mod profile1;
 pub mod profile1_digest;
 pub mod profile1_memory;

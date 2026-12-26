@@ -987,12 +987,17 @@ ever while the disk stays broken: bound the retries (`StartLimitIntervalSec=` an
 ### The validator's log (`--log.file <path>`)
 
 Without the flag `h2_validator` writes to standard output and error, and whoever starts it keeps
-the log. With it all output goes to the file. At 256 MiB (`--log.file.max-size`) the file is
-renamed to `<path>.<number>`, six digits, the highest being the latest, and a new one goes on; the latest
-20 of them are kept (`--log.file.max-files`) and older ones are deleted. So the log takes about
-5.3 GiB at most. After a fault copy the files you need before they are deleted; a file that you move
-away is not touched again. `n42 node` has the same for its debug log (`--log.file.directory`,
-`--log.file.max-size`, `--log.file.max-files`); its standard output is not bounded.
+the log. With it all output goes to the file, the reason of a refused start too. At 256 MiB
+(`--log.file.max-size`) the file is renamed to `<path>.<number>`, six digits, the highest being the
+latest, and a new one goes on. One process at a time has the file; a second start with the same path is refused.
+
+No file is deleted on its own. A handover file is made from all logs of the directory from its first
+start on, so move old ones to another disk, unpacked or packed, and keep them. With
+`--log.file.max-files <n>` only the latest n renamed files are kept: the disk is bounded then, and the
+member cannot move by a handover file once the first log is gone.
+
+`n42 node` has `--log.file.directory`, `--log.file.max-size` and `--log.file.max-files` for its debug
+log; its standard output is not bounded.
 
 ### Free room on the disks (`--room <MiB>`, exit 6)
 

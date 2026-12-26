@@ -262,17 +262,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("h2_validator: error: {err}");
         std::process::exit(2);
     });
-    let to_file = log_flags.is_some();
-    if let Some(flags) = log_flags {
+    let log_file = log_flags.map(|flags| {
         let path = flags.path.display().to_string();
-        eprintln!("h2_validator: the output goes to {path}");
-        if let Err(err) = n42_h2_node::log_file::start(flags) {
+        eprintln!("h2_validator: the output goes to {path}, the reason of a refused start too");
+        n42_h2_node::log_file::LogFile::start(flags).unwrap_or_else(|err| {
             eprintln!("h2_validator: error: --log.file {path}: {err}");
             std::process::exit(2);
-        }
-    }
+        })
+    });
     tracing_subscriber::fmt()
-        .with_ansi(!to_file && std::env::var("NO_COLOR").map_or(true, |no| no.is_empty()))
+        .with_ansi(log_file.is_none() && std::env::var("NO_COLOR").map_or(true, |no| no.is_empty()))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -680,6 +679,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let jwt = JwtSecret::from_file(Path::new(&jwt_path.ok_or("--jwt is required")?))?;
 
     // Too little room on a disk refuses the start before a store is opened.
+    // Its thread: only here, after the last write to the environment.
+    if let Some(log_file) = log_file {
+        log_file.watch()?;
+    }
     let mut room_guard = n42_disk_room::Guard::new(room_mib, datadir.iter().map(Into::into));
     if let Some(Err(line)) = room_guard.as_mut().map(|guard| guard.check_start()) {
         n42_disk_room::end(&line);
@@ -1892,7 +1895,7 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
   --jwt <path>              the execution layer's JWT secret file
   --log.file <path>         write all output to this file instead of standard output and error
   --log.file.max-size <MiB> at this size the file is renamed to <path>.<number> and a new one goes on [256]
-  --log.file.max-files <n>  renamed files that are kept; older ones are deleted [20]
+  --log.file.max-files <n>  delete older renamed files than the latest n; a handover file needs all [none deleted]
   --room <MiB>              end in good order, exit code 6, once the disk of the datadir, of a log this
                             program writes, or of the execution layer has less free (default 1024; 0 = off)
   --peer <multiaddr>        fleet member to dial (repeatable); consensus members only:

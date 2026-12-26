@@ -111,8 +111,9 @@ async fn there_is_no_second_build_without_something_new_and_room_for_it() {
     for (first, ready, asked, started) in [
         (0, pool(0, 1), 1, 0),
         (3, pool(3, 1), 1, 0),
-        (1_428, pool(9_000, 1), 0, 0),
-        (1_427, pool(9_000, 1), 1, 1),
+        // 21,000 gas each: over the limit of 30M, and 12,000 below it.
+        (1_429, pool(9_000, 1), 0, 0),
+        (1_428, pool(9_000, 1), 1, 1),
         (0, MockBehaviour::default(), 1, 0),
         // The builder's own queue: a count without a name.
         (0, MockBehaviour { ready: Some(ReadyTransactions { count: 4, state: None }), ..Default::default() }, 1, 0),

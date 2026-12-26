@@ -705,10 +705,29 @@ impl BuiltSize {
         let gas_limit = built.execution_data.payload.as_v1().gas_limit;
         built.own_gas_used.map(|gas_used| Self { transactions: built.tx_count, gas_used, gas_limit })
     }
+
+    /// Whether no transaction has room any more.
+    fn is_full(&self) -> bool {
+        self.gas_limit.saturating_sub(self.gas_used) < SMALLEST_TRANSACTION
+    }
 }
 
-/// The gas of the smallest transaction: a block with less left is full.
-const SMALLEST_TRANSACTION: u64 = 21_000;
+/// The least gas a transaction takes under any rules of the chain: a transfer
+/// to oneself under Amsterdam (EIP-2780). Before that it is 21,000.
+const SMALLEST_TRANSACTION: u64 = 12_000;
+
+#[cfg(test)]
+mod size_tests {
+    use super::BuiltSize;
+
+    #[test]
+    fn a_block_with_room_for_a_transfer_to_oneself_is_not_full() {
+        let used = |gas_used| BuiltSize { transactions: 1, gas_used, gas_limit: 30_000_000 };
+        assert!(!used(29_988_000).is_full());
+        assert!(used(29_988_001).is_full());
+        assert!(used(30_000_001).is_full());
+    }
+}
 
 /// The longest a second build waits to hear which transactions are ready: one
 /// answer from memory on a local connection.
@@ -2055,7 +2074,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         if first.presealed.lock().is_ok_and(|slot| slot.is_some()) {
             return Err("the block prepared ahead is sealed");
         }
-        if size.gas_limit.saturating_sub(size.gas_used) < SMALLEST_TRANSACTION {
+        if size.is_full() {
             return Err("the block prepared ahead is full");
         }
         if !self.is_committed(&parent) || !self.landed_here(&parent) {

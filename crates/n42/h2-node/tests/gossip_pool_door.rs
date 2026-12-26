@@ -246,6 +246,9 @@ impl Net {
             command.args(["--peer", peer]);
         }
         let label = format!("v{index}");
+        if build == Build::New {
+            command.arg("--log.file").arg(self.dir.join(format!("{label}.log")));
+        }
         self.spawn(&label, command);
         let net = &*self;
         let id = || {

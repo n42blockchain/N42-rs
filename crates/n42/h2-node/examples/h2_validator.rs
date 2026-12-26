@@ -257,7 +257,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("could not disable transparent huge pages: {}", std::io::Error::last_os_error());
         }
     }
+    // `--log.file`: from here on all this process says goes there.
+    let log_flags = n42_h2_node::log_file::LogFlags::read(&process_args).unwrap_or_else(|err| {
+        eprintln!("h2_validator: error: {err}");
+        std::process::exit(2);
+    });
+    let to_file = log_flags.is_some();
+    if let Some(flags) = log_flags {
+        let path = flags.path.display().to_string();
+        eprintln!("h2_validator: the output goes to {path}");
+        if let Err(err) = n42_h2_node::log_file::start(flags) {
+            eprintln!("h2_validator: error: --log.file {path}: {err}");
+            std::process::exit(2);
+        }
+    }
     tracing_subscriber::fmt()
+        .with_ansi(!to_file && std::env::var("NO_COLOR").map_or(true, |no| no.is_empty()))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -327,6 +342,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--bls-key" => bls_key = Some(args.next().ok_or("--bls-key needs a value")?),
             "--bls-key-file" => bls_key_file = Some(args.next().ok_or("--bls-key-file needs a path")?),
             "--room" => room_mib = args.next().ok_or("--room needs a number of MiB")?.parse()?,
+            // Read above, before the first line of the log.
+            "--log.file" | "--log.file.max-size" | "--log.file.max-files" => {
+                args.next().ok_or("a --log.file flag needs a value")?;
+            }
             "--el" => el_url = Some(args.next().ok_or("--el needs a URL")?),
             "--el-rpc" => el_rpc = Some(args.next().ok_or("--el-rpc needs a URL")?),
             "--el-ingest" => el_ingest = Some(args.next().ok_or("--el-ingest needs an address")?),
@@ -1871,6 +1890,9 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             the command line); not together with --bls-key-file; refused on profile 1
   --el <url>                Engine API auth endpoint (reth --authrpc.port, 8551)
   --jwt <path>              the execution layer's JWT secret file
+  --log.file <path>         write all output to this file instead of standard output and error
+  --log.file.max-size <MiB> at this size the file is renamed to <path>.<number> and a new one goes on [256]
+  --log.file.max-files <n>  renamed files that are kept; older ones are deleted [20]
   --room <MiB>              end in good order, exit code 6, once the disk of the datadir, of a log this
                             program writes, or of the execution layer has less free (default 1024; 0 = off)
   --peer <multiaddr>        fleet member to dial (repeatable); consensus members only:

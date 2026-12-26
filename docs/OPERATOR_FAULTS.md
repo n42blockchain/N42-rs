@@ -984,6 +984,16 @@ unit of `n42` lists 6. Code 1 is not in that list, so the refusals of sections 6
 ever while the disk stays broken: bound the retries (`StartLimitIntervalSec=` and
 `StartLimitBurst=`) and alert on the unit entering `failed`.
 
+### The validator's log (`--log.file <path>`)
+
+Without the flag `h2_validator` writes to standard output and error, and whoever starts it keeps
+the log. With it all output goes to the file. At 256 MiB (`--log.file.max-size`) the file is
+renamed to `<path>.<number>`, six digits, the highest being the latest, and a new one goes on; the latest
+20 of them are kept (`--log.file.max-files`) and older ones are deleted. So the log takes about
+5.3 GiB at most. After a fault copy the files you need before they are deleted; a file that you move
+away is not touched again. `n42 node` has the same for its debug log (`--log.file.directory`,
+`--log.file.max-size`, `--log.file.max-files`); its standard output is not bounded.
+
 ### Free room on the disks (`--room <MiB>`, exit 6)
 
 `h2_validator` and `n42 node` look at the disks they write to before a start opens

@@ -26,6 +26,7 @@ pub mod direct_votes;
 pub mod equivocations;
 pub mod execution_halt;
 pub mod handover;
+pub mod log_file;
 pub mod look;
 mod lost_publish;
 pub mod member_start;

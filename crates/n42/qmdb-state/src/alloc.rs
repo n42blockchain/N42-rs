@@ -44,10 +44,20 @@ pub fn validate_alloc(alloc: &BTreeMap<Address, GenesisAccount>) -> Result<(), S
 }
 
 fn is_storage_only(account: &GenesisAccount) -> bool {
+    account.balance.is_zero() && has_only_storage(account)
+}
+
+fn has_only_storage(account: &GenesisAccount) -> bool {
     account.nonce.unwrap_or_default() == 0
-        && account.balance.is_zero()
         && account.code.as_ref().is_none_or(|code| code.is_empty())
         && account.storage.as_ref().is_some_and(|storage| !storage.is_empty())
+}
+
+/// The accounts of a genesis allocation that have storage, but nonce 0 and no
+/// code, whatever their balance. A native chain's start
+/// names them; [`validate_alloc`] refuses those with a zero balance.
+pub fn storage_without_code(alloc: &BTreeMap<Address, GenesisAccount>) -> impl Iterator<Item = Address> + '_ {
+    alloc.iter().filter(|(_, account)| has_only_storage(account)).map(|(address, _)| *address)
 }
 
 /// The leaves a genesis allocation writes.
@@ -114,5 +124,10 @@ mod tests {
         ] {
             assert_eq!(validate_alloc(&entry(&accepted)), Ok(()), "{accepted}");
         }
+        // With a balance it is accepted, and named at the start.
+        let named = |fields: &str| storage_without_code(&entry(fields)).collect::<Vec<_>>();
+        assert_eq!(named(&format!(r#""balance": "0x1", {STORAGE}"#)), [address]);
+        assert!(named(&format!(r#""balance": "0x1", "nonce": "0x1", {STORAGE}"#)).is_empty());
+        assert!(named(&format!(r#""balance": "0x1", "code": "0x60", {STORAGE}"#)).is_empty());
     }
 }

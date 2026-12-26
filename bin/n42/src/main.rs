@@ -408,6 +408,13 @@ fn main() {
                 }
             }
 
+            let genesis = builder.config().chain.genesis();
+            if reth_chainspec::qmdb::is_n42_native(genesis) {
+                for address in n42_qmdb_reth::storage_without_code(&genesis.alloc) {
+                    warn!(target: "reth::cli", %address, "the genesis has an account with storage, nonce 0 and no code");
+                }
+            }
+
             // `--rpc.forwarder` on a HotStuff chain would answer the
             // forwarder's hash whatever the local pool said; refused
             // (`n42::rpc_forwarder`).

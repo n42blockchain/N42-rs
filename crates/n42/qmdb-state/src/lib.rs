@@ -47,7 +47,7 @@ pub mod kept;
 pub mod test_mislabel;
 
 use alloy_primitives::{Address, B256, U256};
-pub use alloc::{changes_from_alloc, validate_alloc, StorageOnlyAllocEntry};
+pub use alloc::{changes_from_alloc, storage_without_code, validate_alloc, StorageOnlyAllocEntry};
 pub use forest::{BlockChangesParts, ForestCheckpoint, LeasedRoot, LiveProbe, ProofRootMismatch, TreeLease, ForestDelta, ForestSnapshot, PreparedBlock, QmdbForest, Released, StateProofProvider,
     DEFAULT_RETAIN_DEPTH, READER_KEEP_CAP,
 };

@@ -358,25 +358,34 @@ pub fn set_historical_reader(reader: impl Fn(&B256) -> Option<ExecutedFields> + 
 /// Reads deferred fields only from an exact, contiguous descendant chain.
 /// The caller must obtain all headers from one canonical database snapshot and
 /// enforce the chain's deferred fork/depth at the carrying header.
-pub fn fields_from_descendants(ancestor: &alloy_consensus::Header, descendants: &[alloy_consensus::Header], depth: u8) -> Option<ExecutedFields> {
+pub fn fields_from_descendants<H>(ancestor: &H, descendants: &[H], depth: u8) -> Option<ExecutedFields>
+where
+    H: alloy_consensus::Sealable + alloy_consensus::BlockHeader + AsRef<alloy_consensus::Header>,
+{
     fields_from_descendants_deferring_requests(ancestor, descendants, depth, false)
 }
 
 /// [`fields_from_descendants`], reading the carried requests hash too when
 /// `requests_deferred` (a profile-1 chain, AM25).
-pub fn fields_from_descendants_deferring_requests(
-    ancestor: &alloy_consensus::Header,
-    descendants: &[alloy_consensus::Header],
+///
+/// `H` is the chain's own header type: the links are compared by its hash,
+/// which covers every field the chain's headers carry.
+pub fn fields_from_descendants_deferring_requests<H>(
+    ancestor: &H,
+    descendants: &[H],
     depth: u8,
     requests_deferred: bool,
-) -> Option<ExecutedFields> {
+) -> Option<ExecutedFields>
+where
+    H: alloy_consensus::Sealable + alloy_consensus::BlockHeader + AsRef<alloy_consensus::Header>,
+{
     if !(1..=2).contains(&depth) || descendants.len() != usize::from(depth) { return None; }
     let mut parent = ancestor;
     for child in descendants {
-        if child.number != parent.number.checked_add(1)? || child.parent_hash != parent.hash_slow() { return None; }
+        if child.number() != parent.number().checked_add(1)? || child.parent_hash() != parent.hash_slow() { return None; }
         parent = child;
     }
-    Some(fields_from_child_header_deferring_requests(parent, requests_deferred))
+    Some(fields_from_child_header_deferring_requests(parent.as_ref(), requests_deferred))
 }
 
 /// Notes that the block consensus sealed as `sealed` is the one this node's

@@ -980,6 +980,98 @@ impl QmdbForest {
         Ok(Self::at(checkpoint.head_number, checkpoint.head_hash, tree))
     }
 
+    /// Files the parent of the oldest block held, so the tree can be moved
+    /// back across that block as it can in a process that applied the block
+    /// itself: a restored forest starts with its head alone.
+    ///
+    /// `block` is the checkpoint at the oldest block held, `parent` the one at
+    /// its parent, `parent_root` the parent's root. What the block did is the
+    /// difference of the two: the slots above the parent's cursor are its
+    /// writes, the slots it retired without a new entry for their key its
+    /// deletions. Only memory changes; on an error nothing does.
+    ///
+    /// Call it on a forest nothing has been computed on yet.
+    pub fn restore_parent(
+        &mut self,
+        block: &ForestCheckpoint,
+        parent: &ForestCheckpoint,
+        parent_root: B256,
+    ) -> Result<(), StateError> {
+        self.refuse_leased()?;
+        let refuse = |why: &str| Err(StateError::RestoreParent { block: block.head_hash, why: why.to_owned() });
+        let Some(record) = self.records.get(&block.head_hash) else { return refuse("the block is not held") };
+        if self.pending.is_some() || self.tip != self.head.1 {
+            return refuse("the tree has moved since the start");
+        }
+        if record.undo.is_some() || self.records.contains_key(&parent.head_hash) {
+            return refuse("its parent is held already");
+        }
+        if parent.head_number.checked_add(1) != Some(block.head_number) {
+            return refuse("the two checkpoints are not one block apart");
+        }
+        let (prev, next) = (parent.next_slot, block.next_slot);
+        if prev > next || next > self.tree.next_slot() {
+            return refuse("the block's cursor is not above its parent's");
+        }
+        let bit = |bits: &[u64], slot: u64| bits.get((slot / 64) as usize).is_some_and(|word| word >> (slot % 64) & 1 == 1);
+        let mut retired = Vec::new();
+        for at in 0..(prev as usize).div_ceil(64) {
+            let below = if (at as u64 + 1) * 64 <= prev { u64::MAX } else { (1u64 << (prev % 64)) - 1 };
+            let before = parent.active.get(at).copied().unwrap_or(0) & below;
+            let after = block.active.get(at).copied().unwrap_or(0) & below;
+            if after & !before != 0 {
+                return refuse("a slot retired before the block is live after it");
+            }
+            let mut gone = before & !after;
+            while gone != 0 {
+                retired.push(at as u64 * 64 + u64::from(gone.trailing_zeros()));
+                gone &= gone - 1;
+            }
+        }
+        let mut appended_keys = Vec::with_capacity((next - prev) as usize);
+        let mut ops = QmdbOps::with_capacity((next - prev) as usize + retired.len(), 0);
+        for slot in prev..next {
+            let Some(entry) = self.tree.entry_at(slot).filter(|entry| entry.leaf_hash.is_none()) else {
+                return refuse("an entry of the block is not readable");
+            };
+            if !bit(&block.active, slot) {
+                return refuse("the block retired its own entry");
+            }
+            ops.push(entry.key, Some(&entry.value));
+            appended_keys.push(entry.key);
+        }
+        let mut written = appended_keys.clone();
+        written.sort_unstable();
+        for slot in &retired {
+            let Some(entry) = self.tree.entry_at(*slot).filter(|entry| entry.leaf_hash.is_none()) else {
+                return refuse("an entry the block retired is not readable");
+            };
+            if written.binary_search(&entry.key).is_err() {
+                ops.push(entry.key, None);
+            }
+        }
+        ops.sort();
+        let undo = BlockUndo { prev_next_slot: prev, slots_only: true, slots: retired, appended_keys, ..Default::default() };
+        if let Some(record) = self.records.get_mut(&block.head_hash) {
+            record.parent = parent.head_hash;
+            record.ops = Arc::new(ops);
+            record.undo = Some(undo);
+        }
+        self.records.insert(
+            parent.head_hash,
+            BlockRecord {
+                parent: B256::ZERO,
+                number: parent.head_number,
+                ops: Arc::new(QmdbOps::new()),
+                root: parent_root,
+                undo: None,
+                delta: None,
+                offsets: None,
+            },
+        );
+        Ok(())
+    }
+
     /// Whether the entries live in a file.
     pub fn has_entry_file(&self) -> bool {
         self.tree.entry_file().is_some()
@@ -2444,7 +2536,11 @@ impl QmdbForest {
         // Revert, newest first, until the tree stands at the common ancestor.
         // `tip` follows every step, so a failure leaves it naming the block
         // the tree stands at.
+        let canonical = self.ancestry(self.head.1);
         for hash in up_from_tip.iter().take_while(|hash| **hash != common) {
+            if canonical.contains(hash) {
+                self.keep_entries(hash)?;
+            }
             let record = self
                 .records
                 .get_mut(hash)
@@ -2550,16 +2646,39 @@ impl QmdbForest {
         }
         // The move cut the entry file below what was synced and logged --
         // below the persisted head -- and rewrote those slots for this branch before
-        // any delta says so (audit 2026-10 D-4). A crash from here until the
-        // next delta is durable leaves a datadir the restart refuses (its
-        // root check); syncing now settles which entries it finds. Rare: a
-        // branch below the persisted head, never a HotStuff commit chain.
+        // any delta says so (audit 2026-10 D-4). A start at the old head
+        // writes the cut entries back (`keep_entries`); syncing now settles
+        // which entries it finds. Rare: a branch below the persisted head.
         if self.flushed_slots < synced && self.has_entry_file() {
             self.tree.sync_entries().map_err(|e| StateError::EntryFile(e.to_string()))?;
             self.flushed_slots = self.tree.next_slot();
             self.cut_syncs += 1;
         }
         Ok(())
+    }
+
+    /// Before the block `hash`, which the tree stands at, is taken off it: its
+    /// records in the entry file are kept beside it ([`crate::kept`]), for the
+    /// database may have the block as its head.
+    fn keep_entries(&mut self, hash: &B256) -> Result<(), StateError> {
+        let Some(record) = self.records.get(hash) else { return Ok(()) };
+        let Some(undo) = &record.undo else { return Ok(()) };
+        let (at, parent, root, first) = ((record.number, *hash), record.parent, record.root, undo.prev_next_slot);
+        let Some(path) = self.tree.entry_file().map(std::path::Path::to_path_buf) else { return Ok(()) };
+        // Bit 39 of an offset names the relocated file.
+        let in_file = |slot| self.tree.entry_offset(slot).filter(|at| at >> 39 == 0);
+        let (start, last) = (in_file(first), first.checked_sub(1).and_then(in_file));
+        let empty = first == self.tree.next_slot();
+        let kept = self.tree.flush_entries_for_sync().and_then(|_| {
+            // A block that wrote nothing is kept too: it leads to its parent.
+            let start = match start {
+                Some(start) => start,
+                None if empty => std::fs::metadata(&path)?.len(),
+                None => return Err(std::io::Error::other("its first record is not in the main file")),
+            };
+            crate::kept::keep(&path, at, parent, start, last, root)
+        });
+        kept.map_err(|error| StateError::EntryFile(format!("{}: keeping block {hash}: {error}", path.display())))
     }
 
     /// After a revert, whether the tree's root is the root the forest holds

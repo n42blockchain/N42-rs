@@ -1657,26 +1657,40 @@ fn a_rebuilt_historical_root_is_checked_against_its_record() {
 /// Audit 2026-10 D-4: a move below the persisted head rewrites the entry
 /// file's slots before any delta says so. A process that dies there leaves
 /// the log on the old branch and the entries on the new one; the restart
-/// refuses that datadir rather than build a tree on it.
+/// writes the kept entries of the old one back. With one of them damaged it
+/// refuses the datadir rather than build a tree on it.
 #[test]
-fn a_crash_after_a_cut_below_the_persisted_head_is_refused_at_restart() {
-    let (state, chain, dir, head, root) = node_at("cut-below-persisted", true, 3);
-    let entries = state.entry_file_path();
-    let persisted_len = std::fs::metadata(&entries).expect("the entry file").len();
-    // A block on block 1: the tree goes back below the persisted head 3.
-    let prepared = state.compute(hash_of(1), &wide_changes(77)).expect("compute");
-    state.insert(B256::repeat_byte(0x77), 2, prepared).expect("insert the side block");
-    let cut_len = std::fs::metadata(&entries).expect("the entry file").len();
-    assert_ne!(cut_len, persisted_len, "the side block rewrote the entry file");
-    drop(state);
+fn a_crash_after_a_cut_below_the_persisted_head_starts_there_or_is_refused() {
+    for damaged in [false, true] {
+        let (state, chain, dir, head, root) = node_at(&format!("cut-below-persisted-{damaged}"), true, 3);
+        let entries = state.entry_file_path();
+        let persisted = std::fs::read(&entries).expect("the entry file");
+        // A block on block 1: the tree goes back below the persisted head 3.
+        let prepared = state.compute(hash_of(1), &wide_changes(77)).expect("compute");
+        state.insert(B256::repeat_byte(0x77), 2, prepared).expect("insert the side block");
+        assert_ne!(std::fs::read(&entries).expect("the entry file"), persisted, "the side block rewrote the entry file");
+        drop(state);
+        let kept = entries.with_extension("kept").join(format!("2-{:x}", hash_of(2)));
+        if damaged {
+            let mut bytes = std::fs::read(&kept).expect("block 2 is kept");
+            bytes[60] ^= 1;
+            std::fs::write(&kept, bytes).expect("damaged");
+        }
 
-    let restarted = QmdbNodeState::new_with_entry_file(chain, &dir, true);
-    restarted.expect_head_root((3, head), root);
-    let err = restarted.initialize((3, head)).expect_err("the cut datadir is refused");
-    assert!(
-        matches!(err, NodeStateError::RestoredRootMismatch { .. } | NodeStateError::State(StateError::EntryFile(_))),
-        "{err}"
-    );
+        let restarted = QmdbNodeState::new_with_entry_file(chain, &dir, true);
+        restarted.expect_head_root((3, head), root);
+        let started = restarted.initialize((3, head));
+        if damaged {
+            let err = started.expect_err("the cut datadir is refused");
+            assert!(matches!(err, NodeStateError::KeptEntries { number: 3, .. }), "{err}");
+            assert!(kept.exists(), "what is kept stays for a look at it");
+        } else {
+            started.expect("the start");
+            assert_eq!(restarted.state_root(), root);
+            assert_eq!(std::fs::read(&entries).expect("the entry file"), persisted);
+            assert!(!kept.exists());
+        }
+    }
 }
 
 /// Audit 2026-10 D-3: with no record of its head (lost in a power cut), a

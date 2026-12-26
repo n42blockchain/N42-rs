@@ -43,6 +43,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod alloc;
 pub mod forest;
+pub mod kept;
 pub mod test_mislabel;
 
 use alloy_primitives::{Address, B256, U256};
@@ -204,6 +205,15 @@ impl BlockChanges {
 /// Why a block could not be applied.
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
+    /// The parent of a restored block could not be filed: a move back across
+    /// the block is not possible until the block is applied again.
+    #[error("the parent of block {block} is not restored: {why}")]
+    RestoreParent {
+        /// The block whose parent is meant.
+        block: B256,
+        /// What was missing.
+        why: String,
+    },
     /// The entry file could not be created, written, read or reopened.
     #[error("QMDB entry file: {0}")]
     EntryFile(String),

@@ -612,6 +612,36 @@ pub enum NodeStateError {
         /// The root of the rebuilt tree.
         restored: B256,
     },
+    /// The entries kept of the head's branch could not be written back.
+    #[error(
+        "the QMDB entries kept for the database's head, block {number} ({hash}), could not be written back into the \
+         entry file: {why}. The node does not start on this directory. Start it again when the cause is gone; if it \
+         cannot be removed, rebuild the node in a new directory"
+    )]
+    KeptEntries {
+        /// The head's number.
+        number: u64,
+        /// Its hash.
+        hash: B256,
+        /// What went wrong.
+        why: String,
+    },
+    /// Nothing tells the root of the head's state, and the log shows that the
+    /// tree stood on another branch.
+    #[error(
+        "the state restored at block {number} ({hash}) cannot be checked ({reason}), and the QMDB log holds another \
+         block at or below that height, whose entries may stand in its place. The node does not start on this \
+         directory. If a file of the qmdb directory is missing, put it back and start again; otherwise rebuild the \
+         node in a new directory"
+    )]
+    UncheckedBranch {
+        /// The head's number.
+        number: u64,
+        /// Its hash.
+        hash: B256,
+        /// Why there is no root to check against.
+        reason: String,
+    },
     /// An import into this datadir did not finish, or was refused.
     #[error("{0}")]
     ImportUnusable(String),
@@ -821,6 +851,10 @@ struct Inner {
     /// The entries live in `entries.log` and the checkpoint is `forest.ckpt`
     /// (`N42_QMDB_ENTRY_FILE=1`, or the constructor's choice).
     entry_file: bool,
+    /// The highest block announced as being persisted (`on_persisted`).
+    announced: std::sync::atomic::AtomicU64,
+    /// The root kept with the entries of the head this run started at.
+    kept_root: std::sync::OnceLock<((u64, B256), B256)>,
     /// The view answering state reads for the database's persisted block,
     /// built at initialisation in file mode when wanted.
     read_view: std::sync::OnceLock<Arc<crate::read_view::QmdbReadView>>,
@@ -942,6 +976,9 @@ fn apply_rename(forest: &mut QmdbForest, rename: &PendingRename) -> Result<(), S
         },
     }
 }
+
+/// A block that [`QmdbNodeState::restore_below_head`] left out, and why.
+pub type LeftOut = ((u64, B256), String);
 
 /// Removes a file that may not exist (an old log, a folded segment): a
 /// missing file is the expected case, any other failure is logged with the
@@ -1430,6 +1467,8 @@ impl QmdbNodeState {
     pub fn new_with_entry_file(chain: Arc<ChainSpec>, dir: impl Into<PathBuf>, entry_file: bool) -> Self {
         Self {
             inner: Arc::new(Inner {
+                announced: std::sync::atomic::AtomicU64::new(0),
+                kept_root: std::sync::OnceLock::new(),
                 forest: Mutex::new(None),
                 entry_compaction: Arc::new(crate::entry_compaction::EntryCompaction::new(
                     crate::entry_compaction::EntryCompactConfig::from_env(),
@@ -1562,6 +1601,15 @@ impl QmdbNodeState {
     pub fn on_persisted(&self, blocks: &[(u64, B256)]) {
         if let Some(last) = blocks.iter().map(|(number, _)| *number).max() {
             self.inner.entry_compaction.note_persisted(last, blocks.len() as u64);
+            // The batch before this one is committed: the database's head is
+            // not below it any more.
+            let before = self.inner.announced.swap(last, std::sync::atomic::Ordering::AcqRel).min(last);
+            // It may stand at that batch's last block until this one is
+            // committed, and need the blocks below that one too.
+            let before = before.saturating_sub(64);
+            if self.inner.entry_file && let Err(error) = n42_qmdb_state::kept::forget_below(&self.entry_file_path(), before) {
+                warn!(target: "n42.qmdb", %error, "could not drop kept QMDB entries");
+            }
         }
         let Some(view) = self.inner.read_view.get() else { return };
         // Called ahead of the batch's commit: the database's readers stay at
@@ -2282,12 +2330,12 @@ impl QmdbNodeState {
         let path = self.head_roots_path();
         // The record is a check, not state: a file that cannot be read skips
         // the comparison, as a missing record does.
-        let header_root =
-            self.inner.head_header_root.get().filter(|(at, _)| *at == head).map(|(_, root)| *root);
+        let other = self.root_told_elsewhere(head);
         let recorded = match HeadRoots::read(&path, head.0, head.1) {
             Ok(Some(recorded)) => Some(recorded),
-            // No record of this head, but its header carries its root.
-            Ok(None) | Err(_) if header_root.is_some() => header_root,
+            // No record of this head, but its header or its kept entries
+            // carry its root.
+            Ok(None) | Err(_) if other.is_some() => other,
             Ok(None) if !path.exists() => {
                 self.note_unchecked_restart(head, "no forest.roots file (a datadir from before the root check)")?;
                 None
@@ -2315,6 +2363,60 @@ impl QmdbNodeState {
             }
             None => Ok(()),
         }
+    }
+
+    /// The root of `head` from its header or from its kept entries.
+    fn root_told_elsewhere(&self, head: (u64, B256)) -> Option<B256> {
+        [&self.inner.kept_root, &self.inner.head_header_root]
+            .into_iter()
+            .find_map(|told| told.get().filter(|(at, _)| *at == head).map(|(_, root)| *root))
+    }
+
+    /// Refuses a start at `head` when nothing tells its root and the logs
+    /// hold a block of another branch in its place or below: that block's
+    /// entries may stand in the entry file where the head's stood. Reads
+    /// only.
+    fn refuse_unchecked_branch(&self, head: (u64, B256), checkpoint: (u64, B256)) -> Result<(), NodeStateError> {
+        let recorded = HeadRoots::read(&self.head_roots_path(), head.0, head.1);
+        if matches!(recorded, Ok(Some(_))) || self.root_told_elsewhere(head).is_some() {
+            return Ok(());
+        }
+        let archive = self.inner.dir.join("recovery-archive");
+        let mut logs: Vec<PathBuf> = match std::fs::read_dir(&archive) {
+            Ok(entries) => entries
+                .filter_map(|entry| Some(entry.ok()?.path()))
+                .filter(|path| {
+                    path.file_name().is_some_and(|name| {
+                        let name = name.to_string_lossy();
+                        !name.starts_with('.') && !name.starts_with("rollback-")
+                    })
+                })
+                .map(|path| path.join("forest.log"))
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(source) => return Err(NodeStateError::Io { path: archive, source }),
+        };
+        logs.sort();
+        logs.extend([self.sealed_log_path(), self.delta_log_path()]);
+        let mut blocks = Vec::new();
+        for log in logs {
+            blocks.extend(log_blocks(&log).map_err(|source| NodeStateError::Io { path: log, source })?);
+        }
+        blocks.push(checkpoint);
+        let after = blocks.iter().rposition(|block| *block == head).map_or(blocks.len(), |at| at + 1);
+        let beside = |(number, hash): &(u64, B256)| *number == head.0 && *hash != head.1;
+        let below = blocks[after..blocks.len().max(after + 1) - 1].iter().any(|(number, _)| *number <= head.0);
+        if below || blocks.iter().any(beside) {
+            return Err(NodeStateError::UncheckedBranch {
+                number: head.0,
+                hash: head.1,
+                reason: match recorded {
+                    Err(error) => format!("{HEAD_ROOTS_FILE} could not be read: {error}"),
+                    _ => format!("{HEAD_ROOTS_FILE} holds no root of it"),
+                },
+            });
+        }
+        Ok(())
     }
 
     /// Marks this run as restarted unchecked ([`Self::unchecked_restart`])
@@ -2728,6 +2830,75 @@ impl QmdbNodeState {
         }
     }
 
+    /// The entry-file checkpoint at `(number, hash)`, from the live checkpoint
+    /// or a fold's archive and the logs; `None` when they do not reach it.
+    fn persisted_checkpoint(&self, number: u64, hash: B256) -> Result<Option<ForestCheckpoint>, NodeStateError> {
+        let Some(mut checkpoint) = read_ckpt(&self.ckpt_path())? else { return Ok(None) };
+        if !ForestCheckpoint::reads(checkpoint.version) {
+            return Ok(None);
+        }
+        if checkpoint.head_number > number {
+            let Some(archived) = self.archived_file_checkpoint((number, hash))? else { return Ok(None) };
+            checkpoint = archived;
+        }
+        if checkpoint.head_hash != hash {
+            checkpoint = replay_delta_log(&self.sealed_log_path(), checkpoint, Some(hash))?.0;
+        }
+        // By its hash: it may be another block of the same height.
+        if checkpoint.head_hash != hash {
+            checkpoint = replay_delta_log(&self.delta_log_path(), checkpoint, Some(hash))?.0;
+        }
+        Ok(((checkpoint.head_number, checkpoint.head_hash) == (number, hash)).then_some(checkpoint))
+    }
+
+    /// Files the blocks below the restored head, so a sibling of the head can
+    /// be executed and become canonical after a restart. `below` names them
+    /// newest first, each with the root its state has (the next header
+    /// carries it). Only memory changes. Returns how many were filed and, if
+    /// not all, the first one left out and why; the start goes on either way.
+    pub fn restore_below_head(&self, below: &[(u64, B256, B256)]) -> (usize, Option<LeftOut>) {
+        // A fold the start resumed replaces the files read here.
+        self.wait_for_compaction();
+        let mut newer = None;
+        for (filed, &(number, hash, root)) in below.iter().enumerate() {
+            let mut step = || -> Result<ForestCheckpoint, String> {
+                let block = match newer.take() {
+                    Some(block) => block,
+                    None => {
+                        let head = self.with_forest("restore_below_head", |forest| Ok(forest.head())).map_err(|e| e.to_string())?;
+                        self.persisted_checkpoint(head.0, head.1)
+                            .map_err(|e| e.to_string())?
+                            .ok_or("the head's own checkpoint is not readable")?
+                    }
+                };
+                let parent = self
+                    .persisted_checkpoint(number, hash)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("the QMDB log does not reach it")?;
+                match HeadRoots::read(&self.head_roots_path(), number, hash) {
+                    Ok(Some(recorded)) if recorded != root => {
+                        return Err(format!("its recorded root {recorded} is not the root {root} the next header carries"));
+                    }
+                    Ok(_) => {}
+                    Err(error) => return Err(format!("forest.roots: {error}")),
+                }
+                self.with_forest("restore_below_head", |forest| forest.restore_parent(&block, &parent, root))
+                    .map_err(|e| e.to_string())?;
+                Ok(parent)
+            };
+            match step() {
+                Ok(parent) => newer = Some(parent),
+                Err(why) => return (filed, Some(((number, hash), why))),
+            }
+        }
+        (below.len(), None)
+    }
+
+    /// Whether the forest's entries live in a file.
+    pub fn entries_in_file(&self) -> bool {
+        self.inner.entry_file
+    }
+
     /// [`Self::persisted_state_root`] without the record check.
     fn rebuild_persisted_state_root(&self, number: u64, hash: B256) -> Result<B256, NodeStateError> {
         let unavailable = || NodeStateError::RecoveryFrontier(format!("no persisted root for block {number} ({hash})"));
@@ -2751,7 +2922,7 @@ impl QmdbNodeState {
             if checkpoint.head_hash != hash {
                 checkpoint = replay_delta_log(&self.sealed_log_path(), checkpoint, Some(hash))?.0;
             }
-            if checkpoint.head_number < number {
+            if checkpoint.head_hash != hash {
                 checkpoint = replay_delta_log(&self.delta_log_path(), checkpoint, Some(hash))?.0;
             }
             if (checkpoint.head_number, checkpoint.head_hash) != (number, hash) {
@@ -3095,6 +3266,18 @@ impl QmdbNodeState {
         let history_mode = self.checked_history_mode()?;
         if self.inner.entry_file {
             let mut forest = with_configured_retention(self.initialize_file_mode(head, &mut cursor)?);
+            // The file holds the head's branch now, durably; so must the
+            // record of its root before the kept one goes.
+            let recorded = match self.inner.kept_root.get() {
+                Some((at, root)) if *at == head => {
+                    let path = self.head_roots_path();
+                    HeadRoots::write(&path, &[(head.0, head.1, *root)]).and_then(|()| HeadRoots::sync(&path))
+                }
+                _ => Ok(()),
+            };
+            if let Err(error) = recorded.and_then(|()| n42_qmdb_state::kept::forget_below(&self.entry_file_path(), u64::MAX)) {
+                warn!(target: "n42.qmdb", %error, "could not drop kept QMDB entries");
+            }
             if history_mode.is_on() {
                 // The worker reads the entry log's offsets through a weak
                 // handle: history never keeps the node state alive. At open
@@ -3269,11 +3452,23 @@ impl QmdbNodeState {
         let entry_path = self.entry_file_path();
         let log_path = self.delta_log_path();
         if let Some(ckpt) = read_ckpt(&ckpt_path)? {
+            // The node may have ended while the tree stood on another branch
+            // than the database's head.
+            let kept = n42_qmdb_state::kept::put_back(&entry_path, head)
+                .map_err(|error| NodeStateError::KeptEntries { number: head_number, hash: head_hash, why: error.to_string() })?;
+            if kept.written > 0 {
+                info!(target: "n42.qmdb", block = head_number, %head_hash, blocks = kept.written, "wrote the entries of the head's branch back");
+            }
+            if let Some(root) = kept.root {
+                let _ = self.inner.kept_root.set((head, root));
+            }
+            self.refuse_unchecked_branch(head, (ckpt.head_number, ckpt.head_hash))?;
             if ckpt.head_number > head_number {
                 // A fold sealed the log at the forest's head, which runs
                 // ahead of the database's by the persistence lag.
                 return self.restore_file_mode_from_archive(head, &ckpt, cursor);
             }
+            let live = ckpt.clone();
             let checkpoint_len = std::fs::metadata(&ckpt_path).map(|m| m.len()).unwrap_or(0);
             let sealed_path = self.sealed_log_path();
             let sealed = sealed_path.exists();
@@ -3286,6 +3481,11 @@ impl QmdbNodeState {
             };
             let (ckpt, log_len) = replay_delta_log(&log_path, ckpt, Some(head_hash))?;
             if ckpt.head_hash != head_hash {
+                // The log may have been folded while the tree stood on
+                // another branch than the head's: the archive reaches it.
+                if self.archived_file_checkpoint(head)?.is_some() {
+                    return self.restore_file_mode_from_archive(head, &live, cursor);
+                }
                 return Err(NodeStateError::SnapshotMismatch {
                     snapshot_number: ckpt.head_number,
                     snapshot_hash: ckpt.head_hash,
@@ -3792,7 +3992,7 @@ impl QmdbNodeState {
                 return self.with_forest("refile", |forest| {
                     // A block at or below the canonical head is not computed
                     // again (the tree would leave the head), nor one whose parent
-                    // is not held: the restored head keeps no operations.
+                    // is not held (a restored head's, unless it was filed).
                     let prepared = match forest.check_build_parent(&parent).and_then(|()| forest.compute_operations_for(parent, ops, run)) {
                         Ok(prepared) => prepared,
                         Err(StateError::UnknownParent(_)) => return Ok(root),
@@ -5071,6 +5271,34 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// The blocks a delta log names, in its order, up to a torn record.
+fn log_blocks(path: &Path) -> std::io::Result<Vec<(u64, B256)>> {
+    #[derive(serde::Deserialize)]
+    struct Prefix {
+        _version: u32,
+        head_number: u64,
+        head_hash: B256,
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut rest = &bytes[..];
+    let mut blocks = Vec::new();
+    while let Some((header, after)) = rest.split_at_checked(RECORD_HEADER) {
+        let len = header[..8].iter().rev().fold(0u64, |len, byte| len << 8 | u64::from(*byte));
+        let Some((payload, next)) = usize::try_from(len).ok().and_then(|len| after.split_at_checked(len)) else { break };
+        if !digest_matches(&header[8..], payload) {
+            break;
+        }
+        let Ok(block) = bincode::deserialize::<Prefix>(payload) else { break };
+        blocks.push((block.head_number, block.head_hash));
+        rest = next;
+    }
+    Ok(blocks)
+}
+
 /// Replays `path` onto `checkpoint`, stopping at `head_hash` if it is reached.
 ///
 /// Returns the state and how many bytes of the log it accounts for, so a later
@@ -5265,6 +5493,334 @@ mod tests {
             assert!(restarted.persisted_state_root(2, hashes[1]).is_err());
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// What one block writes: the accounts by their last byte, `None` deletes.
+    fn writes(accounts: &[(u8, Option<u64>)]) -> BlockChanges {
+        use n42_qmdb_state::AccountState;
+        let mut changes = BlockChanges::new();
+        for (last, balance) in accounts {
+            let address = Address::with_last_byte(*last);
+            match balance {
+                Some(balance) => changes.set_account(
+                    address,
+                    AccountState { nonce: 1, balance: alloy_primitives::U256::from(*balance), code_hash: B256::ZERO },
+                ),
+                None => changes.delete_account(address),
+            };
+        }
+        changes
+    }
+
+    fn block_on(state: &QmdbNodeState, parent: B256, number: u64, hash: B256, changes: &BlockChanges, canonical: bool) -> B256 {
+        let prepared = state.compute(parent, changes).unwrap();
+        let root = prepared.root;
+        state.insert(hash, number, prepared).unwrap();
+        if canonical {
+            state.on_canonical(hash).unwrap();
+        }
+        root
+    }
+
+    /// The restored head's sibling, and a sibling of its child, are computed on the restored
+    /// forest to the roots a node gets that never saw them; both ways there
+    /// and back; again after another restart; with the log sealed and folded.
+    #[test]
+    fn a_sibling_of_the_restored_head_is_computed_and_becomes_canonical() {
+        let chain = qmdb_chain();
+        let genesis = chain.genesis_hash();
+        let h = |byte: u8| B256::repeat_byte(byte);
+        let first = writes(&[(3, Some(1)), (4, Some(2)), (5, Some(3)), (6, Some(4))]);
+        // B deletes 4, creates 7, writes 3 and leaves 6; C goes on from there.
+        let b = writes(&[(3, Some(10)), (4, None), (7, Some(5))]);
+        let c = writes(&[(4, Some(11)), (5, None), (7, None), (8, Some(1))]);
+        let rival_b = writes(&[(3, None), (4, Some(9)), (6, Some(8)), (7, Some(6))]);
+        let rival_c = writes(&[(3, Some(2)), (4, Some(7)), (7, Some(8)), (9, Some(1))]);
+        let reference = |blocks: &[&BlockChanges]| {
+            let dir = scratch("rival-reference");
+            let state = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, true);
+            state.set_persist_batch(false);
+            state.set_canonical_defer(false);
+            state.initialize((0, genesis)).unwrap();
+            let mut parent = genesis;
+            for (at, changes) in blocks.iter().enumerate() {
+                let hash = B256::repeat_byte(0xe0 + at as u8);
+                block_on(&state, parent, at as u64 + 1, hash, changes, true);
+                parent = hash;
+            }
+            let root = state.state_root();
+            let _ = std::fs::remove_dir_all(dir);
+            root
+        };
+        for sealed in ["log", "sealed", "folded"] {
+            let dir = scratch(&format!("rival-{sealed}"));
+            let open = |below: &[(u64, B256, B256)], head: (u64, B256)| {
+                let state = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, true);
+                state.set_persist_batch(false);
+                state.set_canonical_defer(false);
+                state.initialize(head).unwrap();
+                state.wait_for_compaction();
+                assert_eq!(state.restore_below_head(below), (below.len(), None), "{sealed}");
+                state
+            };
+            let state = open(&[], (0, genesis));
+            let r1 = block_on(&state, genesis, 1, h(1), &first, true);
+            let r2 = block_on(&state, h(1), 2, h(2), &b, true);
+            let r3 = block_on(&state, h(2), 3, h(3), &c, true);
+            if sealed != "log" {
+                std::fs::rename(state.delta_log_path(), state.sealed_log_path()).unwrap();
+            }
+            if sealed == "folded" {
+                state.compact((3, h(3)));
+            }
+            drop(state);
+            // Only the head is filed until `restore_below_head`.
+            let bare = open(&[], (3, h(3)));
+            assert!(bare.compute(h(2), &rival_c).is_err());
+            bare.wait_for_compaction();
+            drop(bare);
+            let before = std::fs::read(dir.join(ENTRY_FILE)).ok();
+            let below = [(2, h(2), r2), (1, h(1), r1)];
+            let state = open(&below, (3, h(3)));
+            assert_eq!(before, std::fs::read(dir.join(ENTRY_FILE)).ok(), "filing writes nothing");
+            assert_eq!(state.state_root(), r3);
+            // C's sibling, then back to C, then B's sibling with a child.
+            let root = block_on(&state, h(2), 3, h(0x33), &rival_c, true);
+            assert_eq!(root, reference(&[&first, &b, &rival_c]), "{sealed}");
+            state.on_canonical(h(3)).unwrap();
+            assert_eq!(state.state_root(), r3);
+            let root = block_on(&state, h(1), 2, h(0x22), &rival_b, true);
+            assert_eq!(root, reference(&[&first, &rival_b]), "{sealed}");
+            let root_c = block_on(&state, h(0x22), 3, h(0x23), &c, true);
+            let expected = reference(&[&first, &rival_b, &c]);
+            assert_eq!(root_c, expected, "{sealed}");
+            state.wait_for_compaction();
+            drop(state);
+            let state = open(&[], (3, h(0x23)));
+            assert_eq!(state.state_root(), expected, "{sealed}");
+            drop(state);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The node ends at any moment after a sibling of the database's head was
+    /// computed: a start at the old head finds its state, and the sibling can
+    /// be computed again.
+    #[test]
+    fn a_start_at_the_old_head_after_the_tree_moved_to_a_sibling() {
+        fn copy(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for file in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+                if file.file_type().unwrap().is_dir() {
+                    copy(&file.path(), &to.join(file.file_name()));
+                } else {
+                    std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
+                }
+            }
+        }
+        let chain = qmdb_chain();
+        let genesis = chain.genesis_hash();
+        let h = |byte: u8| B256::repeat_byte(byte);
+        let first = writes(&[(3, Some(1)), (4, Some(2)), (5, Some(3)), (6, Some(4))]);
+        let b = writes(&[(3, Some(10)), (4, None), (7, Some(5))]);
+        let c = writes(&[(4, Some(11)), (5, None), (7, None), (8, Some(1))]);
+        let rival = writes(&[(3, None), (4, Some(9)), (6, Some(8)), (7, Some(6)), (9, Some(9)), (10, Some(9))]);
+        let nothing = writes(&[]);
+        for (case, third) in [("two blocks", &c), ("an empty block", &nothing)] {
+            for restarted in [false, true] {
+                for moment in ["computed", "filed", "canonical", "with a child", "folded", "back and forth"] {
+                    let name = format!("{case}, {moment}, restarted {restarted}");
+                    let (dir, killed) = (scratch("moved"), scratch("moved-killed"));
+                    let open = |dir: &Path, head: (u64, B256), below: &[(u64, B256, B256)]| {
+                        let state = QmdbNodeState::new_with_entry_file(chain.clone(), dir, true);
+                        state.set_persist_batch(false);
+                        state.set_canonical_defer(false);
+                        state.initialize(head).unwrap_or_else(|error| panic!("{name}: {error}"));
+                        state.wait_for_compaction();
+                        assert_eq!(state.restore_below_head(below), (below.len(), None), "{name}");
+                        state
+                    };
+                    let mut state = open(&dir, (0, genesis), &[]);
+                    let entries = |state: &QmdbNodeState| {
+                        state.with_forest("test", |forest| forest.sync_entries()).unwrap();
+                        std::fs::read(state.entry_file_path()).unwrap()
+                    };
+                    let r1 = block_on(&state, genesis, 1, h(1), &first, true);
+                    let first_len = entries(&state).len();
+                    let r2 = block_on(&state, h(1), 2, h(2), &b, true);
+                    let r3 = block_on(&state, h(2), 3, h(3), third, true);
+                    let head_entries = entries(&state);
+                    let head_len = head_entries.len();
+                    let below = [(2, h(2), r2), (1, h(1), r1)];
+                    if restarted {
+                        drop(state);
+                        state = open(&dir, (3, h(3)), &below);
+                    }
+                    let prepared = state.compute(h(1), &rival).unwrap();
+                    let root = prepared.root;
+                    if moment != "computed" {
+                        state.insert(h(0x22), 2, prepared).unwrap();
+                    }
+                    if ["canonical", "with a child", "folded", "back and forth"].contains(&moment) {
+                        state.on_canonical(h(0x22)).unwrap();
+                    }
+                    if moment == "with a child" {
+                        block_on(&state, h(0x22), 3, h(0x23), &c, true);
+                    }
+                    if moment == "folded" {
+                        std::fs::rename(state.delta_log_path(), state.sealed_log_path()).unwrap();
+                        state.compact((2, h(0x22)));
+                    }
+                    if moment == "back and forth" {
+                        state.on_canonical(h(3)).unwrap();
+                        assert_eq!(state.state_root(), r3, "{name}");
+                        state.on_canonical(h(0x22)).unwrap();
+                    }
+                    // Its files as they are, with the process still there.
+                    copy(&dir, &killed);
+                    drop(state);
+                    // A start on them ended while it wrote the entries back.
+                    let (cut, half) = (scratch("moved-cut"), scratch("moved-half"));
+                    for (dir, length) in [(&cut, first_len), (&half, (first_len + head_len) / 2)] {
+                        copy(&killed, dir);
+                        let entries = std::fs::read(dir.join(ENTRY_FILE)).unwrap();
+                        let whole = [&entries[..first_len], &head_entries[first_len..]].concat();
+                        std::fs::write(dir.join(ENTRY_FILE), &whole[..length]).unwrap();
+                    }
+                    // Without the kept entries or with a damaged one, the
+                    // start is refused with the files as they were, or right.
+                    for damage in ["missing", "damaged"] {
+                        let dir = scratch("moved-damaged");
+                        copy(&killed, &dir);
+                        for file in std::fs::read_dir(dir.join("entries.kept")).unwrap().map(|file| file.unwrap().path()) {
+                            if damage == "missing" {
+                                std::fs::remove_file(file).unwrap();
+                            } else {
+                                let mut bytes = std::fs::read(&file).unwrap();
+                                *bytes.last_mut().unwrap() ^= 1;
+                                std::fs::write(file, bytes).unwrap();
+                            }
+                        }
+                        let files = |dir: &Path| {
+                            [ENTRY_FILE, HEAD_ROOTS_FILE, DELTA_LOG_FILE].map(|file| std::fs::read(dir.join(file)).ok())
+                        };
+                        let before = files(&dir);
+                        let state = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, true);
+                        match state.initialize((3, h(3))) {
+                            Ok(()) => assert_eq!(state.state_root(), r3, "{name}, {damage}"),
+                            // The record of the head's root stands, and says so.
+                            Err(NodeStateError::RestoredRootMismatch { .. } | NodeStateError::State(_)) => {
+                                assert_eq!((damage, HeadRoots::read(&dir.join(HEAD_ROOTS_FILE), 3, h(3)).unwrap()), ("missing", Some(r3)), "{name}");
+                            }
+                            Err(error) => {
+                                assert!(matches!(error, NodeStateError::KeptEntries { .. } | NodeStateError::UncheckedBranch { .. }), "{name}, {damage}: {error}");
+                                assert_eq!(files(&dir), before, "{name}, {damage}");
+                            }
+                        }
+                        drop(state);
+                        let _ = std::fs::remove_dir_all(&dir);
+                    }
+                    for dir in [&cut, &half, &killed, &dir] {
+                        let state = open(dir, (3, h(3)), &below);
+                        assert_eq!(state.state_root(), r3, "{name}");
+                        assert_eq!(state.unchecked_restart(), None, "{name}");
+                        drop(state);
+                        // Its root is on record again.
+                        let state = open(dir, (3, h(3)), &below);
+                        assert_eq!((state.state_root(), state.unchecked_restart()), (r3, None), "{name}");
+                        let prepared = state.compute(h(1), &rival).unwrap();
+                        assert_eq!(prepared.root, root, "{name}");
+                        state.insert(h(0x22), 2, prepared).unwrap();
+                        state.on_canonical(h(0x22)).unwrap();
+                        drop(state);
+                        assert_eq!(open(dir, (2, h(0x22)), &[]).state_root(), root, "{name}: the sibling is the head");
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A start without a root to check against: refused when the logs show
+    /// another branch at the head's height, at any place; else as before.
+    #[test]
+    fn a_start_without_a_recorded_root_beside_another_branch_is_refused() {
+        let chain = qmdb_chain();
+        let genesis = chain.genesis_hash();
+        let h = |byte: u8| B256::repeat_byte(byte);
+        for (case, refused) in [("one branch", false), ("ahead", false), ("sibling", true), ("sibling, sealed", true), ("sibling, folded", true), ("below", true)] {
+            let dir = scratch("unchecked-branch");
+            let state = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, true);
+            state.set_persist_batch(false);
+            state.set_canonical_defer(false);
+            state.initialize((0, genesis)).unwrap();
+            let mut parent = genesis;
+            for n in 1..=if case == "ahead" { 4 } else { 3u8 } {
+                block_on(&state, parent, n.into(), h(n), &writes(&[(n + 2, Some(n.into()))]), true);
+                parent = h(n);
+            }
+            if case.starts_with("sibling") {
+                block_on(&state, h(2), 3, h(0x33), &writes(&[(5, Some(9))]), true);
+            }
+            if case == "below" {
+                block_on(&state, h(1), 2, h(0x22), &writes(&[(4, Some(9))]), true);
+            }
+            if case.contains(", ") {
+                std::fs::rename(state.delta_log_path(), state.sealed_log_path()).unwrap();
+            }
+            if case.ends_with("folded") {
+                state.compact((3, h(0x33)));
+            }
+            drop(state);
+            let _ = std::fs::remove_dir_all(dir.join("entries.kept"));
+            std::fs::write(dir.join(HEAD_ROOTS_FILE), []).unwrap();
+            let entries = std::fs::read(dir.join(ENTRY_FILE)).unwrap();
+            let state = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, true);
+            match state.initialize((3, h(3))) {
+                Ok(()) => assert!(!refused && state.unchecked_restart().is_some(), "{case}"),
+                Err(error) => {
+                    assert!(refused && matches!(error, NodeStateError::UncheckedBranch { number: 3, .. }), "{case}: {error}");
+                    assert!(error.to_string().contains("rebuild the node in a new directory"));
+                    assert_eq!(std::fs::read(dir.join(ENTRY_FILE)).unwrap(), entries, "{case}");
+                }
+            }
+            state.wait_for_compaction();
+            drop(state);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// What cannot be filed is named, and the start goes on with the rest.
+    #[test]
+    fn a_block_below_the_head_that_cannot_be_filed_is_named() {
+        let chain = qmdb_chain();
+        let genesis = chain.genesis_hash();
+        let dir = scratch("rival-left-out");
+        let h = |byte: u8| B256::repeat_byte(byte);
+        let mut roots = Vec::new();
+        {
+            let state = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, true);
+            state.set_persist_batch(false);
+            state.set_canonical_defer(false);
+            state.initialize((0, genesis)).unwrap();
+            for n in 1..=3u8 {
+                let parent = if n == 1 { genesis } else { h(n - 1) };
+                roots.push(block_on(&state, parent, n.into(), h(n), &writes(&[(n + 2, Some(n.into()))]), true));
+            }
+        }
+        let open = || {
+            let state = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, true);
+            state.initialize((3, h(3))).unwrap();
+            state
+        };
+        let (filed, left) = open().restore_below_head(&[(2, h(2), roots[1]), (1, h(0x99), roots[0])]);
+        assert_eq!((filed, left.map(|(at, _)| at)), (1, Some((1, h(0x99)))));
+        let state = open();
+        let (filed, left) = state.restore_below_head(&[(2, h(2), roots[0])]);
+        assert_eq!(filed, 0);
+        assert!(left.unwrap().1.contains("recorded root"));
+        assert_eq!(state.state_root(), roots[2], "the head stands as before");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

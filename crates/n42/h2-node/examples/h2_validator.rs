@@ -1494,7 +1494,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // switch, because measured there it was a loss (see the service).
             service = service
                 .with_build_ahead(n42_env::flag("N42_BUILD_AHEAD", false) || leader_tenure > 1)
-                .with_late_rebuild(n42_env::flag("N42_LATE_REBUILD", false));
+                .with_late_rebuild(n42_env::flag("N42_LATE_REBUILD", true));
             // The leader names its committed registry root; the builder stamps
             // it where the chain's schedule carries `mobileRegistryRoot`.
             let registry_root = mobile.clone();

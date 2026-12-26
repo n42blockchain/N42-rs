@@ -262,7 +262,7 @@ pub enum Profile1Error {
     #[error(
         "profile 1: environment variable {name} is not allowed: {reason}. A profile-1 start accepts, of \
          the policed families, only N42_SYNC_ANCHOR=enforce, N42_SETTLEMENT_TAGS=split, \
-         N42_H2_IDENTIFY_PRIVATE=1, N42_LATE_REBUILD=1, TWIG_NO_SIMD=1 and the binary's own MALLOC_CONF (standard P3, J4, AM10); unset it (its value is not shown)"
+         N42_H2_IDENTIFY_PRIVATE=1, N42_LATE_REBUILD=1 or 0, TWIG_NO_SIMD=1 and the binary's own MALLOC_CONF (standard P3, J4, AM10); unset it (its value is not shown)"
     )]
     EnvNotAllowed {
         /// The variable.
@@ -727,15 +727,16 @@ impl Rule {
     }
 }
 
-/// The only policed variables a profile-1 start accepts, each with the one
-/// value it accepts (compared exactly):
+/// The only policed variables a profile-1 start accepts, each with the
+/// values it accepts (compared exactly):
 ///
 /// - `N42_SYNC_ANCHOR=enforce`, `N42_SETTLEMENT_TAGS=split`: the defaults,
 ///   allowed so an operator can state them;
 /// - `N42_H2_IDENTIFY_PRIVATE=1`: identify announces no listen address (the
 ///   netfault proxy's rounds); no consensus-visible value;
-/// - `N42_LATE_REBUILD=1`: a leader builds its block once more shortly before
-///   its slot; the rules for the block are the same;
+/// - `N42_LATE_REBUILD=1` (the default) or `=0`: whether a leader builds its
+///   block once more shortly before its slot; the rules for the block are the
+///   same;
 /// - `TWIG_NO_SIMD=1`: the scalar twig hasher, the same bytes as the SIMD
 ///   kernels (twig-core reads exactly `1`).
 pub const ALLOWED_ENV: &[(&str, &str)] = &[
@@ -743,6 +744,7 @@ pub const ALLOWED_ENV: &[(&str, &str)] = &[
     ("N42_SETTLEMENT_TAGS", "split"),
     ("N42_H2_IDENTIFY_PRIVATE", "1"),
     ("N42_LATE_REBUILD", "1"),
+    ("N42_LATE_REBUILD", "0"),
     ("TWIG_NO_SIMD", "1"),
 ];
 
@@ -861,7 +863,7 @@ impl ExecEnv {
 ///
 /// - `N42_*`: refused, except the [`ALLOWED_ENV`] pairs with exactly their
 ///   value (`N42_SYNC_ANCHOR=enforce`, `N42_SETTLEMENT_TAGS=split`,
-///   `N42_H2_IDENTIFY_PRIVATE=1`, `N42_LATE_REBUILD=1`).
+///   `N42_H2_IDENTIFY_PRIVATE=1`, `N42_LATE_REBUILD=1` or `=0`).
 ///   `N42_PROFILE`, the `N42_P1_*` memory knobs and every bench knob are
 ///   refused with the rest.
 /// - `RETH_*` (reth's clap `env =` names): refused.
@@ -1495,6 +1497,7 @@ mod tests {
             ("n42_lowercase", "1"),
         ]);
         refuse_env(true, &all_allowed).expect("the allowlist");
+        refuse_env(true, &env(&[("N42_LATE_REBUILD", "0")])).expect("the late rebuild may be switched off");
         refuse_overrides(&draft.genesis, &all_allowed, &args(&["node", "--chain", "x.json"])).expect("the allowlist");
         for (name, value) in [
             ("N42_SYNC_ANCHOR", "on"),
@@ -1507,7 +1510,7 @@ mod tests {
             ("N42_SETTLEMENT_TAGS", ""),
             ("N42_H2_IDENTIFY_PRIVATE", "0"),
             ("N42_H2_IDENTIFY_PRIVATE", "true"),
-            ("N42_LATE_REBUILD", "0"),
+            ("N42_LATE_REBUILD", "2"),
             ("N42_LATE_REBUILD", ""),
             ("TWIG_NO_SIMD", "0"),
             ("TWIG_NO_SIMD", "yes"),

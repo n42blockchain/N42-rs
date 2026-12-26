@@ -343,14 +343,18 @@ impl BuilderRules {
 }
 
 /// Transactions this node's builder found to make its own block fail the
-/// check (a refusal the screen did not foresee): excluded from every later
+/// check (a refusal the screen did not foresee), or whose deposit log would
+/// make a block invalid: excluded from every later
 /// build, so one unincludable transaction cannot fail the leader's builds
 /// for good. Bounded; the oldest goes first.
 pub mod excluded {
     use alloy_primitives::B256;
     use std::{
         collections::{HashSet, VecDeque},
-        sync::Mutex,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        },
     };
 
     /// How many exclusions are kept.
@@ -358,12 +362,17 @@ pub mod excluded {
 
     static SET: Mutex<Option<(HashSet<B256>, VecDeque<B256>)>> = Mutex::new(None);
 
+    /// Whether anything was ever excluded: the builder asks for every
+    /// transaction, and takes no lock while nothing was.
+    static ANY: AtomicBool = AtomicBool::new(false);
+
     /// Excludes `tx` from later builds.
     pub fn record(tx: B256) {
         let mut guard = SET.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (set, order) = guard.get_or_insert_with(Default::default);
         if set.insert(tx) {
             order.push_back(tx);
+            ANY.store(true, Ordering::Release);
             while order.len() > KEPT {
                 if let Some(old) = order.pop_front() {
                     set.remove(&old);
@@ -374,6 +383,9 @@ pub mod excluded {
 
     /// Whether `tx` is excluded.
     pub fn contains(tx: &B256) -> bool {
+        if !ANY.load(Ordering::Acquire) {
+            return false;
+        }
         let guard = SET.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.as_ref().is_some_and(|(set, _)| set.contains(tx))
     }

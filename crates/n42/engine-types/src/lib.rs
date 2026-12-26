@@ -56,6 +56,7 @@ pub mod frame_scan;
 pub mod includability;
 pub mod executed_here;
 pub mod p1_includability;
+mod deposit_log;
 pub mod p1_admission;
 #[cfg(test)]
 mod parent_reads_tests;

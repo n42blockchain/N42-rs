@@ -21,6 +21,7 @@ use reth_errors::{BlockExecutionError, BlockValidationError};
 use n42_tx_types::{N42Primitives as EthPrimitives, N42TxEnvelope as TransactionSigned};
 use alloy_consensus::transaction::TxHashRef as _;
 use reth_evm::{
+    CommitChanges,
     execute::{BlockBuilder, BlockBuilderOutcome},
     ConfigureEvm, NextBlockEnvAttributes,
 };
@@ -4227,6 +4228,10 @@ where
     // Whether the parallel step put transactions in the block: a sender of
     // theirs met again here has a worst case the ledger has not counted.
     let built_before_loop = tx_count > 0;
+    // Whose logs the executor reads as deposit requests, by the spec it runs.
+    let deposit_contract = group_env.spec.enables(evm2::SpecId::PRAGUE).then(|| {
+        chain_spec.deposit_contract().map_or(alloy_eips::eip6110::MAINNET_DEPOSIT_CONTRACT_ADDRESS, |contract| contract.address)
+    });
     let mut p1_builder = p1_rules.then(|| {
         let mut rules = crate::p1_includability::BuilderRules::default();
         // Whatever a road before the loop put in the block is screened too
@@ -4398,14 +4403,16 @@ where
             }
         }
 
+        // A transaction an earlier build found to spoil its block.
+        if crate::p1_includability::excluded::contains(tx.hash()) {
+            refuse!(&pool_tx, InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported));
+            continue;
+        }
+
         // Profile 1: what execution does not enforce of the includability
         // rule (chain id, calldata floor and cap, sender code, authority is
         // a sender), screened before the transaction is taken.
         if let Some(rules) = p1_builder.as_mut() {
-            if crate::p1_includability::excluded::contains(tx.hash()) {
-                refuse!(&pool_tx, InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported));
-                continue;
-            }
             let sender = pool_tx.sender();
             let screened = rules.screen(tx.inner(), sender, chain_spec.chain().id(), || {
                 let parent = parent_state_ref()
@@ -4490,11 +4497,26 @@ where
         let tx_hash = *tx.hash();
         let blob_count = tx.as_eth().and_then(|tx| tx.as_eip4844()).map(|blob_tx| blob_tx.tx().blob_versioned_hashes.len() as u64);
         let miner_fee = tx.effective_tip_per_gas(base_fee);
-        let executed = builder.execute_transaction(tx);
+        let executed = builder.execute_transaction_with_commit_condition(tx, |result, _| {
+            if deposit_contract.is_some_and(|contract| crate::deposit_log::refused(contract, &result.logs)) {
+                CommitChanges::No
+            } else {
+                CommitChanges::Yes
+            }
+        });
         tail_at = ticks();
         exec_ticks += tail_at.wrapping_sub(pulled_at);
         let gas_used = match executed {
-            Ok(gas_used) => gas_used,
+            Ok(Some(gas_used)) => gas_used,
+            // EIP-6110: its log would make the whole block invalid. It stays
+            // out of this block and of every later one.
+            Ok(None) => {
+                warn!(target: "payload_builder", tx = ?tx_hash, "a transaction with a malformed deposit log is left out and dropped");
+                crate::p1_includability::excluded::record(tx_hash);
+                let _ = pool.remove_transactions(vec![tx_hash]);
+                refuse!(&pool_tx, InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported));
+                continue;
+            }
             Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx {
                 error, ..
             })) => {
@@ -6113,6 +6135,29 @@ mod includability_tests {
         CODE_FOR_TEST.with(|c| c.borrow_mut().clear());
         GAS_LIMIT_FOR_TEST.with(|limit| limit.set(GAS_LIMIT));
         block
+    }
+
+    /// EIP-6110: a transaction whose deposit log no block may hold is left
+    /// out, its sender's later ones with it, the rest is built, and the next
+    /// build does not run it again.
+    #[test]
+    fn a_transaction_with_a_malformed_deposit_log_is_left_out() {
+        const DEPOSIT: Address = alloy_eips::eip6110::MAINNET_DEPOSIT_CONTRACT_ADDRESS;
+        // PUSH32 the event's topic, no data, LOG1.
+        let mut code = vec![0x7f];
+        code.extend(alloy_primitives::hex!("649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5"));
+        code.extend([0x5f, 0x5f, 0xa1, 0x00]);
+        let accounts = [(address(1), 0, RICH), (address(2), 0, RICH), (DEPOSIT, 1, U256::ZERO)];
+        for parallel in [false, true] {
+            let bad = call(1, 0, 100_000, DEPOSIT, 0, Bytes::new());
+            let txs = [Arc::clone(&bad), transfer(1, 1, 21_000), transfer(2, 0, 21_000)];
+            for _ in 0..2 {
+                let block = build_osaka(parallel, 30_000_000, &accounts, &[(DEPOSIT, code.clone().into())], &txs);
+                let built: Vec<_> = block.body().transactions.iter().map(|tx| *tx.hash()).collect();
+                assert_eq!(built, [*txs[2].hash()], "parallel {parallel}");
+                assert!(crate::p1_includability::excluded::contains(bad.hash()));
+            }
+        }
     }
 
     /// Amsterdam (EIP-8037) on a 480M block: five 65,536-byte creates at

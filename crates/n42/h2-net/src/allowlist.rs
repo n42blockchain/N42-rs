@@ -57,16 +57,17 @@ pub const METRIC_ALLOWLIST_REFUSED_TOTAL: &str = "n42_p2p_allowlist_refused_tota
 #[derive(Debug, Clone)]
 pub struct AllowlistConfig {
     /// Peer ids allowed beside the configured fleet: the operator's relays
-    /// and followers.
+    /// and followers, and members that dial this node and have no address here.
     pub extra: Vec<PeerId>,
     /// How long a configured member may stay unconnected before an ERROR.
     pub stale_after: Duration,
     /// How often an empty list is reported.
     pub empty_log_every: Duration,
     /// The other consensus members of the validator set (its size minus
-    /// this node). Each one needs a `--peer .../p2p/<id>` entry: the set
-    /// holds BLS keys, not peer ids, so a member missing from `--peer` is
-    /// refused and can only be counted, not named. `None`: not checked.
+    /// this node). Each one needs a `--peer .../p2p/<id>` entry or an id in
+    /// `extra`: the set holds BLS keys, not peer ids, so a member missing
+    /// from both is refused and can only be counted, not named. `None`: not
+    /// checked.
     pub other_members: Option<usize>,
 }
 
@@ -211,6 +212,19 @@ impl AllowlistWatch {
             return;
         }
         self.last_missing_error = Some(now);
+        // An `--allow-peer` id may be a member's that dials this node and has no
+        // address here. The set does not say whose it is.
+        let extra = self.config.extra.len();
+        if missing <= extra {
+            tracing::warn!(
+                target: "n42.h2.net",
+                members = missing,
+                allow_peers = extra,
+                "consensus members without a --peer entry: they connect if their ids are among those of --allow-peer"
+            );
+            return;
+        }
+        let missing = missing - extra;
         for _ in 0..missing {
             self.stats.missing_member_errors.fetch_add(1, Ordering::Relaxed);
         }
@@ -223,7 +237,7 @@ impl AllowlistWatch {
                 missing,
                 other_members = self.config.other_members.unwrap_or(0),
                 listed = self.members.len(),
-                "consensus member without a --peer <addr>/p2p/<id> entry: it is not on the connection allowlist and is refused"
+                "consensus member without a --peer <addr>/p2p/<id> entry or an --allow-peer id: it is not on the connection allowlist and is refused"
             );
         }
     }
@@ -372,6 +386,13 @@ mod tests {
         std::thread::sleep(Duration::from_millis(60));
         watch.tick(|_| true);
         assert_eq!(stats.missing_member_errors.load(Ordering::Relaxed), 4);
+        // Members given by --allow-peer: no ERROR for as many as there are ids.
+        for (ids, errors) in [(1, 1), (2, 0), (3, 0)] {
+            let mut config = AllowlistConfig::new((0..ids).map(|_| PeerId::random()).collect());
+            config.other_members = Some(3);
+            let watch = AllowlistWatch::new(config, vec![PeerId::random()], &[], 1 + ids);
+            assert_eq!(watch.stats().missing_member_errors.load(Ordering::Relaxed), errors, "{ids} ids");
+        }
         // Every member listed: nothing.
         let mut config = AllowlistConfig::new(Vec::new());
         config.other_members = Some(2);

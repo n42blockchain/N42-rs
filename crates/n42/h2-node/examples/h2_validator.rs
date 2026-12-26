@@ -827,7 +827,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Said again all the time: the layer takes nothing from a validator
         // that does not, also after a restart of its own in this role.
         if observer {
-            let el = EngineApiClient::new(HttpTransport::new(el_url.clone(), jwt, Duration::from_secs(8))?);
+            let el = EngineApiClient::new(HttpTransport::new(el_url.clone(), jwt, n42_qmdb_reth::explorer_node::OBSERVER_REPEAT)?);
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(n42_qmdb_reth::explorer_node::OBSERVER_REPEAT).await;
@@ -1887,7 +1887,8 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             what it refuses is listed below
   --p2p.open                a profile-1 validator without the allowlist: test networks only
   --allow-peer <peer id>    with --p2p.allowlist: also accept this peer id; the place for
-                            every non-member (own relay, follower, observer); repeatable
+                            every non-member (own relay, follower, observer) and for a
+                            member that dials this node and cannot be dialled; repeatable
   --metrics <addr>          serve Prometheus metrics at http://<addr>/metrics (n42_head_number, ...)
   --rpc.http <addr>         serve the validator's JSON-RPC (n42_equivocations) at http://<addr>/
   --mobileverify.http <addr>

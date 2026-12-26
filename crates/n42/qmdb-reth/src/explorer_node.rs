@@ -24,7 +24,7 @@ pub const ROLE_METHOD: &str = "n42Engine_nodeRole";
 pub const ROLE: &str = "explorer";
 
 /// What an observer says in [`ROLE_METHOD`]'s first parameter. The layer takes
-/// blocks and heads for [`OBSERVER_LEASE`] from then on, and from nobody else,
+/// blocks and heads for [`OBSERVER_LEASE`] from then on and at no other time,
 /// so a validator that signs cannot go on with a layer that came back in this
 /// role, whichever build it is.
 pub const OBSERVER: &str = "observer";

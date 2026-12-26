@@ -1032,7 +1032,7 @@ pub struct H2Service<E> {
     /// so the argument was arithmetic on a publish rate that was never
     /// measured. The scan stays, and the index is not carried for a benefit
     /// that does not exist.
-    gossiped_transactions: std::collections::VecDeque<B256>,
+    gossiped_transactions: crate::tx_shares::Heard,
     /// The headers of the same blocks.
     block_headers: std::collections::HashMap<B256, Header>,
     /// gov5's mobile-verification topics: what arrives goes to the relay
@@ -1588,15 +1588,6 @@ const INBOUND_TX_CAP: usize = 8000;
 
 /// How many bytes they may have.
 const INBOUND_TX_BYTES: usize = 64 << 20;
-
-// A transaction dropped from the inbound queue at the cap never reached the
-// pool, yet is not taken back out of `gossiped_transactions`: both are filled
-// in arrival order, one entry per hearing, so a dropped transaction has at
-// least `INBOUND_TX_CAP` later hearings behind it and its own entry was
-// evicted from the ring before it was dropped. Taking "one occurrence" out at
-// the drop could only remove a later hearing's entry. Revisit that if the
-// ring ever grows past the queue.
-const _: () = assert!(INBOUND_TX_CAP >= REMEMBERED_TIMESTAMPS * 16);
 
 /// Reports of refused gossiped transactions waiting for the loop, each one
 /// forwarded chunk's worth. The loop drains them every step; a full queue
@@ -2875,7 +2866,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             block_timestamps: std::collections::HashMap::new(),
             inbound_transactions: crate::tx_shares::TxShares::new(INBOUND_TX_CAP, INBOUND_TX_BYTES),
             outbound_transactions: None,
-            gossiped_transactions: std::collections::VecDeque::new(),
+            gossiped_transactions: crate::tx_shares::Heard::new(REMEMBERED_TIMESTAMPS * 16),
             block_headers: std::collections::HashMap::new(),
             mobile_inbound: None,
             mobile_outbound: None,
@@ -4836,13 +4827,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if refused.is_empty() {
             return;
         }
-        self.gossiped_transactions.retain(|hash| match refused.get_mut(hash) {
-            Some(left) if *left > 0 => {
-                *left -= 1;
-                false
-            }
-            _ => true,
-        });
+        self.gossiped_transactions.forget_oldest(refused);
     }
 
     /// Gossips transactions this node's pool admitted, leaving out the ones
@@ -4982,14 +4967,16 @@ impl<E: ExecutionLayer> H2Service<E> {
                     Ok(transactions) => {
                         let mut dropped = 0;
                         for raw in transactions {
-                            self.gossiped_transactions.push_back(keccak256(&raw));
-                            while self.gossiped_transactions.len() > REMEMBERED_TIMESTAMPS * 16 {
-                                self.gossiped_transactions.pop_front();
+                            let number = self.gossiped_transactions.hear(keccak256(&raw));
+                            // One that never reaches the pool is not remembered: it may
+                            // come from this node's own users later.
+                            for number in self.inbound_transactions.push(from, number, raw) {
+                                self.gossiped_transactions.forget(number);
+                                dropped += 1;
                             }
-                            dropped += self.inbound_transactions.push(from, raw);
                         }
                         if dropped > 0 {
-                            metrics::counter!("n42_h2_gossiped_transactions_dropped_total").increment(dropped as u64);
+                            metrics::counter!("n42_h2_gossiped_transactions_dropped_total").increment(dropped);
                         }
                     }
                     Err(err) => debug!(target: "n42.h2.node", %err, "dropped a transaction message"),

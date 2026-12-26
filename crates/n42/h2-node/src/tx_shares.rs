@@ -7,16 +7,74 @@
 //! The peers take turns, so what one peer brings never waits behind all that
 //! another one brought. When there is no room, the oldest transaction of the
 //! peer with the largest part is dropped. A single peer may use all the room.
+//!
+//! Beside it, [`Heard`]: the hashes that came from the fleet, so that they are
+//! not sent back to it.
 
-use alloy_primitives::Bytes;
+use alloy_primitives::{map::B256HashMap, Bytes, B256};
 use n42_h2_net::PeerId;
 use std::collections::VecDeque;
 
-/// One peer's transactions, oldest first.
+/// The latest transactions heard from the fleet, one entry a hearing.
+#[derive(Debug)]
+pub(crate) struct Heard {
+    /// By rising number of the hearing.
+    entries: VecDeque<(u64, B256)>,
+    next: u64,
+    most: usize,
+}
+
+impl Heard {
+    pub(crate) const fn new(most: usize) -> Self {
+        Self { entries: VecDeque::new(), next: 0, most }
+    }
+
+    /// Remembers `hash` and answers the hearing's number.
+    pub(crate) fn hear(&mut self, hash: B256) -> u64 {
+        let number = self.next;
+        self.next += 1;
+        self.entries.push_back((number, hash));
+        while self.entries.len() > self.most {
+            self.entries.pop_front();
+        }
+        number
+    }
+
+    pub(crate) fn contains(&self, hash: &B256) -> bool {
+        self.entries.iter().any(|(_, heard)| heard == hash)
+    }
+
+    /// Forgets one hearing, if it is still here.
+    pub(crate) fn forget(&mut self, number: u64) {
+        if let Ok(place) = self.entries.binary_search_by_key(&number, |(number, _)| *number) {
+            self.entries.remove(place);
+        }
+    }
+
+    /// Forgets as many hearings of each hash as `refused` says, the oldest
+    /// first.
+    pub(crate) fn forget_oldest(&mut self, mut refused: B256HashMap<usize>) {
+        self.entries.retain(|(_, hash)| match refused.get_mut(hash) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                false
+            }
+            _ => true,
+        });
+    }
+
+    /// The hashes, oldest first.
+    #[cfg(test)]
+    pub(crate) fn hashes(&self) -> Vec<B256> {
+        self.entries.iter().map(|(_, hash)| *hash).collect()
+    }
+}
+
+/// One peer's transactions, oldest first, each with the number of its hearing.
 #[derive(Debug)]
 struct Share {
     peer: Option<PeerId>,
-    waiting: VecDeque<Bytes>,
+    waiting: VecDeque<(u64, Bytes)>,
     bytes: usize,
 }
 
@@ -49,8 +107,9 @@ impl TxShares {
         (self.count, self.bytes) = (0, 0);
     }
 
-    /// Takes `raw` in from `peer` and answers how many were dropped for it.
-    pub(crate) fn push(&mut self, peer: Option<PeerId>, raw: Bytes) -> usize {
+    /// Takes `raw`, of the hearing `number`, in from `peer` and answers the
+    /// hearings whose transactions were dropped for it.
+    pub(crate) fn push(&mut self, peer: Option<PeerId>, number: u64, raw: Bytes) -> Vec<u64> {
         self.count += 1;
         self.bytes += raw.len();
         let place = self.shares.iter().position(|share| share.peer == peer).unwrap_or_else(|| {
@@ -59,29 +118,28 @@ impl TxShares {
         });
         let share = &mut self.shares[place];
         share.bytes += raw.len();
-        share.waiting.push_back(raw);
-        let mut dropped = 0;
+        share.waiting.push_back((number, raw));
+        let mut dropped = Vec::new();
         while self.count > self.max_count || self.bytes > self.max_bytes {
             let by_count = self.count > self.max_count;
             let part = |share: &Share| if by_count { share.waiting.len() } else { share.bytes };
             let Some(largest) = (0..self.shares.len()).max_by_key(|place| part(&self.shares[*place])) else { break };
-            self.pop(largest);
-            dropped += 1;
+            dropped.extend(self.pop(largest).map(|(number, _)| number));
         }
         dropped
     }
 
     /// The oldest of the share at `place`; an emptied share goes.
-    fn pop(&mut self, place: usize) -> Option<Bytes> {
+    fn pop(&mut self, place: usize) -> Option<(u64, Bytes)> {
         let share = self.shares.get_mut(place)?;
-        let raw = share.waiting.pop_front()?;
+        let (number, raw) = share.waiting.pop_front()?;
         share.bytes -= raw.len();
         self.count -= 1;
         self.bytes -= raw.len();
         if share.waiting.is_empty() {
             self.shares.remove(place);
         }
-        Some(raw)
+        Some((number, raw))
     }
 
     /// Up to `most` transactions, one of each peer in turn, each peer's in the
@@ -90,7 +148,7 @@ impl TxShares {
         let mut taken = Vec::with_capacity(most.min(self.count));
         while taken.len() < most {
             let shares = self.shares.len();
-            let Some(raw) = self.pop(0) else { break };
+            let Some((_, raw)) = self.pop(0) else { break };
             taken.push(raw);
             // Not emptied: its next turn comes after the others'.
             if self.shares.len() == shares {
@@ -103,7 +161,7 @@ impl TxShares {
     /// What waits, peer after peer.
     #[cfg(test)]
     pub(crate) fn all(&self) -> Vec<Bytes> {
-        self.shares.iter().flat_map(|share| share.waiting.iter().cloned()).collect()
+        self.shares.iter().flat_map(|share| share.waiting.iter().map(|(_, raw)| raw.clone())).collect()
     }
 }
 
@@ -120,10 +178,10 @@ mod tests {
         let (a, b) = (Some(PeerId::random()), Some(PeerId::random()));
         let mut shares = TxShares::new(100, 1_000);
         for n in 0..5 {
-            assert_eq!(shares.push(a, tx(1, n)), 0);
+            assert!(shares.push(a, n.into(), tx(1, n)).is_empty());
         }
         for n in 0..2 {
-            assert_eq!(shares.push(b, tx(2, n)), 0);
+            assert!(shares.push(b, 10 + u64::from(n), tx(2, n)).is_empty());
         }
         assert_eq!(shares.take(3), [tx(1, 0), tx(2, 0), tx(1, 1)]);
         assert_eq!(shares.take(10), [tx(2, 1), tx(1, 2), tx(1, 3), tx(1, 4)]);
@@ -135,12 +193,12 @@ mod tests {
     fn a_full_queue_drops_the_oldest_of_the_largest_share() {
         let (loud, quiet) = (Some(PeerId::random()), Some(PeerId::random()));
         let mut shares = TxShares::new(10, 1_000);
-        shares.push(quiet, tx(2, 0));
+        shares.push(quiet, 0, tx(2, 0));
         for n in 0..50 {
-            shares.push(loud, tx(1, n));
+            shares.push(loud, 1 + u64::from(n), tx(1, n));
         }
         assert_eq!(shares.len(), 10);
-        assert_eq!(shares.push(quiet, tx(2, 1)), 1);
+        assert_eq!(shares.push(quiet, 51, tx(2, 1)), [42], "the loud one's oldest");
         let left = shares.all();
         assert!(left.contains(&tx(2, 0)) && left.contains(&tx(2, 1)));
         assert_eq!(left.iter().filter(|raw| raw[0] == 1).count(), 8);
@@ -152,15 +210,31 @@ mod tests {
         let (large, small) = (Some(PeerId::random()), Some(PeerId::random()));
         let mut shares = TxShares::new(100, 1_000);
         for n in 0..20 {
-            shares.push(small, tx(2, n));
+            shares.push(small, 0, tx(2, n));
         }
         for n in 0..5 {
-            shares.push(large, vec![n; 400].into());
+            shares.push(large, 0, vec![n; 400].into());
         }
         assert_eq!((shares.len(), shares.bytes), (22, 840), "of the large ones the last two are left");
         // One that is larger than all the room does not stay.
-        assert_eq!(TxShares::new(100, 1_000).push(None, vec![0; 1_001].into()), 1);
+        assert_eq!(TxShares::new(100, 1_000).push(None, 7, vec![0; 1_001].into()), [7]);
         shares.clear();
         assert_eq!((shares.len(), shares.bytes), (0, 0));
+    }
+
+    #[test]
+    fn a_hearing_is_forgotten_by_its_number_and_no_other() {
+        let (x, y) = (B256::repeat_byte(1), B256::repeat_byte(2));
+        let mut heard = Heard::new(3);
+        let first = heard.hear(x);
+        let numbers = [heard.hear(y), heard.hear(x), heard.hear(y)];
+        // The first is gone by itself; the later hearing of x stays.
+        heard.forget(first);
+        assert_eq!(heard.hashes(), [y, x, y]);
+        heard.forget(numbers[2]);
+        assert_eq!(heard.hashes(), [y, x]);
+        heard.forget_oldest(B256HashMap::from_iter([(y, 2)]));
+        assert_eq!(heard.hashes(), [x]);
+        assert!(heard.contains(&x) && !heard.contains(&y));
     }
 }

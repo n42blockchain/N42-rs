@@ -217,10 +217,10 @@ async fn pool_transactions_are_gossiped_once_and_what_the_fleet_sent_is_not_echo
         settle(&mut a, &mut b, 150).await;
     }
     assert_eq!(b.svc.inbound_transactions.all(), vec![t1.clone(), t2.clone()]);
-    assert_eq!(b.svc.gossiped_transactions.len(), 2, "B remembers what it heard");
+    assert_eq!(b.svc.gossiped_transactions.hashes().len(), 2, "B remembers what it heard");
 
     // t1 is known to have come from the fleet: only t3 goes out.
-    a.svc.gossiped_transactions.push_back(keccak256(&t1));
+    a.svc.gossiped_transactions.hear(keccak256(&t1));
     for _ in 0..60 {
         if b.svc.inbound_transactions.len() >= 3 {
             break;
@@ -542,15 +542,17 @@ async fn a_refusal_takes_back_one_hearing_of_a_transaction_heard_twice() {
     let (refused_tx, refused_rx) = mpsc::channel(4);
     rig.svc.refused_inbound = Some(refused_rx);
     let (x, y) = (B256::repeat_byte(1), B256::repeat_byte(2));
-    rig.svc.gossiped_transactions.extend([x, y, x]);
+    for hash in [x, y, x] {
+        rig.svc.gossiped_transactions.hear(hash);
+    }
     // Heard twice: refused the first time, admitted the second.
     refused_tx.try_send(vec![x]).expect("room");
     rig.svc.take_refused_transactions();
-    assert_eq!(Vec::from(rig.svc.gossiped_transactions.clone()), vec![y, x], "one hearing of x stays, so it is not echoed");
+    assert_eq!(rig.svc.gossiped_transactions.hashes(), vec![y, x], "one hearing of x stays, so it is not echoed");
     // Refused twice (both hearings): x is forgotten.
     refused_tx.try_send(vec![x, x]).expect("room");
     rig.svc.take_refused_transactions();
-    assert_eq!(Vec::from(rig.svc.gossiped_transactions.clone()), vec![y]);
+    assert_eq!(rig.svc.gossiped_transactions.hashes(), vec![y]);
 }
 
 #[tokio::test]

@@ -945,7 +945,7 @@ async fn gossiped_transactions_are_queued_remembered_and_capped() {
     let data = compress_block_rlp(&encode_tx_batch(&txs).expect("batch")).expect("snappy");
     rig.svc.handle_transport_event(TransportEvent::Transactions { from: None, data }).expect("ok");
     assert_eq!(rig.svc.inbound_transactions.all(), txs);
-    let remembered: Vec<B256> = rig.svc.gossiped_transactions.iter().copied().collect();
+    let remembered: Vec<B256> = rig.svc.gossiped_transactions.hashes();
     assert_eq!(remembered, vec![keccak256(&txs[0]), keccak256(&txs[1])], "echoes will be recognised");
 
     // Garbage is dropped without touching the queues.
@@ -975,14 +975,14 @@ async fn gossiped_transactions_are_queued_remembered_and_capped() {
         !rig.svc.gossiped_transactions.contains(&keccak256(&txs[0])),
         "and was forgotten by the ring before that: a drop at the cap needs no unmarking"
     );
-    assert!(rig.svc.gossiped_transactions.len() <= REMEMBERED_TIMESTAMPS * 16);
+    assert!(rig.svc.gossiped_transactions.hashes().len() <= REMEMBERED_TIMESTAMPS * 16);
 }
 
 #[tokio::test]
 async fn inbound_transactions_go_to_the_forwarder_without_waiting_for_it() {
     let mut rig = node(1, 0, None).await;
     // No forwarder: what was heard is dropped, not kept for ever.
-    rig.svc.inbound_transactions.push(None, alloy_primitives::Bytes::from_static(&[1]));
+    rig.svc.inbound_transactions.push(None, 0, alloy_primitives::Bytes::from_static(&[1]));
     rig.svc.forward_inbound_transactions();
     assert!(rig.svc.inbound_transactions.is_empty());
 
@@ -991,7 +991,7 @@ async fn inbound_transactions_go_to_the_forwarder_without_waiting_for_it() {
     rig.svc.inbound_forward = Some(tx);
     let txs: Vec<alloy_primitives::Bytes> = (1..=3u8).map(|i| alloy_primitives::Bytes::from(vec![i])).collect();
     for raw in txs.clone() {
-        rig.svc.inbound_transactions.push(None, raw);
+        rig.svc.inbound_transactions.push(None, 0, raw);
     }
     rig.svc.forward_inbound_transactions();
     assert!(rig.svc.inbound_transactions.is_empty());
@@ -1002,7 +1002,7 @@ async fn inbound_transactions_go_to_the_forwarder_without_waiting_for_it() {
     tx.try_send(Vec::new()).expect("fills the queue");
     rig.svc.inbound_forward = Some(tx);
     for raw in txs.clone() {
-        rig.svc.inbound_transactions.push(None, raw);
+        rig.svc.inbound_transactions.push(None, 0, raw);
     }
     rig.svc.forward_inbound_transactions();
     assert_eq!(rig.svc.inbound_transactions.all(), txs, "kept, same order");

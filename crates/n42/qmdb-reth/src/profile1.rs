@@ -262,7 +262,7 @@ pub enum Profile1Error {
     #[error(
         "profile 1: environment variable {name} is not allowed: {reason}. A profile-1 start accepts, of \
          the policed families, only N42_SYNC_ANCHOR=enforce, N42_SETTLEMENT_TAGS=split, \
-         N42_H2_IDENTIFY_PRIVATE=1, TWIG_NO_SIMD=1 and the binary's own MALLOC_CONF (standard P3, J4, AM10); unset it (its value is not shown)"
+         N42_H2_IDENTIFY_PRIVATE=1, N42_LATE_REBUILD=1, TWIG_NO_SIMD=1 and the binary's own MALLOC_CONF (standard P3, J4, AM10); unset it (its value is not shown)"
     )]
     EnvNotAllowed {
         /// The variable.
@@ -734,12 +734,15 @@ impl Rule {
 ///   allowed so an operator can state them;
 /// - `N42_H2_IDENTIFY_PRIVATE=1`: identify announces no listen address (the
 ///   netfault proxy's rounds); no consensus-visible value;
+/// - `N42_LATE_REBUILD=1`: a leader builds its block once more shortly before
+///   its slot; the rules for the block are the same;
 /// - `TWIG_NO_SIMD=1`: the scalar twig hasher, the same bytes as the SIMD
 ///   kernels (twig-core reads exactly `1`).
 pub const ALLOWED_ENV: &[(&str, &str)] = &[
     ("N42_SYNC_ANCHOR", "enforce"),
     ("N42_SETTLEMENT_TAGS", "split"),
     ("N42_H2_IDENTIFY_PRIVATE", "1"),
+    ("N42_LATE_REBUILD", "1"),
     ("TWIG_NO_SIMD", "1"),
 ];
 
@@ -858,7 +861,7 @@ impl ExecEnv {
 ///
 /// - `N42_*`: refused, except the [`ALLOWED_ENV`] pairs with exactly their
 ///   value (`N42_SYNC_ANCHOR=enforce`, `N42_SETTLEMENT_TAGS=split`,
-///   `N42_H2_IDENTIFY_PRIVATE=1`).
+///   `N42_H2_IDENTIFY_PRIVATE=1`, `N42_LATE_REBUILD=1`).
 ///   `N42_PROFILE`, the `N42_P1_*` memory knobs and every bench knob are
 ///   refused with the rest.
 /// - `RETH_*` (reth's clap `env =` names): refused.
@@ -1385,6 +1388,7 @@ mod tests {
         "N42_P1_CORES",
         "N42_TWIG_POOL_FLOOR",
         "N42_H2_IDENTIFY_PRIVATE",
+        "N42_LATE_REBUILD",
         "N42_HALT_ON_COMMIT_INVALID",
         "N42_MAX_GOSSIP_MB",
         "N42_SYNC_ANCHOR",
@@ -1447,6 +1451,7 @@ mod tests {
             ("N42_SYNC_ANCHOR", "enforce"),
             ("N42_SETTLEMENT_TAGS", "split"),
             ("N42_H2_IDENTIFY_PRIVATE", "1"),
+            ("N42_LATE_REBUILD", "1"),
             ("TWIG_NO_SIMD", "1"),
             // Not policed: logging, the shell's own, thread counts.
             ("RUST_LOG", "info,n42=debug"),
@@ -1470,6 +1475,8 @@ mod tests {
             ("N42_SETTLEMENT_TAGS", ""),
             ("N42_H2_IDENTIFY_PRIVATE", "0"),
             ("N42_H2_IDENTIFY_PRIVATE", "true"),
+            ("N42_LATE_REBUILD", "0"),
+            ("N42_LATE_REBUILD", ""),
             ("TWIG_NO_SIMD", "0"),
             ("TWIG_NO_SIMD", "yes"),
             ("TWIG_NO_SIMD", ""),

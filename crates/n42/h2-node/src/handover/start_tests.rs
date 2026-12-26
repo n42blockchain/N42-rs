@@ -962,6 +962,90 @@ fn a_sealed_directory_that_is_not_there_or_not_writable_gives_no_start() {
     assert_eq!(moved.plain(None).floor, FloorStart::AbstainForLock(F), "without the file it does");
 }
 
+/// The directory that n42-26 retired, with that client's names and mark.
+fn retired_by_26() -> Move {
+    let moved = Move::new();
+    let mut handover = Handover::read(&moved.file).expect("reads");
+    std::fs::remove_file(moved.sealed.join("handed-over")).expect("our mark");
+    for record in &mut handover.file.records {
+        let name = record.name.replace('-', "_");
+        if record.sha256.is_some() && name != record.name {
+            std::fs::rename(moved.sealed.join(&record.name), moved.sealed.join(&name)).expect("renamed");
+        }
+        record.name = name;
+    }
+    handover.file.client = "n42-26".to_owned();
+    let json = crate::handover::format::encode(&mut handover.file).expect("encodes");
+    std::fs::write(&moved.file, &json).expect("written");
+    let mark = format!("N42 handed over v1 {} 1798305700 0.5.1\n", crate::handover::sha256(&json));
+    std::fs::write(moved.sealed.join("handed_over"), mark).expect("their mark");
+    moved
+}
+
+#[test]
+fn a_directory_that_n42_26_retired_is_taken() {
+    let moved = retired_by_26();
+    let (_, start) = moved.check(F).expect("starts");
+    drop(start);
+    drop(moved.start(F));
+    // The note of use is the same: no other directory takes the file.
+    assert!(moved.note().is_some());
+    moved.second("other").refused(F);
+    drop(moved.start(F));
+}
+
+#[test]
+fn a_changed_directory_of_n42_26_is_refused() {
+    let named = |moved: &Move, there: bool| {
+        let records = Handover::read(&moved.file).expect("reads").file.records;
+        records.into_iter().find(|record| record.sha256.is_some() == there).expect("a record").name
+    };
+    let moved = retired_by_26();
+    let (there, absent) = (named(&moved, true), named(&moved, false));
+    let path = moved.sealed.join(&there);
+    let raw = std::fs::read(&path).expect("a record");
+    std::fs::write(&path, [&raw[..], b"x"].concat()).expect("longer");
+    assert!(moved.refused(F).contains(&there));
+    std::fs::remove_file(&path).expect("gone");
+    assert!(moved.refused(F).contains(&there));
+    std::fs::write(&path, raw).expect("as before");
+    std::fs::write(moved.sealed.join(&absent), b"").expect("a file that was not there");
+    assert!(moved.refused(F).contains(&absent));
+    std::fs::remove_file(moved.sealed.join(&absent)).expect("as before");
+    moved.check(F).expect("starts");
+
+    // The mark: of another file, in another form, none.
+    let mark = moved.sealed.join("handed_over");
+    let line = std::fs::read_to_string(&mark).expect("the mark");
+    let hash = line.split(' ').nth(4).expect("the hash").to_owned();
+    for wrong in [
+        line.replace(&hash, &B256::repeat_byte(9).to_string()),
+        line.replace("0x", ""),
+        line.replace(&hash, &hash.to_uppercase()),
+        line.trim_end().to_owned(),
+        line.replace("v1", "v2"),
+        line.replace(" 0.5.1", ""),
+        line.replace(" 0.5.1", " 0.5.1 more"),
+        format!("{line}{line}"),
+        String::new(),
+    ] {
+        std::fs::write(&mark, &wrong).expect("a mark");
+        moved.refused(F);
+    }
+    std::fs::remove_file(&mark).expect("gone");
+    assert!(moved.refused(F).contains("handed_over"));
+
+    // Our own mark says nothing about a file of the other client, and a client
+    // that is not known is refused.
+    let json = std::fs::read(&moved.file).expect("the file");
+    std::fs::write(moved.sealed.join("handed-over"), crate::handover::seal::mark_bytes(&json)).expect("our mark");
+    assert!(moved.refused(F).contains("handed_over"));
+    let mut other = Handover::read(&moved.file).expect("reads").file;
+    other.client = "other".to_owned();
+    std::fs::write(&moved.file, crate::handover::format::encode(&mut other).expect("encodes")).expect("written");
+    assert!(moved.refused(F).contains("other"));
+}
+
 /// What the start leaves shows that the key has signed, whatever else is gone:
 /// 0 is no floor for this directory.
 #[test]

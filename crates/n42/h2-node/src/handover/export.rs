@@ -48,6 +48,7 @@ use super::format::{
     RecordHash, SignedParts, FILE_NAME, FORMAT, MAX_BLOCKS, MAX_TOTAL_BLOCK_BYTES, VERSION,
 };
 use super::holders::{check_unused, Unused};
+use super::seal::{given_sha256, Given};
 use super::verify::check_body;
 use super::{io, sha256, Domain, Handover, HandoverError, HandoverFile, Member};
 use crate::block_journal::{header_views, JournalReader, JOURNAL_DIR};
@@ -60,7 +61,7 @@ use crate::start_rules::LogState;
 const PART_NAME: &str = "handover.json.part";
 
 /// The client's name in the file.
-const CLIENT: &str = "n42-rs";
+pub(super) const CLIENT: &str = "n42-rs";
 
 /// What the log of a member says when an abstention was ended by reports
 /// (`view_reports.rs`, the pins included).
@@ -352,23 +353,42 @@ pub fn second_look(handover: &Handover, dir: &Path) -> Result<Unused, HandoverEr
     let dir = &std::fs::canonicalize(dir).map_err(io(dir))?;
     check_unused(dir, None)?;
     let held = take_as_it_is(dir)?;
-    let Some(given) = super::seal::given_file(dir)? else {
-        return Err(HandoverError::Changed(HANDED_OVER_FILE.to_owned()));
+    let client = handover.file.client.as_str();
+    let given = match given_sha256(dir, client)? {
+        Given::File(given) => given,
+        Given::NoMark(name) => return Err(HandoverError::Changed(name.to_owned())),
     };
-    let given = sha256(&given);
     if given != handover.sha256 {
         return Err(HandoverError::Start(format!(
             "the sealed directory gave the handover file of SHA-256 {given}, not this one of {}",
             handover.sha256
         )));
     }
-    unchanged(dir, &handover.file.records, &held)
+    let records = &handover.file.records;
+    if client == CLIENT {
+        return unchanged(dir, records, &held);
+    }
+    // Another client's directory: its own files, by the names in the file.
+    if records.iter().all(|record| record.sha256.is_none()) {
+        return Err(HandoverError::Start("the handover file names no record that is there".to_owned()));
+    }
+    unchanged_as_named(dir, records, &held, records.iter().map(|record| record.name.as_str()))
 }
 
 /// `held`: the caller's hold on `dir`.
 fn unchanged(dir: &Path, records: &[RecordHash], held: &DirLock) -> Result<Unused, HandoverError> {
+    unchanged_as_named(dir, records, held, RECORD_FILES)
+}
+
+/// `names`: the files to compare with `records`, in its order.
+fn unchanged_as_named<'a>(
+    dir: &Path,
+    records: &[RecordHash],
+    held: &DirLock,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<Unused, HandoverError> {
     let unused = check_unused(dir, Some(held))?;
-    let now = record_hashes(dir)?;
+    let now = hashes_of(dir, names)?;
     if now != records {
         let all = now.iter().chain(records).filter(|record| !(now.contains(record) && records.contains(record)));
         let mut names: Vec<&str> = all.map(|record| record.name.as_str()).collect();
@@ -381,8 +401,12 @@ fn unchanged(dir: &Path, records: &[RecordHash], held: &DirLock) -> Result<Unuse
 
 /// Every record of this client in a fixed order, those that are not there too.
 fn record_hashes(dir: &Path) -> Result<Vec<RecordHash>, HandoverError> {
+    hashes_of(dir, RECORD_FILES)
+}
+
+fn hashes_of<'a>(dir: &Path, names: impl IntoIterator<Item = &'a str>) -> Result<Vec<RecordHash>, HandoverError> {
     let mut out = Vec::new();
-    for name in RECORD_FILES {
+    for name in names {
         let path = dir.join(name);
         match std::fs::read(&path) {
             Ok(raw) => out.push(RecordHash { name: name.to_owned(), len: Some(raw.len() as u64), sha256: Some(sha256(&raw)) }),

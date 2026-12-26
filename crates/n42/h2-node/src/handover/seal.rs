@@ -51,6 +51,51 @@ pub(crate) fn given_file(dir: &Path) -> Result<Option<Vec<u8>>, StoreError> {
     json.map(Some).ok_or_else(|| io(&path)(std::io::Error::other("it does not hold the handover file that was written from this directory")))
 }
 
+/// The client name in a handover file of n42-26, and that client's mark in the
+/// directory it retired: one line with the SHA-256 of the file, the time and
+/// the version of the tool. The note of use is the same at both clients.
+const N42_26: &str = "n42-26";
+const MARK_26: &str = "handed_over";
+const MARK_26_TAG: &str = "N42 handed over v1 ";
+
+/// What the directory `dir`, retired by `client`, says about the file it gave.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Given {
+    /// The SHA-256 of the file.
+    File(B256),
+    /// The mark of this name is not there.
+    NoMark(&'static str),
+}
+
+/// Reads the mark of `client` in `dir`. A client without a known mark is
+/// refused.
+pub(crate) fn given_sha256(dir: &Path, client: &str) -> Result<Given, StoreError> {
+    let refuse = |path: &Path, why: &str| Err(io(path)(std::io::Error::other(why.to_owned())));
+    match client {
+        super::export::CLIENT => {
+            Ok(given_file(dir)?.map_or(Given::NoMark(HANDED_OVER_FILE), |json| Given::File(sha256(&json))))
+        }
+        N42_26 => {
+            let path = dir.join(MARK_26);
+            let raw = match std::fs::read_to_string(&path) {
+                Ok(raw) => raw,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Given::NoMark(MARK_26)),
+                Err(error) => return Err(io(&path)(error)),
+            };
+            let named = raw.strip_prefix(MARK_26_TAG).and_then(|rest| {
+                let mut parts = rest.strip_suffix('\n')?.split(' ');
+                let (hash, at, tool) = (parts.next()?, parts.next()?, parts.next()?);
+                let hex = hash.strip_prefix("0x")?;
+                let small = hex.len() == 64 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+                let time = !at.is_empty() && at.bytes().all(|byte| byte.is_ascii_digit());
+                (small && time && !tool.is_empty() && parts.next().is_none()).then(|| hash.parse::<B256>().ok())?
+            });
+            named.map_or_else(|| refuse(&path, "it does not hold the mark of a handover file"), |file| Ok(Given::File(file)))
+        }
+        other => refuse(dir, &format!("a directory retired by the client {other:?} is not known here")),
+    }
+}
+
 /// Which directory took the handover file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Used {

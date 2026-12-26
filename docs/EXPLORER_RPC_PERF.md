@@ -8,6 +8,10 @@ Branch `perf/explorer-rpc`. Tools: `scripts/explorer-load.py` (the load generato
 `scripts/explorer-node.sh` (one stand-alone node on a copied datadir), `scripts/explorer-suite.sh`
 (every fetcher on two block ranges), `scripts/explorer-threads.py` (CPU by thread name).
 
+A Profile 1 chain serves `debug` and `trace` only from a node started with
+`--n42.explorer-node` (driven by an `h2_validator --observer`), and takes no
+`N42_RPC_BATCH_CONCURRENCY`.
+
 **In short.** On `main`, Blockscout's internal-transaction fetcher (per-transaction
 `debug_traceTransaction`, its default) is the explorer's bottleneck by two to three orders of
 magnitude: reth replays a block's prefix for every transaction it traces, so a block costs O(n^2)

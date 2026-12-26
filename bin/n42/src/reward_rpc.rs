@@ -65,7 +65,12 @@ impl ToRpcParams for AsGiven {
 
 async fn serve(method: &'static str, params: AsGiven, inner: &Methods) -> Result<Box<RawValue>, ErrorObjectOwned> {
     match inner.call::<_, Box<RawValue>>(method, params).await {
-        Ok(answer) => Ok(with_chain_indexes(answer.get()).and_then(|text| RawValue::from_string(text).ok()).unwrap_or(answer)),
+        Ok(answer) => Ok(with_chain_indexes(answer.get()).and_then(|text| RawValue::from_string(text).ok()).unwrap_or_else(|| {
+            if answer.get().contains("\"withdrawals\":[{") {
+                tracing::warn!(target: "reth::cli", method, "a block's rewards are shown with the indexes they have in the block");
+            }
+            answer
+        })),
         Err(MethodsError::JsonRpc(err)) => Err(err),
         Err(err) => {
             Err(ErrorObjectOwned::owned(jsonrpsee::types::error::INTERNAL_ERROR_CODE, err.to_string(), None::<()>))

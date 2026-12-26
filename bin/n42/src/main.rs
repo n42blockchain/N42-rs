@@ -45,7 +45,9 @@ struct N42Args {
     /// Profile 1: run without a validator, for an explorer. Serves `debug`
     /// (reading only) and `trace` when --http.api or --ws.api name them,
     /// builds no block, listens for HTTP and WS on loopback only, and is
-    /// driven by an `h2_validator --observer`. Refused in a member's directory.
+    /// driven by an `h2_validator --observer`. Refused in a member's directory:
+    /// with vote records, a halt file or a key (`*.key` but `node.key`) in the
+    /// datadir, beside it or in a directory beside it.
     #[arg(long = "n42.explorer-node")]
     explorer_node: bool,
     /// TEST ONLY: with `N42_TEST_QMDB_MISLABEL_AT=<block>`, file that

@@ -817,12 +817,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // An explorer node's execution layer is for an observer only
         // (n42_qmdb_reth::explorer_node). The layer has to answer first.
         n42_h2_node::settlement_start::read_start_head(&el, n42_h2_node::settlement_start::StartRetry::default()).await?;
-        let role = el.node_role().await.map_err(|err| format!("the execution layer did not say its role: {err}"))?;
+        let me = observer.then_some(n42_qmdb_reth::explorer_node::OBSERVER);
+        let role = el.node_role(me).await.map_err(|err| format!("the execution layer did not say its role: {err}"))?;
         n42_qmdb_reth::explorer_node::check_validator(role.as_deref(), observer, datadir.as_deref().map(Path::new))
             .inspect_err(|err| {
                 tracing::error!(target: "n42.h2.node", %err, "refusing to start; nothing was signed");
                 eprintln!("FATAL {err}");
             })?;
+        // Said again all the time: the layer takes nothing from a validator
+        // that does not, also after a restart of its own in this role.
+        if observer {
+            let el = EngineApiClient::new(HttpTransport::new(el_url.clone(), jwt, Duration::from_secs(8))?);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(n42_qmdb_reth::explorer_node::OBSERVER_REPEAT).await;
+                    if let Err(err) = el.node_role(Some(n42_qmdb_reth::explorer_node::OBSERVER)).await {
+                        tracing::debug!(target: "n42.h2.node", %err, "the execution layer did not hear that this is an observer");
+                    }
+                }
+            });
+        }
         // What the range asks of the store and the chain, before anything is
         // written (n42_h2_node::void_views).
         let void_start = if void_gate.is_some() {

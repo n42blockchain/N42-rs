@@ -23,13 +23,38 @@ pub const ROLE_METHOD: &str = "n42Engine_nodeRole";
 /// What [`ROLE_METHOD`] answers.
 pub const ROLE: &str = "explorer";
 
+/// What an observer says in [`ROLE_METHOD`]'s first parameter. The layer takes
+/// blocks and heads for [`OBSERVER_LEASE`] from then on, and from nobody else,
+/// so a validator that signs cannot go on with a layer that came back in this
+/// role, whichever build it is.
+pub const OBSERVER: &str = "observer";
+
+/// How long [`OBSERVER`] holds without being said again.
+pub const OBSERVER_LEASE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often an observer says it.
+pub const OBSERVER_REPEAT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The record of the highest views a validator signed in. An observer keeps
 /// one as well, with both views zero.
 pub const VOTE_RECORD: &str = "vote-log.bin";
 
-/// The files that show a member's directory, beside a [`VOTE_RECORD`] that
-/// names a view: its halt files and its key.
-pub const MEMBER_FILES: [&str; 9] = [
+/// The file of the vote floor and its state.
+const VOTE_FLOOR: &str = "vote-floor.bin";
+
+/// The states of [`VOTE_FLOOR`] an observer's start leaves: a record without a
+/// floor, no floor, a start begun (`n42_h2_node::persistence`). In the last one
+/// the record need not be there yet.
+const OBSERVER_FLOOR_STATES: [u8; 3] = [9, 10, STATE_BEGUN];
+const STATE_BEGUN: u8 = 11;
+
+/// The files that show a member's directory, beside what [`records_of_a_member`]
+/// reads: its halt files, its requests and its key (any `*.key` but
+/// [`OTHER_KEY`]).
+pub const MEMBER_FILES: [&str; 11] = [
+    "vote-floor-request",
+    "handed-over",
+    "handover-blocks",
     "own-key.json",
     "own-key-halt.json",
     "safety-halt.json",
@@ -38,31 +63,58 @@ pub const MEMBER_FILES: [&str; 9] = [
     "refused-commit.json",
     "handover-halt.json",
     "handover-start.bin",
-    "bls.key",
 ];
 
-/// Whether the record at `path` can be a member's: anything but one that
-/// starts with two views (`u64` each) of zero. `false` when there is none.
-fn names_a_signature(path: &Path) -> io::Result<bool> {
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Ok(false),
-        Err(err) => return Err(io::Error::new(err.kind(), format!("{}: {err}", path.display()))),
-    };
-    let mut views = [0; 16];
-    match io::Read::read_exact(&mut file, &mut views) {
-        Ok(()) => Ok(views != [0; 16]),
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(true),
+/// The key of the network identity; it signs nothing for the chain.
+const OTHER_KEY: &str = "node.key";
+
+/// The file's content; `None` when there is none.
+fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(None),
         Err(err) => Err(io::Error::new(err.kind(), format!("{}: {err}", path.display()))),
     }
 }
 
-/// What shows that `dir` is a member's: its [`VOTE_RECORD`] or one of
-/// [`MEMBER_FILES`]; `None` also when there is no such directory.
+/// The record in `dir` that an observer would not have: a [`VOTE_RECORD`] that
+/// names a view (it starts with two of `u64`), a floor or a state of it that
+/// is not an observer's, a floor's file whose record is gone, a checkpoint that
+/// names a vote. What cannot be read as either counts as a member's.
+fn records_of_a_member(dir: &Path) -> io::Result<Option<PathBuf>> {
+    let path = dir.join(VOTE_RECORD);
+    let record = read(&path)?;
+    if record.as_ref().is_some_and(|record| record.get(..16) != Some(&[0; 16])) {
+        return Ok(Some(path));
+    }
+    let path = dir.join(VOTE_FLOOR);
+    if let Some(floor) = read(&path)? {
+        // The tag, the state, the floor.
+        let state = floor.get(8).copied().filter(|state| OBSERVER_FLOOR_STATES.contains(state));
+        let observers = floor.starts_with(b"N42VFLR1")
+            && floor.get(9..17) == Some(&[0; 8])
+            && state.is_some_and(|state| state == STATE_BEGUN || record.is_some());
+        if !observers {
+            return Ok(Some(path));
+        }
+    }
+    let path = dir.join("consensus-checkpoint.json");
+    if let Some(checkpoint) = read(&path)? {
+        let checkpoint: Option<serde_json::Value> = serde_json::from_slice(&checkpoint).ok();
+        let votes_none = |name| checkpoint.as_ref().is_some_and(|it| it.get(name).and_then(|view| view.as_u64()) == Some(0));
+        if !(votes_none("last_voted_view") && votes_none("last_commit_voted_view")) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// What shows that `dir` is a member's: its records, one of [`MEMBER_FILES`]
+/// or a key; `None` also when there is no such directory.
 pub fn member_file_in(dir: &Path) -> io::Result<Option<PathBuf>> {
-    let record = dir.join(VOTE_RECORD);
-    if names_a_signature(&record)? {
-        return Ok(Some(record));
+    let named = |err: io::Error, path: &Path| io::Error::new(err.kind(), format!("{}: {err}", path.display()));
+    if let Some(found) = records_of_a_member(dir)? {
+        return Ok(Some(found));
     }
     for name in MEMBER_FILES {
         let path = dir.join(name);
@@ -70,7 +122,18 @@ pub fn member_file_in(dir: &Path) -> io::Result<Option<PathBuf>> {
         match path.symlink_metadata() {
             Ok(_) => return Ok(Some(path)),
             Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
-            Err(err) => return Err(io::Error::new(err.kind(), format!("{}: {err}", path.display()))),
+            Err(err) => return Err(named(err, &path)),
+        }
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Ok(None),
+        Err(err) => return Err(named(err, dir)),
+    };
+    for entry in entries {
+        let path = entry.map_err(|err| named(err, dir))?.path();
+        if path.extension().is_some_and(|extension| extension == "key") && !path.ends_with(OTHER_KEY) {
+            return Ok(Some(path));
         }
     }
     Ok(None)
@@ -146,7 +209,9 @@ mod tests {
         }
         std::fs::write(consensus.join("committed-head.bin"), b"x").unwrap();
         assert_eq!(near(&el), None);
-        for name in MEMBER_FILES {
+        std::fs::write(consensus.join(OTHER_KEY), b"").unwrap();
+        assert_eq!(near(&el), None);
+        for name in MEMBER_FILES.into_iter().chain(["bls.key", "validator-2.key", "member2.key"]) {
             for dir in [root.path().join("m"), el.clone(), consensus.clone()] {
                 std::fs::write(dir.join(name), b"").unwrap();
                 assert!(near(&el).is_some_and(|found| found.ends_with(name)), "{name} in {}", dir.display());
@@ -165,7 +230,40 @@ mod tests {
         }
         std::fs::write(&record, [0; 15]).unwrap();
         assert!(near(&el).is_some());
+        // The floor's file: an observer's states, with the record beside it.
+        let floor = |state: u8, view: u64| {
+            let mut file = b"N42VFLR1".to_vec();
+            file.push(state);
+            file.extend(view.to_le_bytes());
+            file.extend([0; 4]);
+            std::fs::write(consensus.join(VOTE_FLOOR), file).unwrap();
+        };
+        std::fs::write(&record, [0; 64]).unwrap();
+        for state in 0..=20 {
+            floor(state, 0);
+            assert_eq!(near(&el).is_none(), OBSERVER_FLOOR_STATES.contains(&state), "state {state}");
+        }
+        floor(10, 7);
+        assert!(near(&el).is_some());
         std::fs::remove_file(&record).unwrap();
+        for state in OBSERVER_FLOOR_STATES {
+            floor(state, 0);
+            assert_eq!(near(&el).is_none(), state == STATE_BEGUN, "state {state} without its record");
+        }
+        std::fs::remove_file(consensus.join(VOTE_FLOOR)).unwrap();
+        // The checkpoint: no vote named, one named, not to be read.
+        let checkpoint = consensus.join("consensus-checkpoint.json");
+        for (content, members) in [
+            (r#"{"view":9,"last_voted_view":0,"last_commit_voted_view":0}"#, false),
+            (r#"{"view":9,"last_voted_view":3,"last_commit_voted_view":0}"#, true),
+            (r#"{"view":9,"last_voted_view":0,"last_commit_voted_view":3}"#, true),
+            (r#"{"view":9}"#, true),
+            ("", true),
+        ] {
+            std::fs::write(&checkpoint, content).unwrap();
+            assert_eq!(near(&el).is_some(), members, "{content}");
+        }
+        std::fs::remove_file(&checkpoint).unwrap();
         // Another member further away is none of this node's.
         std::fs::create_dir_all(root.path().join("n")).unwrap();
         std::fs::write(root.path().join("n/vote-log.bin"), b"").unwrap();

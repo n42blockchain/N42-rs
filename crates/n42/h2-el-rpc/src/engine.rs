@@ -1985,9 +1985,10 @@ impl<T: JsonRpcTransport> ExecutionLayer for EngineApiClient<T> {
 
 impl<T: JsonRpcTransport> EngineApiClient<T> {
     /// The role the execution layer names (`n42Engine_nodeRole`); `None` for
-    /// one that has no such method, as any without a role.
-    pub async fn node_role(&self) -> Result<Option<String>, ElError> {
-        match self.transport.call("n42Engine_nodeRole", Vec::new()).await {
+    /// one that has no such method, as any without a role. An observer says
+    /// so in `me`.
+    pub async fn node_role(&self, me: Option<&str>) -> Result<Option<String>, ElError> {
+        match self.transport.call("n42Engine_nodeRole", me.map(|me| json!(me)).into_iter().collect()).await {
             Ok(Value::Null) => Ok(None),
             Ok(Value::String(role)) => Ok(Some(role)),
             Ok(other) => Err(ElError::new(format!("unusable role: {other}"))),

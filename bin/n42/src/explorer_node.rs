@@ -9,8 +9,12 @@ use jsonrpsee::{
     types::ErrorObjectOwned,
     Methods, RpcModule,
 };
-use n42_qmdb_reth::explorer_node::{FLAG, ROLE, ROLE_METHOD};
+use n42_qmdb_reth::explorer_node::{FLAG, OBSERVER, OBSERVER_LEASE, ROLE, ROLE_METHOD};
 use serde_json::{value::RawValue, Value};
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Instant,
+};
 
 use crate::native_rpc::UNSUPPORTED_CODE;
 
@@ -33,8 +37,30 @@ pub const DEBUG_METHODS: [&str; 14] = [
     "debug_chainConfig",
 ];
 
-fn refused_debug(name: &str) -> bool {
-    name.starts_with("debug_") && !DEBUG_METHODS.contains(&name)
+/// The public methods refused on every transport, IPC with them.
+fn refused_public(name: &str) -> bool {
+    name.starts_with("admin_") || (name.starts_with("debug_") && !DEBUG_METHODS.contains(&name))
+}
+
+/// The auth transport's methods that give this layer a block or a head, or ask
+/// about one before a vote: served while an observer says it is there.
+fn for_an_observer(name: &str) -> bool {
+    !refused_auth(name)
+        && ["engine_newPayload", "engine_forkchoiceUpdated", "n42Engine_", "reth_"].iter().any(|start| name.starts_with(start))
+}
+
+/// When an observer last said that it is there.
+#[derive(Clone, Default)]
+struct Observer(Arc<Mutex<Option<Instant>>>);
+
+impl Observer {
+    fn seen(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    fn is_there(&self) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|at| at.elapsed() < OBSERVER_LEASE)
+    }
 }
 
 /// The auth transport's methods that build a block, hand one out or propose.
@@ -77,15 +103,19 @@ fn asks_for_a_build(params: Option<&str>) -> bool {
 }
 
 /// The auth transport's methods as an explorer node answers them.
-pub fn auth_module(inner: &Methods) -> Result<RpcModule<()>, RegisterMethodError> {
+fn auth_module(inner: &Methods, observer: &Observer) -> Result<RpcModule<()>, RegisterMethodError> {
     let mut module = refusals(inner, refused_auth)?;
-    for name in inner.method_names().filter(|name| name.starts_with("engine_forkchoiceUpdatedV")) {
-        let inner = inner.clone();
+    for name in inner.method_names().filter(|name| for_an_observer(name)) {
+        let (inner, observer) = (inner.clone(), observer.clone());
         module.register_async_method(name, move |params, _, _| {
             let inner = inner.clone();
-            let build = asks_for_a_build(params.as_str());
+            let alone = !observer.is_there();
+            let build = name.starts_with("engine_forkchoiceUpdated") && asks_for_a_build(params.as_str());
             let given = params.as_str().and_then(|raw| RawValue::from_string(raw.to_owned()).ok());
             async move {
+                if alone {
+                    return Err(refusal("a validator that is no --observer"));
+                }
                 if build {
                     return Err(refusal("a forkchoice with payload attributes"));
                 }
@@ -109,21 +139,32 @@ pub fn install(
     modules: &mut reth_rpc_builder::TransportRpcModules,
     auth: &mut reth_rpc_builder::auth::AuthRpcModule,
 ) -> Result<(), RegisterMethodError> {
-    if let Some(inner) = modules.http_methods(refused_debug) {
-        modules.replace_http(refusals(&inner, refused_debug)?)?;
+    if let Some(inner) = modules.http_methods(refused_public) {
+        modules.replace_http(refusals(&inner, refused_public)?)?;
     }
-    if let Some(inner) = modules.ws_methods(refused_debug) {
-        modules.replace_ws(refusals(&inner, refused_debug)?)?;
+    if let Some(inner) = modules.ws_methods(refused_public) {
+        modules.replace_ws(refusals(&inner, refused_public)?)?;
     }
-    if let Some(inner) = modules.ipc_methods(refused_debug) {
-        modules.replace_ipc(refusals(&inner, refused_debug)?)?;
+    if let Some(inner) = modules.ipc_methods(refused_public) {
+        modules.replace_ipc(refusals(&inner, refused_public)?)?;
     }
     let inner: Methods = auth.module_mut().clone().into();
-    auth.replace_auth_methods(auth_module(&inner)?)?;
-    let mut role = RpcModule::new(());
-    role.register_method(ROLE_METHOD, |_, _, _| ROLE)?;
-    auth.merge_auth_methods(role)?;
+    let observer = Observer::default();
+    auth.replace_auth_methods(auth_module(&inner, &observer)?)?;
+    auth.merge_auth_methods(role_module(observer)?)?;
     Ok(())
+}
+
+/// [`ROLE_METHOD`]: names the role, and takes an observer's word that it is there.
+fn role_module(observer: Observer) -> Result<RpcModule<()>, RegisterMethodError> {
+    let mut role = RpcModule::new(());
+    role.register_method(ROLE_METHOD, move |params, _, _| {
+        if params.sequence().optional_next::<String>().is_ok_and(|who| who.as_deref() == Some(OBSERVER)) {
+            observer.seen();
+        }
+        ROLE
+    })?;
+    Ok(role)
 }
 
 #[cfg(test)]
@@ -158,9 +199,22 @@ mod tests {
         let all = inner(&[
             "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4", "engine_getPayloadV4", "engine_getPayloadBodiesByHashV1",
             "engine_newPayloadV4", "n42Engine_getPayloadRaw", "n42Engine_startBuild", "n42Engine_payloadEndpoint",
-            "n42Engine_persistedBlock", "consensusExt_propose",
+            "n42Engine_persistedBlock", "consensusExt_propose", "n42Engine_includability", "reth_newPayload", "eth_blockNumber",
         ]);
-        let module = auth_module(&all).unwrap();
+        let observer = Observer::default();
+        let module = auth_module(&all, &observer).unwrap();
+        let role = role_module(observer.clone()).unwrap();
+        let gated = ["engine_forkchoiceUpdatedV3", "engine_newPayloadV4", "n42Engine_persistedBlock", "n42Engine_includability", "reth_newPayload"];
+        // Nobody said it is an observer; asking for the role is not saying it.
+        assert_eq!(role.call::<_, String>(ROLE_METHOD, Vec::<Value>::new()).await.unwrap(), ROLE);
+        assert_eq!(role.call::<_, String>(ROLE_METHOD, vec![json!("member")]).await.unwrap(), ROLE);
+        for name in gated {
+            assert!(refused(&module, name, json!([{}])).await, "{name}");
+        }
+        assert_eq!(role.call::<_, String>(ROLE_METHOD, vec![json!(OBSERVER)]).await.unwrap(), ROLE);
+        for name in gated {
+            assert!(!refused(&module, name, json!([{}])).await, "{name}");
+        }
         for name in ["engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4"] {
             assert!(!refused(&module, name, json!([{}])).await);
             assert!(!refused(&module, name, json!([{}, null])).await);
@@ -173,9 +227,12 @@ mod tests {
             assert!(refused(&module, name, json!([])).await, "{name}");
         }
         // Not replaced: served as before.
-        for name in ["engine_newPayloadV4", "engine_getPayloadBodiesByHashV1", "n42Engine_persistedBlock"] {
+        for name in ["engine_getPayloadBodiesByHashV1", "eth_blockNumber"] {
             assert!(module.method(name).is_none(), "{name}");
         }
+        // An observer that is gone.
+        *observer.0.lock().unwrap() = Instant::now().checked_sub(OBSERVER_LEASE);
+        assert!(refused(&module, "engine_newPayloadV4", json!([{}])).await);
         assert!(!asks_for_a_build(None) && asks_for_a_build(Some(r#"{"payloadAttributes":{}}"#)));
     }
 
@@ -184,11 +241,12 @@ mod tests {
         use serde_json::json;
         let all = inner(&[
             "debug_setHead", "debug_clearTxpool", "debug_chaindbCompact", "debug_dbGet", "debug_traceTransaction", "eth_call", "trace_block",
+            "admin_addPeer",
         ]);
-        let module = refusals(&all, refused_debug).unwrap();
-        for name in ["debug_setHead", "debug_clearTxpool", "debug_chaindbCompact", "debug_dbGet"] {
+        let module = refusals(&all, refused_public).unwrap();
+        for name in ["debug_setHead", "debug_clearTxpool", "debug_chaindbCompact", "debug_dbGet", "admin_addPeer"] {
             assert!(refused(&module, name, json!([])).await, "{name}");
         }
-        assert_eq!(module.method_names().count(), 4);
+        assert_eq!(module.method_names().count(), 5);
     }
 }

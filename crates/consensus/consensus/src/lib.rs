@@ -202,6 +202,9 @@ pub trait Consensus<B: Block>: HeaderValidator<B::Header> {
         Duration::from_secs(0)
     }
 
+    /// Files what the build of `block_hash` read: the values from before that
+    /// block. They are for executing the block itself once more; a block on
+    /// top must not start from them.
     fn set_cached_reads(
         &self,
         block_hash: BlockHash,
@@ -210,6 +213,7 @@ pub trait Consensus<B: Block>: HeaderValidator<B::Header> {
         Ok(())
     }
 
+    /// What [`Self::set_cached_reads`] filed for `block_hash`.
     fn get_cached_reads(
         &self,
         block_hash: BlockHash,

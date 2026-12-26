@@ -132,4 +132,4 @@ where
 
 #[cfg(test)]
 #[path = "gossip_admission_tests.rs"]
-mod tests;
+pub(crate) mod tests;

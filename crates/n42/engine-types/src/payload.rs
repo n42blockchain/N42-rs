@@ -482,14 +482,10 @@ where
                 crate::direct_build::opener_on_published_parent(self.client.clone(), *anchor, executed.clone())
             }
         };
-        // The reads the parent's build cached, filed under the builder's own
-        // hash: warm exactly where this block's senders are.
-        let cached_reads = self
-            .cons
-            .get_cached_reads(parent_built)
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        // Nothing of the reads the parent's build filed (`set_cached_reads`):
+        // they are the values from before the parent, kept for whoever checks
+        // the parent itself, and this block is built on its post-state.
+        let cached_reads = Default::default();
         let payload_id = reth_payload_primitives::payload_id(&parent_hash, &attributes);
         let config = PayloadConfig::new(Arc::new(parent), attributes, payload_id);
         let args = BuildArguments::new(cached_reads, None, None, config, Default::default(), None);

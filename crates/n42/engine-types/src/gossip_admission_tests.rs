@@ -54,17 +54,17 @@ fn transfer(from: &PrivateKeySigner, nonce: u64) -> Bytes {
 }
 
 /// The same as a transaction submitted at this node's RPC enters the pool.
-fn local(from: &PrivateKeySigner, nonce: u64) -> N42PooledTransaction {
+pub(crate) fn local(from: &PrivateKeySigner, nonce: u64) -> N42PooledTransaction {
     let raw = transfer(from, nonce);
     N42PooledTransaction::from_pooled(recover_raw_transaction(&raw).expect("decodes"))
 }
 
-type LimitPool =
+pub(crate) type LimitPool =
     Pool<P1AdmissionValidator<AdmitAll>, CoinbaseTipOrdering<N42PooledTransaction>, InMemoryBlobStore>;
 
 /// Profile 1's limits (`bin/n42`'s `pool_defaults`), with `pending` as the
 /// pending pool's.
-fn limit_pool(pending: usize) -> LimitPool {
+pub(crate) fn limit_pool(pending: usize) -> LimitPool {
     let limit = |max_txs| SubPoolLimit { max_txs, max_size: 64 << 20 };
     let config = PoolConfig {
         max_account_slots: 1_024,

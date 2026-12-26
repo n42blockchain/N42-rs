@@ -52,9 +52,11 @@ const STATE_BEGUN: u8 = 11;
 /// The files that show a member's directory, beside what [`records_of_a_member`]
 /// reads: its halt files, its requests and its key (any `*.key` but
 /// [`OTHER_KEY`]).
-pub const MEMBER_FILES: [&str; 11] = [
+pub const MEMBER_FILES: [&str; 13] = [
     "vote-floor-request",
     "handed-over",
+    "handed_over",
+    "vote_log.bin",
     "handover-blocks",
     "own-key.json",
     "own-key-halt.json",

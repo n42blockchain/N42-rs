@@ -17,7 +17,7 @@ use std::path::Path;
 use alloy_primitives::B256;
 
 use super::sha256;
-use crate::persistence::{crc32, io, sync_parent, StoreError, HANDED_OVER_FILE};
+use crate::persistence::{crc32, io, sync_parent, StoreError, HANDED_OVER_FILE, HANDED_OVER_FILE_26 as MARK_26};
 
 /// The note of use in the sealed directory.
 pub(crate) const USED_FILE: &str = "handover-used";
@@ -54,8 +54,9 @@ pub(crate) fn given_file(dir: &Path) -> Result<Option<Vec<u8>>, StoreError> {
 /// The client name in a handover file of n42-26, and that client's mark in the
 /// directory it retired: one line with the SHA-256 of the file, the time and
 /// the version of the tool. The note of use is the same at both clients.
-const N42_26: &str = "n42-26";
-const MARK_26: &str = "handed_over";
+pub(super) const N42_26: &str = "n42-26";
+/// The record that every directory of n42-26 has.
+pub(super) const VOTE_LOG_26: &str = "vote_log.bin";
 const MARK_26_TAG: &str = "N42 handed over v1 ";
 
 /// What the directory `dir`, retired by `client`, says about the file it gave.

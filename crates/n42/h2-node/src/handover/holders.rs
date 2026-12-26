@@ -72,6 +72,9 @@ pub fn check_unused(dir: &Path, held: Option<&DirLock>) -> Result<Unused, Handov
         if !own.contains(&pid) && names(&home, &ids) {
             found.push("names it in an argument".to_owned());
         }
+        if !own.contains(&pid) && names_in_environment(&home, &ids) {
+            found.push(format!("names it in {DATA_DIR_26}"));
+        }
         if !found.is_empty() {
             let name = std::fs::read_to_string(home.join("comm")).unwrap_or_default();
             holders.push(format!("pid {pid} ({}): {}", name.trim(), found.join(", ")));
@@ -126,6 +129,22 @@ fn names(home: &Path, ids: &HashSet<FileId>) -> bool {
                 Err(_) => is_one_of(&home.join("cwd").join(&path), ids),
             }
         })
+    })
+}
+
+/// Where n42-26 has its data directory from; the records are in `consensus`
+/// below it.
+const DATA_DIR_26: &str = "N42_DATA_DIR";
+
+/// Whether the process was started with [`DATA_DIR_26`] at one of `ids`.
+fn names_in_environment(home: &Path, ids: &HashSet<FileId>) -> bool {
+    let Ok(environment) = std::fs::read(home.join("environ")) else { return false };
+    let mut values = environment.split(|byte| *byte == 0).filter_map(|entry| entry.strip_prefix(DATA_DIR_26.as_bytes())?.strip_prefix(b"="));
+    values.any(|value| {
+        let path = PathBuf::from(std::ffi::OsString::from_vec(value.to_vec()));
+        // An absolute path replaces `cwd` here.
+        let seen = home.join("cwd").join(&path);
+        [&seen, &seen.join("consensus")].into_iter().any(|path| is_one_of(path, ids))
     })
 }
 

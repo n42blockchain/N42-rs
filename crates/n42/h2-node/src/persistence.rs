@@ -212,6 +212,8 @@ pub(crate) const FIRST_COMMIT_FILE: &str = "first-commit.bin";
 /// Written into a directory before its handover file is given out. No start
 /// takes a directory that holds it, whatever is in it.
 pub(crate) const HANDED_OVER_FILE: &str = "handed-over";
+/// The mark that the client n42-26 leaves in the directory it retired.
+pub(crate) const HANDED_OVER_FILE_26: &str = "handed_over";
 
 /// Names the handover file that a start in this directory took, from before
 /// anything of it is taken over.
@@ -1254,14 +1256,18 @@ impl ConsensusStore {
         &self.lock
     }
 
-    /// Refuses a directory that a handover file was written from.
+    /// Refuses a directory that a handover file was written from, by this client
+    /// or by n42-26.
     pub(crate) fn check_not_handed_over(&self) -> Result<(), StoreError> {
-        let path = self.dir.join(HANDED_OVER_FILE);
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => Err(StoreError::HandedOver { path }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(io(&path)(error)),
+        for mark in [HANDED_OVER_FILE, HANDED_OVER_FILE_26] {
+            let path = self.dir.join(mark);
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => return Err(StoreError::HandedOver { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io(&path)(error)),
+            }
         }
+        Ok(())
     }
 
     /// Every halt that the directory shows. The one reader of the halt files for

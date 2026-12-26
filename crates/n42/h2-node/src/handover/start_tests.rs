@@ -1014,6 +1014,19 @@ fn a_changed_directory_of_n42_26_is_refused() {
     std::fs::remove_file(moved.sealed.join(&absent)).expect("as before");
     moved.check(F).expect("starts");
 
+    // A process that has the directory in its environment, as n42-26 has it.
+    let consensus = moved.sealed.clone();
+    let above = tempfile::tempdir().expect("a directory");
+    std::os::unix::fs::symlink(&consensus, above.path().join("consensus")).expect("a link");
+    for named in [consensus.as_path(), above.path()] {
+        let mut user = std::process::Command::new("sleep").arg("60").env("N42_DATA_DIR", named).spawn().expect("a process");
+        let refused = moved.check(F).map(|_| ()).map_err(|err| err.to_string());
+        user.kill().expect("ends");
+        user.wait().expect("ended");
+        assert!(refused.expect_err("in use").contains("N42_DATA_DIR"), "{}", named.display());
+    }
+    moved.check(F).expect("starts");
+
     // The mark: of another file, in another form, none.
     let mark = moved.sealed.join("handed_over");
     let line = std::fs::read_to_string(&mark).expect("the mark");
@@ -1034,6 +1047,18 @@ fn a_changed_directory_of_n42_26_is_refused() {
     }
     std::fs::remove_file(&mark).expect("gone");
     assert!(moved.refused(F).contains("handed_over"));
+
+    // A file that leaves the vote log out.
+    std::fs::write(&mark, &line).expect("the mark");
+    let raw = std::fs::read(&moved.file).expect("the file");
+    let mut short = Handover::read(&moved.file).expect("reads").file;
+    short.records.retain(|record| record.name != "vote_log.bin");
+    let json = crate::handover::format::encode(&mut short).expect("encodes");
+    std::fs::write(&moved.file, &json).expect("written");
+    std::fs::write(&mark, line.replace(&hash, &crate::handover::sha256(&json).to_string())).expect("its mark");
+    assert!(moved.refused(F).contains("vote_log.bin"));
+    std::fs::write(&moved.file, raw).expect("as before");
+    std::fs::remove_file(&mark).expect("gone");
 
     // Our own mark says nothing about a file of the other client, and a client
     // that is not known is refused.

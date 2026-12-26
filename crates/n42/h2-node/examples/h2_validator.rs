@@ -1932,8 +1932,8 @@ h2_validator — run a participating HotStuff-2 v4 node against an execution lay
                             test fleets. Without it such a validator signs nothing, waits
                             for --consensus.vote-floor and says so once a minute
   --consensus.handover <path>
-                            profile 1: the handover.json that h2_handover wrote from the
-                            validator's old directory, for the first start of a new one.
+                            profile 1: the handover.json that h2_handover (or the export
+                            of n42-26) wrote from the validator's old directory, for the first start of a new one.
                             With --consensus.vote-floor, which is not below the view after
                             a timeout of the highest view signed in and of the lock's. The
                             validator takes the lock and signs nothing until the lock's

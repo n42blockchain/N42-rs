@@ -316,7 +316,7 @@ fn a_directory_with_an_earlier_life_is_refused() {
     let bundle = bundle();
     let start = bundle.start(20);
     type Life<'a> = (&'a str, &'a dyn Fn(&Path), &'a str);
-    let lives: [Life<'_>; 12] = [
+    let lives: [Life<'_>; 13] = [
         ("moved", &|dir| store(dir).vote_log().expect("log").record_view(6).expect("a view"), "with records"),
         ("a cut log", &|dir| std::fs::write(dir.join("vote-log.bin"), b"").expect("cut"), "cut to 0 bytes"),
         ("a loss", &|dir| {
@@ -344,6 +344,7 @@ fn a_directory_with_an_earlier_life_is_refused() {
             let mark = crate::persistence::HandoverMark { file: B256::ZERO, token: B256::ZERO, floor: 9, signed_up_to: 5, step, ended_under: None };
             crate::persistence::write_handover_mark(dir, mark).expect("mark");
         }, "was started with a handover file"),
+        ("handed over by n42-26", &|dir| std::fs::write(dir.join("handed_over"), b"").expect("mark"), "a handover file was written from this directory"),
         ("handed over", &|dir| std::fs::write(dir.join("handed-over"), b"").expect("mark"), "a handover file was written from this directory"),
         ("a halt", &|dir| std::fs::write(crate::safety_halt::evidence_path(dir), b"{}").expect("halt"), "a safety halt"),
         ("a halt's record alone", &|dir| std::fs::write(dir.join("fork-evidence.json"), b"").expect("record"), "a safety halt"),

@@ -323,7 +323,15 @@ impl ConsensusStore {
         evidence: &StartEvidence,
     ) -> Result<PathBuf, HandoverError> {
         let refuse = |reason: &str| Err(HandoverError::Start(reason.to_owned()));
-        second_look(handover, sealed)?;
+        let looked = second_look(handover, sealed)?;
+        if looked.not_inspected > 0 {
+            tracing::warn!(
+                target: "n42.h2.node",
+                processes = looked.not_inspected,
+                sealed = %sealed.display(),
+                "processes of other users could not be looked into: make sure that none of them uses the old directory"
+            );
+        }
         let used = read_used(sealed)?;
         let taken = mark.map(|mark| Used { file: mark.file, token: mark.token });
         match used {

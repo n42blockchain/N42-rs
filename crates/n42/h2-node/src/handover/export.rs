@@ -48,7 +48,7 @@ use super::format::{
     RecordHash, SignedParts, FILE_NAME, FORMAT, MAX_BLOCKS, MAX_TOTAL_BLOCK_BYTES, VERSION,
 };
 use super::holders::{check_unused, Unused};
-use super::seal::{given_sha256, Given};
+use super::seal::{given_sha256, Given, VOTE_LOG_26};
 use super::verify::check_body;
 use super::{io, sha256, Domain, Handover, HandoverError, HandoverFile, Member};
 use crate::block_journal::{header_views, JournalReader, JOURNAL_DIR};
@@ -369,8 +369,8 @@ pub fn second_look(handover: &Handover, dir: &Path) -> Result<Unused, HandoverEr
         return unchanged(dir, records, &held);
     }
     // Another client's directory: its own files, by the names in the file.
-    if records.iter().all(|record| record.sha256.is_none()) {
-        return Err(HandoverError::Start("the handover file names no record that is there".to_owned()));
+    if !records.iter().any(|record| record.name == VOTE_LOG_26 && record.sha256.is_some()) {
+        return Err(HandoverError::Start(format!("the handover file does not name the record {VOTE_LOG_26}")));
     }
     unchanged_as_named(dir, records, &held, records.iter().map(|record| record.name.as_str()))
 }

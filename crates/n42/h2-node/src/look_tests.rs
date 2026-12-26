@@ -144,7 +144,7 @@ fn the_start(dir: &Path, looked: &Look) -> Restart {
 /// layer or a bundle gives, for a halt that only waits.
 type Beside = (&'static str, fn(&Path), Option<&'static str>);
 
-const BESIDE: [Beside; 12] = [
+const BESIDE: [Beside; 13] = [
     ("nothing", |_| {}, None),
     ("a safety halt", |dir| std::fs::write(dir.join("safety-halt.json"), b"{").expect("written"), None),
     ("a begun safety halt", |dir| std::fs::write(dir.join("safety-halt.json.tmp"), b"").expect("written"), None),
@@ -154,6 +154,7 @@ const BESIDE: [Beside; 12] = [
     ("the halt of a handover file", handed_halt, Some("handover-halt.json")),
     ("a second signer", |dir| own_key(dir, "own-key-halt.json", OwnKeyState::SecondSigner, 150), None),
     ("two signatures", |dir| own_key(dir, "own-key.json", OwnKeyState::DoubleSigned, 150), None),
+    ("a handover file given by n42-26", |dir| std::fs::write(dir.join("handed_over"), b"x").expect("written"), None),
     ("a handover file given", |dir| std::fs::write(dir.join("handed-over"), b"x").expect("written"), None),
     ("a floor request", |dir| std::fs::write(dir.join("vote-floor-request"), b"N42-VOTE-FLOOR-REQUEST 5000\n").expect("written"), None),
     ("a damaged floor file", |dir| std::fs::write(dir.join(FLOOR), b"x").expect("written"), None),

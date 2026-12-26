@@ -28,6 +28,8 @@ pub mod n42_evm;
 pub mod pool;
 pub mod rpc;
 pub mod rpc_batch;
+/// Tables that precompiles build at their first use, built at the start.
+pub mod start_tables;
 pub mod unknown_hash;
 pub mod built_executions;
 pub mod canon_lag;

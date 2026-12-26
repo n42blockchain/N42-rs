@@ -497,6 +497,8 @@ fn main() {
                     None
                 }
             };
+            // Beside the rest of the start; waited for before the engine opens.
+            let start_tables = n42_engine_types::start_tables::build_point_evaluation_tables()?;
             let qmdb_for_startup = qmdb.clone();
             let qmdb_before_launch = qmdb.clone();
             let qmdb_for_rpc = qmdb.clone();
@@ -820,6 +822,10 @@ fn main() {
                             .name("n42-qmdb-follow".into())
                             .spawn(follow)
                             .map_err(|err| eyre::eyre!("no thread for the QMDB head follower: {err}"))?;
+                    }
+                    match start_tables.join() {
+                        Ok(Ok(took)) => info!(target: "reth::cli", ?took, "tables of precompile 0x0a are ready"),
+                        other => warn!(target: "reth::cli", ?other, "tables of precompile 0x0a not built at the start; the first block that calls it builds them"),
                     }
                     Ok(())
                 })

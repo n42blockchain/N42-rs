@@ -33,6 +33,7 @@ use std::sync::OnceLock;
 
 use alloy_primitives::B256;
 use n42_tx_queue::FramePlan;
+use n42_tx_types::FrameLayout;
 use std::sync::Mutex;
 
 static ACTIVE: OnceLock<bool> = OnceLock::new();
@@ -42,8 +43,21 @@ static ACTIVE: OnceLock<bool> = OnceLock::new();
 /// -- when the variable asks for frame blocks on a chain that does not
 /// enable them: a node that built frame-tree roots there would be proposing
 /// blocks every other node refuses.
-pub fn init(chain_enables: bool) -> Result<bool, String> {
-    let requested = n42_tx_types::frame_blocks_requested();
+///
+/// `layout_committed` is the chain's `frameLayoutCommitted`
+/// (`reth_chainspec::qmdb::frame_layout_committed`): on such a chain a node
+/// without frame blocks is refused too, as it would build and accept
+/// Ethereum's root.
+pub fn init(chain_enables: bool, layout_committed: bool) -> Result<bool, String> {
+    init_from(n42_tx_types::frame_blocks_requested(), chain_enables, layout_committed)
+}
+
+fn init_from(requested: bool, chain_enables: bool, layout_committed: bool) -> Result<bool, String> {
+    if layout_committed && !(requested && chain_enables) {
+        return Err("the genesis sets `frameLayoutCommitted: true`: the node needs `frameBlocks: true` beside it \
+                    and N42_FRAME_BLOCKS=1; refusing to start under another transactions-root rule"
+            .to_owned());
+    }
     if requested && !chain_enables {
         return Err("N42_FRAME_BLOCKS=1 on a chain whose genesis does not set `frameBlocks: true`; \
                     refusing to start rather than build blocks no other node accepts"
@@ -51,7 +65,27 @@ pub fn init(chain_enables: bool) -> Result<bool, String> {
     }
     let on = requested && chain_enables;
     let _ = ACTIVE.set(on);
+    let _ = LAYOUT_COMMITTED.set(layout_committed);
     Ok(on)
+}
+
+static LAYOUT_COMMITTED: OnceLock<bool> = OnceLock::new();
+
+/// Whether every block's transactions root commits its frame layout
+/// ([`n42_tx_types::frame_layout`]): the genesis's rule, set by [`init`].
+pub fn layout_committed() -> bool {
+    LAYOUT_COMMITTED_OVERRIDE
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(|| LAYOUT_COMMITTED.get().copied().unwrap_or(false))
+}
+
+/// [`with_active`] on, with the committed rule on as well.
+#[doc(hidden)]
+pub fn with_layout_committed<R>(f: impl FnOnce() -> R) -> R {
+    let before = LAYOUT_COMMITTED_OVERRIDE.with(|slot| slot.replace(Some(true)));
+    let out = with_active(true, f);
+    LAYOUT_COMMITTED_OVERRIDE.with(|slot| slot.set(before));
+    out
 }
 
 /// Whether this node builds and checks frame-aligned blocks.
@@ -64,6 +98,7 @@ pub fn active() -> bool {
 
 std::thread_local! {
     static OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static LAYOUT_COMMITTED_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Runs `f` with the mode forced on or off for this thread only: what the
@@ -652,6 +687,8 @@ pub static FRAME_BUILDS_WALK_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// Builds under the flag whose empty plan the queue answered with a sweep
 /// of the road's lane debt (`N42_ROAD_DEBT_SWEEP`).
 pub static FRAME_BUILDS_DEBT_SWEPT: AtomicU64 = AtomicU64::new(0);
+/// Blocks not made of frames, sealed cut into frames ([`layout_committed`]).
+pub static SEALED_CUT: AtomicU64 = AtomicU64::new(0);
 /// Non-empty blocks this node sealed with the frame-tree root.
 pub static SEALED_ALIGNED: AtomicU64 = AtomicU64::new(0);
 /// Non-empty blocks this node sealed under the flag with the MPT root (a
@@ -924,6 +961,7 @@ pub fn remember_verified(block: B256, root: B256, layout: &[(B256, u32)]) {
 /// [`remember_verified`] for block number `number`: kept until that block is
 /// settled ([`set_settled_reader`]) and written to the sidecar.
 pub fn remember_verified_at(block: B256, number: Option<u64>, root: B256, layout: &[(B256, u32)]) {
+    file_committed(root, layout.iter().map(|(_, count)| *count as usize));
     file_layout(&LAYOUTS, root, layout.to_vec(), number);
     remember_block_root(block, root, number);
     sidecar_append(SidecarRecord { block, number, root, source: None, layout: layout.to_vec() });
@@ -939,7 +977,7 @@ pub fn remember_verified_at(block: B256, number: Option<u64>, root: B256, layout
 /// gov5 header variant hashes to the payload's block hash" (loop351 FVAa,
 /// block 1023). Returns whether a root was filed.
 pub fn file_own_block_root(block: B256, root: B256) -> bool {
-    if layout_by_root(&root).is_none() {
+    if layout_by_root(&root).is_none() && committed_layout(&root).is_none() {
         return false;
     }
     remember_block_root(block, root, None);
@@ -1008,6 +1046,104 @@ pub fn root_of_block(block: &B256) -> Option<B256> {
         .iter()
         .find(|(known, _, _)| known == block)
         .map(|(_, root, _)| *root)
+}
+
+// -------------------------------------------------------- committed layouts
+//
+// On a chain that commits the layout the transactions root names exactly one
+// layout, so the layouts are kept by root and need no source, no vote and no
+// trust: whatever is filed is tried over the body's own hashes.
+
+/// Bytes of the key a layout is stored under
+/// (`reth_storage_api::n42_frame_layout::key`).
+pub const STORED_KEY_BYTES: usize = "n42_frame_layout/".len() + 64;
+
+/// Encoded layouts by the transactions root computed from them, the newest
+/// [`COMMITTED_KEPT`]: what persistence stores beside each block
+/// (`reth_storage_api::n42_frame_layout`) and what a body checked again is
+/// rooted by. A layout is a few runs, tens of bytes.
+static COMMITTED: Mutex<VecDeque<(B256, Vec<u8>)>> = Mutex::new(VecDeque::new());
+const COMMITTED_KEPT: usize = 8192;
+
+/// Files the layout `counts` under `root`, which was computed from it; the
+/// encoded length (0 when the chain does not commit layouts).
+fn file_committed(root: B256, counts: impl IntoIterator<Item = usize>) -> usize {
+    if !layout_committed() {
+        return 0;
+    }
+    let Ok(layout) = FrameLayout::from_sizes(counts) else { return 0 };
+    let bytes = layout.encode();
+    let len = bytes.len();
+    file_committed_bytes(root, bytes);
+    len
+}
+
+fn file_committed_bytes(root: B256, bytes: Vec<u8>) {
+    let mut kept = COMMITTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The newest wins: an unchecked one read from disk never keeps a
+    // checked one out.
+    match kept.iter_mut().rev().find(|(known, _)| *known == root) {
+        Some(entry) => entry.1 = bytes,
+        None => kept.push_back((root, bytes)),
+    }
+    while kept.len() > COMMITTED_KEPT {
+        kept.pop_front();
+    }
+}
+
+/// The encoded layout filed for a transactions root.
+pub fn committed_layout(root: &B256) -> Option<Vec<u8>> {
+    let kept = COMMITTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    kept.iter().rev().find(|(known, _)| known == root).map(|(_, bytes)| bytes.clone())
+}
+
+/// Lets go of the layout filed for `root` (a restart, in tests).
+#[cfg(test)]
+pub(crate) fn forget_committed(root: &B256) {
+    COMMITTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(known, _)| known != root);
+}
+
+/// Lets go of the layouts claimed for `root` (a restart, in tests).
+#[cfg(test)]
+pub(crate) fn forget_claims(root: &B256) {
+    CLAIMED_LAYOUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|claim| claim.root != *root);
+}
+
+/// A stored block's transactions root and layout, by the block's hash.
+type StoredLayoutReader = dyn Fn(&B256) -> Option<(B256, Vec<u8>)> + Send + Sync;
+static STORED_LAYOUTS: Mutex<Option<std::sync::Arc<StoredLayoutReader>>> = Mutex::new(None);
+
+/// Installs the reader of the layouts stored beside the blocks.
+pub fn set_stored_layout_reader(reader: impl Fn(&B256) -> Option<(B256, Vec<u8>)> + Send + Sync + 'static) {
+    *STORED_LAYOUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(reader));
+}
+
+/// The transactions root to check `block`'s body by, with the layout stored
+/// for it filed as a candidate when memory holds none (a restart). `known` is
+/// the header's root when the caller has the header.
+pub fn recall_stored(block: &B256, known: Option<B256>) -> Option<B256> {
+    if !layout_committed() || known.is_some_and(|root| committed_layout(&root).is_some()) {
+        return known;
+    }
+    let reader = STORED_LAYOUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let Some((root, bytes)) = reader.and_then(|reader| reader(block)) else { return known };
+    file_committed_bytes(root, bytes);
+    known.or(Some(root))
+}
+
+/// The root of a body that is not made of frames, on a chain that commits
+/// the layout: the body cut into frames of the maximum size.
+fn cut_root(hashes: &[B256]) -> Option<(B256, FrameLayout)> {
+    let layout = FrameLayout::cut(hashes.len()).ok()?;
+    root_of_hashes(hashes, &layout.sizes()).map(|root| (root, layout))
+}
+
+/// [`cut_root`], its layout filed: what the engine's conversion tries when
+/// the layout it guessed first does not give the payload's block hash.
+pub fn cut_root_filed(hashes: &[B256]) -> Option<B256> {
+    let (root, layout) = cut_root(hashes)?;
+    file_committed(root, layout.sizes());
+    Some(root)
 }
 
 /// The marker a conversion's error starts with when the block's frame layout
@@ -1261,6 +1397,7 @@ pub fn forget_all_layouts() {
     LAYOUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     CLAIMED_LAYOUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     BLOCK_ROOTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    COMMITTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     *SIDECAR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
@@ -1362,7 +1499,16 @@ pub fn seal_root_carried(ahead: &RootAhead, plan: Option<&FramePlan>, body_hashe
     // This node's own body: its import does not check it for duplicates again.
     note_distinct_body(ahead.root, body_hashes.len());
     remember_layout(ahead.root, described);
-    Some(SealRoot { root: ahead.root, layout_us: 0, root_us: 0, indexed: ahead.indexed, hashed: ahead.hashed })
+    let commit_at = std::time::Instant::now();
+    let layout_bytes = file_committed(ahead.root, ahead.layout.iter().map(|(_, count)| *count));
+    Some(SealRoot {
+        root: ahead.root,
+        indexed: ahead.indexed,
+        hashed: ahead.hashed,
+        layout_bytes,
+        commit_us: committed_us(commit_at, layout_bytes),
+        ..SealRoot::default()
+    })
 }
 
 /// What [`seal_root_timed`] did, for the build's phase line.
@@ -1379,6 +1525,16 @@ pub struct SealRoot {
     pub indexed: usize,
     /// Frames whose leaf was hashed from the body (the cut last frame).
     pub hashed: usize,
+    /// The encoded layout's length on a chain that commits it, else 0.
+    pub layout_bytes: usize,
+    /// Microseconds spent encoding and filing that layout. The committed
+    /// root's own two hashes are in `root_us`.
+    pub commit_us: u64,
+}
+
+/// The time since `at`, for a seal that committed a layout.
+fn committed_us(at: std::time::Instant, layout_bytes: usize) -> u64 {
+    if layout_bytes == 0 { 0 } else { at.elapsed().as_micros() as u64 }
 }
 
 /// A frame tree root and how its leaves were found.
@@ -1406,6 +1562,10 @@ pub struct FrameTreeRoot {
 /// frame's positions in the body hold exactly the indexed frame's
 /// transactions (the queue's `take_frames` fetches them by hash; the index's
 /// `layout_of` / `frames_held` compare the hashes).
+///
+/// On a chain that commits the layout ([`layout_committed`]) the root is the
+/// committed one over that tree and `counts`: two hashes more, and `None` for
+/// a layout outside the format's limits.
 pub fn frame_tree_root_known(
     counts: &[usize],
     known: &[Option<B256>],
@@ -1451,7 +1611,11 @@ pub fn frame_tree_leaves_known(
     } else {
         (0..counts.len()).into_par_iter().map(leaf).collect()
     };
-    Some((FrameTreeRoot { root: n42_tx_types::frame_tree_root(&leaves), indexed, hashed }, leaves))
+    let mut root = n42_tx_types::frame_tree_root(&leaves);
+    if layout_committed() {
+        root = FrameLayout::from_sizes(counts.iter().copied()).ok()?.committed_root(root);
+    }
+    Some((FrameTreeRoot { root, indexed, hashed }, leaves))
 }
 
 /// Whether a frame-tree body could carry the root of a different body,
@@ -1585,6 +1749,21 @@ pub fn seal_root_timed(plan: Option<&FramePlan>, body_hashes: &[B256], mpt: impl
         frame_tree_root_known(&counts, known, body_hashes.len(), |i| body_hashes[i])
     });
     let (Some((layout, _)), Some(tree)) = (layout, tree) else {
+        // One kind of root on a chain that commits the layout: a body that is
+        // not a run of frames is cut into frames. It has no frame ids, so it
+        // is described by its hashes, as before.
+        if layout_committed()
+            && let Some((root, layout)) = cut_root(body_hashes)
+        {
+            SEALED_CUT.fetch_add(1, Ordering::Relaxed);
+            let root_us = root_at.elapsed().as_micros() as u64;
+            let commit_at = std::time::Instant::now();
+            let sizes = layout.sizes();
+            let hashed = sizes.len();
+            let layout_bytes = file_committed(root, sizes);
+            let commit_us = committed_us(commit_at, layout_bytes);
+            return SealRoot { root, layout_us, root_us, hashed, layout_bytes, commit_us, ..SealRoot::default() };
+        }
         SEALED_MPT.fetch_add(1, Ordering::Relaxed);
         if let Some(plan) = plan {
             tracing::info!(
@@ -1618,8 +1797,11 @@ pub fn seal_root_timed(plan: Option<&FramePlan>, body_hashes: &[B256], mpt: impl
     }
     // This node's own body: its import does not check it for duplicates again.
     note_distinct_body(tree.root, body_hashes.len());
+    let commit_at = std::time::Instant::now();
+    let layout_bytes = file_committed(tree.root, described.iter().map(|(_, count)| *count as usize));
+    let commit_us = committed_us(commit_at, layout_bytes);
     remember_layout(tree.root, described);
-    SealRoot { root: tree.root, layout_us, root_us, indexed: tree.indexed, hashed: tree.hashed }
+    SealRoot { root: tree.root, layout_us, root_us, indexed: tree.indexed, hashed: tree.hashed, layout_bytes, commit_us }
 }
 
 /// What [`root_for_body_counted`] found.
@@ -1672,8 +1854,10 @@ pub fn root_for_body_counted(claimed: Option<B256>, hashes: &[B256], mpt: impl F
     // ([`note_distinct_body`]). Serial after the root: it runs only when
     // the root matched, which a concurrent check could not know.
     let mut duplicate: Option<bool> = None;
+    // Not where the root commits the layout: that fixes the number of leaves.
+    let committed = layout_committed();
     let mut refuses = |root: B256| {
-        *duplicate.get_or_insert_with(|| !known_distinct_body(root, hashes.len()) && body_has_duplicate(hashes))
+        !committed && *duplicate.get_or_insert_with(|| !known_distinct_body(root, hashes.len()) && body_has_duplicate(hashes))
     };
     let queue = n42_tx_queue::global::<crate::N42PooledTransaction>();
     if let Some(claimed) = claimed {
@@ -1693,19 +1877,32 @@ pub fn root_for_body_counted(claimed: Option<B256>, hashes: &[B256], mpt: impl F
                 && !refuses(claimed)
             {
                 CHECKED_FRAME_ROOT.fetch_add(1, Ordering::Relaxed);
+                file_committed(claimed, counts);
                 return BodyRoot { root: claimed, frame: true, indexed: tree.indexed, hashed: tree.hashed };
             }
         }
     }
+    // Then the layout filed for exactly this root; without frame ids, so every
+    // frame is hashed.
+    if let Some(claimed) = claimed.filter(|_| committed)
+        && let Some(layout) = committed_layout(&claimed).and_then(|bytes| FrameLayout::decode(&bytes, hashes.len()).ok())
+        && let sizes = layout.sizes()
+        && root_of_hashes(hashes, &sizes) == Some(claimed)
+    {
+        CHECKED_FRAME_ROOT.fetch_add(1, Ordering::Relaxed);
+        return BodyRoot { root: claimed, frame: true, indexed: 0, hashed: sizes.len() };
+    }
     let indexed = queue.and_then(|queue| queue.frame_layout_of(hashes)).and_then(|layout| {
         let counts: Vec<usize> = layout.iter().map(|(_, count)| *count).collect();
         frame_tree_root_known(&counts, &known_from_index_layout(&layout), hashes.len(), |i| hashes[i])
+            .map(|tree| (tree, counts))
     });
-    if let Some(tree) = indexed
+    if let Some((tree, counts)) = indexed
         && claimed.is_none_or(|claimed| claimed == tree.root)
         && !refuses(tree.root)
     {
         CHECKED_FRAME_ROOT.fetch_add(1, Ordering::Relaxed);
+        file_committed(tree.root, counts);
         return BodyRoot { root: tree.root, frame: true, indexed: tree.indexed, hashed: tree.hashed };
     }
     // No layout held for the body (a block fetched whole -- by hash or by
@@ -1723,7 +1920,25 @@ pub fn root_for_body_counted(claimed: Option<B256>, hashes: &[B256], mpt: impl F
     {
         UNIFORM_GUESSES.fetch_add(1, Ordering::Relaxed);
         CHECKED_FRAME_ROOT.fetch_add(1, Ordering::Relaxed);
-        return BodyRoot { root, frame: true, indexed: 0, hashed: counts.len() };
+        let hashed = counts.len();
+        file_committed(root, counts);
+        return BodyRoot { root, frame: true, indexed: 0, hashed };
+    }
+    // The committed rule never falls back to Ethereum's root: what is left is
+    // the cut of a body that is not made of frames. It is a root of this very
+    // body, so returning it for the caller's mismatch accepts nothing.
+    if committed {
+        let Some((root, layout)) = cut_root(hashes) else {
+            // No layout covers it: any root but the one asked about.
+            return BodyRoot { root: claimed.map_or(B256::ZERO, |claimed| !claimed), frame: false, indexed: 0, hashed: 0 };
+        };
+        let sizes = layout.sizes();
+        let hashed = sizes.len();
+        if claimed.is_none_or(|claimed| claimed == root) {
+            CHECKED_FRAME_ROOT.fetch_add(1, Ordering::Relaxed);
+            file_committed(root, sizes);
+        }
+        return BodyRoot { root, frame: claimed == Some(root), indexed: 0, hashed };
     }
     CHECKED_MPT_ROOT.fetch_add(1, Ordering::Relaxed);
     BodyRoot { root: mpt(), frame: false, indexed: 0, hashed: 0 }
@@ -1737,6 +1952,15 @@ static FRAME_LEN_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 std::thread_local! {
     /// The frame length [`uniform_counts`] reads on this test thread (the shared one moves under parallel tests).
     static FRAME_LEN_TEST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with whole frames of `len` as the length seen last on this thread.
+#[cfg(test)]
+pub(crate) fn with_frame_len<R>(len: u32, f: impl FnOnce() -> R) -> R {
+    let before = FRAME_LEN_TEST.with(|slot| slot.replace(Some(len)));
+    let out = f();
+    FRAME_LEN_TEST.with(|slot| slot.set(before));
+    out
 }
 
 /// Bodies rooted by the uniform-length guess ([`root_for_body_counted`]).
@@ -2392,6 +2616,152 @@ mod retention_tests {
             assert_eq!(root_for_body(Some(other), &hashes, || mpt), (mpt, false));
             FRAME_LEN_TEST.with(|len| len.set(None));
         });
+    }
+}
+
+#[cfg(test)]
+mod layout_committed_tests {
+    use super::*;
+    use n42_tx_queue::PlannedFrame;
+
+    /// `n` hashes no other test uses.
+    fn body(tag: u64, n: u64) -> Vec<B256> {
+        (0..n).map(|i| alloy_primitives::keccak256([tag.to_be_bytes(), i.to_be_bytes()].concat())).collect()
+    }
+
+    fn no_mpt() -> B256 {
+        panic!("the committed rule asked for Ethereum's root")
+    }
+
+    fn committed(body: &[B256], sizes: &[usize]) -> B256 {
+        FrameLayout::from_sizes(sizes.iter().copied()).and_then(|layout| layout.root_over(body)).expect("covers")
+    }
+
+    /// A plan of two frames of three, the second cut to two.
+    fn plan(body: &[B256]) -> FramePlan {
+        let mut plan = FramePlan::default();
+        for (frame, taken) in [(&body[0..3], 3), (&body[3..6], 2)] {
+            plan.frames.push(PlannedFrame { id: n42_tx_types::frame_root(frame), len: 3, taken });
+            plan.push_hashes(std::sync::Arc::from(frame), taken);
+        }
+        plan
+    }
+
+    /// Off, the seal and the check give the old roots, pinned as bytes.
+    #[test]
+    fn off_the_roots_are_the_old_ones_byte_for_byte() {
+        let h: Vec<B256> = (0..6u8).map(|i| alloy_primitives::keccak256([i])).collect();
+        let mpt = B256::repeat_byte(0x5a);
+        with_active(true, || {
+            assert!(!layout_committed());
+            let sealed = seal_root_timed(Some(&plan(&h)), &h[..5], || mpt);
+            // keccak(keccak(keccak(h0 h1) keccak(h2 h2)) keccak(h3 h4)), by hand.
+            let node = |a: B256, b: B256| alloy_primitives::keccak256([a, b].concat());
+            assert_eq!(sealed.root, node(node(node(h[0], h[1]), node(h[2], h[2])), node(h[3], h[4])));
+            assert_eq!((sealed.layout_bytes, sealed.commit_us), (0, 0));
+            assert_eq!(committed_layout(&sealed.root), None, "nothing is filed to be stored");
+            let loose = body(0xb0, 4);
+            assert_eq!(seal_root(None, &loose, || mpt), mpt);
+            assert_eq!(root_for_body(Some(mpt), &loose, || mpt), (mpt, false));
+        });
+    }
+
+    /// The seal commits the plan's layout from the ingest's frame ids: only
+    /// the cut frame is hashed. The root found ahead of the build is the same.
+    #[test]
+    fn the_seal_commits_the_layout_without_hashing_whole_frames() {
+        with_layout_committed(|| {
+            let h = body(0xb1, 6);
+            let plan = plan(&h);
+            let root = committed(&h[..5], &[3, 2]);
+            let ahead = root_ahead(&plan, &h[..5]).expect("a run of the plan");
+            assert_eq!(ahead.root, root);
+            let carried = seal_root_carried(&ahead, Some(&plan), &h[..5]).expect("the same plan and body");
+            assert_eq!((carried.root, carried.layout_bytes), (root, 7));
+            forget_committed(&root);
+            let sealed = seal_root_timed(Some(&plan), &h[..5], no_mpt);
+            assert_eq!((sealed.root, sealed.indexed, sealed.hashed), (root, 1, 1));
+            assert_eq!(sealed.layout_bytes, 7);
+            let layout = FrameLayout::from_sizes([3, 2]).expect("within the limits");
+            assert_eq!(committed_layout(&root), Some(layout.encode()));
+            assert_eq!(layout_by_root(&root).map(|layout| layout.len()), Some(2), "described by its frames");
+        });
+    }
+
+    #[test]
+    fn a_body_without_frames_is_sealed_cut_and_checked_by_any_node() {
+        with_layout_committed(|| {
+            let h = body(0xb2, 10_003);
+            let root = committed(&h, &[10_000, 3]);
+            let sealed = seal_root_timed(None, &h, no_mpt);
+            assert_eq!((sealed.root, sealed.indexed, sealed.hashed), (root, 0, 2));
+            assert_eq!(layout_by_root(&root), None, "no frame ids: described by hashes");
+            assert!(file_own_block_root(B256::repeat_byte(0xb2), root));
+            // Another node, which was told no layout.
+            forget_committed(&root);
+            assert_eq!(root_for_body(Some(root), &h, no_mpt), (root, true));
+            assert!(committed_layout(&root).is_some(), "filed, to be stored with the block");
+            // An empty block has no layout and Ethereum's empty root.
+            let empty = alloy_consensus::EMPTY_ROOT_HASH;
+            assert_eq!(seal_root_timed(None, &[], || empty), SealRoot { root: empty, root_us: 0, ..SealRoot::default() });
+            assert_eq!(root_for_body(Some(empty), &[], no_mpt), (empty, false));
+        });
+    }
+
+    /// Only the header's own layout is accepted: not Ethereum's root, not the
+    /// bare frame tree, not another layout, claimed or read from disk.
+    #[test]
+    fn a_verifier_accepts_the_committed_root_only() {
+        with_layout_committed(|| {
+            let h = body(0xb3, 7);
+            let sizes = [3usize, 1, 3];
+            let root = committed(&h, &sizes);
+            let accepts = |root: B256, body: &[B256]| {
+                let found = root_for_body(Some(root), body, no_mpt);
+                assert_eq!(found.0 == root, found.1);
+                found.1
+            };
+            let claim = |root: B256, sizes: &[usize]| {
+                let layout: Vec<(B256, u32)> = sizes.iter().map(|size| (B256::ZERO, *size as u32)).collect();
+                remember_claimed_from(B256::repeat_byte(0xb3), root, &layout, Some([sizes[0] as u8; 8]));
+            };
+            assert!(!accepts(root, &h), "no layout held");
+            claim(root, &[1, 3, 3]);
+            claim(root, &[4, 3]);
+            assert!(!accepts(root, &h), "wrong layouts only");
+            for bad in [vec![0xc3, 0xc2, 0x81, 0x07], vec![], FrameLayout::from_sizes([7]).expect("one").encode()] {
+                file_committed_bytes(root, bad);
+                assert!(!accepts(root, &h), "a wrong or malformed stored layout");
+            }
+            claim(root, &sizes);
+            assert!(accepts(root, &h));
+            let mut other = h.clone();
+            other.swap(3, 4);
+            assert!(!accepts(root, &other), "another body");
+            // Headers of the two other rules, over layouts that are held.
+            let bare = n42_tx_types::frame_tree_root_of(&h, &sizes).expect("covers");
+            claim(bare, &sizes);
+            assert!(!accepts(bare, &h), "the bare frame tree");
+            assert!(!accepts(B256::repeat_byte(0x5b), &h), "Ethereum's root");
+        });
+    }
+
+    #[test]
+    fn a_layout_past_the_formats_limits_is_never_a_root() {
+        with_layout_committed(|| {
+            let h = body(0xb4, 10_001);
+            assert_eq!(root_of_hashes(&h, &[10_001]), None);
+            with_active(true, || assert!(root_of_hashes(&h, &[10_000, 1]).is_some()));
+        });
+        assert!(root_of_hashes(&body(0xb4, 10_001), &[10_001]).is_some(), "the old tree has no such limit");
+    }
+
+    #[test]
+    fn a_node_does_not_start_beside_a_committed_genesis_with_another_rule() {
+        for (requested, chain) in [(false, true), (true, false), (false, false)] {
+            assert!(init_from(requested, chain, true).is_err(), "{requested} {chain}");
+        }
+        assert!(init_from(true, false, false).is_err());
     }
 }
 

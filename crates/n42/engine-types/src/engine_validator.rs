@@ -208,6 +208,9 @@ where
             }
         };
         if transactions_root != body.header.transactions_root {
+            if crate::frame_blocks::layout_committed() {
+                return Err(layout_not_held(announced, body.header.number));
+            }
             return Err(PayloadError::BlockHash {
                 execution: transactions_root,
                 consensus: body.header.transactions_root,
@@ -551,9 +554,14 @@ where
             .par_iter()
             .map(|tx| alloy_primitives::Bytes::from(alloy_eips::Encodable2718::encoded_2718(tx)))
             .collect();
-        let transactions_root = crate::assembler::parallel_ordered_trie_root(&encoded);
+        let transactions_root = hash_described_root(&body.header, &body.hashes, || {
+            crate::assembler::parallel_ordered_trie_root(&encoded)
+        });
         let root_us = root_at.elapsed().as_micros() as u64;
         if transactions_root != body.header.transactions_root {
+            if crate::frame_blocks::layout_committed() {
+                return Err(CompactBodyError::Invalid(layout_not_held(announced, body.header.number)));
+            }
             return Err(CompactBodyError::Invalid(
                 PayloadError::BlockHash {
                     execution: transactions_root,
@@ -641,6 +649,25 @@ fn frame_body_root(
     use rayon::prelude::*;
     let hashes: Vec<B256> = transactions.par_iter().map(|tx| *tx.tx_hash()).collect();
     crate::frame_blocks::root_for_body(claimed, &hashes, mpt)
+}
+
+/// The transactions root of a body described by its transactions' `hashes`
+/// (whose transactions this node holds under exactly those hashes): Ethereum's
+/// (`mpt`), or on a chain that commits the frame layout the committed one by a
+/// layout held here, a hash description naming none.
+fn hash_described_root(header: &n42_header::N42Header, hashes: &[B256], mpt: impl FnOnce() -> B256) -> B256 {
+    if crate::frame_blocks::layout_committed() {
+        return crate::frame_blocks::root_for_body(Some(header.transactions_root), hashes, mpt).0;
+    }
+    mpt()
+}
+
+/// A body no layout held here roots as its header says, on a chain that
+/// commits the layout: pending, never a verdict
+/// ([`crate::frame_blocks::LAYOUT_MISSING`]).
+fn layout_not_held(block: B256, number: u64) -> NewPayloadError {
+    let detail = "no layout held reproduces the header's transactions root";
+    NewPayloadError::Other(crate::frame_blocks::note_layout_miss(block, number, detail).into())
 }
 
 /// The transactions supplied with a compact frame, for the positions a first
@@ -837,11 +864,24 @@ where
         // root the hash does not confirm falls back to the MPT root below.
         let (transactions_root, frame_root) = match transactions_root {
             Some(root) => (root, false),
-            None => frame_body_root(crate::frame_blocks::root_of_block(&expected_hash), &decoded_transactions, || {
-                crate::assembler::parallel_ordered_trie_root(&raw_transactions)
-            }),
+            None => {
+                let known = crate::frame_blocks::root_of_block(&expected_hash)
+                    .or_else(|| crate::frame_blocks::recall_stored(&expected_hash, None));
+                frame_body_root(known, &decoded_transactions, || {
+                    crate::assembler::parallel_ordered_trie_root(&raw_transactions)
+                })
+            }
         };
-        let mpt_alternate = || frame_root.then(|| crate::assembler::parallel_ordered_trie_root(&raw_transactions));
+        // On a chain that commits the layout the second try is the cut of a
+        // body that is not made of frames, never Ethereum's root.
+        let mpt_alternate = || {
+            if frame_root && crate::frame_blocks::layout_committed() {
+                use rayon::prelude::*;
+                let hashes: Vec<B256> = raw_transactions.par_iter().map(alloy_primitives::keccak256).collect();
+                return crate::frame_blocks::cut_root_filed(&hashes);
+            }
+            frame_root.then(|| crate::assembler::parallel_ordered_trie_root(&raw_transactions))
+        };
         let raw_block = payload
             .payload
             .clone()
@@ -2472,6 +2512,130 @@ mod tests {
             let sealed = <N42EngineValidator<ChainSpec> as PayloadValidator<EthEngineTypes>>::convert_payload_to_block(&validator, payload)
                 .expect("converts with the frame root");
             assert_eq!(sealed.hash(), hash);
+        });
+    }
+
+    fn is_pending<T: std::fmt::Debug>(answer: Result<T, CompactBodyError>) -> bool {
+        matches!(answer, Err(CompactBodyError::Invalid(err)) if crate::frame_blocks::is_layout_missing(&err.to_string()))
+    }
+
+    /// `frameLayoutCommitted`: a frame description brings the layout its
+    /// header commits; under the bare tree's or Ethereum's root, or with
+    /// another layout, it is refused.
+    #[test]
+    fn a_committed_layout_binds_a_frame_description() {
+        let (queue, frames) = frame_queue();
+        let (body, layout) = frame_block_parts(&frames);
+        let validator = validator(N42HeaderProfile::Gov5H2);
+        let bare = crate::assembler::transactions_root_by_rule(true, Some(&[3, 2, 2]), &body);
+        let mpt = alloy_consensus::proofs::calculate_transaction_root(&body);
+        crate::frame_blocks::with_layout_committed(|| {
+            let root = crate::assembler::transactions_root_by_rule(true, Some(&[3, 2, 2]), &body);
+            assert!(root != bare && root != mpt);
+            let describe = |root: B256, layout: &[(B256, u32)]| {
+                let (hash, gov5, _) = frame_block(&body, root);
+                let compact =
+                    n42_h2_consensus::encode_compact_frame_body(&gov5, layout, N42HeaderProfile::Gov5H2).expect("encodes");
+                validator.describe_compact_body(hash, N42HeaderProfile::Gov5H2, &compact, &queue, SHORT_WAIT)
+            };
+            let described = describe(root, &layout).expect("the committed layout");
+            assert_eq!((described.frame_roots_indexed, described.frame_roots_hashed), (2, 1));
+            for other in [bare, mpt] {
+                assert!(matches!(describe(other, &layout), Err(CompactBodyError::Invalid(_))));
+            }
+            // The same transactions under a layout that names the last frame
+            // cut elsewhere: another body, refused.
+            let shorter = [layout[0], layout[1], (layout[2].0, 1)];
+            assert!(describe(root, &shorter).is_err());
+        });
+    }
+
+    /// `frameLayoutCommitted`: a body that brings no layout, and none is held
+    /// for it, is pending on every road, never accepted and never judged; the
+    /// layout arriving later converts it. One not made of frames needs none.
+    #[test]
+    fn a_missing_committed_layout_is_pending_on_every_road() {
+        use alloy_eips::Encodable2718;
+        let body: Vec<TransactionSigned> = (0..5).map(|nonce| frame_transfer(nonce, 0x91)).collect();
+        let queue = n42_tx_queue::TxQueue::<crate::N42PooledTransaction>::with_run_length(1).with_hash_index(1024);
+        queue.push(body.iter().map(|tx| {
+            let sender = alloy_primitives::Address::repeat_byte(0x91);
+            crate::N42PooledTransaction::new(
+                reth_primitives_traits::Recovered::new_unchecked(tx.clone(), sender),
+                tx.encoded_2718().len(),
+            )
+        }));
+        queue.drain_now();
+        let validator = validator(N42HeaderProfile::Gov5H2);
+        let profile = N42HeaderProfile::Gov5H2;
+        let mpt = alloy_consensus::proofs::calculate_transaction_root(&body);
+        crate::frame_blocks::with_layout_committed(|| {
+            let hashes = hashes_of(&body);
+            let roads = |root: B256| {
+                let (hash, gov5, payload) = frame_block(&body, root);
+                let listed = n42_h2_consensus::encode_compact_body(&gov5, &hashes, profile).expect("encodes");
+                let block: EthBlock = alloy_consensus::Block {
+                    header: {
+                        let mut header = gov5_header(B256::ZERO, U256::ZERO);
+                        header.transactions_root = root;
+                        header.into()
+                    },
+                    body: alloy_consensus::BlockBody { transactions: body.clone(), ommers: Vec::new(), withdrawals: Some(Default::default()) },
+                };
+                let consensus = crate::hotstuff_consensus::HotStuffConsensus::new(std::sync::Arc::new(
+                    n42_header::N42ChainSpec::from(MAINNET.clone()),
+                ))
+                .expect("a consensus");
+                let block = SealedBlock::seal_slow(block);
+                let checked = reth_consensus::Consensus::validate_body_against_header(&consensus, block.body(), block.sealed_header())
+                    .map(|()| ())
+                    .map_err(|err| NewPayloadError::Other(err.to_string().into()));
+                (
+                    hash,
+                    vec![
+                        ("description", validator.describe_compact_body(hash, profile, &listed, &queue, SHORT_WAIT).map(|_| ())),
+                        ("compact", validator.convert_compact_body_to_block(hash, profile, &listed, &queue, SHORT_WAIT).map(|_| ())),
+                        ("whole body", validator.convert_body_to_block(hash, profile, &gov5).map(|_| ()).map_err(CompactBodyError::Invalid)),
+                        ("payload", convert(&validator, payload).map(|_| ()).map_err(CompactBodyError::Invalid)),
+                        ("consensus", checked.map_err(CompactBodyError::Invalid)),
+                    ],
+                )
+            };
+            let sizes = [2usize, 1, 2];
+            let root = crate::frame_blocks::root_of_hashes(&hashes, &sizes).expect("covers");
+            for refused in [root, mpt] {
+                for (road, answer) in roads(refused).1 {
+                    assert!(is_pending(answer), "{road}");
+                }
+            }
+            let layout: Vec<(B256, u32)> = sizes.iter().map(|size| (B256::ZERO, *size as u32)).collect();
+            crate::frame_blocks::remember_claimed(roads(root).0, root, &layout);
+            let cut = crate::frame_blocks::root_of_hashes(&hashes, &[5]).expect("covers");
+            for accepted in [root, cut] {
+                for (road, answer) in roads(accepted).1 {
+                    assert!(answer.is_ok(), "{road}: {answer:?}");
+                }
+            }
+        });
+    }
+
+    /// A payload names no root: when the length guessed first (whole frames of
+    /// the length seen last) is wrong, the conversion tries the cut of a body
+    /// that is not made of frames, and never Ethereum's root.
+    #[test]
+    fn a_payload_guessed_wrong_converts_by_the_cut_of_a_frameless_committed_body() {
+        let body: Vec<TransactionSigned> = (0..5).map(|nonce| frame_transfer(nonce, 0x92)).collect();
+        let validator = validator(N42HeaderProfile::Gov5H2);
+        let mpt = alloy_consensus::proofs::calculate_transaction_root(&body);
+        crate::frame_blocks::with_layout_committed(|| {
+            crate::frame_blocks::with_frame_len(2, || {
+                let cut = crate::frame_blocks::root_of_hashes(&hashes_of(&body), &[5]).expect("covers");
+                let (hash, _, payload) = frame_block(&body, cut);
+                assert_eq!(convert(&validator, payload).expect("converts").hash(), hash);
+                assert!(crate::frame_blocks::committed_layout(&cut).is_some(), "filed, to be stored with the block");
+                let (_, _, payload) = frame_block(&body, mpt);
+                assert!(is_pending(convert(&validator, payload).map_err(CompactBodyError::Invalid)));
+            });
         });
     }
 

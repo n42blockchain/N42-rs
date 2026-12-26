@@ -1093,6 +1093,24 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
 
         self.write_block_body_indices(block_number, block.body(), first_tx_num, tx_count)?;
 
+        // N42: the frame layout the block's transactions root commits (`n42_frame_layout.rs`).
+        if tx_count > 0 &&
+            let Some(layout) =
+                reth_storage_api::n42_frame_layout::layout_to_store(&block.transactions_root())
+        {
+            match layout {
+                Some(layout) => self.write_metadata(
+                    &reth_storage_api::n42_frame_layout::key(&block.hash()),
+                    layout,
+                )?,
+                None => tracing::error!(
+                    target: "providers::db",
+                    number = block_number, hash = %block.hash(),
+                    "block persisted without its frame layout: its body cannot be checked against its header"
+                ),
+            }
+        }
+
         Ok(StoredBlockBodyIndices { first_tx_num, tx_count })
     }
 
@@ -4027,6 +4045,10 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> BlockWriter
         // Clean up HeaderNumbers for blocks being removed, we must clear all indexes from MDBX.
         for hash in self.canonical_hashes_range(block + 1, last_block_number + 1)? {
             self.tx.delete::<tables::HeaderNumbers>(hash, None)?;
+            // N42: and the frame layout stored beside the block.
+            if reth_storage_api::n42_frame_layout::is_stored() {
+                self.delete_metadata(&reth_storage_api::n42_frame_layout::key(&hash))?;
+            }
         }
 
         // Get highest static file block for the total block range

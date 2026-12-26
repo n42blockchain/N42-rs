@@ -2330,6 +2330,11 @@ where
     let mut seal_root_ms = 0u64;
     let mut seal_frames_indexed = 0usize;
     let mut seal_frames_hashed = 0usize;
+    // A chain that commits the frame layout: layout, root and filing, us, and
+    // the bytes the layout adds beside the block on disk (key and value).
+    let mut seal_layout_root_us = 0u64;
+    let mut seal_layout_commit_us = 0u64;
+    let mut seal_layout_stored_bytes = 0usize;
     let mut seal_hook_ms = 0u64;
     // The moment the sealed payload went to the hook: the origin of the
     // `seal_to_*_us` stamps on the phases line (the finish behind the seal,
@@ -2392,6 +2397,11 @@ where
                 seal_root_ms = sealed.root_us / 1000;
                 seal_frames_indexed = sealed.indexed;
                 seal_frames_hashed = sealed.hashed;
+                if sealed.layout_bytes > 0 {
+                    seal_layout_root_us = sealed.layout_us + sealed.root_us + sealed.commit_us;
+                    seal_layout_commit_us = sealed.commit_us;
+                    seal_layout_stored_bytes = sealed.layout_bytes + crate::frame_blocks::STORED_KEY_BYTES;
+                }
                 sealed.root
             } else {
                 match early_root {
@@ -4540,6 +4550,9 @@ where
                     seal_root_ahead,
                     seal_frames_indexed,
                     seal_frames_hashed,
+                    seal_layout_root_us,
+                    seal_layout_commit_us,
+                    seal_layout_stored_bytes,
                     index_ms,
                     // `N42_FREEZE_AFTER_SEAL=1`: the freeze ran on its own
                     // thread beside the commit and the seal (`index_ms` is then

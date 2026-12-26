@@ -137,6 +137,10 @@ pub fn parallel_transaction_root_by(len: usize, encode: impl Fn(usize) -> Vec<u8
 /// layout, a layout that does not cover the body -- is the ordered MPT root,
 /// byte for byte what [`parallel_transaction_root`] gives.
 ///
+/// On a chain that commits the layout ([`crate::frame_blocks::layout_committed`])
+/// there is one kind of root: the committed one over the layout, or over the
+/// body cut into frames of the maximum size when no layout covers it.
+///
 /// That the layout's frames are the frames the block's description names
 /// (each whole frame's root equal to its id, the last one a prefix of its
 /// frame) is the caller's check, not this function's.
@@ -145,6 +149,13 @@ pub fn transactions_root_by_rule<T: Encodable2718 + Sync>(
     frame_layout: Option<&[usize]>,
     transactions: &[T],
 ) -> B256 {
+    if frame_blocks && crate::frame_blocks::layout_committed() {
+        let hashes: Vec<B256> = transactions.iter().map(|tx| tx.trie_hash()).collect();
+        let by_layout = frame_layout.and_then(|layout| crate::frame_blocks::root_of_hashes(&hashes, layout));
+        if let Some(root) = by_layout.or_else(|| crate::frame_blocks::cut_root_filed(&hashes)) {
+            return root;
+        }
+    }
     if frame_blocks
         && let Some(layout) = frame_layout {
             use rayon::prelude::*;

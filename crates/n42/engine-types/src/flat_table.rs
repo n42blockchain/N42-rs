@@ -1871,8 +1871,12 @@ mod tests {
     /// anchored one behind reads the previous versions throughout.
     #[test]
     fn a_reader_on_a_block_being_written_reads_each_part_once_it_is_finished() {
-        let table = FlatTable::new(1 << 12);
-        let accounts: Vec<Address> = (0..500).map(addr).collect();
+        // Room for both versions of every account: a full bucket evicts one
+        // and answers `BucketFull`, which is right but not what is tested. At
+        // 1 << 12 that failed about one run in twenty. The keys are pinned.
+        let mut table = FlatTable::new(1 << 16);
+        table.keys = [0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb, 0x243f_6a88_85a3_08d3];
+        let accounts: Vec<Address> = (0..500).map(spread_addr).collect();
         absorb(&table, id(1, h(1), h(0)), &accounts.iter().map(|a| (*a, Some(info(1, 1)))).collect::<Vec<_>>());
         let pass = table.begin(id(2, h(2), h(1))).expect("new");
         let on = table.open(2, h(2)).expect("on the lineage from the begin");

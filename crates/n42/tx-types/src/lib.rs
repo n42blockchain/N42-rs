@@ -25,6 +25,7 @@ mod compact;
 pub mod envelope;
 pub mod evm;
 pub mod frame;
+pub mod frame_layout;
 pub mod p1_admission;
 pub mod primitives;
 pub mod rpc;
@@ -42,6 +43,7 @@ pub use frame::{
     FrameAttestation, FrameGateways, FRAME_ATTESTATION_LEN,
     MAX_FRAME_ATTESTATIONS,
 };
+pub use frame_layout::{FrameLayout, FrameLayoutError, FrameTxProof};
 pub use envelope::{N42PooledTxEnvelope, N42PooledTxType, N42TxEnvelope, N42TxType};
 pub use primitives::{Block, BlockBody, N42Primitives, Receipt};
 pub use rpc::{AltSigRpcReceipt, N42RpcReceipt};

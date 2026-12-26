@@ -135,6 +135,29 @@ async fn a_pull_goes_on_with_the_others_after_a_refused_answer() {
     assert_eq!(held, [true, true, true, true, false], "{events:?}");
 }
 
+/// Certificates of the range's views prove no block, held or not; those above
+/// the range prove the good chain as on any other.
+#[tokio::test]
+async fn a_certificate_of_the_range_moves_no_pulls_start() {
+    for good in [false, true] {
+        let (mut rig, chains) = rig().await;
+        rig.svc = rig.svc.with_sync_anchor_mode(SyncAnchorMode::Enforce);
+        let blocks = if good { &chains.good } else { &chains.left };
+        rig.svc.unproven_from = Some(1);
+        let peer = PeerId::random();
+        catching_up(&mut rig, peer, 1, blocks.len() as u64);
+        rig.svc.pending_imports.push((peer, RangeRequest { start: 1, count: blocks.len() as u64, step: 1 }, chunks(blocks)));
+        let mut events = Vec::new();
+        for _ in 0..60 {
+            within(rig.svc.drain_outputs(&mut events)).await.expect("drained");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let committed = rig.svc.committed_height.unwrap_or(0);
+        assert!(if good { committed > 2 } else { committed <= 2 }, "good {good}: {committed}");
+        assert_eq!(rig.svc.unproven_from, Some(committed + 1), "good {good}");
+    }
+}
+
 /// The certificate behind a pull, and the highest one a new member asks for.
 #[tokio::test]
 async fn a_void_commit_answer_sets_the_peer_aside_only() {

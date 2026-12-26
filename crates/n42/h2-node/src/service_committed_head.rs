@@ -128,6 +128,12 @@ impl<E: ExecutionLayer> Layer<E> {
         self.ask(self.el.header_by_hash(hash)).await.flatten().filter(|header| header.hash_slow() == hash)
     }
 
+    /// The layer's own head.
+    async fn latest(&self) -> Option<(u64, B256)> {
+        let number = self.ask(self.el.latest_block_number()).await.flatten()?;
+        Some((number, self.row(number).await?.0))
+    }
+
     /// The hash and parent of the block the layer's chain has at `number`.
     async fn row(&self, number: u64) -> Option<(B256, B256)> {
         let header = self.ask(self.el.header_by_number(number)).await.flatten()?;
@@ -798,8 +804,16 @@ impl<E: ExecutionLayer> H2Service<E> {
                 warn!(target: "n42.h2.node", block = %cursor, %err, "the execution layer's head could not go back to the committed chain; tried again");
                 return false;
             }
-            warn!(target: "n42.h2.node", from = %head, to = %cursor, number = header.number, %placed, placed_height = at,
-                "the execution layer's head was beside the committed chain by the headers that came; it is back on it");
+            // A layer may answer VALID to a move to an ancestor and stay
+            // where it is until another block of the chain comes.
+            let latest = self.layer().latest().await;
+            if latest == Some((header.number, cursor)) {
+                warn!(target: "n42.h2.node", from = %head, to = %cursor, number = header.number, %placed, placed_height = at,
+                    "the execution layer's head was beside the committed chain by the headers that came; it is back on it");
+            } else {
+                warn!(target: "n42.h2.node", from = %head, to = %cursor, number = header.number, %placed, placed_height = at, ?latest,
+                    "the execution layer's head is beside the committed chain by the headers that came; the layer was told to go back and has not moved yet");
+            }
             self.imported_height = Some(header.number);
             self.sync_head = self.sync_head.filter(|(_, hash)| !self.engine.beside_placed_chain(*hash));
             return true;
@@ -1762,6 +1776,9 @@ impl<E: ExecutionLayer> H2Service<E> {
         }
         self.transport.set_advertised_height(number);
         self.committed_height = Some(number);
+        // The blocks up to here are proven: a pull no longer starts at them.
+        // Whatever the layer may hold above is not.
+        self.unproven_from = self.unproven_from.map(|from| from.max(number + 1));
     }
 
     /// At a start whose execution layer does not hold the placed commit's block:

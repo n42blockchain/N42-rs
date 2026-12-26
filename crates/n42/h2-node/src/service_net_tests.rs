@@ -2863,6 +2863,47 @@ async fn a_restarted_member_advertises_what_it_pulls_under_an_anchor() {
         pull_from_third(&mut b, 6, &blocks).await;
         assert!(b.svc.imported.contains(&blocks[4].0), "{mode:?}");
         assert_eq!(b.svc.committed_height, Some(want), "{mode:?}, pipeline {pipeline}");
+        // What the certificate covers is no longer pulled again.
+        let unproven = Some(if want == 5 { 6 } else { 3 });
+        assert_eq!(b.svc.unproven_from, unproven, "{mode:?}, pipeline {pipeline}");
+        if want == 5 {
+            // The pull ends, and the peers have nothing above the block.
+            b.svc.catch_up = None;
+            b.svc.catch_up_retry_after = None;
+            b.svc.peer_heights.values_mut().for_each(|height| *height = 5);
+            within(b.svc.consider_catch_up(&mut Vec::new())).await;
+            assert!(b.svc.catch_up.is_none(), "{mode:?}, pipeline {pipeline}: nothing is missing");
+        }
+    }
+}
+
+/// Certificates that prove nothing about the blocks held: the pull's start
+/// stays where it was. A forged one in the headers, a good one of a block
+/// that is not on the chain, and none at all.
+#[tokio::test]
+async fn a_certificate_of_something_else_proves_no_held_block() {
+    for pipeline in [false, true] {
+        for case in ["forged", "another block", "none"] {
+            let (mut b, mut blocks) = third_uncommitted(SyncAnchorMode::Enforce, pipeline).await;
+            let mut parent = blocks[2].0;
+            for number in 4..=6u64 {
+                let signed = if case == "forged" { B256::repeat_byte(7) } else { parent };
+                let named = if case == "another block" { B256::repeat_byte(9) } else { parent };
+                let signed = if case == "another block" { named } else { signed };
+                let qc = if case == "none" { Vec::new() } else { header_qc(&b.svc, &b.keys, &[0], number - 1, named, signed) };
+                let block = block_with_extra(number, parent, number, qc);
+                parent = block.0;
+                blocks[number as usize - 1] = block;
+            }
+            if case == "another block" {
+                let commit = commit_of(&b, &b.keys, 5, B256::repeat_byte(9));
+                b.svc.anchor_by_commit(&commit);
+            }
+            b.svc.unproven_from = Some(3);
+            pull_from_third(&mut b, 6, &blocks).await;
+            assert_eq!(b.svc.unproven_from, Some(3), "{case}, pipeline {pipeline}");
+            assert_eq!(b.svc.committed_height, Some(2), "{case}, pipeline {pipeline}");
+        }
     }
 }
 

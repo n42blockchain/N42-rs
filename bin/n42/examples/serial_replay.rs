@@ -10,7 +10,8 @@
 //!   --genesis-datadir <a datadir `n42 init` made from the same genesis>
 //!   [--full-blocks 256] [--min-compared 256] [--full-txs 100000]
 //!   [--max-block N] [--tamper-at N] [--root-path small|pooled] [--tsv <file>]
-//!   [--max-mismatches 16] [--frame-sizes 500[,n...]] [--layouts <file>]`
+//!   [--max-mismatches 16] [--frame-sizes 500[,n...]] [--layouts <file>]
+//!   [--queries <file> --query-blocks <from>-<to> [--query-count 1000] [--query-seed n]]`
 //!
 //! What it trusts from the kept datadir: the canonical blocks (headers and
 //! bodies) and nothing else. Every block is read, sealed again (its hash
@@ -49,7 +50,18 @@
 //!   commitment, or off profile 1 also the withdrawals trie root), and off
 //!   profile 1 the block's own requests hash (Prague on).
 //!
-//! A frame layout is not stored in the block or the datadir. When no uniform
+//! On a `frameLayoutCommitted` chain the layout is stored beside the block and
+//! the header's root commits it: root, layout and body must agree
+//! (`FrameLayout::check_body`), and nothing is searched.
+//!
+//! `--queries <file>` writes what this replay knows of accounts at block
+//! starts, a sample drawn by the seed over the changes of `--query-blocks`,
+//! for `history_index_check answers`: one line `<block> <address> <nonce>
+//! <balance> <changed in>`, `-` for nonce and balance of an account that did
+//! not exist. The account changed in the last block named and not since the
+//! start of the first.
+//!
+//! Without that rule a frame layout is not stored in the block or the datadir. When no uniform
 //! layout reproduces the root, a layout of full frames with one short frame
 //! at any place is tried (the last frame of a transaction source that ran
 //! dry, followed by full frames of other sources). It is found by the root
@@ -97,11 +109,12 @@ use std::{collections::BTreeMap, io::Write as _, path::PathBuf, sync::Arc, time:
 use alloy_consensus::{transaction::TxHashRef as _, BlockHeader as _, Transaction as _};
 use alloy_eips::eip2718::{Decodable2718 as _, Encodable2718 as _};
 use alloy_genesis::Genesis;
-use alloy_primitives::{Bloom, B256};
+use alloy_primitives::{keccak256, Address, Bloom, B256, U256};
 use eyre::{ensure, eyre, Result};
 use n42_engine_types::{
     direct_transfer, executed_fields, fast_handler, gov5_receipt_root_bloom, hotstuff_consensus, N42EvmConfig, N42Node,
 };
+use n42_tx_types::FrameLayout;
 use n42_twig_core::qmdb_compat::{
     apply_fast_runs, parallel_apply_runs, parallel_writes_runs, set_apply_fast_on_this_thread,
     set_ceiling_skip_root_on_this_thread, set_parallel_apply_on_this_thread, set_parallel_writes_on_this_thread,
@@ -113,7 +126,7 @@ use reth_evm::{database::StateProviderDatabase, execute::Executor as _, Configur
 use reth_execution_types::BundleSource;
 use reth_primitives_traits::{BlockBody as _, SealedBlock};
 use reth_provider::{
-    providers::ReadOnlyConfig, BlockHashReader, BlockReader, DatabaseProviderFactory,
+    providers::ReadOnlyConfig, BlockHashReader, BlockReader, DatabaseProviderFactory, MetadataProvider,
 };
 
 /// Appended to every result line: what a pass does and does not prove.
@@ -141,6 +154,8 @@ struct Fields {
 /// How a block's own transactions root was reproduced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TxRoot {
+    /// The layout stored beside the block, committed by the root: its frames.
+    Stored(usize),
     /// The frame tree under a layout from `--layouts`, of this many frames.
     Listed(usize),
     /// The MPT root over the body.
@@ -160,6 +175,7 @@ impl std::fmt::Display for TxRoot {
             Self::Mpt => write!(f, "mpt"),
             Self::Frame(size) => write!(f, "frame{size}"),
             Self::ShortFrame { size, short, at } => write!(f, "frame{size}-short{short}@{at}"),
+            Self::Stored(frames) => write!(f, "stored{frames}"),
             Self::Listed(frames) => write!(f, "listed{frames}"),
             Self::Unresolved => write!(f, "MISMATCH"),
         }
@@ -204,6 +220,10 @@ struct Args {
     frame_sizes: Vec<usize>,
     tx_root_only: Vec<u64>,
     layouts: Layouts,
+    queries: Option<PathBuf>,
+    query_blocks: (u64, u64),
+    query_count: usize,
+    query_seed: u64,
 }
 
 /// Frame lengths by transactions root, as a node recorded them.
@@ -248,6 +268,10 @@ fn parse_args() -> Result<Args> {
         frame_sizes: vec![500],
         tx_root_only: Vec::new(),
         layouts: Layouts::new(),
+        queries: None,
+        query_blocks: (0, 0),
+        query_count: 1_000,
+        query_seed: 20_261_226,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -270,6 +294,14 @@ fn parse_args() -> Result<Args> {
             "--tx-root-only" => {
                 args.tx_root_only = value()?.split(',').map(str::parse).collect::<Result<_, _>>()?;
             }
+            "--queries" => args.queries = Some(PathBuf::from(value()?)),
+            "--query-blocks" => {
+                let blocks = value()?;
+                let (from, to) = blocks.split_once('-').ok_or_else(|| eyre!("--query-blocks <from>-<to>"))?;
+                args.query_blocks = (from.parse()?, to.parse()?);
+            }
+            "--query-count" => args.query_count = value()?.parse()?,
+            "--query-seed" => args.query_seed = value()?.parse()?,
             "--layouts" => args.layouts = read_layouts(&PathBuf::from(value()?))?,
             "--root-path" => {
                 args.pooled_root = match value()?.as_str() {
@@ -282,6 +314,11 @@ fn parse_args() -> Result<Args> {
         }
     }
     ensure!(!args.datadir.as_os_str().is_empty(), "--datadir is required");
+    let (from, to) = args.query_blocks;
+    ensure!(
+        args.queries.is_none() || (0 < from && from <= to && args.query_count > 0),
+        "--queries needs --query-blocks <from>-<to>, from 1 on"
+    );
     ensure!(!args.genesis.as_os_str().is_empty(), "--genesis is required");
     ensure!(!args.genesis_datadir.as_os_str().is_empty(), "--genesis-datadir is required");
     Ok(args)
@@ -294,18 +331,19 @@ fn parse_args() -> Result<Args> {
 /// so that they can be found in their source.
 fn check_tx_roots(
     args: &Args,
-    block: impl Fn(u64) -> Result<Option<n42_tx_types::Block>>,
+    block: impl Fn(u64) -> Result<Option<(n42_tx_types::Block, Option<Vec<u8>>)>>,
     frames: bool,
 ) -> Result<()> {
     let mut bad = 0u64;
     for &number in &args.tx_root_only {
-        let block = block(number)?.ok_or_else(|| eyre!("kept datadir lacks block {number}"))?;
+        let (block, stored) = block(number)?.ok_or_else(|| eyre!("kept datadir lacks block {number}"))?;
+        let stored = stored.as_deref();
         let root = block.header.transactions_root();
         let total = block.body.transactions.len();
         ensure!(total >= 2, "block {number}: the controls need two transactions");
-        let own = transactions_root(root, &block.body, frames, &args.frame_sizes, &args.layouts);
+        let own = transactions_root(root, &block.body, frames, args, stored);
         let refused = |body: &n42_tx_types::BlockBody| {
-            transactions_root(root, body, frames, &args.frame_sizes, &args.layouts) == TxRoot::Unresolved
+            transactions_root(root, body, frames, args, stored) == TxRoot::Unresolved
         };
         // One bit of the recipient of the middle transaction, in its bytes.
         let mut changed = block.body.clone();
@@ -320,6 +358,7 @@ fn check_tx_roots(
         let swap = refused(&swapped);
         let hashes: Vec<B256> = block.body.transactions.iter().map(|tx| *tx.tx_hash()).collect();
         let (layout, boundary) = match own {
+            TxRoot::Stored(_) => (FrameLayout::decode(stored.unwrap_or_default(), total)?.sizes(), true),
             TxRoot::Frame(size) => (uniform_layout(total, size), true),
             TxRoot::ShortFrame { size, short, at } => {
                 let mut layout = vec![size; total / size];
@@ -335,7 +374,7 @@ fn check_tx_roots(
         // The same function must give the root for the layout found, and must
         // not for a boundary moved by one either way (at the short frame, or
         // the first one).
-        let moved = boundary && {
+        let moved = boundary && layout.len() > 1 && {
             let at = match own {
                 TxRoot::ShortFrame { at, .. } => at.min(layout.len() - 2),
                 _ => 0,
@@ -346,9 +385,13 @@ fn check_tx_roots(
             let mut down = layout.clone();
             down[at] -= 1;
             down[at + 1] += 1;
-            n42_tx_types::frame_tree_root_of(&hashes, &layout) == Some(root)
-                && n42_tx_types::frame_tree_root_of(&hashes, &up) != Some(root)
-                && n42_tx_types::frame_tree_root_of(&hashes, &down) != Some(root)
+            let gives = |layout: &[usize]| match own {
+                TxRoot::Stored(_) => FrameLayout::from_sizes(layout.iter().copied().filter(|size| *size > 0))
+                    .and_then(|layout| layout.root_over(&hashes))
+                    .is_ok_and(|own| own == root),
+                _ => n42_tx_types::frame_tree_root_of(&hashes, layout) == Some(root),
+            };
+            gives(&layout) && !gives(&up) && !gives(&down)
         };
         bad += u64::from(own == TxRoot::Unresolved || !byte || !swap || !moved);
         println!("block {number} txs {total} header_root {root} tx_root {own} refused: changed_byte {byte} swapped {swap} moved_boundary {moved}");
@@ -430,7 +473,22 @@ fn short_frame_place(root: B256, hashes: &[B256], size: usize) -> Option<usize> 
 /// `frameBlocks` chain first the frame tree under each uniform layout (a
 /// body with a duplicate hash never matches one, as in
 /// `frame_blocks::root_for_body`), then the MPT root.
-fn transactions_root(header_root: B256, body: &n42_tx_types::BlockBody, frames: bool, sizes: &[usize], layouts: &Layouts) -> TxRoot {
+/// `stored`: the layout stored beside the block, on a chain that commits it.
+fn transactions_root(
+    header_root: B256,
+    body: &n42_tx_types::BlockBody,
+    frames: bool,
+    args: &Args,
+    stored: Option<&[u8]>,
+) -> TxRoot {
+    let (sizes, layouts) = (&args.frame_sizes, &args.layouts);
+    if let Some(stored) = stored.filter(|_| !body.transactions.is_empty()) {
+        let hashes: Vec<B256> = body.transactions.iter().map(|tx| *tx.tx_hash()).collect();
+        return match FrameLayout::check_body(stored, &hashes, header_root) {
+            Ok(layout) if !n42_tx_types::has_duplicate_hash(&hashes) => TxRoot::Stored(layout.sizes().len()),
+            _ => TxRoot::Unresolved,
+        };
+    }
     if frames && !body.transactions.is_empty() {
         let hashes: Vec<B256> = body.transactions.iter().map(|tx| *tx.tx_hash()).collect();
         if !n42_tx_types::has_duplicate_hash(&hashes) {
@@ -476,6 +534,105 @@ fn withdrawals_root_ok(header_root: Option<B256>, body: &n42_tx_types::BlockBody
     }
 }
 
+/// The layout stored beside a block; an error when the chain commits layouts
+/// and none is there.
+fn stored_layout(provider: &impl MetadataProvider, committed: bool, block: &B256) -> Result<Option<Vec<u8>>> {
+    if !committed {
+        return Ok(None);
+    }
+    // An empty block has none; its root is Ethereum's empty root.
+    Ok(Some(provider.get_metadata(&reth_storage_api::n42_frame_layout::key(block))?.unwrap_or_default()))
+}
+
+/// An account at a block's start, by the replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Query {
+    block: u64,
+    address: Address,
+    before: Option<(u64, U256)>,
+    changed_in: u64,
+}
+
+/// A sample of the changes the replay made: every change of the followed
+/// accounts has the same chance to be kept.
+#[derive(Debug)]
+struct Queries {
+    blocks: (u64, u64),
+    count: usize,
+    seed: u64,
+    /// The block each followed account last changed in; one account in
+    /// [`FOLLOWED`], by its address.
+    last: std::collections::HashMap<Address, u64>,
+    seen: u64,
+    kept: Vec<Query>,
+}
+
+/// One account in this many is followed.
+const FOLLOWED: u64 = 64;
+
+impl Queries {
+    fn new(args: &Args) -> Self {
+        Self {
+            blocks: args.query_blocks,
+            count: args.query_count,
+            seed: args.query_seed,
+            last: Default::default(),
+            seen: 0,
+            kept: Vec::new(),
+        }
+    }
+
+    /// A number below `below`, drawn by the seed for this change.
+    fn draw(&self, what: u8, block: u64, address: &Address, below: u64) -> u64 {
+        let mut bytes = [0u8; 37];
+        bytes[..8].copy_from_slice(&self.seed.to_be_bytes());
+        bytes[8..16].copy_from_slice(&block.to_be_bytes());
+        bytes[16..36].copy_from_slice(address.as_slice());
+        bytes[36] = what;
+        let drawn = keccak256(bytes);
+        (U256::from_be_bytes(drawn.0) % U256::from(below.max(1))).to()
+    }
+
+    /// `address` changed in `number` from `before`.
+    fn changed(&mut self, number: u64, address: Address, before: Option<(u64, U256)>) {
+        if self.draw(0, 0, &address, FOLLOWED) != 0 {
+            return;
+        }
+        let since = self.last.insert(address, number).unwrap_or(0);
+        if !(self.blocks.0..=self.blocks.1).contains(&number) {
+            return;
+        }
+        self.seen += 1;
+        // Half at the block that changed it, half at any start since the change before.
+        let block = match self.draw(1, number, &address, 2) {
+            0 => number,
+            _ => since + 1 + self.draw(2, number, &address, number - since),
+        };
+        let query = Query { block, address, before, changed_in: number };
+        if self.kept.len() < self.count {
+            self.kept.push(query);
+        } else {
+            let at = self.draw(3, number, &address, self.seen) as usize;
+            if let Some(kept) = self.kept.get_mut(at) {
+                *kept = query;
+            }
+        }
+    }
+
+    fn write(&self, path: &std::path::Path) -> Result<()> {
+        ensure!(self.kept.len() == self.count, "only {} of {} drawn", self.kept.len(), self.count);
+        let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+        for Query { block, address, before, changed_in } in &self.kept {
+            match before {
+                Some((nonce, balance)) => writeln!(out, "{block} {address} {nonce} {balance} {changed_in}")?,
+                None => writeln!(out, "{block} {address} - - {changed_in}")?,
+            }
+        }
+        out.flush()?;
+        Ok(())
+    }
+}
+
 fn main() -> Result<()> {
     let refused = refused_environment();
     if !refused.is_empty() {
@@ -492,6 +649,7 @@ fn main() -> Result<()> {
     let evm_config = N42EvmConfig::new(chain.clone());
     let profile1 = hotstuff_consensus::requests_hash_deferred(&genesis);
     let frames = reth_chainspec::qmdb::frame_blocks_enabled(&genesis);
+    let committed = reth_chainspec::qmdb::frame_layout_committed(&genesis).map_err(|err| eyre!(err))?;
 
     // The QMDB root: by default every apply on this thread ("small" path,
     // no hand-off to any pool); `pooled` runs the pooled path on a pool of
@@ -553,7 +711,13 @@ fn main() -> Result<()> {
     );
 
     if !args.tx_root_only.is_empty() {
-        return check_tx_roots(&args, |number| Ok(kept.database_provider_ro()?.block_by_number(number)?), frames);
+        let block = |number| {
+            let provider = kept.database_provider_ro()?;
+            let Some(block) = provider.block_by_number(number)? else { return Ok(None) };
+            let stored = stored_layout(&provider, committed, &block.header.hash_slow())?;
+            Ok(Some((block, stored)))
+        };
+        return check_tx_roots(&args, block, frames);
     }
 
     // The execution state: the genesis state of a separate, freshly
@@ -598,6 +762,8 @@ fn main() -> Result<()> {
     let (mut executed, mut compared, mut matched, mut full_compared, mut genesis_checks) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut mismatches, mut state_mismatches) = (0u64, 0u64);
     let (mut tx_mpt, mut tx_frame, mut tx_short_frame, mut tx_listed, mut tx_unresolved) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut tx_stored = 0u64;
+    let mut queries = args.queries.is_some().then(|| Queries::new(&args));
     let (mut withdrawals_mismatches, mut requests_mismatches, mut upper_full_mismatches) = (0u64, 0u64, 0u64);
     let mut first_mismatch: Option<u64> = None;
     let started = Instant::now();
@@ -607,6 +773,7 @@ fn main() -> Result<()> {
         let provider = kept.database_provider_ro()?;
         let block = provider.block_by_number(number)?.ok_or_else(|| eyre!("kept datadir lacks block {number}"))?;
         let canonical = provider.block_hash(number)?.ok_or_else(|| eyre!("no canonical hash at {number}"))?;
+        let stored = stored_layout(&provider, committed, &canonical)?;
         drop(provider);
         let sealed = SealedBlock::seal_slow(block);
         ensure!(sealed.hash() == canonical, "block {number}: sealed hash {} is not the canonical {canonical}", sealed.hash());
@@ -674,6 +841,10 @@ fn main() -> Result<()> {
             match own.tx_root {
                 TxRoot::Mpt => tx_mpt += 1,
                 TxRoot::Frame(_) => tx_frame += 1,
+                TxRoot::Stored(_) => {
+                    tx_frame += 1;
+                    tx_stored += 1;
+                }
                 TxRoot::Listed(_) => {
                     tx_frame += 1;
                     tx_listed += 1;
@@ -745,7 +916,7 @@ fn main() -> Result<()> {
         // 2. Check this block's body against its own header, execute it
         //    serially and file its results.
         let at = Instant::now();
-        let tx_root = transactions_root(sealed.header().transactions_root(), sealed.body(), frames, &args.frame_sizes, &args.layouts);
+        let tx_root = transactions_root(sealed.header().transactions_root(), sealed.body(), frames, &args, stored.as_deref());
         let withdrawals_ok = withdrawals_root_ok(sealed.header().withdrawals_root(), sealed.body(), profile1);
         let own_requests_header = sealed.header().requests_hash();
         let recovered = match sealed.try_recover() {
@@ -765,6 +936,15 @@ fn main() -> Result<()> {
                 break;
             }
         };
+        if let Some(queries) = queries.as_mut() {
+            for (address, account) in &output.state.state {
+                let of = |info: &Option<evm2::evm::AccountInfo>| info.as_ref().map(|info| (info.nonce, info.balance, info.code_hash));
+                let before = of(&account.original_info);
+                if before != of(&account.info) {
+                    queries.changed(number, *address, before.map(|(nonce, balance, _)| (nonce, balance)));
+                }
+            }
+        }
         db.commit_source(&BundleSource(&output.state));
         let exec_ms = at.elapsed().as_millis() as u64;
         let at = Instant::now();
@@ -812,6 +992,13 @@ fn main() -> Result<()> {
             args.min_compared, args.full_blocks
         ));
     }
+    // Only of a replay without a difference: the lines are its own values.
+    if let (Some(path), Some(queries), None, 0) = (&args.queries, &queries, &failure, mismatches) {
+        match queries.write(path) {
+            Ok(()) => println!("queries: {} of {} changes seen, in {}", queries.kept.len(), queries.seen, path.display()),
+            Err(err) => failure = Some(format!("queries: {err}")),
+        }
+    }
     let counters = shortcut_counters();
     let ran: Vec<String> =
         counters.iter().filter(|(_, count)| *count > 0).map(|(name, count)| format!("{name}={count}")).collect();
@@ -819,7 +1006,7 @@ fn main() -> Result<()> {
         failure = Some(format!("a shortcut path ran in the replay: {}", ran.join(" ")));
     }
     println!(
-        "serial-replay executed={executed} compared={compared} matched={matched} full_compared={full_compared} mismatches={mismatches} state_mismatches={state_mismatches} tx_mpt={tx_mpt} tx_frame={tx_frame} tx_short_frame={tx_short_frame} tx_listed={tx_listed} tx_unresolved={tx_unresolved} withdrawals_mismatches={withdrawals_mismatches} requests_mismatches={requests_mismatches} upper_full_mismatches={upper_full_mismatches} genesis_checks={genesis_checks} {} first_mismatch={} secs={:.0} -- {BOUNDARY}",
+        "serial-replay executed={executed} compared={compared} matched={matched} full_compared={full_compared} mismatches={mismatches} state_mismatches={state_mismatches} tx_mpt={tx_mpt} tx_frame={tx_frame} tx_short_frame={tx_short_frame} tx_listed={tx_listed} tx_stored={tx_stored} tx_unresolved={tx_unresolved} withdrawals_mismatches={withdrawals_mismatches} requests_mismatches={requests_mismatches} upper_full_mismatches={upper_full_mismatches} genesis_checks={genesis_checks} {} first_mismatch={} secs={:.0} -- {BOUNDARY}",
         counters.iter().map(|(name, count)| format!("{name}={count}")).collect::<Vec<_>>().join(" "),
         first_mismatch.map_or_else(|| "none".to_string(), |n| n.to_string()),
         started.elapsed().as_secs_f64()

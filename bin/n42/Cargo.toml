@@ -111,6 +111,7 @@ eyre.workspace = true
 jsonrpsee = { workspace = true, features = ["server", "macros"] }
 
 [dev-dependencies]
+reth-storage-api.workspace = true
 flate2 = "1"
 reqwest.workspace = true
 backon.workspace = true

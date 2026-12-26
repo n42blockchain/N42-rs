@@ -377,6 +377,10 @@ pub const fn registry_root_for_header(gated: bool, named: Option<B256>) -> Optio
 
 /// reth's [`EthBlockAssembler`] producing [`N42Header`] blocks
 /// ([`assemble_n42_block`]): the node's EVM configuration's assembler.
+///
+/// It serves the blocks the RPC makes itself (`pending`, `eth_simulateV1`),
+/// for which nobody names a registry root: they carry the parent's. A
+/// proposed block goes through [`N42BlockAssembler`].
 #[derive(Debug, Clone)]
 pub struct N42HeaderAssembler<ChainSpec>(pub EthBlockAssembler<ChainSpec>);
 
@@ -402,7 +406,8 @@ where
         &self,
         input: BlockAssemblerInput<'_, '_, F, N42Header>,
     ) -> Result<Self::Block, BlockExecutionError> {
-        assemble_n42_block(&self.0, input, None, None, None, None)
+        let registry_root = input.parent.mobile_registry_root;
+        assemble_n42_block(&self.0, input, None, None, None, registry_root)
     }
 }
 
@@ -531,11 +536,28 @@ mod tests {
     /// says `config`, through the EVM configuration's assembler path with
     /// `root` named in the attributes.
     fn assemble_with(config: &str, root: Option<B256>) -> Result<N42Header, BlockExecutionError> {
-        type Factory = <reth_evm_ethereum::EthEvmConfig as reth_evm::ConfigureEvm>::BlockExecutorFactory;
+        assemble_on(config, None, |inner, input| {
+            N42BlockAssembler::new(inner, false).with_mobile_registry_root(root).assemble_block(input)
+        })
+    }
+
+    type Factory = <reth_evm_ethereum::EthEvmConfig as reth_evm::ConfigureEvm>::BlockExecutorFactory;
+
+    /// Assembles that block with `assemble`, on a parent with `parent_root`.
+    fn assemble_on(
+        config: &str,
+        parent_root: Option<B256>,
+        assemble: impl FnOnce(
+            EthBlockAssembler<reth_chainspec::ChainSpec>,
+            BlockAssemblerInput<'_, '_, Factory, N42Header>,
+        ) -> Result<Block<reth_ethereum_primitives::TransactionSigned, N42Header>, BlockExecutionError>,
+    ) -> Result<N42Header, BlockExecutionError> {
         let genesis: alloy_genesis::Genesis =
             serde_json::from_str(&format!(r#"{{"config":{{"chainId":1143{config}}},"alloc":{{}}}}"#)).expect("genesis");
         let spec = Arc::new(reth_chainspec::ChainSpec::from_genesis(genesis));
-        let parent = reth_primitives_traits::SealedHeader::seal_slow(N42Header::from(alloy_consensus::Header::default()));
+        let mut parent = N42Header::from(alloy_consensus::Header::default());
+        parent.mobile_registry_root = parent_root;
+        let parent = reth_primitives_traits::SealedHeader::seal_slow(parent);
         let mut evm_env: reth_evm_ethereum::EthEvmEnv = Default::default();
         evm_env.block.timestamp = U256::from(10);
         evm_env.block.number = U256::from(1);
@@ -554,10 +576,21 @@ mod tests {
         let input = BlockAssemblerInput::<Factory, N42Header>::new(
             evm_env, ctx, &parent, Vec::new(), &output, &bundle, &provider, B256::ZERO, None,
         );
-        N42BlockAssembler::new(EthBlockAssembler::new(spec), false)
-            .with_mobile_registry_root(root)
-            .assemble_block(input)
-            .map(|block| block.header)
+        assemble(EthBlockAssembler::new(spec), input).map(|block| block.header)
+    }
+
+    /// `pending` and `eth_simulateV1`: no attributes name a registry root, so
+    /// the block carries its parent's where the chain's schedule asks for one.
+    #[test]
+    fn a_block_of_the_rpc_carries_its_parents_registry_root() {
+        let root = B256::repeat_byte(0x24);
+        let built = |config, parent| assemble_on(config, parent, |inner, input| N42HeaderAssembler(inner).assemble_block(input));
+        let gated = r#","glamsterdamTime":0,"mobileAnchorTime":0"#;
+        assert_eq!(built(gated, Some(root)).expect("builds").mobile_registry_root, Some(root));
+        assert!(built(gated, None).is_err());
+        assert_eq!(built("", Some(root)).expect("builds").mobile_registry_root, None);
+        // What the leader proposes takes no root from the parent.
+        assert!(assemble_on(gated, Some(root), |inner, input| N42BlockAssembler::new(inner, false).assemble_block(input)).is_err());
     }
 
     /// gov5 `worker.go`: under MobileAnchor + Glamsterdam the leader stamps

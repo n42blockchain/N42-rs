@@ -1199,12 +1199,13 @@ mod block_txns_tests {
 /// So the leader also sends it directly, one stream per member. N42-26 reaches
 /// the same design from their own measurements and puts it at +6.95%.
 ///
-/// The payload is a [`BlockChunk`], byte for byte what `block_by_hash` answers
-/// with, so a pushed body takes the path a fetched one already takes and there
-/// is no second decoder to keep honest. The response is an acknowledgement,
+/// The request is the response code 0 and a [`BlockChunk`], byte for byte what
+/// `block_by_hash` answers with, so a pushed body takes the path a fetched one
+/// already takes and there is no second decoder to keep honest. A request
+/// without the code in front is read too. The response is an acknowledgement,
 /// which is what makes a fanout countable: a leader can tell whether all six
 /// members have the body, and gossip stays as the fallback for the ones that do
-/// not answer -- including every gov5 member, which does not speak this at all.
+/// not answer.
 pub const BLOCK_PUSH_PROTOCOL: &str = "/rpc/block_push/1/ssz_snappy";
 
 /// The protocol as libp2p names it.
@@ -1216,11 +1217,14 @@ pub fn block_push_protocol() -> StreamProtocol {
 #[derive(Debug, Clone)]
 pub struct BlockPushCodec {
     reads: ReadBudget,
+    /// This network's fork digest: a request that begins with it has no code
+    /// in front.
+    digest: Option<[u8; 4]>,
 }
 
 impl Default for BlockPushCodec {
     fn default() -> Self {
-        Self { reads: ReadBudget::new(BODY_READS) }
+        Self { reads: ReadBudget::new(BODY_READS), digest: None }
     }
 }
 
@@ -1235,6 +1239,11 @@ impl request_response::Codec for BlockPushCodec {
     {
         let mut fork_digest = [0u8; 4];
         io.read_exact(&mut fork_digest).await?;
+        // A digest may begin with the code's zero, so our own one goes first.
+        if self.digest != Some(fork_digest) && fork_digest[0] == RESPONSE_CODE_SUCCESS {
+            fork_digest.rotate_left(1);
+            io.read_exact(&mut fork_digest[3..]).await?;
+        }
         let max = crate::config::max_block_chunk();
         let (rlp, room) = read_counted(io, block_wire_bytes(max), max, &self.reads).await?;
         Ok(Counted { message: BlockChunk { fork_digest, rlp: rlp.into() }, room: Some(room) })
@@ -1259,6 +1268,7 @@ impl request_response::Codec for BlockPushCodec {
         T: AsyncWrite + Unpin + Send,
     {
         let chunk = chunk.message;
+        io.write_all(&[RESPONSE_CODE_SUCCESS]).await?;
         io.write_all(&chunk.fork_digest).await?;
         io.write_all(&frame_payload(&chunk.rlp).map_err(to_io)?).await?;
         io.close().await
@@ -1281,9 +1291,10 @@ impl request_response::Codec for BlockPushCodec {
 /// The behaviour for [`BLOCK_PUSH_PROTOCOL`].
 pub type BlockPushBehaviour = PerPeer<BlockPushCodec>;
 
-/// Pushing and accepting, the bodies read within `bounds`.
-pub(crate) fn block_push_behaviour(bounds: ReadBounds) -> BlockPushBehaviour {
-    let codec = BlockPushCodec { reads: ReadBudget::new(bounds) };
+/// Pushing and accepting on the network of `digest`, the bodies read within
+/// `bounds`.
+pub(crate) fn block_push_behaviour(bounds: ReadBounds, digest: [u8; 4]) -> BlockPushBehaviour {
+    let codec = BlockPushCodec { reads: ReadBudget::new(bounds), digest: Some(digest) };
     let peers = codec.reads.peers.clone();
     #[cfg(test)]
     let bounds = codec.reads.bounds;
@@ -1296,6 +1307,42 @@ mod block_push_tests {
     use super::*;
     use futures::executor::block_on;
     use libp2p::request_response::Codec as _;
+
+    /// Both forms are read, whatever the digest begins with, and the one with
+    /// the code in front is written.
+    #[test]
+    fn a_push_is_read_with_and_without_the_code() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/block_push_1.json")).expect("the vectors");
+        let bytes = |at: &str| alloy_primitives::hex::decode(vectors.pointer(at).and_then(|v| v.as_str()).expect(at)).expect(at);
+        let genesis = bytes("/genesis_hash");
+        let ours: [u8; 4] = genesis[..4].try_into().expect("four bytes");
+        let read = |own: [u8; 4], mut wire: &[u8]| {
+            let mut codec = BlockPushCodec { digest: Some(own), ..Default::default() };
+            block_on(codec.read_request(&block_push_protocol(), &mut wire)).map(|read| read.message)
+        };
+        for (stream, rlp) in [("/block/stream", "/block/rlp"), ("/frames_only/stream", "/frames_only/payload")] {
+            let (stream, rlp) = (bytes(stream), bytes(rlp));
+            for wire in [&stream[..], &stream[1..]] {
+                let back = read(ours, wire).expect("read");
+                assert_eq!((back.fork_digest, &back.rlp[..]), (ours, &rlp[..]));
+            }
+            let mut wire = Vec::new();
+            let chunk = BlockChunk { fork_digest: ours, rlp: rlp.clone().into() };
+            block_on(BlockPushCodec::default().write_request(&block_push_protocol(), &mut wire, chunk.into())).expect("write");
+            assert_eq!(wire[..5], stream[..5]);
+            assert_eq!(read(ours, &wire).expect("read").rlp[..], rlp[..]);
+            // Digests that begin with the code's zero.
+            for own in [[0, 1, 2, 3], [0, 0, 1, 2], [0, 0, 0, 1]] {
+                let mut wire = stream.clone();
+                wire[1..5].copy_from_slice(&own);
+                assert_eq!(read(own, &wire).expect("with it").fork_digest, own);
+                assert_eq!(read(own, &wire[1..]).expect("without it").fork_digest, own);
+            }
+            // Another network's is named as what it is.
+            assert_eq!(read([1; 4], &stream).expect("read").fork_digest, ours);
+        }
+    }
 
     /// A pushed body is the same bytes `block_by_hash` answers with, which is
     /// the whole reason the receiving side needs no second decoder.
@@ -2198,7 +2245,7 @@ mod read_bound_tests {
     #[test]
     fn a_first_body_of_a_480m_chain_is_read_whatever_others_hold() {
         let bounds = ReadBounds::bodies(crate::config::largest_body(480_000_000, MAX_BLOCK_CHUNK));
-        let codec = BlockPushCodec { reads: ReadBudget::new(bounds) };
+        let codec = BlockPushCodec { reads: ReadBudget::new(bounds), digest: None };
         let take = |codec: &BlockPushCodec, len: usize| {
             let mut open = codec.reads.open()?;
             open.take(len).map(|()| open)
@@ -2231,16 +2278,16 @@ mod read_bound_tests {
         let mut wire = Vec::new();
         let chunk = BlockChunk { fork_digest: [0; 4], rlp: noise(200_000) };
         block_on(BlockPushCodec::default().write_request(&block_push_protocol(), &mut wire, chunk.into())).expect("write");
-        // The fork digest, a varint of three bytes, the identifier's ten, a
-        // chunk's header of four: the checksum after them.
-        for at in [4 + 3, 4 + 3 + 10 + 4, wire.len() - 1] {
+        // The code and the fork digest, a varint of three bytes, the
+        // identifier's ten, a chunk's header of four: the checksum after them.
+        for at in [5 + 3, 5 + 3 + 10 + 4, wire.len() - 1] {
             let mut damaged = wire.clone();
             damaged[at] ^= 1;
             assert!(block_on(codec.clone().read_request(&block_push_protocol(), &mut damaged.as_slice())).is_err(), "{at}");
         }
         assert!(block_on(codec.clone().read_request(&block_push_protocol(), &mut &wire[..wire.len() - 1])).is_err());
         let mut longer = wire.clone();
-        longer[4] -= 1;
+        longer[5] -= 1;
         assert!(block_on(codec.clone().read_request(&block_push_protocol(), &mut longer.as_slice())).is_err());
         assert_eq!((held(&codec.reads.all.count), held(&codec.reads.all.bytes)), (0, 0));
     }
@@ -2298,7 +2345,7 @@ mod read_bound_tests {
     /// and forgets it with them.
     #[test]
     fn connections_of_one_peer_have_one_share() {
-        let mut behaviour = block_push_behaviour(BODY_READS);
+        let mut behaviour = block_push_behaviour(BODY_READS, [0; 4]);
         let address: Multiaddr = "/ip4/127.0.0.1/tcp/1".parse().expect("an address");
         let (one, other) = (PeerId::random(), PeerId::random());
         let mut handlers = Vec::new();

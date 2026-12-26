@@ -1102,7 +1102,7 @@ impl TransportCore {
                 .map_err(|e| TransportError::Behaviour(e.to_string()))?,
             status: status_behaviour(),
             blocks: block_by_hash_behaviour(body_reads),
-            pushes: block_push_behaviour(body_reads),
+            pushes: block_push_behaviour(body_reads, fork_digest_of(config.identity.genesis_hash)),
             ranges: bodies_by_range_behaviour(),
             ranges_v2: crate::sync_v11::bodies::range_v2_behaviour(
                 fork_digest_of(config.identity.genesis_hash),

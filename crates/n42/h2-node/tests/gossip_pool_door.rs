@@ -161,6 +161,26 @@ impl Net {
         self.children.iter().map(|(label, _)| tail(label)).collect()
     }
 
+    /// Ends the last program, with SIGTERM (`stop`) or SIGKILL.
+    async fn end_last(&mut self, stop: bool) {
+        let (label, mut child) = self.children.pop().expect("a program");
+        if stop {
+            let sent = Command::new("kill").args(["-TERM", &child.id().to_string()]).status().expect("kill");
+            assert!(sent.success());
+        } else {
+            child.kill().expect("killed");
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while child.try_wait().expect("its state").is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{label} did not end: {}", self.log(&label));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     async fn until(&self, what: &str, secs: u64, mut ok: impl AsyncFnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(secs);
         while !ok().await {
@@ -568,4 +588,59 @@ async fn the_public_port_names_the_cap() {
     println!("{status} {text}");
     let json: Value = serde_json::from_str(&text).expect("json");
     assert!(json["error"]["message"].as_str().is_some_and(|told| told.contains("exceeds the configured cap")), "{text}");
+}
+
+/// The execution layer is stopped, and later killed; nobody sends anything
+/// again, and all of it is built.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the n42 binary: cargo build -p n42, then --ignored"]
+async fn gossiped_transactions_outlive_a_stop_and_a_kill() {
+    let mut net = Net::profile1("gossip-restart");
+    let chain = 1144;
+    let row: Vec<Bytes> = (0..20).map(|nonce| transfer(&account(1), chain, nonce, 10 * GWEI)).collect();
+    // Over the cap of the public port: they come back as gossip.
+    let capped = transfer(&account(2), chain, 0, OVER_THE_CAP);
+    let first: Vec<Bytes> = std::iter::once(capped).chain(row[..10].iter().cloned()).collect();
+    let node = net.node("el", &[]).await;
+    assert!(node.gossip(&first).await.expect("the door").iter().all(Option::is_none));
+    net.end_last(true).await;
+
+    let held = async |net: &Net, node: &Node, raw: &[Bytes]| {
+        net.until("the transactions are back", 30, async || {
+            for raw in raw {
+                if node.transaction(raw).await.is_none() {
+                    return false;
+                }
+            }
+            true
+        })
+        .await;
+    };
+    let node = net.node("el", &[]).await;
+    held(&net, &node, &first).await;
+
+    // Without a stop: once the file has the new ones too.
+    let file = net.dir.join("el").join("txpool-gossiped-backup.rlp");
+    let size = || std::fs::metadata(&file).map_or(0, |meta| meta.len());
+    let before = size();
+    assert!(before > 0, "{}", file.display());
+    assert!(node.gossip(&row[10..]).await.expect("the door").iter().all(Option::is_none));
+    net.until("the file has the new ones", 90, async || size() > before).await;
+    net.end_last(false).await;
+    let node = net.node("el", &[]).await;
+    let all: Vec<Bytes> = first.iter().chain(&row[10..]).cloned().collect();
+    held(&net, &node, &all).await;
+
+    for index in 0..4 {
+        net.validator(index, &node).await;
+    }
+    net.until("all of it in a block", 120, async || {
+        for raw in &all {
+            if node.place(raw).await.is_none() {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
 }

@@ -17,8 +17,9 @@
 //! event is dropped, which costs a delay and never a block: a body is fetched
 //! by hash when a proposal names it, and transactions are best effort. A body
 //! nobody asked for, pushed or gossiped, goes the same way; a judged one leaves
-//! its hash. Of transaction messages each peer has a bound of its own
-//! ([`TXS_PER_PEER`]), so that one peer's do not fill the queue.
+//! its hash. Once the queue is half full, each peer has a bound
+//! of its own for transaction messages ([`TXS_PER_PEER`]), so that one peer's do
+//! not fill it.
 //!
 //! An answer to a request of this node has a bound of its own kind, and none
 //! stops the reading either:
@@ -55,7 +56,8 @@ const CONSENSUS_RUN: usize = 16;
 /// Events of the rest above which a gossiped one is dropped.
 const REST_CAPACITY: usize = 2048;
 
-/// Transaction messages of one peer that wait here, an eighth of the queue, and
+/// Transaction messages of one peer that wait in a queue more than half full,
+/// an eighth of it, and
 /// their payload bytes, an eighth of those of all gossip.
 const TXS_PER_PEER: usize = REST_CAPACITY / 8;
 const TX_BYTES_PER_PEER: usize = REST_BYTES / 8;
@@ -330,7 +332,8 @@ impl EventOrder {
         if let Some(bytes) = droppable(&event) {
             let waiting = self.rest.len() - self.rest_requests;
             let brought_by = transactions_of(&event);
-            let peer_full = brought_by.and_then(|peer| self.transactions.get(&peer)).is_some_and(|share| {
+            let filling = waiting >= REST_CAPACITY / 2 || self.rest_bytes.saturating_add(bytes) > REST_BYTES / 2;
+            let peer_full = filling && brought_by.and_then(|peer| self.transactions.get(&peer)).is_some_and(|share| {
                 share.count >= TXS_PER_PEER || !share.has_room(bytes, TX_BYTES_PER_PEER)
             });
             let full = peer_full || waiting >= REST_CAPACITY || self.rest_bytes.saturating_add(bytes) > REST_BYTES;
@@ -513,23 +516,23 @@ mod tests {
         let (loud, quiet) = (PeerId::random(), PeerId::random());
         let mut order = EventOrder::default();
         let from = |peer: PeerId, data: Vec<u8>| TransportEvent::Transactions { from: Some(peer), data };
-        for _ in 0..TXS_PER_PEER + 10 {
+        // Alone it has half the queue, and no more.
+        let half = REST_CAPACITY / 2;
+        for _ in 0..half + 10 {
             order.push(from(loud, vec![1]));
         }
-        assert_eq!((order.rest.len(), order.dropped), (TXS_PER_PEER, 10));
-        order.push(from(quiet, vec![2]));
-        assert_eq!((order.rest.len(), order.dropped), (TXS_PER_PEER + 1, 10));
-        // Room again once some are handed out.
-        assert!(order.pop().is_some());
-        order.push(from(loud, vec![1]));
-        assert_eq!((order.rest.len(), order.dropped), (TXS_PER_PEER + 1, 10));
+        assert_eq!((order.rest.len(), order.dropped), (half, 10));
+        for _ in 0..TXS_PER_PEER + 5 {
+            order.push(from(quiet, vec![2]));
+        }
+        assert_eq!((order.rest.len(), order.dropped), (half + TXS_PER_PEER, 15));
         while order.pop().is_some() {}
         assert!(order.transactions.is_empty());
-        // By bytes too, and the first is taken whatever its size.
-        order.push(from(loud, vec![0; TX_BYTES_PER_PEER + 1]));
+        // By bytes too.
+        order.push(from(loud, vec![0; REST_BYTES / 2]));
         order.push(from(loud, vec![1]));
         order.push(from(quiet, vec![2]));
-        assert_eq!((order.rest.len(), order.dropped), (2, 11));
+        assert_eq!((order.rest.len(), order.dropped), (2, 16));
     }
 
     /// However many consensus events keep coming, the rest still moves.

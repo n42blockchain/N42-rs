@@ -495,6 +495,15 @@ where
                     );
             }
 
+            // The gossiped ones, which the task above leaves out.
+            if profile1 && !ctx.config().txpool.disable_transactions_backup {
+                let file = data_dir.txpool_transactions().with_file_name(crate::gossip_backup::FILE);
+                let pool = pool.clone();
+                ctx.task_executor().spawn_critical_with_graceful_shutdown_signal("gossiped transactions backup task", |shutdown| {
+                    crate::gossip_backup::keep(shutdown, pool, file, crate::gossip_backup::EVERY)
+                });
+            }
+
             // spawn the maintenance task
             ctx.task_executor().spawn_critical_task(
                 "txpool maintenance task",

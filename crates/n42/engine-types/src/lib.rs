@@ -60,6 +60,7 @@ pub mod p1_admission;
 #[cfg(test)]
 mod parent_reads_tests;
 pub mod gossip_admission;
+pub mod gossip_backup;
 pub mod batch_state;
 pub mod graft_fold;
 pub mod parallel_build;

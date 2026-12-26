@@ -49,7 +49,7 @@ fn signed(from: &PrivateKeySigner, nonce: u64, max_fee: u128, tip: u128, input: 
     (tx, raw)
 }
 
-fn transfer(from: &PrivateKeySigner, nonce: u64) -> Bytes {
+pub(crate) fn transfer(from: &PrivateKeySigner, nonce: u64) -> Bytes {
     signed(from, nonce, 2 * GWEI, GWEI, 0).1
 }
 

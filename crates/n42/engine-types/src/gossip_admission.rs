@@ -16,7 +16,8 @@
 //! - a full pool drops external transactions before local ones;
 //! - one that waits behind a nonce gap longer than `--txpool.lifetime` is
 //!   dropped;
-//! - it is not saved over a restart.
+//! - on a Profile 1 chain it is saved in a file of its own over a restart
+//!   ([`crate::gossip_backup`]), and elsewhere not.
 //!
 //! Each refused transaction gives one debug line and one count under its
 //! reason ([`METRIC_GOSSIP_REFUSED_TOTAL`]). One the pool already holds is

@@ -9,7 +9,9 @@
 //! the process ends the next moment.
 //!
 //! Once a second the size is looked at. A file that has reached the limit is
-//! renamed to `<file>.<number>`, the number rising, and a new one goes on. A
+//! renamed to `<file>.<number>`, the number being the Unix second or the one
+//! after the last, and a new one goes on: a name does not come again after the
+//! renamed files were moved to another place. A
 //! file that somebody else moved away is not touched again; a new one is
 //! opened. The process holds a lock on the file it writes, so that no second
 //! one renames it.
@@ -23,14 +25,14 @@ use std::{
     io,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// The size in MiB at which a file is renamed, without a flag.
 pub const MAX_MIB: u64 = 256;
 
 /// The digits of a renamed file's number.
-const DIGITS: usize = 6;
+const DIGITS: usize = 10;
 
 /// The log file's flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +114,10 @@ impl LogFile {
             Err(std::fs::TryLockError::WouldBlock) => return Err(wrong("another process writes to it")),
             Err(std::fs::TryLockError::Error(err)) => return Err(err),
         }
+        // The one that had it can have renamed it in between.
+        if !std::fs::symlink_metadata(path).is_ok_and(|here| file.metadata().is_ok_and(|open| same(&here, &open))) {
+            return Err(wrong("another process renamed it"));
+        }
         Ok(file)
     }
 
@@ -167,7 +173,8 @@ impl LogFile {
             if open.len() < self.flags.max_bytes {
                 return Ok(None);
             }
-            let number = self.renamed()?.last().map_or(1, |(number, _)| number + 1);
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+            let number = self.renamed()?.last().map_or(now, |(last, _)| now.max(last + 1));
             let mut name = self.flags.path.clone().into_os_string();
             name.push(format!(".{number:0DIGITS$}"));
             let to = PathBuf::from(name);

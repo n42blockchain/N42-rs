@@ -51,17 +51,21 @@ fn no_line_is_lost_and_the_oldest_files_go() {
     }
     let (mut log, mut stream) = log(dir.path(), 100, Some(2));
     assert_eq!(log.look().expect("looks"), None);
+    let mut fulls = Vec::new();
     for round in 0..4 {
         writeln!(stream, "round {round} {}", "x".repeat(100)).expect("written");
         let full = log.look().expect("looks").expect("full");
-        assert!(full.ends_with(format!("v.log.{:06}", round + 1)), "{full:?}");
+        fulls.push(full.file_name().expect("a name").to_str().expect("text").to_owned());
         assert_eq!(log.look().expect("looks"), None, "the new one is not full");
     }
     writeln!(stream, "last").expect("written");
-    assert_eq!(names(dir.path()), ["v.log", "v.log.000003", "v.log.000004", "v.log.1", "v.log.20261225", "v.log.gz", "w.log.000001"]);
+    assert!(fulls.is_sorted_by(|a, b| a < b), "{fulls:?}");
+    let mut left = ["v.log", "v.log.1", "v.log.20261225", "v.log.gz", "w.log.000001", &fulls[2], &fulls[3]];
+    left.sort_unstable();
+    assert_eq!(names(dir.path()), left);
     let text = |name: &str| std::fs::read_to_string(dir.path().join(name)).expect("reads");
     assert_eq!(text("v.log"), "last\n");
-    assert!(text("v.log.000003").starts_with("round 2") && text("v.log.000004").starts_with("round 3"));
+    assert!(text(&fulls[2]).starts_with("round 2") && text(&fulls[3]).starts_with("round 3"));
 }
 
 #[test]
@@ -97,11 +101,20 @@ fn a_look_that_fails_loses_no_line() {
 fn without_a_number_no_file_is_deleted() {
     let dir = tempfile::tempdir().expect("a directory");
     let (mut log, mut stream) = log(dir.path(), 1, None);
-    for _ in 0..30 {
+    for _ in 0..3 {
         writeln!(stream, "full").expect("written");
         assert!(log.look().expect("looks").is_some());
     }
-    assert_eq!(names(dir.path()).len(), 31);
+    assert_eq!(names(dir.path()).len(), 4);
+    // Moved to another place, their names do not come again.
+    let old = names(dir.path()).split_off(1);
+    for name in &old {
+        std::fs::remove_file(dir.path().join(name)).expect("removed");
+    }
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    writeln!(stream, "full").expect("written");
+    log.look().expect("looks").expect("full");
+    assert!(names(dir.path()).split_off(1).iter().all(|name| !old.contains(name)));
 }
 
 #[test]

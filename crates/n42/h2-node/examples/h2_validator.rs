@@ -678,11 +678,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let el_url: url::Url = el_url.ok_or("--el is required")?.parse()?;
     let jwt = JwtSecret::from_file(Path::new(&jwt_path.ok_or("--jwt is required")?))?;
 
-    // Too little room on a disk refuses the start before a store is opened.
     // Its thread: only here, after the last write to the environment.
     if let Some(log_file) = log_file {
         log_file.watch()?;
     }
+    // Too little room on a disk refuses the start before a store is opened.
     let mut room_guard = n42_disk_room::Guard::new(room_mib, datadir.iter().map(Into::into));
     if let Some(Err(line)) = room_guard.as_mut().map(|guard| guard.check_start()) {
         n42_disk_room::end(&line);

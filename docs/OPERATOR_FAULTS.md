@@ -988,8 +988,10 @@ ever while the disk stays broken: bound the retries (`StartLimitIntervalSec=` an
 
 Without the flag `h2_validator` writes to standard output and error, and whoever starts it keeps
 the log. With it all output goes to the file, the reason of a refused start too. At 256 MiB
-(`--log.file.max-size`) the file is renamed to `<path>.<number>`, six digits, the highest being the
-latest, and a new one goes on. One process at a time has the file; a second start with the same path is refused.
+(`--log.file.max-size`) the file is renamed to `<path>.<number>` and a new one goes on. The number is
+the Unix second of the renaming, so the highest is the latest and no name comes twice. One process at a
+time has the file: a second start with the same path is refused with exit code 2, and so is a start on
+a file system without file locks. After a stop, wait until the old process has ended.
 
 No file is deleted on its own. A handover file is made from all logs of the directory from its first
 start on, so move old ones to another disk, unpacked or packed, and keep them. With

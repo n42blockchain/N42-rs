@@ -1222,6 +1222,12 @@ fn main() {
                         }
                     }
 
+                    // Block rewards with an index of their own over the chain, on the
+                    // public transports only.
+                    if n42::rpc_forwarder::is_hotstuff_chain(ctx.config().chain.genesis()) {
+                        n42::reward_rpc::install(ctx.modules)?;
+                    }
+
                     // CP1 section 7: `n42_lowestAvailableBlock` on every node; on
                     // one initialised from a snapshot, no history below it (no
                     // dummy header, body or state served; -32010 instead).

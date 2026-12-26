@@ -64,6 +64,8 @@ pub mod qmdb_proof_ext;
 pub mod queue_prune;
 pub mod queue_reorg;
 pub mod recovery_fields;
+/// The index block rewards have in the public RPC.
+pub mod reward_rpc;
 pub mod road_runtime;
 pub mod room;
 pub mod rpc_defaults;

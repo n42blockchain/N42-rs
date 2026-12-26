@@ -216,3 +216,22 @@ async fn both_builds_end_with_their_view() {
     settle().await;
     assert_eq!(taken(&mut driver, 9).await, 2, "the second build is of view 1");
 }
+
+/// A given-up second build's payload job has the id of the build the proposal
+/// asks for: that one is asked for once more. Without a second build the
+/// error stands.
+#[tokio::test]
+async fn a_build_whose_job_ended_with_the_second_build_is_asked_for_again() {
+    for second in [true, false] {
+        let (mut driver, el) = prepared([2, 5, 7], pool(5, 1)).await;
+        if second {
+            driver.start_second_build(GENESIS, 1).expect("started");
+            until("the second build resolves", || resolves(&el) == 2).await;
+        }
+        driver.drop_builds_ahead();
+        el.lose_builds(1);
+        let built = driver.build_block_on(GENESIS, attrs(), 2).await;
+        assert_eq!(built.is_ok(), second, "{built:?}");
+        assert!(driver.build_block_on(GENESIS, attrs(), 3).await.is_ok());
+    }
+}

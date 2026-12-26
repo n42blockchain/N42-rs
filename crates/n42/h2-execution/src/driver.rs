@@ -849,6 +849,11 @@ pub struct ExecutionDriver<E> {
     deferred_ahead: Option<DeferredAhead>,
     /// The second build of the block prepared ahead, for one view.
     second: Option<SecondBuild>,
+    /// The parent the last second build was started on. Its payload job has
+    /// the id of every other build with the same attributes.
+    second_on: Option<B256>,
+    /// Said once: the layer does not tell what a block holds.
+    size_unknown_said: bool,
     /// The ready transactions ([`crate::ReadyTransactions::state`]) over which
     /// the last second build brought no more than the first. The builder
     /// leaves the difference out, so there is no other second build until the
@@ -1270,6 +1275,8 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             finalized: genesis,
             deferred_ahead: None,
             second: None,
+            second_on: None,
+            size_unknown_said: false,
             nothing_over: Default::default(),
             committed_heard: std::collections::VecDeque::new(),
             executing: std::collections::HashSet::new(),
@@ -2040,6 +2047,9 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             return Err("the block prepared ahead is not built yet");
         }
         let Some(size) = first.size.get().copied() else {
+            if !std::mem::replace(&mut self.size_unknown_said, true) {
+                warn!(target: "n42.h2.el", "no second builds: this execution layer does not tell what a built block holds (the raw payload channel does not)");
+            }
             return Err("the size of the block prepared ahead is not known");
         };
         if first.presealed.lock().is_ok_and(|slot| slot.is_some()) {
@@ -2103,6 +2113,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                 ready_us, total_ms = started.elapsed().as_millis() as u64, "built the next block again");
             Ok(built)
         });
+        self.second_on = Some(parent);
         self.second = Some(SecondBuild { parent, attrs, view, task, give_up });
         Ok(())
     }
@@ -2177,6 +2188,27 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         attrs: PayloadAttributes,
         started: std::time::Instant,
     ) -> Result<(BuiltBlock, std::time::Duration), ElError> {
+        let unknown = || ElError::new("no payload build for the id the forkchoice answered");
+        if let Some(built) = self.build_once(parent, attrs.clone(), started).await? {
+            return Ok(built);
+        }
+        // A second build that was given up has the same id: where its job was
+        // still there, the forkchoice started none, and the job ended with the
+        // second build's own resolve. Now there is none, so this starts one.
+        if self.second_on != Some(parent) {
+            return Err(unknown());
+        }
+        self.build_once(parent, attrs, started).await?.ok_or_else(unknown)
+    }
+
+    /// One forkchoice with attributes and its payload; `None` when the layer
+    /// does not know the id it answered.
+    async fn build_once(
+        &self,
+        parent: B256,
+        attrs: PayloadAttributes,
+        started: std::time::Instant,
+    ) -> Result<Option<(BuiltBlock, std::time::Duration)>, ElError> {
         if !self.is_committed(&parent) {
             // The proposal extends its justify QC: a certified block whose
             // commit this node has not heard (a view that ended between the
@@ -2208,9 +2240,12 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                 payload_id,
                 ResolveKind::WaitForPending,
             )
-            .await
-            .ok_or_else(|| ElError::new(format!("no payload build for id {payload_id}")))??;
-        Ok((built, after_fcu))
+            .await;
+        let Some(built) = built else {
+            warn!(target: "n42.h2.el", ?parent, %payload_id, "no payload build for the id the forkchoice answered");
+            return Ok(None);
+        };
+        Ok(Some((built?, after_fcu)))
     }
 
     pub async fn build_block_on(
@@ -2538,6 +2573,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
     /// build a forkchoice started, has its payload job resolved at once
     /// rather than left to its deadline (see `AheadBuild::give_up`).
     pub fn discard_prepared(&mut self) {
+        self.second = None;
         self.deferred_ahead = None;
         if let Some(prepared) = self.prepared.take() {
             prepared.discard();

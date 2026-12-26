@@ -216,6 +216,8 @@ struct MockState {
     build_txs: std::collections::VecDeque<usize>,
     /// How often `ready_transactions` was asked.
     ready_asked: usize,
+    /// How many of the next resolves find no build.
+    lost_builds: usize,
 }
 
 impl MockState {
@@ -285,6 +287,11 @@ impl MockExecutionLayer {
     /// header's extra data, so two builds on one parent differ in hash.
     pub fn script_builds(&self, txs: impl IntoIterator<Item = usize>) {
         self.state.lock().expect("mock state lock").build_txs = txs.into_iter().collect();
+    }
+
+    /// Lets the next `n` resolves find no build.
+    pub fn lose_builds(&self, n: usize) {
+        self.state.lock().expect("mock state lock").lost_builds = n;
     }
 
     /// How often this mock was asked for its ready transactions.
@@ -833,6 +840,10 @@ impl ExecutionLayer for MockExecutionLayer {
             // One past the highest block this mock has built or accepted, so
             // a fleet of mocks numbers one chain rather than one per builder.
             let mut state = self.state.lock().expect("mock state lock");
+            if state.lost_builds > 0 {
+                state.lost_builds -= 1;
+                return None;
+            }
             let known = state.blocks.keys().copied().max().unwrap_or(0);
             state.next_block = state.next_block.max(known) + 1;
             // A parent this mock holds fixes the number (parent + 1), as a

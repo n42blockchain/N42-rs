@@ -614,7 +614,7 @@
 - 浏览器节点 `n42 node --n42.explorer-node`（默认关，`crates/n42/qmdb-reth/src/explorer_node.rs`、
   `bin/n42/src/explorer_node.rs`）：profile 1 上没有验证者密钥的执行层可以提供 `debug`（只读方法）和 `trace`；`admin`/`all`
   仍拒绝，HTTP/WS 只能是回环地址，不建块、不提议，成员目录拒绝启动，只接受 `h2_validator --observer`
-  （`n42Engine_nodeRole`，观察者每 2 秒声明一次，30 秒有效）。观察者自己的密钥放在执行层目录旁边以外的地方。
+  （`n42Engine_nodeRole`，观察者每 2 秒声明一次，10 秒有效；一个执行层只配一个验证者，观察者用新目录）。观察者自己的密钥放在执行层目录旁边以外的地方。
 - 奖励显示（`bin/n42/src/reward_rpc.rs`）：HotStuff 链的公开 RPC 中 `eth_getBlockByNumber/Hash` 的 withdrawals 序号为
   2 x 高度 + 位置；区块、存储、认证端口不变。
 - 草案创世 `crates/chainspec/res/genesis/n42_profile1_draft.json`（DRAFT，权威文件由 gov5 发布）；拒绝用例

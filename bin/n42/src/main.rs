@@ -45,7 +45,8 @@ struct N42Args {
     /// Profile 1: run without a validator, for an explorer. Serves `debug`
     /// (reading only) and `trace` when --http.api or --ws.api name them,
     /// builds no block, listens for HTTP and WS on loopback only, and is
-    /// driven by an `h2_validator --observer`. Refused in a member's directory:
+    /// driven by an `h2_validator --observer`, one validator to a layer, whose
+    /// directory is a new one. Refused in a member's directory:
     /// with vote records, a halt file or a key (`*.key` but `node.key`) in the
     /// datadir, beside it or in a directory beside it.
     #[arg(long = "n42.explorer-node")]
@@ -324,7 +325,7 @@ fn main() {
         let datadir = node.datadir.clone().resolve_datadir(node.chain.chain());
         let refusal = match n42_qmdb_reth::explorer_node::member_file_near(datadir.data_dir()) {
             Ok(None) => None,
-            Ok(Some(found)) => Some(format!("this is a member's directory: {}", found.display())),
+            Ok(Some(found)) => Some(format!("this is a member's directory, or an earlier build's: {}", found.display())),
             Err(err) => Some(format!("the directory cannot be checked for a member's files: {err}")),
         };
         if let Some(why) = refusal {
@@ -652,6 +653,8 @@ fn main() {
                         info!(target: "reth::cli", block = info.best_number, %head_hash, "QMDB state ready");
                         // The blocks from the head down to the database's safe one are
                         // filed, so that a block of the head's height can be executed.
+                        // One that cannot be filed is named and the start goes on; a
+                        // database that cannot be read ends it.
                         if n42_qmdb_reth::HotStuffGenesisConfig::from_genesis(genesis).is_ok() && qmdb.entries_in_file() {
                             use reth_provider::{BlockHashReader, ChainStateBlockReader, DatabaseProviderFactory};
                             let started = std::time::Instant::now();

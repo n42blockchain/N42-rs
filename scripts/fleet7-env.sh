@@ -735,6 +735,7 @@ f7_validator_args() {
   # The leader hands its body to every member directly as well as publishing it.
   # Measured motivation: a body arrives in 30 ms at the median and 1.1 s at the
   # p90, and the p90 is the mesh queueing rather than the bytes.
+  # All members of one build: the pushed form changed on 2026-12-26.
   [[ ${F7_DIRECT_PUSH:-0} == 1 ]] && F7_V_ARGS+=(--direct-block-push)
   [[ $F7_MOBILE == 1 ]] && F7_V_ARGS+=(--mobile "127.0.0.1:$((F7_MOBILE_BASE + i))")
   f7_vote_floor_args "$i"

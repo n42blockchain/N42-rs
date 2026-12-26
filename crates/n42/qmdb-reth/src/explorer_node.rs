@@ -29,8 +29,9 @@ pub const ROLE: &str = "explorer";
 /// role, whichever build it is.
 pub const OBSERVER: &str = "observer";
 
-/// How long [`OBSERVER`] holds without being said again.
-pub const OBSERVER_LEASE: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long [`OBSERVER`] holds without being said again. It holds for the
+/// layer, not for the caller: a layer has one validator.
+pub const OBSERVER_LEASE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How often an observer says it.
 pub const OBSERVER_REPEAT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -184,7 +185,8 @@ pub fn check_validator(role: Option<&str>, observer: bool, datadir: Option<&Path
     }
     match datadir.map(member_file_in).transpose() {
         Ok(Some(Some(found))) => Err(format!(
-            "the execution layer runs with {FLAG}, and this directory is a member's: {}",
+            "the execution layer runs with {FLAG}, and this directory has a member's file or an earlier build's: {}; \
+             give the observer a new directory",
             found.display()
         )),
         Ok(_) => Ok(()),

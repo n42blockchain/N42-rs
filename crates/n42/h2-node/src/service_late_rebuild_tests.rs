@@ -103,6 +103,12 @@ fn imports(el: &MockExecutionLayer) -> Vec<B256> {
         .collect()
 }
 
+/// How many transactions the mock's block has: its extra data.
+fn transactions(svc: &Service, block: B256) -> u64 {
+    let extra = &svc.block_headers.get(&block).expect("remembered").extra_data;
+    extra.iter().fold(0, |count, byte| (count << 8) | u64::from(*byte))
+}
+
 fn proposed(svc: &Service) -> Vec<B256> {
     svc.outbox.iter().filter_map(|m| match m { Msg::Proposal(p) => Some(p.block_hash), _ => None }).collect()
 }
@@ -142,7 +148,7 @@ async fn the_second_build_is_the_views_only_sealed_and_proposed_block() {
     let sealed = sealed.lock().expect("sealed").clone();
     assert_eq!(sealed.len(), 1, "sealed once: {sealed:?}");
     assert_eq!(proposed(&svc), sealed, "one proposal, of the sealed block");
-    assert_eq!(svc.block_headers.get(&sealed[0]).expect("remembered").gas_used, 105_000, "the second");
+    assert_eq!(transactions(&svc, sealed[0]), 5, "the second");
     until(|| !imports(&el).is_empty()).await;
     assert_eq!(imports(&el), sealed, "nothing of the first was imported");
 
@@ -166,7 +172,7 @@ async fn a_second_build_that_is_not_there_at_the_tick_costs_the_proposal_nothing
     assert!(late < Duration::from_millis(400), "nothing waited: {late:?}");
     let first = sealed.lock().expect("sealed").clone();
     assert_eq!((first.len(), proposed(&svc)), (1, first.clone()));
-    assert_eq!(svc.block_headers.get(&first[0]).expect("remembered").gas_used, 42_000, "the first");
+    assert_eq!(transactions(&svc, first[0]), 2, "the first");
 
     // The late block ends in the execution layer's answer and nowhere else.
     gate.add_permits(1);
@@ -198,7 +204,7 @@ async fn a_view_that_ends_early_takes_both_builds_with_it() {
     at_the_tick(&mut svc).await;
     let sealed = sealed.lock().expect("sealed").clone();
     assert_eq!((sealed.len(), proposed(&svc)), (1, sealed.clone()));
-    assert_eq!(svc.block_headers.get(&sealed[0]).expect("remembered").gas_used, 147_000, "built anew");
+    assert_eq!(transactions(&svc, sealed[0]), 7, "built anew");
 }
 
 /// The process ends while the second build runs, before the tick and at the

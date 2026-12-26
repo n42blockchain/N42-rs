@@ -77,6 +77,9 @@ pub struct BuiltBlock {
     pub timestamp: u64,
     /// Number of transactions in the block.
     pub tx_count: usize,
+    /// The gas its transactions used, when the layer tells it. The payload's
+    /// `gas_used` is the header's: under deferred execution its parent's.
+    pub own_gas_used: Option<u64>,
     /// Engine-API execution payload, for re-import via `new_payload` and for
     /// serialisation to followers.
     pub execution_data: ExecutionData,

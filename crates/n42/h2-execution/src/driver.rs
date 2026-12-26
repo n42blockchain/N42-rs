@@ -700,9 +700,10 @@ struct BuiltSize {
 }
 
 impl BuiltSize {
-    fn of(built: &BuiltBlock) -> Self {
-        let payload = built.execution_data.payload.as_v1();
-        Self { transactions: built.tx_count, gas_used: payload.gas_used, gas_limit: payload.gas_limit }
+    /// `None` where the layer does not tell the block's own gas.
+    fn of(built: &BuiltBlock) -> Option<Self> {
+        let gas_limit = built.execution_data.payload.as_v1().gas_limit;
+        built.own_gas_used.map(|gas_used| Self { transactions: built.tx_count, gas_used, gas_limit })
     }
 }
 
@@ -1832,7 +1833,9 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                 build_ms = (started.elapsed() - after_fcu).as_millis() as u64,
                 "built a block ahead of leading"
             );
-            let _ = measured.set(BuiltSize::of(&built));
+            if let Some(size) = BuiltSize::of(&built) {
+                let _ = measured.set(size);
+            }
             Ok(built)
         });
         let requested = crate::el::BuildStart { at: std::time::Instant::now(), trigger: crate::el::BuildTrigger::Other };
@@ -1940,7 +1943,9 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                     if let Some((view, normalizer)) = &seal_ahead {
                         preseal(&built, *view, normalizer, encoder.as_ref().map(|encoder| &*encoder.0), &slot);
                     }
-                    let _ = measured.set(BuiltSize::of(&built));
+                    if let Some(size) = BuiltSize::of(&built) {
+                let _ = measured.set(size);
+            }
                     Ok(built)
                 }
                 // No forkchoice fallback here: the parent's import is still in
@@ -2031,8 +2036,11 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             return Err("no block is prepared ahead on this parent");
         };
         // Its payload job has the same id: the first has to be resolved.
-        let (true, Some(size)) = (first.task.is_finished(), first.size.get().copied()) else {
+        if !first.task.is_finished() {
             return Err("the block prepared ahead is not built yet");
+        }
+        let Some(size) = first.size.get().copied() else {
+            return Err("the size of the block prepared ahead is not known");
         };
         if first.presealed.lock().is_ok_and(|slot| slot.is_some()) {
             return Err("the block prepared ahead is sealed");
@@ -2086,7 +2094,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
             if built.execution_data.payload.parent_hash() != parent {
                 return Err("the second build extends another parent".to_owned());
             }
-            let second = BuiltSize::of(&built);
+            let second = BuiltSize::of(&built).ok_or("the size of the second build is not known")?;
             if second.gas_used <= size.gas_used {
                 *nothing_over() = Some(state);
                 return Err("the second build holds no more than the first".to_owned());
@@ -2311,7 +2319,7 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         let ahead = match (ahead, second) {
             (Some(first), Some(second))
                 if !preseal_slot.as_ref().is_some_and(|slot| slot.lock().is_ok_and(|slot| slot.is_some()))
-                    && BuiltSize::of(&second).gas_used > BuiltSize::of(&first).gas_used =>
+                    && second.own_gas_used > first.own_gas_used =>
             {
                 info!(target: "n42.h2.el", view, number = second.number, first_txs = first.tx_count, txs = second.tx_count, "taking the second build");
                 Some(BuiltBlock { started: second.started.or(first.started), ..second })

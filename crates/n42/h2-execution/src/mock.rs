@@ -282,7 +282,7 @@ impl MockExecutionLayer {
 
     /// Sets how many transactions each of the next builds reports, in the
     /// order they are resolved. The bodies list none; the count is also in the
-    /// header's gas used, so two builds on one parent differ in hash.
+    /// header's extra data, so two builds on one parent differ in hash.
     pub fn script_builds(&self, txs: impl IntoIterator<Item = usize>) {
         self.state.lock().expect("mock state lock").build_txs = txs.into_iter().collect();
     }
@@ -408,7 +408,9 @@ impl MockExecutionLayer {
             parent_hash: parent,
             timestamp,
             gas_limit: 30_000_000,
-            gas_used: 21_000 * txs as u64,
+            // As under deferred execution: not this block's own.
+            gas_used: 0,
+            extra_data: if txs == 0 { Default::default() } else { txs.to_be_bytes().to_vec().into() },
             base_fee_per_gas: Some(7),
             transactions_root: alloy_consensus::EMPTY_ROOT_HASH,
             receipts_root: alloy_consensus::EMPTY_ROOT_HASH,
@@ -430,6 +432,7 @@ impl MockExecutionLayer {
             number,
             timestamp: block.header.timestamp,
             tx_count: txs,
+            own_gas_used: Some(21_000 * txs as u64),
             execution_data: ExecutionData::from_block_unchecked(hash, &block),
             blob_tx_hashes: Vec::new(),
             header: None,

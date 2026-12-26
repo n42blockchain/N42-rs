@@ -442,6 +442,12 @@ pub fn is_pinned(built_hash: B256) -> bool {
     store_get(built_hash).is_some_and(|entry| entry.pinned)
 }
 
+/// The gas the finished build `built_hash` used itself: under deferred
+/// execution its header names its parent's.
+pub fn gas_used(built_hash: B256) -> Option<u64> {
+    store_get(built_hash)?.execution.map(|execution| execution.execution_output.gas_used)
+}
+
 /// Remembers a finished build under the hash the builder gave it.
 pub fn remember(built_hash: B256, execution: BuiltExecution) {
     put(built_hash, Entry { stage: Stage::Complete, block: execution.block.clone(), execution: Some(execution), shards: None, pinned: false, handed_off: false });

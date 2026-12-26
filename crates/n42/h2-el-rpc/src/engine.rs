@@ -1456,6 +1456,7 @@ pub fn built_block_from_envelope(
         number,
         timestamp,
         tx_count,
+        own_gas_used: None,
         execution_data: ExecutionData::new(payload, sidecar),
         blob_tx_hashes,
         header: None,
@@ -2816,6 +2817,8 @@ struct RawBuiltPayload {
     requests: Option<Vec<alloy_primitives::Bytes>>,
     #[serde(default)]
     block_access_list: Option<alloy_primitives::Bytes>,
+    #[serde(default)]
+    gas_used: Option<u64>,
 }
 
 /// Splits a block's RLP into its header, its transactions as the EIP-2718
@@ -2882,7 +2885,8 @@ pub fn split_block_rlp(
 pub fn built_block_from_raw(value: Value, parent_beacon_block_root: B256) -> Result<BuiltBlock, ElError> {
     let raw: RawBuiltPayload = serde_json::from_value(value)
         .map_err(|e| ElError::new(format!("unusable getPayloadRaw answer: {e}")))?;
-    built_block_from_parts(raw.block, raw.requests, raw.block_access_list, parent_beacon_block_root)
+    let built = built_block_from_parts(raw.block, raw.requests, raw.block_access_list, parent_beacon_block_root)?;
+    Ok(BuiltBlock { own_gas_used: raw.gas_used, ..built })
 }
 
 /// [`built_block_from_raw`] from the parts, however they arrived.
@@ -3033,6 +3037,7 @@ fn built_block_from_header(
         number: header.number,
         timestamp: header.timestamp,
         tx_count,
+        own_gas_used: None,
         execution_data: ExecutionData::new(payload, sidecar),
         blob_tx_hashes: Vec::new(),
         header: Some(header),

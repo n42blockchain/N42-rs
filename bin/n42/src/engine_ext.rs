@@ -41,6 +41,10 @@ pub struct RawBuiltPayload {
     pub requests: Option<Vec<Bytes>>,
     /// The EIP-7928 block access list, RLP-encoded, when the builder made one.
     pub block_access_list: Option<Bytes>,
+    /// The gas the block's own transactions used, when the build is still
+    /// kept: under deferred execution the header names its parent's.
+    #[serde(default)]
+    pub gas_used: Option<u64>,
 }
 
 /// `n42Engine_includability`'s answer.
@@ -316,6 +320,7 @@ where
                 block: alloy_rlp::encode(payload.block()).into(),
                 requests: payload.requests().map(|requests| requests.take()),
                 block_access_list: payload.block_access_list().cloned(),
+                gas_used: n42_engine_types::built_executions::gas_used(payload.block().hash()),
             })),
         }
     }

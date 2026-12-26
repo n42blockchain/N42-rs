@@ -692,17 +692,23 @@ async fn rows_read_while_the_chain_moves_say_nothing() {
         });
         assert_eq!(committed_head::Layer { el, pace: None }.joins((low, 1), (top, 2)).await, expected, "after {after} reads");
     }
-    // Nor when it moves to and fro: the head on one chain at two reads, and the
-    // same block of the other below it at both of its own.
-    let el = Arc::new(Moving {
-        first: layer(&[&low_header, &top_header]),
-        then: layer(&[&other, &other_top]),
-        reads: std::sync::atomic::AtomicUsize::new(0),
-        after: 1,
-        back: &[2],
-        fails: usize::MAX,
-    });
-    assert_eq!(committed_head::Layer { el, pace: None }.joins((other.hash_slow(), 1), (top, 2)).await, None);
+    // Alternating replies leave each height stable, but on different chains.
+    let (third, third_header, _) = block(3, top);
+    let (_, other_third, _) = block(3, other_top.hash_slow());
+    let stable = committed_head::Layer { el: Arc::new(layer(&[&low_header, &top_header, &third_header])), pace: None };
+    assert_eq!(stable.joins((low, 1), (third, 3)).await, Some(true));
+    assert_eq!(stable.joins((other.hash_slow(), 1), (third, 3)).await, Some(false));
+    for (back, upper) in [(&[2][..], (top, 2)), (&[2, 4][..], (top, 2)), (&[2, 4][..], (low, 1)), (&[2, 4][..], (third, 3))] {
+        let el = Arc::new(Moving {
+            first: layer(&[&low_header, &top_header, &third_header]),
+            then: layer(&[&other, &other_top, &other_third]),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            after: 1,
+            back,
+            fails: usize::MAX,
+        });
+        assert_eq!(committed_head::Layer { el, pace: None }.joins((other.hash_slow(), 1), upper).await, None);
+    }
     // A read that fails says nothing either, whichever it is; nor does a
     // height the layer has no block at.
     for (fails, gap) in [(0, false), (1, false), (2, false), (3, false), (4, false), (usize::MAX, true)] {

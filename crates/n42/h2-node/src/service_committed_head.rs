@@ -128,15 +128,16 @@ impl<E: ExecutionLayer> Layer<E> {
         self.ask(self.el.header_by_hash(hash)).await.flatten().filter(|header| header.hash_slow() == hash)
     }
 
-    /// The hash of the block the layer's chain has at `number`.
-    async fn row(&self, number: u64) -> Option<B256> {
-        self.ask(self.el.header_by_number(number)).await.flatten().map(|header| header.hash_slow())
+    /// The hash and parent of the block the layer's chain has at `number`.
+    async fn row(&self, number: u64) -> Option<(B256, B256)> {
+        let header = self.ask(self.el.header_by_number(number)).await.flatten()?;
+        (header.number == number).then(|| (header.hash_slow(), header.parent_hash))
     }
 
     /// Whether the layer's chain has `hash` at `number`: what it serves by
     /// number, not only by hash.
     pub(super) async fn canonical(&self, number: u64, hash: B256) -> bool {
-        self.row(number).await == Some(hash)
+        self.row(number).await.is_some_and(|(at, _)| at == hash)
     }
 
     /// Whether the layer's chain holds `top` and `low` (each a hash and its
@@ -148,10 +149,20 @@ impl<E: ExecutionLayer> Layer<E> {
     /// a start, a block of the lock's chain. That commit and the lock stay
     /// compared by the headers between them, whatever the rows said.
     pub(super) async fn joins(&self, low: (B256, u64), top: (B256, u64)) -> Option<bool> {
-        if !self.canonical(top.1, top.0).await {
+        let (upper, parent) = self.row(top.1).await?;
+        if upper != top.0 {
             return None;
         }
-        let row = self.row(low.1).await?;
+        let (row, _) = self.row(low.1).await?;
+        // Alternating chains can repeat both rows. Check short gaps by
+        // their parent hashes, with at most one more header read.
+        match top.1.checked_sub(low.1) {
+            Some(0) if row != upper => return None,
+            Some(1) if row != parent => return None,
+            // A sparse restart may have only the two endpoint rows.
+            Some(2) if self.row(top.1 - 1).await.is_some_and(|middle| middle != (parent, row)) => return None,
+            _ => {}
+        }
         let stands = self.canonical(top.1, top.0).await && self.canonical(low.1, row).await && self.canonical(top.1, top.0).await;
         stands.then_some(row == low.0)
     }

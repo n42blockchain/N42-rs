@@ -944,7 +944,7 @@ async fn gossiped_transactions_are_queued_remembered_and_capped() {
     let txs = vec![alloy_primitives::Bytes::from_static(&[1, 1]), alloy_primitives::Bytes::from_static(&[2, 2, 2])];
     let data = compress_block_rlp(&encode_tx_batch(&txs).expect("batch")).expect("snappy");
     rig.svc.handle_transport_event(TransportEvent::Transactions { from: None, data }).expect("ok");
-    assert_eq!(Vec::from(rig.svc.inbound_transactions.clone()), txs);
+    assert_eq!(rig.svc.inbound_transactions.all(), txs);
     let remembered: Vec<B256> = rig.svc.gossiped_transactions.iter().copied().collect();
     assert_eq!(remembered, vec![keccak256(&txs[0]), keccak256(&txs[1])], "echoes will be recognised");
 
@@ -970,7 +970,7 @@ async fn gossiped_transactions_are_queued_remembered_and_capped() {
         }
     }
     assert_eq!(rig.svc.inbound_transactions.len(), INBOUND_TX_CAP);
-    assert!(!rig.svc.inbound_transactions.contains(&txs[0]), "the first transaction was pushed out");
+    assert!(!rig.svc.inbound_transactions.all().contains(&txs[0]), "the first transaction was pushed out");
     assert!(
         !rig.svc.gossiped_transactions.contains(&keccak256(&txs[0])),
         "and was forgotten by the ring before that: a drop at the cap needs no unmarking"
@@ -982,7 +982,7 @@ async fn gossiped_transactions_are_queued_remembered_and_capped() {
 async fn inbound_transactions_go_to_the_forwarder_without_waiting_for_it() {
     let mut rig = node(1, 0, None).await;
     // No forwarder: what was heard is dropped, not kept for ever.
-    rig.svc.inbound_transactions.push_back(alloy_primitives::Bytes::from_static(&[1]));
+    rig.svc.inbound_transactions.push(None, alloy_primitives::Bytes::from_static(&[1]));
     rig.svc.forward_inbound_transactions();
     assert!(rig.svc.inbound_transactions.is_empty());
 
@@ -990,7 +990,9 @@ async fn inbound_transactions_go_to_the_forwarder_without_waiting_for_it() {
     let (tx, mut rx) = mpsc::channel(TX_FORWARD_QUEUE);
     rig.svc.inbound_forward = Some(tx);
     let txs: Vec<alloy_primitives::Bytes> = (1..=3u8).map(|i| alloy_primitives::Bytes::from(vec![i])).collect();
-    rig.svc.inbound_transactions.extend(txs.clone());
+    for raw in txs.clone() {
+        rig.svc.inbound_transactions.push(None, raw);
+    }
     rig.svc.forward_inbound_transactions();
     assert!(rig.svc.inbound_transactions.is_empty());
     assert_eq!(rx.try_recv().expect("one handoff"), txs);
@@ -999,9 +1001,11 @@ async fn inbound_transactions_go_to_the_forwarder_without_waiting_for_it() {
     let (tx, rx) = mpsc::channel(1);
     tx.try_send(Vec::new()).expect("fills the queue");
     rig.svc.inbound_forward = Some(tx);
-    rig.svc.inbound_transactions.extend(txs.clone());
+    for raw in txs.clone() {
+        rig.svc.inbound_transactions.push(None, raw);
+    }
     rig.svc.forward_inbound_transactions();
-    assert_eq!(Vec::from(rig.svc.inbound_transactions.clone()), txs, "kept, same order");
+    assert_eq!(rig.svc.inbound_transactions.all(), txs, "kept, same order");
     assert!(rig.svc.inbound_forward.is_some());
 
     // A forwarder that went away is dropped along with the queue.

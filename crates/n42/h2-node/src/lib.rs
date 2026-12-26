@@ -50,6 +50,7 @@ pub mod sync_pipeline;
 pub mod sync_safety;
 #[cfg(feature = "test-hooks")]
 pub mod test_equivocate;
+mod tx_shares;
 pub mod tx_source;
 pub mod unnamed_gate;
 pub mod view_certs;

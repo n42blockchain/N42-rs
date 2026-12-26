@@ -1049,8 +1049,6 @@ fn the_directory_is_looked_at_before_and_after() {
     assert!(!whole_.sealed.out().exists());
 }
 
-/// The tool names the directory in its own arguments: this test, run again with
-/// the directory as an argument, looks at it.
 #[test]
 fn a_node_is_known_by_the_name_of_its_program() {
     use super::holders::is_node_program;
@@ -1065,6 +1063,8 @@ fn a_node_is_known_by_the_name_of_its_program() {
     }
 }
 
+/// The tool names the directory in its own arguments: this test, run again with
+/// the directory as an argument, looks at it.
 #[test]
 fn the_own_arguments_are_no_user() {
     const NAME: &str = "handover::tests::the_own_arguments_are_no_user";

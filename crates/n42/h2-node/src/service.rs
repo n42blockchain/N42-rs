@@ -1017,7 +1017,7 @@ pub struct H2Service<E> {
     block_timestamps: std::collections::HashMap<B256, u64>,
     /// Transactions heard on the fleet's transaction topic, waiting to be
     /// handed to the execution layer's pool.
-    inbound_transactions: std::collections::VecDeque<Bytes>,
+    inbound_transactions: crate::tx_shares::TxShares,
     /// Transactions this node's own pool admitted, from the source installed
     /// with [`Self::with_transaction_source`], waiting to go out.
     outbound_transactions: Option<mpsc::Receiver<Vec<Bytes>>>,
@@ -1585,6 +1585,9 @@ const TX_FORWARD_QUEUE: usize = 4;
 
 /// How many gossiped transactions may wait in the loop for the next handoff.
 const INBOUND_TX_CAP: usize = 8000;
+
+/// How many bytes they may have.
+const INBOUND_TX_BYTES: usize = 64 << 20;
 
 // A transaction dropped from the inbound queue at the cap never reached the
 // pool, yet is not taken back out of `gossiped_transactions`: both are filled
@@ -2870,7 +2873,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             elided_own: std::collections::HashMap::new(),
             elided_order: std::collections::VecDeque::new(),
             block_timestamps: std::collections::HashMap::new(),
-            inbound_transactions: std::collections::VecDeque::new(),
+            inbound_transactions: crate::tx_shares::TxShares::new(INBOUND_TX_CAP, INBOUND_TX_BYTES),
             outbound_transactions: None,
             gossiped_transactions: std::collections::VecDeque::new(),
             block_headers: std::collections::HashMap::new(),
@@ -4777,30 +4780,22 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// cost.
     fn forward_inbound_transactions(&mut self) {
         self.take_refused_transactions();
-        let Some(sink) = &self.inbound_forward else {
+        let Some(sink) = self.inbound_forward.clone() else {
             self.inbound_transactions.clear();
             return;
         };
         while !self.inbound_transactions.is_empty() {
-            let take = self.inbound_transactions.len().min(TX_FORWARD_MAX);
-            let batch: Vec<Bytes> = self.inbound_transactions.drain(..take).collect();
-            let offered = batch.len();
-            match sink.try_send(batch) {
-                Ok(()) => {
+            match sink.try_reserve() {
+                Ok(place) => {
+                    let batch = self.inbound_transactions.take(TX_FORWARD_MAX);
+                    let offered = batch.len();
+                    place.send(batch);
                     debug!(target: "n42.h2.node", offered, waiting = self.inbound_transactions.len(), "passed gossiped transactions to the forwarder");
                 }
-                Err(mpsc::error::TrySendError::Full(batch)) => {
-                    // The pool is slower than the fleet. Keep what did not fit
-                    // for the next step, up to the cap, and stop trying now.
-                    for raw in batch.into_iter().rev() {
-                        self.inbound_transactions.push_front(raw);
-                    }
-                    while self.inbound_transactions.len() > INBOUND_TX_CAP {
-                        self.inbound_transactions.pop_front();
-                    }
-                    return;
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
+                // The pool is slower than the fleet: what waits stays for the
+                // next step.
+                Err(mpsc::error::TrySendError::Full(())) => return,
+                Err(mpsc::error::TrySendError::Closed(())) => {
                     self.inbound_forward = None;
                     self.inbound_transactions.clear();
                     return;
@@ -4980,20 +4975,21 @@ impl<E: ExecutionLayer> H2Service<E> {
                 }
                 self.accept_envelope(&envelope);
             }
-            TransportEvent::Transactions { data, .. } => {
+            TransportEvent::Transactions { from, data } => {
                 match decompress_block_gossip(&data).and_then(|payload| {
                     decode_tx_batch(&payload).map_err(|e| n42_h2_net::BlockGossipError::InvalidRewards(e.to_string()))
                 }) {
                     Ok(transactions) => {
+                        let mut dropped = 0;
                         for raw in transactions {
                             self.gossiped_transactions.push_back(keccak256(&raw));
                             while self.gossiped_transactions.len() > REMEMBERED_TIMESTAMPS * 16 {
                                 self.gossiped_transactions.pop_front();
                             }
-                            self.inbound_transactions.push_back(raw);
-                            if self.inbound_transactions.len() > INBOUND_TX_CAP {
-                                self.inbound_transactions.pop_front();
-                            }
+                            dropped += self.inbound_transactions.push(from, raw);
+                        }
+                        if dropped > 0 {
+                            metrics::counter!("n42_h2_gossiped_transactions_dropped_total").increment(dropped as u64);
                         }
                     }
                     Err(err) => debug!(target: "n42.h2.node", %err, "dropped a transaction message"),

@@ -216,7 +216,7 @@ async fn pool_transactions_are_gossiped_once_and_what_the_fleet_sent_is_not_echo
         a.svc.publish_transactions(vec![t1.clone(), t2.clone()]);
         settle(&mut a, &mut b, 150).await;
     }
-    assert_eq!(Vec::from(b.svc.inbound_transactions.clone()), vec![t1.clone(), t2.clone()]);
+    assert_eq!(b.svc.inbound_transactions.all(), vec![t1.clone(), t2.clone()]);
     assert_eq!(b.svc.gossiped_transactions.len(), 2, "B remembers what it heard");
 
     // t1 is known to have come from the fleet: only t3 goes out.
@@ -229,7 +229,7 @@ async fn pool_transactions_are_gossiped_once_and_what_the_fleet_sent_is_not_echo
         settle(&mut a, &mut b, 150).await;
     }
     settle(&mut a, &mut b, 300).await;
-    assert_eq!(Vec::from(b.svc.inbound_transactions.clone()), vec![t1.clone(), t2, t3], "t1 was not sent a second time");
+    assert_eq!(b.svc.inbound_transactions.all(), vec![t1.clone(), t2, t3], "t1 was not sent a second time");
 
     // A batch of nothing but echoes publishes nothing at all.
     let before = b.svc.inbound_transactions.len();
@@ -292,7 +292,7 @@ async fn the_pools_own_transactions_are_polled_and_gossiped_by_the_step() {
                 event = b.svc.transport.next_event() => {
                     b.svc.handle_transport_event(event.expect("open")).expect("handled");
                     if !b.svc.inbound_transactions.is_empty() {
-                        return Vec::from(b.svc.inbound_transactions.clone());
+                        return b.svc.inbound_transactions.all();
                     }
                 }
             }
@@ -526,14 +526,14 @@ async fn a_gossiped_transaction_the_pool_refused_is_gossiped_once_the_pool_admit
     // filter hands both over: the refused one goes out, the admitted one is
     // not echoed.
     for _ in 0..60 {
-        if a.svc.inbound_transactions.contains(&refused) {
+        if a.svc.inbound_transactions.all().contains(&refused) {
             break;
         }
         b.svc.publish_transactions(vec![refused.clone(), admitted.clone()]);
         settle(&mut a, &mut b, 150).await;
     }
     settle(&mut a, &mut b, 300).await;
-    assert_eq!(Vec::from(a.svc.inbound_transactions.clone()), vec![refused], "only the once-refused one was gossiped");
+    assert_eq!(a.svc.inbound_transactions.all(), vec![refused], "only the once-refused one was gossiped");
 }
 
 #[tokio::test]
@@ -582,14 +582,14 @@ async fn a_fleet_copy_of_a_locally_admitted_transaction_answered_already_known_i
 
     // The pending filter now reports T with a fresh local U: only U goes out.
     for _ in 0..60 {
-        if a.svc.inbound_transactions.contains(&u) {
+        if a.svc.inbound_transactions.all().contains(&u) {
             break;
         }
         b.svc.publish_transactions(vec![t.clone(), u.clone()]);
         settle(&mut a, &mut b, 150).await;
     }
     settle(&mut a, &mut b, 300).await;
-    assert_eq!(Vec::from(a.svc.inbound_transactions.clone()), vec![u], "T was not echoed");
+    assert_eq!(a.svc.inbound_transactions.all(), vec![u], "T was not echoed");
 }
 
 /// Under load: `a`'s send queue to its only peer is full, so what `a`

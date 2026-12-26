@@ -1929,7 +1929,7 @@ impl TransportCore {
             (verdict, Some(TransportEvent::Block { from: message.source, data: message.data }))
         } else if *topic == self.tx_topic.hash() {
             let verdict = transactions_verdict(&message.data);
-            (verdict, Some(TransportEvent::Transactions { from: message.source, data: message.data }))
+            (verdict, Some(TransportEvent::Transactions { from: Some(propagation_source), data: message.data }))
         } else if let Some(kind) = self.mobile_topic_of(topic) {
             let verdict = profile1.mobile_verdict(kind, &message.data);
             let event = match kind {
@@ -2177,7 +2177,7 @@ impl TransportCore {
                     let event = if message.topic == self.block_topic.hash() {
                         Some(TransportEvent::Block { from: message.source, data: message.data })
                     } else if message.topic == self.tx_topic.hash() {
-                        Some(TransportEvent::Transactions { from: message.source, data: message.data })
+                        Some(TransportEvent::Transactions { from: Some(propagation_source), data: message.data })
                     } else if let Some(kind) = self.mobile_topic_of(&message.topic) {
                         Some(match kind {
                             MobileTopic::Packet => TransportEvent::MobilePacket { from: message.source, data: message.data },

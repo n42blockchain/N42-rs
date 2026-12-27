@@ -152,10 +152,8 @@ where
         let new_head_number = canonical_header.number();
         let new_head_hash = canonical_header.hash();
 
-        // Update tree state with the new canonical head
-        self.state.tree_state.set_canonical_head(canonical_header.num_hash());
-
-        // Handle the state update based on whether this is an unwind scenario
+        // Handle the state update based on whether this is an unwind scenario. N42: the unwind sets
+        // the head itself, once every block it needs is loaded.
         if new_head_number < current_head_number {
             debug!(
                 target: "engine::tree",
@@ -174,6 +172,7 @@ where
                 new_head_hash = ?new_head_hash,
                 "Advancing latest block to canonical ancestor"
             );
+            self.state.tree_state.set_canonical_head(canonical_header.num_hash());
             self.handle_chain_advance_or_same_height(canonical_header)
         }
     }
@@ -248,11 +247,10 @@ where
         let executed_block = self.canonical_block_by_hash(new_head_hash)?;
         // Perform the reorg to properly handle the unwind, which also makes the canonical ancestor
         // the canonical head. N42: as any other reorg, so that the pool and the subscribers learn
-        // which blocks are gone.
-        self.on_canonical_chain_update(NewCanonicalChain::Reorg {
-            new: vec![executed_block],
-            old: old_blocks,
-        });
+        // which blocks are gone. The ancestor is in both chains, as it is announced again.
+        let mut old = vec![executed_block.clone()];
+        old.extend(old_blocks);
+        self.on_canonical_chain_update(NewCanonicalChain::Reorg { new: vec![executed_block], old });
 
         debug!(
             target: "engine::tree",

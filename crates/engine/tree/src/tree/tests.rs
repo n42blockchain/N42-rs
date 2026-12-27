@@ -2048,8 +2048,8 @@ async fn test_fcu_unwinds_ethereum_down_to_the_finalized_block() {
     assert!(outcome.unwrap().payload_status.is_valid());
     assert_eq!(seen, [hash(3), hash(3), hash(2)]);
     assert_matches!(notifications.try_recv(), Ok(reth_chain_state::CanonStateNotification::Reorg { old, new }) => {
-        assert_eq!(old.blocks_iter().map(|block| block.hash()).collect::<Vec<_>>(), [hash(4), hash(5)]);
-        assert_eq!(new.tip().hash(), hash(3));
+        assert_eq!(old.blocks_iter().map(|block| block.hash()).collect::<Vec<_>>(), [hash(3), hash(4), hash(5)]);
+        assert_eq!(new.blocks_iter().map(|block| block.hash()).collect::<Vec<_>>(), [hash(3)]);
     });
 
     // The blocks that went are still known.
@@ -2066,6 +2066,19 @@ async fn test_fcu_unwinds_ethereum_down_to_the_finalized_block() {
         Err(BeaconForkChoiceUpdateError::ForkchoiceUpdateError(ForkchoiceUpdateError::TooDeepReorg))
     );
     assert_eq!(seen, [hash(3), hash(3), hash(2)]);
+}
+
+/// N42: an unwind that can't load a block it needs leaves the head where it was.
+#[test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
+fn test_failed_unwind_keeps_the_head() {
+    let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(1..4).collect();
+    let mut test_harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks);
+    let head = test_harness.tree.state.tree_state.canonical_block_hash();
+    let unknown = SealedHeader::seal_slow(alloy_consensus::Header { number: 1, ..Default::default() });
+    assert!(test_harness.tree.update_latest_block_to_canonical_ancestor(&unknown).is_err());
+    assert_eq!(test_harness.tree.state.tree_state.canonical_block_hash(), head);
+    assert_eq!(test_harness.tree.canonical_in_memory_state().get_canonical_head().hash(), head);
 }
 
 #[tokio::test]

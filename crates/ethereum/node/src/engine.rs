@@ -13,6 +13,7 @@ use reth_node_api::PayloadTypes;
 use reth_payload_primitives::{
     validate_execution_requests, validate_version_specific_fields, EngineApiMessageVersion,
     EngineObjectValidationError, NewPayloadError, PayloadOrAttributes,
+    VersionSpecificValidationError,
 };
 use reth_primitives_traits::SealedBlock;
 use std::sync::Arc;
@@ -66,7 +67,17 @@ where
             .map(|requests| validate_execution_requests(requests))
             .transpose()?;
 
-        validate_version_specific_fields(self.chain_spec(), version, payload_or_attrs)
+        // N42: the vendored payload type reports a zero-length access list as absent. In an
+        // Amsterdam payload it is a wrong list, not a missing one: the block hash
+        // check then answers INVALID, as the Engine API asks, and not "invalid params".
+        let zero_length_list = payload_or_attrs.slot_number().is_some() &&
+            self.chain_spec().is_amsterdam_active_at_timestamp(payload_or_attrs.timestamp());
+        match validate_version_specific_fields(self.chain_spec(), version, payload_or_attrs) {
+            Err(EngineObjectValidationError::Payload(
+                VersionSpecificValidationError::NoBlockAccessListPostAmsterdam,
+            )) if zero_length_list => Ok(()),
+            result => result,
+        }
     }
 
     fn ensure_well_formed_attributes(

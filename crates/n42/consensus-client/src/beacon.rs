@@ -213,6 +213,7 @@ mod provider_tests {
     use alloy_primitives::B256;
     use n42_primitives::Validator;
     use reth_primitives_traits::Header;
+    use reth_chain_state::{CanonicalInMemoryState, ChainInfoHeaders};
     use reth_provider::providers::BlockchainProvider;
     use reth_provider::test_utils::{
         create_test_provider_factory, MockNodeTypesWithDB,
@@ -225,7 +226,13 @@ mod provider_tests {
         // The tests only touch the beacon tables, so the in-memory chain tip is
         // a stand-in header rather than an inserted genesis block.
         let tip = reth_primitives_traits::SealedHeader::new(Header::default(), B256::ZERO);
-        BlockchainProvider::with_latest(factory, tip).expect("provider")
+        BlockchainProvider::with_canonical_in_memory_state(
+            factory.clone(),
+            CanonicalInMemoryState::without_writer(
+                ChainInfoHeaders { canonical_head: tip, safe: None, finalized: None },
+                factory.in_memory_state().clone(),
+            ),
+        )
     }
 
     fn sealed() -> SealedBlock {

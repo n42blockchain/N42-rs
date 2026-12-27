@@ -30,7 +30,9 @@ reth-evm-ethereum.workspace = true
 reth-evm.workspace = true
 reth-primitives-traits.workspace = true
 rand.workspace = true
-jsonrpsee = { workspace = true, features = ["server", "ws-client"] }
+jsonrpsee = { workspace = true, features = ["server"] }
+jsonrpsee-client-core.workspace = true
+jsonrpsee-ws-client.workspace = true
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
 serde = { version = "1.0", features = ["derive"] }

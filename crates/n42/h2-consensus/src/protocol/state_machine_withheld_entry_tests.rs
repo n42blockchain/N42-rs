@@ -392,7 +392,7 @@ struct FailingTimeouts(std::sync::atomic::AtomicU32);
 impl FailingTimeouts {
     fn write(&self) -> crate::ConsensusResult<()> {
         use std::sync::atomic::Ordering::SeqCst;
-        match self.0.fetch_update(SeqCst, SeqCst, |left| left.checked_sub(1)) {
+        match self.0.try_update(SeqCst, SeqCst, |left| left.checked_sub(1)) {
             Ok(_) => Err(ConsensusError::VoteLogFsync("injected".into())),
             Err(_) => Ok(()),
         }

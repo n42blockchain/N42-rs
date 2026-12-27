@@ -9,6 +9,7 @@ repository.workspace = true
 exclude.workspace = true
 
 [dependencies]
+alloy-rpc-client = { workspace = true, features = ["reqwest"] }
 n42-tx-types.workspace = true
 n42-header = { workspace = true, features = ["chainspec"] }
 n42-clique-utils.workspace = true
@@ -38,7 +39,7 @@ reth-evm = { workspace = true, features = ["std"] }
 reth-evm-ethereum.workspace = true
 reth-consensus.workspace = true
 reth-rpc.workspace = true
-reth-rpc-api = { workspace = true, features = ["client"] }
+reth-rpc-api.workspace = true
 reth-node-api.workspace = true
 reth-chainspec.workspace = true
 reth-trie-db.workspace = true

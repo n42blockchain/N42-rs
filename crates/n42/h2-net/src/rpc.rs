@@ -385,7 +385,7 @@ impl OpenRead {
         let before = self
             .share
             .bytes
-            .fetch_update(Relaxed, Relaxed, |held| {
+            .try_update(Relaxed, Relaxed, |held| {
                 held.checked_add(len).filter(|sum| held == 0 || *sum <= bounds.peer)
             })
             .map_err(|_| no_room())?;
@@ -411,7 +411,7 @@ impl Drop for OpenRead {
 /// Takes `by` of `max`; what was taken before.
 fn take(from: &std::sync::atomic::AtomicUsize, by: usize, max: usize) -> io::Result<usize> {
     use std::sync::atomic::Ordering::Relaxed;
-    from.fetch_update(Relaxed, Relaxed, |held| held.checked_add(by).filter(|held| *held <= max))
+    from.try_update(Relaxed, Relaxed, |held| held.checked_add(by).filter(|held| *held <= max))
         .map_err(|_| no_room())
 }
 

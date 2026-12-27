@@ -32,12 +32,27 @@ use reth_tasks::Runtime;
 use n42_clique::{EXTRA_SEAL, EXTRA_VANITY};
 use n42_clique_utils::SIGNATURE_LENGTH;
 use reth_primitives_traits::AlloyBlockHeader;
-use reth_rpc_api::EngineApiClient;
 use std::{
     str::FromStr,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+/// `engine_newPayloadV3` of a block without blobs, over the node's authenticated transport.
+async fn new_payload(
+    client: &alloy_rpc_client::RpcClient,
+    payload: ExecutionPayloadV3,
+) -> eyre::Result<reth::rpc::types::engine::PayloadStatus> {
+    Ok(client.request("engine_newPayloadV3", (payload, Vec::<B256>::new(), B256::ZERO)).await?)
+}
+
+/// `engine_forkchoiceUpdatedV1` without attributes.
+async fn forkchoice_updated(
+    client: &alloy_rpc_client::RpcClient,
+    state: ForkchoiceState,
+) -> eyre::Result<reth::rpc::types::engine::ForkchoiceUpdated> {
+    Ok(client.request("engine_forkchoiceUpdatedV1", (state, None::<()>)).await?)
+}
 
 /// Types representing tester votes and test structure
 #[cfg(test)]
@@ -305,20 +320,19 @@ async fn new_block_at<Node: FullNodeComponents, AddOns: RethRpcAddOns<Node>>(
     let execution_payload =
         ExecutionPayloadV3::from_block_slow(&payload.block().clone().into_block());
     let submission =
-        EngineApiClient::new_payload_v3(&client, execution_payload, vec![], B256::ZERO).await?;
+        new_payload(&client, execution_payload).await?;
     println!("submission={submission:?}");
 
     let current_head = parent_hash;
     let new_head = payload_type.block().hash();
-    EngineApiClient::fork_choice_updated_v1(
-        &client,
-        ForkchoiceState {
+    forkchoice_updated(
+            &client,
+            ForkchoiceState {
             head_block_hash: new_head,
             safe_block_hash: current_head,
             finalized_block_hash: current_head,
         },
-        None,
-    )
+        )
     .await?;
     println!(
         "latest block_hash={:?}",
@@ -1702,15 +1716,14 @@ async fn test_qmdb_chain__a_persisted_head_reorged_out_leaves_the_state_of_a_nod
     macro_rules! forkchoice {
         ($node:expr, $head:expr, $genesis:expr) => {{
             let client = $node.engine_http_client();
-            let updated = EngineApiClient::fork_choice_updated_v1(
-                &client,
-                reth::rpc::types::engine::ForkchoiceState {
+            let updated = forkchoice_updated(
+            &client,
+            reth::rpc::types::engine::ForkchoiceState {
                     head_block_hash: $head,
                     safe_block_hash: $genesis,
                     finalized_block_hash: $genesis,
                 },
-                None,
-            )
+        )
             .await?;
             eyre::ensure!(updated.payload_status.is_valid(), "forkchoice to {}: {updated:?}", $head);
         }};
@@ -2254,7 +2267,7 @@ where
     let block = payload.block().clone();
     let client = node.engine_http_client();
     let execution_payload = ExecutionPayloadV3::from_block_slow(&block.clone().into_block());
-    let status = EngineApiClient::new_payload_v3(&client, execution_payload, vec![], B256::ZERO).await?;
+    let status = new_payload(&client, execution_payload).await?;
     eyre::ensure!(status.is_valid(), "block {} on {parent_hash}: {status:?}", block.number());
     Ok(block)
 }
@@ -2483,14 +2496,13 @@ async fn deferred_chain(run: DeferredChainRun) -> eyre::Result<serde_json::Value
         // The head moves to 4f (genesis stays the finalized block), so 5f can
         // be built on it.
         let client = node.engine_http_client();
-        EngineApiClient::fork_choice_updated_v1(
+        forkchoice_updated(
             &client,
             reth::rpc::types::engine::ForkchoiceState {
                 head_block_hash: four_f.hash(),
                 safe_block_hash: genesis_hash,
                 finalized_block_hash: genesis_hash,
             },
-            None,
         )
         .await?;
         // The reorg gives the canonical chain's dropped transactions back to

@@ -42,7 +42,7 @@ impl n42_h2_consensus::VoteLogWriter for Disk {
         unless(self.no_votes.load(Ordering::SeqCst))
     }
     fn record_lock(&self, _lock: &QuorumCertificate) -> ConsensusResult<()> {
-        let left = self.locks_left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1));
+        let left = self.locks_left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1));
         unless(left.is_err())
     }
 }

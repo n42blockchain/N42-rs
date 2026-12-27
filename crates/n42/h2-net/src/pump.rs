@@ -178,7 +178,7 @@ impl Shared {
     fn takes(&self, event: &TransportEvent) -> bool {
         let bytes = crate::event_order::droppable(event).unwrap_or(0);
         self.unasked_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                 (held == 0 || held.saturating_add(bytes) <= UNASKED_BYTES).then_some(held.saturating_add(bytes))
             })
             .is_ok()

@@ -1,10 +1,10 @@
 //! Mobile validator SDK: key generation, deposit and exit transactions, and the verification client.
 use blst::min_pk::SecretKey;
 use hex::FromHex;
-use jsonrpsee::core::client::Subscription;
-use jsonrpsee::core::client::{ClientT, SubscriptionClientT};
-use jsonrpsee::rpc_params;
-use jsonrpsee::ws_client::WsClientBuilder;
+use jsonrpsee_client_core::client::Subscription;
+use jsonrpsee_client_core::client::{ClientT, SubscriptionClientT};
+use jsonrpsee_client_core::rpc_params;
+use jsonrpsee_ws_client::WsClientBuilder;
 use n42_clique::UnverifiedBlock;
 use n42_primitives::AttestationData;
 use reth_chainspec::{ChainSpec, ChainSpecBuilder, EthereumHardfork, ForkCondition, N42_DEVNET};
@@ -234,13 +234,13 @@ mod tests {
                 "consensusBeaconExt_subscribeToVerificationRequest",
                 "consensusBeaconExt_verificationRequest",
                 "consensusBeaconExt_unsubscribeToVerificationRequest",
-                move |params, pending, _ctx, _ext| {
+                move |params, pending, _ctx| {
                     let seen = Arc::clone(&seen);
                     async move {
                         let pubkey: String = params.one()?;
                         seen.lock().unwrap().push(pubkey);
                         let sink = pending.accept().await?;
-                        let message = SubscriptionMessage::new(sink.method_name(), sink.subscription_id(), &"not a block")?;
+                        let message = SubscriptionMessage::from(serde_json::value::to_raw_value("not a block")?);
                         sink.send(message).await?;
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         Ok(())

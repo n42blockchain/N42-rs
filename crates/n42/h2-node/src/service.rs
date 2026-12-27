@@ -3837,6 +3837,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// Re-reads the engine's last committed QC into the bytes this node
     /// embeds in the headers it seals, when it has moved.
     ///
+    /// The higher of the placed commit's own, verified certificate and the
+    /// engine's last one ([`Self::carried_commit`]).
+    ///
     /// The engine's `last_committed_qc` is only ever set from a commit-domain
     /// certificate: the `CommitQC` this node formed from round-two commit votes
     /// (`try_form_commit_qc`, signed over `commit_message`) or the one a
@@ -3848,7 +3851,11 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// nil)`. A certificate that does not encode keeps the previous bytes.
     #[allow(clippy::needless_pass_by_ref_mut)] // hot-path method; the receiver is kept
     fn refresh_header_qc(&mut self) {
-        let carried = self.carried_commit();
+        // A pull or a `commit_qc/1` answer moves the placed commit, not the engine's last one.
+        let view = self.engine.current_view();
+        let placed = self.engine.placed_commit().filter(|(hash, _, qc)| qc.block_hash == *hash && qc.view < view);
+        let placed = placed.map(|(_, _, qc)| qc.clone());
+        let carried = self.carried_commit().into_iter().chain(placed).max_by_key(|qc| qc.view);
         let mut held = self.header_qc.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // A restored QC that failed its check embeds nothing, as genesis.
         let Some(qc) = carried else {
@@ -7149,6 +7156,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                 return Ok(());
             }
         }
+        // Before anything of this block is sealed: a pull may have shown a newer commit.
+        self.refresh_header_qc();
         // The first build of a tenure: the parent is the previous leader's
         // last block, which this node executed as a follower but whose import
         // into the engine's tree may still be behind. Asked for on that

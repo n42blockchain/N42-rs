@@ -631,6 +631,25 @@ async fn a_leaders_headers_carry_its_last_committed_qc_once_it_has_one() {
     assert_eq!(held.view, svc.engine().last_committed_qc().view);
 }
 
+/// The certificate is looked up again for every own block, not only after a commit decided here.
+#[tokio::test]
+async fn a_leader_looks_up_the_commit_for_each_own_block() {
+    let (keys, set) = keys(1);
+    let svc = node_in(&keys, &set, 0, None).await.svc.with_gov5_h2_profile(keys[0].clone());
+    let held = Arc::clone(&svc.header_qc);
+    // Asked right before the build. As a commit learnt by a pull leaves it: what is held is old.
+    let mut svc = svc.with_payload_attributes(move |context| {
+        let mut held = held.lock().unwrap();
+        (held.view, held.current) = (0, Vec::new());
+        Some(attributes_for(&context))
+    });
+    step_until(&mut svc, |svc, _| svc.block_headers.values().any(|header| header.number >= 3)).await;
+    for header in svc.block_headers.values() {
+        let extra = n42_h2_consensus::validate_gov5_h2_header(header).expect("a gov5 header");
+        assert_eq!(extra.qc.is_empty(), header.number == 1, "block {}", header.number);
+    }
+}
+
 /// A block sealed twice -- by the chain sealer, then by the normalizer --
 /// embeds the same QC even when a commit lands between the two seals.
 #[test]

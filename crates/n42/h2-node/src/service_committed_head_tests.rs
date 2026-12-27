@@ -53,6 +53,38 @@ fn write_marker(path: &std::path::Path, hash: B256, qc: Vec<u8>) {
     committed_head_marker::write(path, &Marker { hash, height: None, qc }).expect("marker");
 }
 
+/// The commit a pull or a `commit_qc/1` answer showed goes into the next header, over the last
+/// one this node decided itself; a pulled block's certificate that names one above it does not.
+#[tokio::test]
+async fn a_header_embeds_the_newest_commit_of_a_pull() {
+    let (keys, set) = keys(4);
+    let blocks = super::net_tests::chain(4);
+    let mut rig = ruled_in(&keys, &set).await;
+    let own = commit_qc(&rig, 5, blocks[0].0).1;
+    super::net_tests::restore_commit_qc(&mut rig, &keys, &set, own.clone());
+    rig.svc = rig.svc.with_vote_rules(n42_h2_consensus::VoteRules::PROFILE1);
+    rig.svc.engine.note_verified_commit(own.block_hash, own.clone()).expect("the own commit");
+    for (hash, header, _) in &blocks {
+        rig.svc.remember_block(*hash, header);
+    }
+    let embedded = |svc: &mut H2Service<MockExecutionLayer>| {
+        svc.refresh_header_qc();
+        n42_h2_wire::h2_wire::decode_h2_qc(&svc.header_qc.lock().expect("held").current).expect("a QC").view
+    };
+    assert_eq!(embedded(&mut rig.svc), 5, "its own last commit");
+    let above = commit_qc(&rig, 12, blocks[3].0).1;
+    rig.svc.engine.note_verified_commit(blocks[1].0, above).expect("a pulled block");
+    assert_eq!(rig.svc.engine.placed_commit().map(|(_, height, _)| height), Some(2));
+    assert_eq!(embedded(&mut rig.svc), 5, "block 2 has no certificate of its own");
+    let ahead = commit_qc(&rig, 6, blocks[1].0).1;
+    rig.svc.engine.note_verified_commit(blocks[1].0, ahead).expect("block 2's own");
+    assert_eq!((rig.svc.engine.current_view(), embedded(&mut rig.svc)), (6, 5), "a header's certificate is of an earlier view");
+    let newest = commit_qc(&rig, 9, blocks[2].0).1;
+    rig.svc.adopt_fetched_qc(&newest, "commit_qc/1", Some(super::SYNC_ANCHOR_DOMAIN));
+    assert_eq!(rig.svc.engine.last_committed_qc().view, 5, "no commit of its own");
+    assert_eq!(embedded(&mut rig.svc), 9, "the pull's commit");
+}
+
 /// Another block at `number` on `parent` than the mock's own.
 fn sibling(number: u64, parent: B256) -> (B256, Header) {
     let (_, mut header, _) = block(number, parent);

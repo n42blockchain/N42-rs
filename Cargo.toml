@@ -320,6 +320,7 @@ reth-ethereum-forks = { git = "https://github.com/paradigmxyz/reth.git", tag = "
 reth-ethereum-payload-builder = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-etl = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-evm = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+ef-tests = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-execution-errors = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-execution-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }

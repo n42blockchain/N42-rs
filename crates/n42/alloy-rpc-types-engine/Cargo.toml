@@ -2,7 +2,7 @@
 name = "alloy-rpc-types-engine"
 description = "Types for the `engine` Ethereum JSON-RPC namespace"
 
-version = "2.7.0"
+version = "2.9.1"
 #version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

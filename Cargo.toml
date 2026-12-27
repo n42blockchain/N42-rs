@@ -746,10 +746,9 @@ evm2-inspectors = { path = "vendor/dependency-repairs/evm2-inspectors-1.0.0" }
 evm2 = { path = "vendor/dependency-repairs/evm2-1.0.0" }
 # TestRng trait compatibility with proptest 1.11 / rand 0.10.
 proptest-arbitrary-interop = { path = "vendor/dependency-repairs/proptest-arbitrary-interop-0.1.0" }
-pprof_util = { path = "vendor/dependency-repairs/pprof_util-0.8.2" }
+pprof_util = { path = "vendor/dependency-repairs/pprof_util-0.8.3" }
 
 # Narrow upstream dependency repairs; provenance is recorded in vendor/dependency-repairs.
-alloy-primitives_1_7_3 = { package = "alloy-primitives", path = "vendor/dependency-repairs/alloy-primitives-1.7.3" }
 aquamarine_0_6_0 = { package = "aquamarine", path = "vendor/dependency-repairs/aquamarine-0.6.0" }
 ark-ff_0_3_0 = { package = "ark-ff", path = "vendor/dependency-repairs/ark-ff-0.3.0" }
 ark-ff_0_4_2 = { package = "ark-ff", path = "vendor/dependency-repairs/ark-ff-0.4.2" }
@@ -757,9 +756,8 @@ ark-ff_0_5_0 = { package = "ark-ff", path = "vendor/dependency-repairs/ark-ff-0.
 netlink-packet-core_0_8_2 = { package = "netlink-packet-core", path = "vendor/dependency-repairs/netlink-packet-core-0.8.2" }
 parking_lot_0_11_2 = { package = "parking_lot", path = "vendor/dependency-repairs/parking_lot-0.11.2" }
 parking_lot_core_0_8_6 = { package = "parking_lot_core", path = "vendor/dependency-repairs/parking_lot_core-0.8.6" }
-revm-bytecode_43_0_0 = { package = "revm-bytecode", path = "vendor/dependency-repairs/revm-bytecode-43.0.0" }
 sled_0_34_7 = { package = "sled", path = "vendor/dependency-repairs/sled-0.34.7" }
-syn-solidity_1_7_3 = { package = "syn-solidity", path = "vendor/dependency-repairs/syn-solidity-1.7.3" }
+syn-solidity_1_8_1 = { package = "syn-solidity", path = "vendor/dependency-repairs/syn-solidity-1.8.1" }
 test-fuzz-internal_8_1_1 = { package = "test-fuzz-internal", path = "vendor/dependency-repairs/test-fuzz-internal-8.1.1" }
 tikv-jemalloc-ctl_0_6_1 = { package = "tikv-jemalloc-ctl", path = "vendor/dependency-repairs/tikv-jemalloc-ctl-0.6.1" }
 #alloy-genesis = { path = "./crates/n42/alloy-genesis" }

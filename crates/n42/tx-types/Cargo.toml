@@ -27,7 +27,7 @@ ed25519-dalek = { version = "3.0", default-features = false, features = ["fast",
 # curve version its own batch verification is built on, and the Merlin v1.0 transcript it draws
 # the coefficients from (ed25519-dalek 3.0 carries its own copy of that protocol on strobe-rs;
 # the `merlin` crate implements the same one, and it keeps rand_core 0.6 for its RNG builder).
-curve25519-dalek = { version = "5.0", default-features = false, features = ["alloc", "zeroize", "precomputed-tables"] }
+curve25519-dalek = { version = "5.1.1", default-features = false, features = ["alloc", "zeroize", "precomputed-tables"] }
 merlin = { version = "3", default-features = false }
 rand_core = { version = "0.6", default-features = false }
 sha2.workspace = true

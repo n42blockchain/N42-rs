@@ -1,21 +1,3 @@
---- alloy-primitives-1.7.3/upstream/Cargo.toml
-+++ alloy-primitives-1.7.3/patched/Cargo.toml
-@@ -302,7 +302,8 @@
- default-features = false
- 
- [dependencies.paste]
--version = "1.0"
-+package = "pastey"
-+version = "0.2.3"
- 
- [dependencies.postgres-types]
- version = "0.2.6"
-@@ -422,3 +423,5 @@
- 
- [lints.rustdoc]
- all = "warn"
-+
-+[workspace]
 --- aquamarine-0.6.0/upstream/Cargo.toml
 +++ aquamarine-0.6.0/patched/Cargo.toml
 @@ -47,8 +47,8 @@
@@ -878,24 +860,6 @@
  required-features = ["test-utils"]
 +
 +[workspace]
---- revm-bytecode-43.0.0/upstream/Cargo.toml
-+++ revm-bytecode-43.0.0/patched/Cargo.toml
-@@ -75,7 +75,8 @@
- default-features = false
- 
- [dependencies.paste]
--version = "1.0"
-+package = "pastey"
-+version = "0.2.3"
- optional = true
- 
- [dependencies.phf]
-@@ -125,3 +126,5 @@
- 
- [lints.rustdoc]
- all = "warn"
-+
-+[workspace]
 --- sled-0.34.7/upstream/Cargo.toml
 +++ sled-0.34.7/patched/Cargo.toml
 @@ -51,7 +51,8 @@
@@ -958,8 +922,8 @@
  >;
  
  /// A function that may be configured on a particular shared `Tree`
---- syn-solidity-1.7.3/upstream/Cargo.toml
-+++ syn-solidity-1.7.3/patched/Cargo.toml
+--- syn-solidity-1.8.1/upstream/Cargo.toml
++++ syn-solidity-1.8.1/patched/Cargo.toml
 @@ -57,7 +57,8 @@
  path = "src/lib.rs"
  
@@ -1009,10 +973,10 @@
  version = "0.6.0"
 +
 +[workspace]
---- pprof_util-0.8.2/upstream/Cargo.toml
-+++ pprof_util-0.8.2/patched/Cargo.toml
-@@ -55,8 +55,11 @@
- version = "0.4"
+--- pprof_util-0.8.3/upstream/Cargo.toml
++++ pprof_util-0.8.3/patched/Cargo.toml
+@@ -55,7 +55,10 @@
+ version = "0.2"
  
  [dependencies.paste]
 -version = "1.0"
@@ -1021,6 +985,5 @@
  
  [dependencies.prost]
  version = "0.14"
- features = ["no-recursion-limit"]
 +
 +[workspace]

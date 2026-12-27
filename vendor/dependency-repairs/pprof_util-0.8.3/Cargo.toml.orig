@@ -1,6 +1,6 @@
 [package]
 name = "pprof_util"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2021"
 description = "various utilities for representing and manipulating profiling data"
 publish = true
@@ -14,7 +14,7 @@ homepage = "https://crates.io/crates/pprof_util"
 flate2.workspace = true
 prost.workspace = true
 anyhow.workspace = true
-num.workspace = true
+num-traits.workspace = true
 paste.workspace = true
 backtrace = { workspace = true, optional = true }
 inferno = { workspace = true, optional = true }

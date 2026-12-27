@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.85"
 name = "syn-solidity"
-version = "1.7.3"
+version = "1.8.1"
 authors = ["Alloy Contributors"]
 build = false
 exclude = ["tests"]
@@ -67,7 +67,7 @@ version = "1.0"
 version = "1.0"
 
 [dependencies.syn]
-version = "2.0"
+version = "3.0"
 features = ["extra-traits"]
 
 [dev-dependencies.pretty_assertions]

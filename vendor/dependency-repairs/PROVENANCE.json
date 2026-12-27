@@ -1,15 +1,5 @@
 [
   {
-    "package": "alloy-primitives",
-    "version": "1.7.3",
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "upstream_manifest_sha256": "452c09018d3cd93b999cc98e7fc95a020f77b64e3e74409c4e80b52ac5da468a",
-    "path": "vendor/dependency-repairs/alloy-primitives-1.7.3",
-    "modified_files": [
-      "Cargo.toml"
-    ]
-  },
-  {
     "package": "aquamarine",
     "version": "0.6.0",
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -110,16 +100,6 @@
     ]
   },
   {
-    "package": "revm-bytecode",
-    "version": "43.0.0",
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "upstream_manifest_sha256": "f132cfa6503b6229d8804bdc2e55bfb32f17b016838df81c4ced3fb145f46e2b",
-    "path": "vendor/dependency-repairs/revm-bytecode-43.0.0",
-    "modified_files": [
-      "Cargo.toml"
-    ]
-  },
-  {
     "package": "sled",
     "version": "0.34.7",
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -133,10 +113,10 @@
   },
   {
     "package": "syn-solidity",
-    "version": "1.7.3",
+    "version": "1.8.1",
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "upstream_manifest_sha256": "565c9131b994bac4cd5ad8f03200e994ad632489574d2495ef33d47e9b04c0f1",
-    "path": "vendor/dependency-repairs/syn-solidity-1.7.3",
+    "upstream_manifest_sha256": "56d597541067c498606dd2f4ea6563663cf7e6d646cb69ad121766bf6dc7ed8c",
+    "path": "vendor/dependency-repairs/syn-solidity-1.8.1",
     "modified_files": [
       "Cargo.toml"
     ]
@@ -163,10 +143,10 @@
   },
   {
     "package": "pprof_util",
-    "version": "0.8.2",
+    "version": "0.8.3",
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "path": "vendor/dependency-repairs/pprof_util-0.8.2",
-    "upstream_manifest_sha256": "13a1016d07f70027c313177c030e81a5eae5609fce502a2b215eb7e035609fae",
+    "path": "vendor/dependency-repairs/pprof_util-0.8.3",
+    "upstream_manifest_sha256": "d833837e039a810909e301764e9101bdeac6a819fea14cb9fc702f09c62c889a",
     "modified_files": [
       "Cargo.toml"
     ]

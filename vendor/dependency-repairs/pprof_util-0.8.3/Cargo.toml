@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "pprof_util"
-version = "0.8.2"
+version = "0.8.3"
 build = false
 publish = true
 autolib = false
@@ -45,14 +45,14 @@ version = "0.3"
 optional = true
 
 [dependencies.flate2]
-version = "1.0"
+version = "1.1"
 
 [dependencies.inferno]
 version = "0.12"
 optional = true
 
-[dependencies.num]
-version = "0.4"
+[dependencies.num-traits]
+version = "0.2"
 
 [dependencies.paste]
 package = "pastey"
@@ -60,6 +60,5 @@ version = "0.2.3"
 
 [dependencies.prost]
 version = "0.14"
-features = ["no-recursion-limit"]
 
 [workspace]

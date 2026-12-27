@@ -122,8 +122,9 @@ fn main() -> eyre::Result<()> {
     files.sort();
     let mut collected = 0;
     for file in &files {
-        let cases: BTreeMap<String, serde::de::IgnoredAny> =
-            serde_json::from_slice(&std::fs::read(file)?).wrap_err_with(|| file.display().to_string())?;
+        let bytes = std::fs::read(file)?;
+        let cases: BTreeMap<String, &RawValue> =
+            serde_json::from_slice(&bytes).wrap_err_with(|| file.display().to_string())?;
         collected += cases.len();
     }
     ensure!(collected > 0, "no case in {paths:?}");

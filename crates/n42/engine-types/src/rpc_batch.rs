@@ -120,18 +120,17 @@ fn into_owned(request: Request<'_>) -> Request<'static> {
         id: request.id.into_owned(),
         method: Cow::Owned(request.method.into_owned()),
         params: request.params.map(|p| Cow::Owned(p.into_owned())),
-        extensions: request.extensions,
     }
 }
 
-/// One batch entry's answer: Some(response), or None for a notification
-/// (which gets none). A call runs on its own task once polled.
+/// One batch entry's answer: Some(response), or None for a notification or a
+/// subscription call (which get none). A call runs on its own task once polled.
 fn answer<'a, S>(
     service: S,
     entry: Result<BatchEntry<'a>, jsonrpsee::core::middleware::BatchEntryErr<'a>>,
 ) -> Pin<Box<dyn Future<Output = Option<MethodResponse>> + Send + 'a>>
 where
-    S: RpcServiceT<MethodResponse = MethodResponse, BatchResponse = MethodResponse, NotificationResponse = MethodResponse>
+    S: RpcServiceT
         + Send
         + Sync
         + 'static,
@@ -142,10 +141,14 @@ where
             let request = into_owned(request);
             // Spawned when the stream polls it, so at most the limit run.
             Box::pin(async move {
-                let task = tokio::spawn(async move { service.call(request).await });
-                Some(task.await.unwrap_or_else(|_| {
+                // Entries are joined into one response, so a streamed one is buffered.
+                let task = tokio::spawn(async move { service.call(request).await.buffer().await });
+                let response = task.await.unwrap_or_else(|_| {
                     MethodResponse::error(id, jsonrpsee::types::ErrorObject::from(jsonrpsee::types::ErrorCode::InternalError))
-                }))
+                });
+                // Accepting or rejecting a subscription already sent its response through the
+                // subscription sink.
+                (!response.is_subscription()).then_some(response)
             })
         }
         Ok(BatchEntry::Notification(n)) => Box::pin(async move {
@@ -162,21 +165,17 @@ where
 
 impl<S> RpcServiceT for ConcurrentBatch<S>
 where
-    S: RpcServiceT<MethodResponse = MethodResponse, BatchResponse = MethodResponse, NotificationResponse = MethodResponse>
+    S: RpcServiceT
         + Clone
         + Send
         + Sync
         + 'static,
 {
-    type MethodResponse = MethodResponse;
-    type NotificationResponse = MethodResponse;
-    type BatchResponse = MethodResponse;
-
-    fn call<'a>(&self, request: Request<'a>) -> impl Future<Output = Self::MethodResponse> + Send + 'a {
+    fn call<'a>(&self, request: Request<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
         self.inner.call(request)
     }
 
-    fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = Self::BatchResponse> + Send + 'a {
+    fn batch<'a>(&self, batch: Batch<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
         let service = self.clone();
         async move {
             if service.limit <= 1 {
@@ -185,7 +184,7 @@ where
             let entries: Vec<_> = batch.into_iter().map(|entry| answer(service.inner.clone(), entry)).collect();
             let mut answers = stream::iter(entries).buffered(service.limit);
             let mut builder = BatchResponseBuilder::new_with_limit(service.max_response_bytes);
-            let mut got_notification = false;
+            let mut omitted_entry = false;
             while let Some(answer) = answers.next().await {
                 match answer {
                     Some(response) => {
@@ -193,18 +192,18 @@ where
                             return too_large;
                         }
                     }
-                    None => got_notification = true,
+                    None => omitted_entry = true,
                 }
             }
-            if builder.is_empty() && got_notification {
+            if builder.is_empty() && omitted_entry {
                 MethodResponse::notification()
             } else {
-                MethodResponse::from_batch(builder.finish())
+                builder.finish()
             }
         }
     }
 
-    fn notification<'a>(&self, n: Notification<'a>) -> impl Future<Output = Self::NotificationResponse> + Send + 'a {
+    fn notification<'a>(&self, n: Notification<'a>) -> impl Future<Output = MethodResponse> + Send + 'a {
         self.inner.notification(n)
     }
 }
@@ -228,7 +227,7 @@ mod tests {
         let peak = Arc::new(AtomicUsize::new(0));
         let mut module = RpcModule::new((in_flight, peak.clone()));
         module
-            .register_async_method("sleep", |params, ctx, _| async move {
+            .register_async_method("sleep", |params, ctx| async move {
                 let n: u64 = params.one()?;
                 let now = ctx.0.fetch_add(1, Ordering::SeqCst) + 1;
                 ctx.1.fetch_max(now, Ordering::SeqCst);
@@ -238,7 +237,7 @@ mod tests {
             })
             .unwrap();
         module
-            .register_method("big", |_, _, _| Ok::<_, jsonrpsee::types::ErrorObjectOwned>("x".repeat(1000)))
+            .register_method("big", |_, _| Ok::<_, jsonrpsee::types::ErrorObjectOwned>("x".repeat(1000)))
             .unwrap();
         let server = Server::builder()
             .set_rpc_middleware(RpcServiceBuilder::new().layer(layer))

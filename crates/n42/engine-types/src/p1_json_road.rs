@@ -74,4 +74,5 @@ pub(crate) fn convert_on(
     <crate::engine_validator::N42EngineValidator<reth_chainspec::ChainSpec> as reth_engine_primitives::PayloadValidator<
         crate::engine_types::N42EngineTypes,
     >>::convert_payload_to_block(&validator, data)
+    .map(std::sync::Arc::unwrap_or_clone)
 }

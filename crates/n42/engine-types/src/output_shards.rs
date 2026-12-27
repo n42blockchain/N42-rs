@@ -58,8 +58,8 @@ use reth_storage_api::{
     StateProofProvider, StateProvider, StateProviderBox, StateRootProvider, StorageRootProvider,
 };
 use reth_trie::{
-    updates::TrieUpdates, AccountProof, ExecutionWitnessMode, HashedPostState, HashedStorage, MultiProof,
-    MultiProofTargets, StorageMultiProof, StorageProof, TrieInput,
+    updates::TrieUpdates, AccountProof, ExecutionWitnessMode, HashedPostState, HashedStorage,
+    StorageMultiProof, StorageProof, TrieInputSorted,
 };
 use reth_trie::bundle_state::{AccountRevert, BundleAccount, BundleState};
 
@@ -2657,9 +2657,8 @@ reth_storage_api::macros::delegate_impls_to_as_ref!(
     }
     StateRootProvider {
         fn state_root(&self, state: HashedPostState) -> ProviderResult<B256>;
-        fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256>;
         fn state_root_with_updates(&self, state: HashedPostState) -> ProviderResult<(B256, TrieUpdates)>;
-        fn state_root_from_nodes_with_updates(&self, input: TrieInput) -> ProviderResult<(B256, TrieUpdates)>;
+        fn state_root_from_nodes_with_updates(&self, input: TrieInputSorted) -> ProviderResult<(B256, TrieUpdates)>;
     }
     StorageRootProvider {
         fn storage_root(&self, address: Address, storage: HashedStorage) -> ProviderResult<B256>;
@@ -2667,10 +2666,9 @@ reth_storage_api::macros::delegate_impls_to_as_ref!(
         fn storage_multiproof(&self, address: Address, slots: &[B256], storage: HashedStorage) -> ProviderResult<StorageMultiProof>;
     }
     StateProofProvider {
-        fn proof(&self, input: TrieInput, address: Address, slots: &[B256]) -> ProviderResult<AccountProof>;
-        fn multiproof(&self, input: TrieInput, targets: MultiProofTargets) -> ProviderResult<MultiProof>;
+        fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof>;
         fn multiproof_v2(&self, targets: reth_trie::MultiProofTargetsV2, requires_masks: bool) -> ProviderResult<reth_trie::DecodedMultiProofV2>;
-        fn witness(&self, input: TrieInput, target: HashedPostState, mode: ExecutionWitnessMode) -> ProviderResult<Vec<Bytes>>;
+        fn witness(&self, target: HashedPostState, mode: ExecutionWitnessMode) -> ProviderResult<Vec<Bytes>>;
     }
     HashedPostStateProvider {
         fn hashed_post_state(&self, bundle_state: &BundleState) -> ProviderResult<HashedPostState>;

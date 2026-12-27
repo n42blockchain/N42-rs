@@ -35,7 +35,7 @@ use reth_storage_api::{
 };
 use reth_trie::{
     updates::TrieUpdates, AccountProof, SortedTrieData, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    LazyTrieData, MultiProof, MultiProofTargets, StorageMultiProof, StorageProof, TrieInput,
+    LazyTrieData, StorageMultiProof, StorageProof, TrieInputSorted,
 };
 use reth_trie::bundle_state::BundleState;
 
@@ -364,9 +364,8 @@ pub mod read_depth {
         }
         StateRootProvider {
             fn state_root(&self, state: HashedPostState) -> ProviderResult<B256>;
-            fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256>;
             fn state_root_with_updates(&self, state: HashedPostState) -> ProviderResult<(B256, TrieUpdates)>;
-            fn state_root_from_nodes_with_updates(&self, input: TrieInput) -> ProviderResult<(B256, TrieUpdates)>;
+            fn state_root_from_nodes_with_updates(&self, input: TrieInputSorted) -> ProviderResult<(B256, TrieUpdates)>;
         }
         StorageRootProvider {
             fn storage_root(&self, address: Address, storage: HashedStorage) -> ProviderResult<B256>;
@@ -374,10 +373,9 @@ pub mod read_depth {
             fn storage_multiproof(&self, address: Address, slots: &[B256], storage: HashedStorage) -> ProviderResult<StorageMultiProof>;
         }
         StateProofProvider {
-            fn proof(&self, input: TrieInput, address: Address, slots: &[B256]) -> ProviderResult<AccountProof>;
-            fn multiproof(&self, input: TrieInput, targets: MultiProofTargets) -> ProviderResult<MultiProof>;
+            fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof>;
             fn multiproof_v2(&self, targets: reth_trie::MultiProofTargetsV2, requires_masks: bool) -> ProviderResult<reth_trie::DecodedMultiProofV2>;
-            fn witness(&self, input: TrieInput, target: HashedPostState, mode: ExecutionWitnessMode) -> ProviderResult<Vec<Bytes>>;
+            fn witness(&self, target: HashedPostState, mode: ExecutionWitnessMode) -> ProviderResult<Vec<Bytes>>;
         }
         HashedPostStateProvider {
             fn hashed_post_state(&self, bundle_state: &BundleState) -> ProviderResult<HashedPostState>;
@@ -1907,7 +1905,7 @@ mod tests {
             if self.fatal.contains(&block) {
                 return Err(ProviderError::UnsupportedProvider);
             }
-            let flaky = self.flaky_first.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            let flaky = self.flaky_first.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
             if flaky.is_ok() || (self.missing.contains(&block) && !self.released.load(Ordering::SeqCst)) {
                 return Err(ProviderError::StateForHashNotFound(block));
             }

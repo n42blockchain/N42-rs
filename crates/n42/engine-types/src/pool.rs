@@ -135,6 +135,10 @@ impl PoolTransaction for N42PooledTransaction {
         self.encoded_length
     }
 
+    fn blob_cell_availability(&self) -> Option<&BlobCellAvailability> {
+        Self::blob_cell_availability(self)
+    }
+
     /// On an N42-native chain the pool applies no EIP-3860 initcode cap, as
     /// gov5's does not (`internal/txspool`: the 128 KiB transaction size cap
     /// only, as here): gov5's state transition exempts a native chain's
@@ -223,10 +227,6 @@ impl EthPoolTransaction for N42PooledTransaction {
         } else {
             EthBlobTransactionSidecar::None
         }
-    }
-
-    fn blob_cell_availability(&self) -> Option<&BlobCellAvailability> {
-        Self::blob_cell_availability(self)
     }
 
     fn try_into_pooled_eip4844(self, sidecar: Arc<BlobTransactionSidecarVariant>) -> Option<Recovered<Self::Pooled>> {

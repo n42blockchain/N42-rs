@@ -16,10 +16,11 @@ pub(crate) fn refused(contract: Address, logs: &[Log]) -> bool {
     }
     let receipt = n42_tx_types::Receipt { success: true, logs: logs.to_vec(), ..Default::default() };
     let context = BlockExecutionContext {
-        // Without them the decoder asks for nothing; their values are not read.
-        system_calls: Some(BlockSystemCalls { parent_hash: Default::default(), parent_beacon_block_root: None }),
+        // Their values are not read.
+        system_calls: BlockSystemCalls { parent_hash: Default::default(), parent_beacon_block_root: None },
+        ommers: None,
+        withdrawals: None,
         deposit_contract_address: Some(contract),
-        ..Default::default()
     };
     block_requests_from_receipts(evm2::SpecId::PRAGUE, context, &[receipt]).is_err()
 }

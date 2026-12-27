@@ -756,7 +756,7 @@ where
     fn convert_payload_to_block(
         &self,
         payload: ExecutionData,
-    ) -> Result<SealedBlock<Self::Block>, NewPayloadError> {
+    ) -> Result<std::sync::Arc<SealedBlock<Self::Block>>, NewPayloadError> {
         if self.profile == N42HeaderProfile::Ethereum {
             // reth's own conversion is pinned to its Ethereum envelope; this is
             // the same decode over the node's, checked against the announced hash.
@@ -767,7 +767,7 @@ where
             if sealed.hash() != expected_hash {
                 return Err(PayloadError::BlockHash { execution: sealed.hash(), consensus: expected_hash }.into());
             }
-            return Ok(sealed);
+            return Ok(std::sync::Arc::new(sealed));
         }
 
         let expected_hash = payload.block_hash();
@@ -801,7 +801,7 @@ where
             if crate::built_executions::take_sealed_enabled() && payload_transactions > 0 {
                 rayon::spawn(move || drop(payload));
             }
-            return Ok(block);
+            return Ok(std::sync::Arc::new(block));
         }
         let started = std::time::Instant::now();
         let tx_count = payload.payload.as_v1().transactions.len();
@@ -988,7 +988,7 @@ where
             }
             .into());
         }
-        Ok(sealed)
+        Ok(std::sync::Arc::new(sealed))
     }
 }
 
@@ -1233,6 +1233,7 @@ mod tests {
         <N42EngineValidator<ChainSpec> as PayloadValidator<EthEngineTypes>>::convert_payload_to_block(
             validator, payload,
         )
+        .map(std::sync::Arc::unwrap_or_clone)
     }
 
     /// Where a full block's conversion goes: 163,000 transfers through

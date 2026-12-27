@@ -294,7 +294,6 @@ fn create_over_cap<T: EvmTypes>(host: &mut Evm<'_, T>, envelope: &T::Tx, tx: &Cr
             gas_limit: tx.gas_limit,
             floor_gas,
             initial_state_gas,
-            state_refund: 0,
             result,
         },
     )

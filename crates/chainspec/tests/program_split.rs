@@ -43,3 +43,26 @@ fn the_ethereum_networks_carry_their_blob_schedule() {
         assert_eq!(max, [15, 21], "{}", spec.chain);
     }
 }
+
+/// Ethereum's rule on request contracts is on in the Ethereum programs only.
+#[test]
+fn only_the_ethereum_programs_enforce_the_request_contracts() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let mut dirs: Vec<_> = ["bin", "crates", "vendor"].map(|dir| root.join(dir)).into();
+    let mut callers = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for path in std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()) {
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") &&
+                std::fs::read_to_string(&path).unwrap().contains("enforce_request_contracts()")
+            {
+                callers.push(path.strip_prefix(&root).unwrap().to_str().unwrap().to_string());
+            }
+        }
+    }
+    callers.sort();
+    let definition = "vendor/dependency-repairs/evm2-1.0.0/src/block/ethereum/execution.rs";
+    let this = "crates/chainspec/tests/program_split.rs";
+    assert_eq!(callers, ["bin/reth/src/main.rs", this, "crates/n42/ef-tests/src/main.rs", definition]);
+}

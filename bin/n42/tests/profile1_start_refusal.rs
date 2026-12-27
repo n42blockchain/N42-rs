@@ -96,3 +96,17 @@ fn the_node_refuses_a_datadir_whose_import_did_not_end_well() {
         assert_eq!(written, 0, "{file}: a genesis was written");
     }
 }
+
+/// Moving the head back on a forkchoice update belongs to the `reth` program: refused on every chain.
+#[test]
+fn node_refuses_the_flag_that_moves_the_head_back() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let datadir = dir.path().join("datadir");
+    let devnet = concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/chainspec/res/genesis/n42_devnet.json");
+    for chain in [devnet, genesis().to_str().expect("utf-8")] {
+        let flag = "--engine.allow-unwind-canonical-header";
+        let (ok, stderr) = run(&["node", "--chain", chain, "--datadir", datadir.to_str().expect("utf-8"), flag], &[]);
+        assert!(!ok && stderr.contains(flag), "{chain}: {stderr}");
+        assert!(!datadir.exists(), "{chain}: created the datadir");
+    }
+}

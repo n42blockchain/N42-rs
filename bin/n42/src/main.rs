@@ -258,6 +258,12 @@ fn main() {
             std::process::exit(2);
         }
     }
+    if let n42::cli::Commands::Node(node) = &cli.command
+        && node.engine.allow_unwind_canonical_header
+    {
+        eprintln!("error: --engine.allow-unwind-canonical-header is only for the `reth` program");
+        std::process::exit(2);
+    }
     // `init` on a profile-1 chain writes the genesis as the node stores it:
     // reth's `init` runs on Ethereum's node types, whose header has no
     // element 24, so the stored genesis would lack the zero

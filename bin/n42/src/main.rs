@@ -248,6 +248,8 @@ fn main() {
             | n42::cli::Commands::Import(_)
             | n42::cli::Commands::ImportEra(_)
             | n42::cli::Commands::Download(_)
+            | n42::cli::Commands::Stage(_)
+            | n42::cli::Commands::Prune(_)
     ) && let Some(spec) = cli.command.chain_spec()
         && reth_chainspec::qmdb::is_ethereum_network(spec)
     {

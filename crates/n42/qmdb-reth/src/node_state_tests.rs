@@ -2713,7 +2713,7 @@ fn submit_on_pool_by_position(
 /// tree. Both roots must finish; a wedge fails the test on its own timeout.
 #[test]
 fn a_sibling_root_through_compute_operations_on_pool_never_waits_under_the_lease() {
-    let (state, _view, genesis) = switched("sibling-on-apply-pool", true, false);
+    let (state, _view, genesis) = switched("sibling-through-compute-operations", true, false);
     let pool: &'static rayon::ThreadPool =
         Box::leak(Box::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool")));
     let (done, finished) = std::sync::mpsc::channel();

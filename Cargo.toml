@@ -1,7 +1,7 @@
 [workspace.package]
 version = "2.1.5"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 homepage = "https://github.com/n42blockchain/N42-rs"
 repository = "https://github.com/n42blockchain/N42-rs"
@@ -9,7 +9,7 @@ exclude = [".github/"]
 
 [workspace]
 members = [
-    "vendor/dependency-repairs/reth-nippy-jar-2.11.0",
+    "vendor/dependency-repairs/reth-nippy-jar-2.12.1",
     "crates/n42/dependency-compat-tests",
     "bin/n42/",
     "crates/n42/primitives/",
@@ -271,133 +271,135 @@ n42-ef-tests = {path="crates/n42/ef-tests"}
 
 blst = "0.3.17"
 
-reth = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 # Removed from workspace.dependencies: unused here, and all of these are gone
 # from reth 2.4.1 (the optimism crates moved to op-reth; the rest deleted).
 # Dropping them shrinks the upgrade surface. See docs/RETH_2_4_1_UPGRADE.md.
-reth-basic-payload-builder = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-#reth-beacon-consensus = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-chain-state = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-chainspec = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-alloy-node-bindings = { version = "2.5.0", default-features = false }
+reth-basic-payload-builder = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+#reth-beacon-consensus = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-chain-state = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-chainspec = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+alloy-node-bindings = { version = "2.7.0", default-features = false }
 libc = "0.2"
 quanta = "0.12"
-reth-storage-overlay = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-cli = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-cli-commands = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-cli-runner = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-cli-util = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-codecs = { version = "0.8.2", default-features = false }
-reth-codecs-derive = "0.8.2"
-reth-config = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-consensus = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-consensus-common = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-consensus-debug-client = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-db = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0", default-features = false }
-reth-db-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-db-common = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-db-models = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-discv4 = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-discv5 = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-dns-discovery = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-downloaders = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-e2e-test-utils = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-ecies = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-engine-local = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-engine-primitives = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-engine-tree = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-storage-overlay = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-cli = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-cli-commands = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-cli-runner = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-cli-util = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-codecs = { version = "0.9.0", default-features = false }
+reth-codecs-derive = "0.9.0"
+reth-concurrency = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1", default-features = false }
+reth-node-version-build = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-config = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-consensus = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-consensus-common = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-consensus-debug-client = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-db = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1", default-features = false }
+reth-db-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-db-common = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-db-models = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-discv4 = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-discv5 = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-dns-discovery = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-downloaders = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-e2e-test-utils = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-ecies = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-engine-local = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-engine-primitives = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-engine-tree = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 # reth-engine-service: removed upstream in reth 2.x
-reth-engine-util = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-errors = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-eth-wire = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-eth-wire-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-ethereum-cli = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-ethereum-consensus = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-ethereum-engine-primitives = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-ethereum-forks = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-ethereum-payload-builder = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-etl = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-evm = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-execution-errors = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-execution-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-exex = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-exex-test-utils = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-exex-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-fs-util = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-lru = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-invalid-block-hooks = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-ipc = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-libmdbx = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-mdbx-sys = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-metrics = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-net-banlist = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-net-nat = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-network = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-network-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-snap-sync = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-network-p2p = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-network-peers = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0", default-features = false }
-reth-network-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-nippy-jar = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-node-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-node-builder = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-node-core = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-node-ethereum = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-node-ethstats = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-node-events = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-node-metrics = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-node-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-payload-builder = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-payload-primitives = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-payload-builder-primitives = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-payload-validator = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-engine-util = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-errors = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-eth-wire = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-eth-wire-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-ethereum-cli = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-ethereum-consensus = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-ethereum-engine-primitives = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-ethereum-forks = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-ethereum-payload-builder = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-etl = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-evm = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-execution-errors = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-execution-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-exex = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-exex-test-utils = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-exex-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-fs-util = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-lru = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-invalid-block-hooks = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-ipc = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-libmdbx = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-mdbx-sys = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-metrics = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-net-banlist = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-net-nat = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-network = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-network-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-snap-sync = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-network-p2p = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-network-peers = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1", default-features = false }
+reth-network-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-nippy-jar = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-node-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-node-builder = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-node-core = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-node-ethereum = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-node-ethstats = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-node-events = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-node-metrics = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-node-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-payload-builder = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-payload-primitives = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-payload-builder-primitives = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-payload-validator = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 # reth-primitives was deprecated upstream and is deleted in reth 2.4.1 (#23220).
 # Its contents live in reth-ethereum-primitives + reth-primitives-traits.
 # moved out of the reth repo into reth-core, consumed from crates.io (reth #23210)
-reth-primitives-traits = { version = "0.8.2", default-features = false }
-reth-provider = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-prune = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-prune-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-rpc = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-rpc-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-rpc-builder = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-rpc-engine-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-rpc-eth-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-rpc-eth-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0", default-features = false }
-reth-rpc-layer = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-rpc-server-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-primitives-traits = { version = "0.9.0", default-features = false }
+reth-provider = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-prune = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-prune-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-rpc = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-rpc-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-rpc-builder = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-rpc-engine-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-rpc-eth-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-rpc-eth-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1", default-features = false }
+reth-rpc-layer = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-rpc-server-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 # reth-rpc-types-compat (renamed reth-rpc-convert upstream, reth #17013) was
 # dropped in the v2.9.0 port: it carried no N42 delta and only re-exported
 # alloy-evm's revm-era RPC env types; consumers use reth-rpc-convert.
-reth-rpc-convert = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-stages = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-stages-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-stages-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-static-file = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-static-file-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-storage-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-storage-errors = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-tasks = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-testing-utils = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-tokio-util = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-tracing = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-tracing-otlp = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-trie = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-trie-common = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-trie-db = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-trie-parallel = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-trie-sparse = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-rpc-convert = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-stages = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-stages-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-stages-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-static-file = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-static-file-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-storage-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-storage-errors = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-tasks = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-testing-utils = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-tokio-util = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-tracing = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-tracing-otlp = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-trie = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-trie-common = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-trie-db = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-trie-parallel = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-trie-sparse = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 
-reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
-reth-ress-provider = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+reth-ress-provider = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 
 # revm
-# evm2 replaces revm in reth v2.9.0 (pinned by git rev, as upstream does).
-evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false }
-evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false }
-evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false }
+# evm2 replaces revm in reth v2.9.0 (crates.io 1.0.0 since v2.12.0).
+evm2 = { version = "1.0.0", default-features = false }
+evm2-inspectors = { version = "1.0.0", default-features = false }
+evm2-jit = { version = "1.0.0", default-features = false }
 # N42: the N42 EVM layer runs on evm2 since the reth v2.9.0 port (2026-11-06); Cargo.lock holds no revm or
 # alloy-evm package. These entries are unused leftovers, removed by docs/EVM2_PORT_PLAN.md S3.
 revm = { version = "43.0.3", default-features = false }
@@ -422,32 +424,32 @@ alloy-sol-types = { version = "1.6.1", default-features = false }
 alloy-trie = { version = "0.9.9", default-features = false }
 
 alloy-eip7928 = { version = "0.4.10", default-features = false, features = ["rlp"] }
-alloy-hardforks = "0.4.11"
+alloy-hardforks = "0.4.12"
 
-alloy-consensus = { version = "2.5.0", default-features = false }
-alloy-contract = { version = "2.5.0", default-features = false }
-alloy-eips = { version = "2.5.0", default-features = false }
-alloy-genesis = { version = "2.5.0", default-features = false }
-alloy-json-rpc = { version = "2.5.0", default-features = false }
-alloy-network = { version = "2.5.0", default-features = false }
+alloy-consensus = { version = "2.7.0", default-features = false }
+alloy-contract = { version = "2.7.0", default-features = false }
+alloy-eips = { version = "2.7.0", default-features = false }
+alloy-genesis = { version = "2.7.0", default-features = false }
+alloy-json-rpc = { version = "2.7.0", default-features = false }
+alloy-network = { version = "2.7.0", default-features = false }
 alloy-network-primitives = { version = "2.3.0", default-features = false }
-alloy-provider = { version = "2.5.0", features = ["reqwest"], default-features = false }
+alloy-provider = { version = "2.7.0", features = ["reqwest"], default-features = false }
 alloy-pubsub = { version = "2.3.0", default-features = false }
-alloy-rpc-client = { version = "2.5.0", default-features = false }
-alloy-rpc-types = { version = "2.5.0", features = ["eth"], default-features = false }
-alloy-rpc-types-admin = { version = "2.5.0", default-features = false }
-alloy-rpc-types-anvil = { version = "2.5.0", default-features = false }
-alloy-rpc-types-beacon = { version = "2.5.0", default-features = false }
-alloy-rpc-types-debug = { version = "2.5.0", default-features = false }
-alloy-rpc-types-engine = { version = "2.5.0", default-features = false }
-alloy-rpc-types-eth = { version = "2.5.0", default-features = false }
-alloy-rpc-types-mev = { version = "2.5.0", default-features = false }
-alloy-rpc-types-trace = { version = "2.5.0", default-features = false }
-alloy-rpc-types-txpool = { version = "2.5.0", default-features = false }
-alloy-serde = { version = "2.5.0", default-features = false }
-alloy-signer = { version = "2.5.0", default-features = false }
-alloy-signer-local = { version = "2.5.0", default-features = false }
-alloy-transport = { version = "2.5.0" }
+alloy-rpc-client = { version = "2.7.0", default-features = false }
+alloy-rpc-types = { version = "2.7.0", features = ["eth"], default-features = false }
+alloy-rpc-types-admin = { version = "2.7.0", default-features = false }
+alloy-rpc-types-anvil = { version = "2.7.0", default-features = false }
+alloy-rpc-types-beacon = { version = "2.7.0", default-features = false }
+alloy-rpc-types-debug = { version = "2.7.0", default-features = false }
+alloy-rpc-types-engine = { version = "2.7.0", default-features = false }
+alloy-rpc-types-eth = { version = "2.7.0", default-features = false }
+alloy-rpc-types-mev = { version = "2.7.0", default-features = false }
+alloy-rpc-types-trace = { version = "2.7.0", default-features = false }
+alloy-rpc-types-txpool = { version = "2.7.0", default-features = false }
+alloy-serde = { version = "2.7.0", default-features = false }
+alloy-signer = { version = "2.7.0", default-features = false }
+alloy-signer-local = { version = "2.7.0", default-features = false }
+alloy-transport = { version = "2.7.0" }
 alloy-transport-http = { version = "2.3.0", features = ["reqwest-rustls-tls"], default-features = false }
 alloy-transport-ipc = { version = "2.3.0", default-features = false }
 alloy-transport-ws = { version = "2.3.0", default-features = false }
@@ -486,8 +488,6 @@ dyn-clone = "1.0.17"
 eyre = "0.6"
 fdlimit = "0.3.0"
 generic-array = "0.14"
-humantime = "2.1"
-humantime-serde = "1.1"
 ipnet = "2.11"
 itertools = { version = "0.14", default-features = false }
 linked_hash_set = "0.1"
@@ -513,11 +513,11 @@ strum_macros = "0.27"
 syn = "2.0"
 thiserror = { version = "2.0.20", default-features = false }
 derive-where = { version = "1.6", default-features = false }
-smolgen = "0.1.1"
+smolgen = "0.1.2"
 tar = "0.4.46"
 tracing = { version = "0.1.0", default-features = false }
 tracing-appender = "0.2.5"
-url = { version = "2.3", default-features = false }
+url = { version = "2.5.9", default-features = false }
 zstd = "0.14.3"
 byteorder = "1"
 mini-moka = "0.10"
@@ -536,7 +536,7 @@ proc-macro2 = "1.0"
 quote = "1.0"
 
 # tokio
-tokio = { version = "1.52.3", default-features = false }
+tokio = { version = "1.53.3", default-features = false }
 tokio-stream = "0.1.11"
 tokio-util = { version = "0.7.11", features = ["codec"] }
 
@@ -559,11 +559,16 @@ discv5 = { version = "0.12", default-features = false }
 if-addrs = "0.14"
 
 # rpc
-jsonrpsee = "0.26.0"
-jsonrpsee-core = "0.26.0"
-jsonrpsee-server = "0.26.0"
-jsonrpsee-http-client = "0.26.0"
-jsonrpsee-types = "0.26.0"
+jsonrpsee = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+jsonrpsee-core = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+jsonrpsee-server = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+jsonrpsee-proc-macros = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
+# reth v2.12.0 carries its own server-only jsonrpsee; clients come from the published crate.
+# (Not the `jsonrpsee` facade: the rpc macro finds its crate by package name.)
+jsonrpsee-client-core = { package = "jsonrpsee-core", version = "0.26.0", features = ["client"] }
+jsonrpsee-http-client = { version = "0.26.0" }
+jsonrpsee-ws-client = { version = "0.26.0" }
+jsonrpsee-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 
 # http
 http = "1.0"
@@ -635,7 +640,7 @@ hickory-resolver = "0.26.3"
 hmac = "0.12.1"
 human_bytes = "0.4.1"
 indexmap = "2"
-interprocess = "2.4.2"
+interprocess = "2.4.8"
 lz4_flex = { version = "0.12", default-features = false }
 memmap2 = "0.9.11"
 mev-share-sse = { version = "0.5.0", default-features = false }
@@ -647,9 +652,11 @@ pretty_assertions = "1.4"
 ratatui = { version = "0.30", default-features = false }
 ringbuffer = "0.16.0"
 rmp-serde = "1.3"
+log = "0.4"
+jiff = { version = "0.2.37", default-features = false, features = ["std"] }
+rpds = "1.2"
 roaring = "0.11.4"
 rocksdb = { version = "0.24", default-features = false, features = ["lz4", "zstd", "bindgen-runtime"] }
-rolling-file = "0.2.0"
 sha3 = "0.10.5"
 snap = "1.1.1"
 libp2p = { version = "0.57", default-features = false }
@@ -675,8 +682,8 @@ tree_hash_derive = "0.12"
 # upstream after that tag. N42 capability lives in this repo now; see
 # docs/RETH_FORK_REDUCTION.md.
 [patch.'https://github.com/paradigmxyz/reth.git']
-reth-nippy-jar = { path = "vendor/dependency-repairs/reth-nippy-jar-2.11.0" }
-reth-transaction-pool = { path = "vendor/dependency-repairs/reth-transaction-pool-2.11.0" }
+reth-nippy-jar = { path = "vendor/dependency-repairs/reth-nippy-jar-2.12.1" }
+reth-transaction-pool = { path = "vendor/dependency-repairs/reth-transaction-pool-2.12.1" }
 reth = { path = "bin/reth" }
 # reth-evm-ethereum is NOT forked any more: the vendored copy was byte-identical
 # to upstream v1.11.0 in both src/ and Cargo.toml (the only difference was a
@@ -721,34 +728,14 @@ reth-network-peers = { path = "crates/net/peers"}
 # switch that builds the canonical-state notification without cloning execution outcomes.
 reth-chain-state = { path = "crates/chain-state" }
 
-[patch."https://github.com/alloy-rs/evm2"]
-# Fee-disabled traceCall must retain the Geth beneficiary prestate
-# (vendor/dependency-repairs/evm2-inspectors-0.1.0/N42-PROVENANCE.md).
-evm2-inspectors = { path = "vendor/dependency-repairs/evm2-inspectors-0.1.0" }
-# evm2 is the vendored copy of rev 66687c18 with one repair, the same as n42-26's: the embedder
-# can turn off the EIP-8282 builder-request calls, which N42 native chains never make
-# (vendor/dependency-repairs/evm2-66687c18/N42-PROVENANCE.md, docs/EVM2_PORT_PLAN.md S1).
-# As in reth v2.10.0 / v2.11.0, the patch also folds reth-core's older evm2 pin (rev f93318f1)
-# into the same copy, so reth-trie-common's `Account: From<&AccountInfo>` names the right one.
-evm2 = { path = "vendor/dependency-repairs/evm2-66687c18" }
-# The vendored evm2 names evm2-macros by the alloy-rs URL; evm2-jit and evm2-macros are patched
-# through the pre-transfer URL (which redirects to alloy-rs/evm2) because Cargo rejects a patch
-# from the same source, so the graph keeps one copy of each.
-evm2-jit = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
-evm2-macros = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
-
-[patch."https://github.com/DaniPopes/evm2"]
-# evm2-jit's workspace siblings name evm2 by their own (pre-transfer) source; point them at the
-# vendored copy too, so the lock carries a single evm2.
-evm2 = { path = "vendor/dependency-repairs/evm2-66687c18" }
-
 [patch.crates-io]
-# reth-core at the revision reth v2.9.0 through v2.11.0 patch in (its crates.io 0.8.2 predates evm2).
-reth-codecs = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
-reth-codecs-derive = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
-reth-primitives-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
-reth-rpc-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
-reth-zstd-compressors = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+# Fee-disabled traceCall must retain the Geth beneficiary prestate
+# (vendor/dependency-repairs/evm2-inspectors-1.0.0/N42-PROVENANCE.md).
+evm2-inspectors = { path = "vendor/dependency-repairs/evm2-inspectors-1.0.0" }
+# evm2 1.0.0 with two repairs: the embedder can turn off the EIP-8282 builder-request calls,
+# which N42 native chains never make, and an overflowing up-front cost is an invalid transaction
+# (vendor/dependency-repairs/evm2-1.0.0/N42-PROVENANCE.md, docs/EVM2_PORT_PLAN.md S1).
+evm2 = { path = "vendor/dependency-repairs/evm2-1.0.0" }
 # TestRng trait compatibility with proptest 1.11 / rand 0.10.
 proptest-arbitrary-interop = { path = "vendor/dependency-repairs/proptest-arbitrary-interop-0.1.0" }
 pprof_util = { path = "vendor/dependency-repairs/pprof_util-0.8.2" }

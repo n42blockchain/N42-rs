@@ -309,12 +309,13 @@ fn a_described_foreign_block_counts_the_transactions_it_describes() {
 #[test]
 fn the_intrinsic_gas_spec_follows_the_latest_active_fork() {
     let spec = &*reth_chainspec::MAINNET;
-    // Mainnet's activation times: Shanghai, Cancun, Prague, Osaka.
+    // Mainnet's activation times: Shanghai, Cancun, Prague, Osaka, Amsterdam.
     assert_eq!(spec_for_intrinsic_gas(spec, 0), SpecId::LONDON);
     assert_eq!(spec_for_intrinsic_gas(spec, 1_681_338_455), SpecId::SHANGHAI);
     assert_eq!(spec_for_intrinsic_gas(spec, 1_710_338_135), SpecId::CANCUN);
     assert_eq!(spec_for_intrinsic_gas(spec, 1_746_612_311), SpecId::PRAGUE);
-    assert_eq!(spec_for_intrinsic_gas(spec, u64::MAX), SpecId::OSAKA);
+    assert_eq!(spec_for_intrinsic_gas(spec, 1_800_974_422), SpecId::OSAKA);
+    assert_eq!(spec_for_intrinsic_gas(spec, u64::MAX), SpecId::AMSTERDAM);
 }
 
 // --- the timed check -------------------------------------------------------------

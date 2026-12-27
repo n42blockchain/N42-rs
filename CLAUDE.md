@@ -29,12 +29,16 @@ cargo test -p n42-testing test_single_signer__no_votes_cast -- --nocapture
 cargo test -p n42-clique --lib integration_tests::                # APoS unit/integration tests
 ```
 
-Ethereum Foundation spec tests (`crates/n42/ef-tests`) are `#[ignore]`d by default and need fixtures:
+Ethereum's execution-spec tests run through reth's and evm2's own runners on the vendored crates
+(`crates/n42/ef-tests`; needs the fixtures, ends with 1 if a collected case has no passing result):
 
 ```bash
-EF_TESTS_PATH=/path/to/execution-spec-tests/fixtures \
-  cargo test -p n42-ef-tests --test blockchain_tests -- --ignored
+cargo build --release -p n42-ef-tests
+target/release/n42-ef-tests state|transactions|blocks|engine results.json <fixtures>/state_tests
 ```
+
+`cargo build --release -p reth` builds the Ethereum program: reth's node on the vendored crates. It
+refuses N42's chains, as `n42` refuses Ethereum's public networks.
 
 The MobileAnchor gate end to end (the `n42` binary plus four `h2_validator`s on
 `n42_devnet_mobileanchor.json`, JSON Engine API between them; `#[ignore]`d, needs

@@ -39,7 +39,7 @@ fn repo() -> PathBuf {
 
 fn profile_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("test binary path");
-    exe.parent().and_then(Path::parent).expect("target profile directory").to_path_buf()
+    exe.ancestors().find(|dir| dir.join("examples").is_dir()).expect("target profile directory").to_path_buf()
 }
 
 fn n42() -> PathBuf {

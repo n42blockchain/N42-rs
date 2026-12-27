@@ -21,10 +21,9 @@ fn repo() -> PathBuf {
 /// then a missing or an older one ends the test.
 fn binary() -> PathBuf {
     const BUILD: &str = "build it first, with this profile: cargo build -p n42-h2-node --example h2_validator";
-    let mut dir = std::env::current_exe().expect("this test");
-    dir.pop();
-    dir.pop();
-    let binary = dir.join("examples/h2_validator");
+    let test = std::env::current_exe().expect("this test");
+    let binary = test.ancestors().map(|dir| dir.join("examples/h2_validator")).find(|binary| binary.exists());
+    let binary = binary.unwrap_or_else(|| panic!("no h2_validator above {}; {BUILD}", test.display()));
     let written = |path: &Path| path.metadata().and_then(|meta| meta.modified());
     let built = written(&binary).unwrap_or_else(|err| panic!("{}: {err}; {BUILD}", binary.display()));
     // Cargo's list of what it was built from, a space in a path escaped.

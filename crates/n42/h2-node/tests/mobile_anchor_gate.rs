@@ -47,10 +47,10 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 
-/// `<target>/<profile>`: the test binary lives in its `deps/`.
+/// `<target>/<profile>`: the test binary lives in a directory of its own in it.
 fn profile_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("test binary path");
-    exe.parent().and_then(Path::parent).expect("target profile directory").to_path_buf()
+    exe.ancestors().find(|dir| dir.join("examples").is_dir()).expect("target profile directory").to_path_buf()
 }
 
 fn free_port() -> u16 {

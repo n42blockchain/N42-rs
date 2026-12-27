@@ -16,6 +16,7 @@ use reth::cli::Cli;
 use reth_chainspec::ChainSpec;
 use reth_cli::chainspec::ChainSpecParser;
 use reth_ethereum_cli::chainspec::EthereumChainSpecParser;
+use reth_node_core::args::DefaultEngineValues;
 use reth_node_ethereum::{snap::EthereumBackfill, EthereumNode};
 use std::sync::Arc;
 use tracing::info;
@@ -70,6 +71,13 @@ fn main() {
     if std::env::var_os("RUST_BACKTRACE").is_none() {
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
     }
+
+    // N42: a forkchoice update to an older block of the canonical chain moves the head back to it,
+    // as the execution APIs ask; upstream answers VALID and leaves the head where it is.
+    DefaultEngineValues::default()
+        .with_allow_unwind_canonical_header(true)
+        .try_init()
+        .expect("engine defaults are set once, before the arguments are read");
 
     if let Err(err) = Cli::<EthereumOnlyChainSpecParser>::parse().run(async move |builder, _| {
         info!(target: "reth::cli", "Launching node");

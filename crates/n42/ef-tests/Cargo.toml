@@ -19,7 +19,8 @@ reth-evm-ethereum.workspace = true
 reth-primitives-traits.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-transaction-pool.workspace = true
-# evm2's state tests, on the vendored evm2
+# evm2 and its state tests, on the vendored evm2
+evm2.workspace = true
 evm2-eest.workspace = true
 
 alloy-consensus.workspace = true

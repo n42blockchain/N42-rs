@@ -1,11 +1,12 @@
 // Copyright (c) 2017-2025 N42 Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `n42-ef-tests state|transactions|blocks|engine <results.json> <fixture file or directory>...`: Ethereum's
+//! `n42-ef-tests [--exceptions <file>] state|transactions|blocks|engine <results.json> <path>...`: Ethereum's
 //! execution-spec tests through the runners of evm2 (state) and reth, transactions
 //! as `eth_sendRawTransaction` takes them, on the crates of this workspace.
 //!
-//! Ends with 1 if a case failed, a file could not be read or a collected case has no result.
+//! Ends with 1 if a case failed that the exceptions (full names, one a line) do not name, a named one
+//! passed, a file could not be read or a collected case has no result.
 
 use alloy_consensus::Transaction;
 use alloy_eips::Decodable2718;
@@ -35,7 +36,7 @@ use reth_transaction_pool::{
 };
 use serde_json::value::RawValue;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -113,8 +114,15 @@ fn run_transaction_tests(files: &[PathBuf], on_result: &(dyn Fn(Result<FixtureRe
 }
 
 fn main() -> eyre::Result<()> {
+    evm2::block::ethereum::execution::enforce_request_contracts();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [kind, out, paths @ ..] = args.as_slice() else { bail!("state|transactions|blocks|engine <results.json> <path>...") };
+    let (exceptions, args) = match args.as_slice() {
+        [flag, file, rest @ ..] if flag == "--exceptions" => (std::fs::read_to_string(file)?, rest),
+        rest => (String::new(), rest),
+    };
+    let [kind, out, paths @ ..] = args else {
+        bail!("[--exceptions <file>] state|transactions|blocks|engine <results.json> <path>...")
+    };
     let mut files = Vec::new();
     for path in paths {
         files.extend(find_all_files_with_extension(Path::new(path), ".json")?);
@@ -153,9 +161,18 @@ fn main() -> eyre::Result<()> {
 
     let (results, unread) = (results.into_inner()?, unread.into_inner()?);
     std::fs::write(out, serde_json::to_vec(&results)?)?;
-    let passed = results.iter().filter(|result| result.pass).count();
-    let failed = results.len() - passed;
-    println!("collected {collected}, passed {passed}, failed {failed}, without a result {}", collected - results.len());
-    ensure!(passed == collected && unread.is_empty(), "not all passed; unread: {unread:?}");
+    let known: BTreeSet<&str> = exceptions.lines().filter(|name| !name.starts_with('#')).collect();
+    let (passed, failed): (Vec<_>, Vec<_>) = results.iter().partition(|result| result.pass);
+    let (named, unnamed): (Vec<_>, Vec<_>) = failed.into_iter().partition(|result| known.contains(&*result.name));
+    let revived: Vec<_> = passed.iter().map(|result| &*result.name).filter(|name| known.contains(name)).collect();
+    println!(
+        "collected {collected}, passed {}, failed {} and {} named exceptions, without a result {}",
+        passed.len(),
+        unnamed.len(),
+        named.len(),
+        collected - results.len()
+    );
+    ensure!(revived.is_empty(), "named exceptions that pass: {revived:?}");
+    ensure!(unnamed.is_empty() && results.len() == collected && unread.is_empty(), "not all passed; unread: {unread:?}");
     Ok(())
 }

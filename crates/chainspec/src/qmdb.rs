@@ -189,6 +189,24 @@ pub fn is_n42_native(genesis: &Genesis) -> bool {
     matches!(consensus.as_deref(), Some("hotstuff" | "apos")) || fields.contains_key("hotstuff") || fields.contains_key("apos")
 }
 
+/// Whether the chain is one of N42's, which the Ethereum program (`bin/reth`) refuses: a native or
+/// QMDB genesis, or one of the two legacy chain ids.
+pub fn is_n42_chain(spec: &crate::ChainSpec) -> bool {
+    use crate::spec::{N42_DEVNET_CHAINID, N42_TESTNET_CHAINID};
+    is_n42_native(&spec.genesis) ||
+        state_scheme(&spec.genesis) == StateScheme::Qmdb ||
+        [N42_TESTNET_CHAINID, N42_DEVNET_CHAINID].contains(&spec.chain.id())
+}
+
+/// Whether the chain is one of Ethereum's public networks, which the N42 node refuses.
+pub fn is_ethereum_network(spec: &crate::ChainSpec) -> bool {
+    use alloy_consensus::constants::{
+        HOLESKY_GENESIS_HASH, HOODI_GENESIS_HASH, MAINNET_GENESIS_HASH, SEPOLIA_GENESIS_HASH,
+    };
+    [MAINNET_GENESIS_HASH, SEPOLIA_GENESIS_HASH, HOLESKY_GENESIS_HASH, HOODI_GENESIS_HASH]
+        .contains(&spec.genesis_header.hash())
+}
+
 /// Whether a block with `timestamp` executes under the Amsterdam rules
 /// (revm's `SpecId::AMSTERDAM`) although reth's own Amsterdam hardfork is not
 /// scheduled: an N42-native chain past gov5's `glamsterdamTime`. gov5 runs

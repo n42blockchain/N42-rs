@@ -78,7 +78,7 @@ members = [
     "crates/n42/engine-primitives",
     "crates/n42/consensus-client",
     "crates/n42/mobile-sdk",
-#    "bin/reth/",
+    "bin/reth/",
 ]
 default-members = ["bin/n42"]
 exclude = ["book/sources", "book/cli", "ddn"]

@@ -13,9 +13,33 @@ static MALLOC_CONF: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:19\0";
 
 use clap::Parser;
 use reth::cli::Cli;
+use reth_chainspec::ChainSpec;
+use reth_cli::chainspec::ChainSpecParser;
 use reth_ethereum_cli::chainspec::EthereumChainSpecParser;
 use reth_node_ethereum::{snap::EthereumBackfill, EthereumNode};
+use std::sync::Arc;
 use tracing::info;
+
+/// N42: this is the Ethereum program. Its `--chain` refuses N42's chains, so that no command of it
+/// opens or creates a directory for one; the `n42` program runs those.
+#[derive(Debug, Clone, Default)]
+struct EthereumOnlyChainSpecParser;
+
+impl ChainSpecParser for EthereumOnlyChainSpecParser {
+    type ChainSpec = ChainSpec;
+
+    const SUPPORTED_CHAINS: &'static [&'static str] = EthereumChainSpecParser::SUPPORTED_CHAINS;
+
+    fn parse(s: &str) -> eyre::Result<Arc<ChainSpec>> {
+        let spec = EthereumChainSpecParser::parse(s)?;
+        eyre::ensure!(
+            !reth_chainspec::qmdb::is_n42_chain(&spec),
+            "chain {} is an N42 chain; run it with the `n42` program",
+            spec.chain
+        );
+        Ok(spec)
+    }
+}
 
 fn main() {
     // Ethereum does not use account extensions, so refuse to run a binary that was built with
@@ -47,7 +71,7 @@ fn main() {
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
     }
 
-    if let Err(err) = Cli::<EthereumChainSpecParser>::parse().run(async move |builder, _| {
+    if let Err(err) = Cli::<EthereumOnlyChainSpecParser>::parse().run(async move |builder, _| {
         info!(target: "reth::cli", "Launching node");
         let backfill = EthereumBackfill::new(builder.config());
         let handle = builder

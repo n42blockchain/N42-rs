@@ -248,10 +248,15 @@ fn main() {
         cli.command,
         n42::cli::Commands::Init(_) | n42::cli::Commands::InitState(_) | n42::cli::Commands::Node(_)
     ) && let Some(spec) = cli.command.chain_spec()
-        && let Err(err) = n42_qmdb_reth::profile1_digest::check_genesis_config_digest(&spec.genesis)
     {
-        eprintln!("error: profile-1 genesis refused: {err}");
-        std::process::exit(2);
+        if reth_chainspec::qmdb::is_ethereum_network(spec) {
+            eprintln!("error: chain {} is an Ethereum network; run it with the `reth` program", spec.chain);
+            std::process::exit(2);
+        }
+        if let Err(err) = n42_qmdb_reth::profile1_digest::check_genesis_config_digest(&spec.genesis) {
+            eprintln!("error: profile-1 genesis refused: {err}");
+            std::process::exit(2);
+        }
     }
     // `init` on a profile-1 chain writes the genesis as the node stores it:
     // reth's `init` runs on Ethereum's node types, whose header has no

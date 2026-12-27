@@ -244,6 +244,15 @@ where
             if self.config.unwind_canonical_header() {
                 self.update_latest_block_to_canonical_ancestor(&canonical_header)?;
                 self.finish_disk_reorg().map_err(ProviderError::other)?;
+                // The safe block is on the chain also if the update names none.
+                if self
+                    .canonical_in_memory_state()
+                    .get_safe_num_hash()
+                    .is_some_and(|safe| safe.number > canonical_header.number()) &&
+                    let Err(outcome) = self.update_safe_block(canonical_header.hash())
+                {
+                    return Ok(Some(TreeOutcome::new(outcome)));
+                }
                 if let Err(outcome) = self.ensure_consistent_forkchoice_state(state) {
                     return Ok(Some(TreeOutcome::new(outcome)));
                 }
@@ -251,7 +260,7 @@ where
 
             // A canonical ancestor at or above the latest known finalized block can become the
             // parent of the next block, e.g. when the CL wants to reorg out the current head.
-            // The canonical chain remains untouched here; the block built on the ancestor
+            // Without the switch the canonical chain remains untouched here; the block built on the ancestor
             // triggers the actual reorg once it is inserted via newPayload and FCU'd.
             if let Some(attr) = attrs {
                 debug!(target: "engine::tree", head = canonical_header.number(), "handling payload attributes for canonical head");

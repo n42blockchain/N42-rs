@@ -771,10 +771,12 @@ reth 2.7 把 `num_state_masking_blocks` 默认值改为 30，持久化会让哈�
 
 ## engine-tree：链头退回旧的规范块（vendored `reth-engine-tree` v2.12.1，只在以太坊程序打开）
 
-- `crates/engine/tree` 自 2026-12-27 起 vendored（工作区成员，并覆盖 git 源）。改动只在
-  `TreeConfig::unwind_canonical_header` 打开时生效；默认关闭，`n42` 节点的行为不变，`bin/reth` 默认打开。
+- `crates/engine/tree` 自 2026-12-27 起 vendored（工作区成员，并覆盖 git 源）。除 `sync.rs` 一处外，改动只在
+  `TreeConfig::unwind_canonical_header` 打开时生效；默认关闭，`n42` 拒绝打开它的参数，`bin/reth` 默认打开。
+- `sync.rs` `on_backfill_sync_finished`（始终生效）：缓存里的块正好接在回填终点上时直接连接；上游会反复下载已执行的链头。
 - `forkchoice.rs` `apply_chain_update`：开关不再需要 `always_process_payload_attributes_on_canonical_head`
   （它会连带关掉“不得低于已定稿块”的检查）；退回后同步更新 safe 与 finalized。
+- `canonical.rs`：退回按普通重组通知交易池和订阅者，被撤下的块（含只在磁盘上的）仍可找回。
 - `persist.rs` `finish_disk_reorg`：磁盘上高于新链头的块清完之后才应答。
-- `bin/reth` 是独立的以太坊程序：`--chain` 拒绝 N42 的链，`n42` 的 `node`/`init`/`init-state` 拒绝以太坊公网
+- `bin/reth` 是独立的以太坊程序：`--chain` 拒绝 N42 的链，`n42` 中会建数据目录的命令拒绝以太坊公网
   （`crates/chainspec/src/qmdb.rs` `is_n42_chain` / `is_ethereum_network`）。

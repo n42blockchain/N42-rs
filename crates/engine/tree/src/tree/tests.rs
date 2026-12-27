@@ -2021,10 +2021,11 @@ async fn test_fcu_unwinds_ethereum_down_to_the_finalized_block() {
     let blocks: Vec<_> = test_block_builder.get_executed_blocks(1..6).collect();
     test_harness = test_harness.with_blocks(blocks.clone());
     let hash = |number: usize| blocks[number - 1].recovered_block().hash();
+    let mut notifications = test_harness.tree.canonical_in_memory_state().subscribe_canon_state();
     let mut update = async |head, safe, finalized| {
         let state = ForkchoiceState {
             head_block_hash: hash(head),
-            safe_block_hash: hash(safe),
+            safe_block_hash: if safe == 0 { B256::ZERO } else { hash(safe) },
             finalized_block_hash: hash(finalized),
         };
         let outcome = test_harness.tree.on_forkchoice_updated(state, None).unwrap().outcome.await;
@@ -2040,7 +2041,21 @@ async fn test_fcu_unwinds_ethereum_down_to_the_finalized_block() {
     let (outcome, seen) = update(5, 4, 2).await;
     assert!(outcome.unwrap().payload_status.is_valid());
     assert_eq!(seen, [hash(5), hash(4), hash(2)]);
+    assert!(notifications.try_recv().is_err());
 
+    // An update without a safe block leaves none above the head.
+    let (outcome, seen) = update(3, 0, 2).await;
+    assert!(outcome.unwrap().payload_status.is_valid());
+    assert_eq!(seen, [hash(3), hash(3), hash(2)]);
+    assert_matches!(notifications.try_recv(), Ok(reth_chain_state::CanonStateNotification::Reorg { old, new }) => {
+        assert_eq!(old.blocks_iter().map(|block| block.hash()).collect::<Vec<_>>(), [hash(4), hash(5)]);
+        assert_eq!(new.tip().hash(), hash(3));
+    });
+
+    // The blocks that went are still known.
+    let (outcome, seen) = update(5, 4, 2).await;
+    assert!(outcome.unwrap().payload_status.is_valid());
+    assert_eq!(seen, [hash(5), hash(4), hash(2)]);
     let (outcome, seen) = update(3, 3, 2).await;
     assert!(outcome.unwrap().payload_status.is_valid());
     assert_eq!(seen, [hash(3), hash(3), hash(2)]);
@@ -3676,6 +3691,30 @@ async fn assert_post_backfill_recheck_uses_threshold(
             if !expect_backfill && !engine_kind.is_opstack() => {}
         _ => panic!("Unexpected post-backfill event: {event:#?}"),
     }
+}
+
+/// A backfill that ends right below a buffered block executes it, which the harness's EVM answers
+/// with a panic, and downloads nothing.
+#[test]
+#[should_panic(expected = "NoopEvmConfig should never be called")]
+fn test_on_backfill_sync_finished_connects_buffered_child() {
+    let mut test_harness = TestHarness::new(MAINNET.clone());
+    let tip = test_harness.block_builder.get_executed_block_with_number(1, B256::ZERO);
+    let tip = tip.recovered_block().clone_sealed_block();
+    let child = test_harness.block_builder.generate_random_block(tip.number() + 1, tip.hash());
+    test_harness.tree.state.buffer.insert_block(child.clone().into());
+    test_harness.tree.state.forkchoice_state_tracker.set_latest(
+        ForkchoiceState {
+            head_block_hash: child.hash(),
+            safe_block_hash: tip.hash(),
+            finalized_block_hash: tip.hash(),
+        },
+        ForkchoiceStatus::Syncing,
+    );
+    let block_number = tip.number();
+    test_harness.provider.add_block(tip.hash(), tip.into_block());
+    test_harness.provider.enable_database_provider();
+    test_harness.tree.on_backfill_sync_finished(ControlFlow::Continue { block_number }).unwrap();
 }
 
 #[tokio::test]

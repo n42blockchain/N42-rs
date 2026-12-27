@@ -221,7 +221,11 @@ where
             let current_head_num = self.state.tree_state.current_canonical_head.number;
             let target_head_num = lowest_buffered.number();
 
-            if let Some(distance) = self.distance_from_local_tip(current_head_num, target_head_num)
+            // N42: a buffered block on top of the current head leaves nothing to download; it is
+            // connected below. A download would find the head already executed, again and again.
+            if lowest_buffered.parent_hash() != self.state.tree_state.current_canonical_head.hash &&
+                let Some(distance) =
+                    self.distance_from_local_tip(current_head_num, target_head_num)
             {
                 // There are blocks between current head and FCU target, download them
                 debug!(

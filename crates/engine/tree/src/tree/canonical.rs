@@ -195,18 +195,19 @@ where
 
         // Collect blocks that need to be removed from memory
         let old_blocks =
-            self.collect_blocks_for_canonical_unwind(new_head_number, current_head_number);
+            self.collect_blocks_for_canonical_unwind(new_head_number, current_head_number)?;
 
         // Load and apply the canonical ancestor block
         self.apply_canonical_ancestor_via_reorg(canonical_header, old_blocks)
     }
 
-    /// Collects blocks from memory that need to be removed during an unwind to a canonical block.
+    /// Collects blocks that need to be removed during an unwind to a canonical block. N42: those
+    /// that are only on disk too.
     fn collect_blocks_for_canonical_unwind(
         &self,
         new_head_number: u64,
         current_head_number: u64,
-    ) -> Vec<ExecutedBlock<N>> {
+    ) -> ProviderResult<Vec<ExecutedBlock<N>>> {
         let mut old_blocks =
             Vec::with_capacity((current_head_number.saturating_sub(new_head_number)) as usize);
 
@@ -219,6 +220,8 @@ where
                     block_number = block_num,
                     "Collected block for removal from in-memory state"
                 );
+            } else if let Some(hash) = self.provider.block_hash(block_num)? {
+                old_blocks.push(self.canonical_block_by_hash(hash)?);
             }
         }
 
@@ -229,7 +232,7 @@ where
             );
         }
 
-        old_blocks
+        Ok(old_blocks)
     }
 
     /// Applies the canonical ancestor block via a reorg operation.
@@ -244,10 +247,12 @@ where
         // Load the canonical ancestor's block
         let executed_block = self.canonical_block_by_hash(new_head_hash)?;
         // Perform the reorg to properly handle the unwind, which also makes the canonical ancestor
-        // the canonical head.
-        self.canonical_in_memory_state_writer
-            .update_chain(NewCanonicalChain::Reorg { new: vec![executed_block], old: old_blocks });
-        self.metrics.engine.executed_blocks.set(self.state.tree_state.block_count() as f64);
+        // the canonical head. N42: as any other reorg, so that the pool and the subscribers learn
+        // which blocks are gone.
+        self.on_canonical_chain_update(NewCanonicalChain::Reorg {
+            new: vec![executed_block],
+            old: old_blocks,
+        });
 
         debug!(
             target: "engine::tree",

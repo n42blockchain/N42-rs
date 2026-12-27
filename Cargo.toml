@@ -732,7 +732,8 @@ reth-network-peers = { path = "crates/net/peers"}
 # switch that builds the canonical-state notification without cloning execution outcomes.
 reth-chain-state = { path = "crates/chain-state" }
 # N42: a head moved back to an older canonical block takes the update's safe and finalized blocks and
-# never goes below the finalized one (`TreeConfig::unwind_canonical_header`, on in `bin/reth` only).
+# is announced as a reorg (`TreeConfig::unwind_canonical_header`, on in `bin/reth` only); a backfill
+# that ends below buffered blocks connects them.
 reth-engine-tree = { path = "crates/engine/tree" }
 
 [patch.crates-io]

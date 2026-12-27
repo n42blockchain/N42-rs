@@ -81,6 +81,18 @@ can pay where the block gas limit is higher and Osaka's cap is not active, as in
 `n42.json`; the block would then get another result. Test: `n42-rs`
 `crates/n42/engine-types/src/upfront_overflow.rs`, `gas_alone_bounds_the_memory_of_a_frame`.
 
+Fourth repair, request system contracts without code (Ethereum's rule; off on N42's chains):
+
+- `block/ethereum/execution.rs`: new `require_request_contracts`; `block/ethereum/mod.rs`:
+  `EthBlockExecutor::set_request_contracts_required` (`true` from `new`), checked before the
+  system calls of `apply_post_execution_changes`.
+
+Why: EIP-7002, EIP-7251 and EIP-8282 make a block invalid whose request contract has no code;
+upstream's call to such an address succeeds without output. Found by the execution-spec tests
+`test_system_contract_deployment` and `test_builder_exit_contract_deployment`
+(`deploy_after_fork`). `N42EvmConfig`'s executor factory turns it off: N42's chains run these
+forks without the contracts.
+
 Re-applying on an evm2 upgrade (new version R):
 
 1. If upstream evm2 has gained its own embedder switch for the EIP-8282 calls (or gates

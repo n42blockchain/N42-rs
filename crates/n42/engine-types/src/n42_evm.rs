@@ -304,6 +304,8 @@ where
         let native = *self.native.get_or_init(|| reth_chainspec::qmdb::is_n42_native(self.chain_spec.genesis()));
         // `eip8282_builder_requests_active`, from the factory's cached nativeness.
         inner.inner.set_eip8282_builder_requests(!native);
+        // N42's chains need no request contracts; Ethereum's blocks do.
+        inner.inner.set_request_contracts_required(false);
         N42BlockExecutor::new(inner, parent_hash)
     }
 

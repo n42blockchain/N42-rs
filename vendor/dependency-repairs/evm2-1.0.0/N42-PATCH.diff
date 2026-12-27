@@ -48,6 +48,53 @@
          let builder_deposit_requests = execute_system_call(
              evm,
              block_state,
+@@ -447,6 +472,27 @@
+     Ok(())
+ }
+ 
++/// N42: refuses a block whose request system contracts have no code. A call to such an address
++/// succeeds without output, but EIP-7002, EIP-7251 and EIP-8282 make the block invalid.
++pub(super) fn require_request_contracts<T: EvmTypes>(
++    evm: &mut Evm<'_, T>,
++    spec_id: SpecId,
++    builder_requests: bool,
++) -> Result<(), BlockExecutionError> {
++    let prague = [WITHDRAWAL_REQUEST_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS];
++    let amsterdam = [BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS];
++    let prague = prague.into_iter().filter(|_| spec_id.enables(SpecId::PRAGUE));
++    let amsterdam =
++        amsterdam.into_iter().filter(|_| builder_requests && spec_id.enables(SpecId::AMSTERDAM));
++    for address in prague.chain(amsterdam) {
++        let account = evm.read_account_info(&address).map_err(map_database_error)?;
++        if account.is_none_or(|account| account.is_empty_code_hash()) {
++            return Err(BlockValidationError::other(SystemContractEmpty(address)).into());
++        }
++    }
++    Ok(())
++}
++
+ fn execute_system_call<T: EvmTypes>(
+     evm: &mut Evm<'_, T>,
+     block_state: &mut BlockState,
+@@ -652,6 +698,18 @@
+ 
+ impl core::error::Error for SystemCallFailed {}
+ 
++/// N42: a request system contract without code.
++#[derive(Debug)]
++struct SystemContractEmpty(Address);
++
++impl core::fmt::Display for SystemContractEmpty {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        write!(f, "request system contract {} has no code", self.0)
++    }
++}
++
++impl core::error::Error for SystemContractEmpty {}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
 --- upstream-1.0.0/src/block/ethereum/mod.rs
 +++ n42/src/block/ethereum/mod.rs
 @@ -29,7 +29,8 @@
@@ -55,29 +102,31 @@
      commit_detached_transaction, commit_pending_state, dao_fork_state_changes,
      execute_transaction_without_commit, map_transaction_error, post_block_balance_state_changes,
 -    post_execution_system_call_state_changes, pre_execution_system_call_state_changes,
-+    post_execution_system_call_state_changes_with_builder_requests,
++    post_execution_system_call_state_changes_with_builder_requests, require_request_contracts,
 +    pre_execution_system_call_state_changes,
  };
  
  #[cfg(test)]
-@@ -184,6 +185,8 @@
+@@ -184,6 +185,10 @@
      /// Total blob gas used.
      pub blob_gas_used: u64,
      bal_index_offset: u64,
 +    /// N42: whether the EIP-8282 builder-request system calls run from Amsterdam on.
 +    eip8282_builder_requests: bool,
++    /// N42: whether a request system contract without code makes the block invalid.
++    request_contracts_required: bool,
  }
  
  impl<'a, T, R> EthBlockExecutor<'a, T, R>
-@@ -219,7 +222,22 @@
+@@ -219,9 +224,32 @@
              separate_block_gas,
              blob_gas_used: 0,
              bal_index_offset: 0,
--        }
 +            eip8282_builder_requests: true,
-+        }
-+    }
-+
++            request_contracts_required: true,
+         }
+     }
+ 
 +    /// N42: enables or disables the EIP-8282 builder-request system calls at the end of every
 +    /// block this executor finishes, including blocks started with [`Self::start_block`].
 +    /// Enabled by default (upstream behaviour); the calls still run only when the spec enables
@@ -90,14 +139,30 @@
 +    /// N42: whether the EIP-8282 builder-request system calls are enabled.
 +    pub const fn eip8282_builder_requests(&self) -> bool {
 +        self.eip8282_builder_requests
-     }
- 
++    }
++
++    /// N42: whether a block is invalid if a request system contract it has to call has no code
++    /// (EIP-7002, EIP-7251, EIP-8282). Required by default; a chain that runs these forks
++    /// without the contracts turns it off, and the call then returns no requests.
++    pub const fn set_request_contracts_required(&mut self, required: bool) {
++        self.request_contracts_required = required;
++    }
++
      const fn block_context<'ctx>(
-@@ -347,13 +365,14 @@
+         rules: &EthBlockRules,
+         parent_hash: B256,
+@@ -347,13 +375,21 @@
              context.withdrawals,
          )?;
  
 -        post_execution_system_call_state_changes(
++        if self.request_contracts_required {
++            require_request_contracts(
++                &mut self.evm,
++                self.spec_id,
++                self.eip8282_builder_requests,
++            )?;
++        }
 +        post_execution_system_call_state_changes_with_builder_requests(
              &mut self.evm,
              &mut self.block_state,
@@ -265,12 +330,10 @@
      Ok(PreparedTx { caller, gas_price, intrinsic, initial_state_gas, floor_gas, sender_nonce })
 --- upstream-1.0.0/src/ethereum/mod.rs
 +++ n42/src/ethereum/mod.rs
-@@ -423,6 +423,30 @@
-         return Err(HandlerError::GasLimitBelowFloor { required: floor_gas, got: gas_limit });
-     }
+@@ -425,6 +425,30 @@
      Ok(())
-+}
-+
+ }
+ 
 +/// N42: a transaction's maximum up-front cost, `gas_limit * max_fee_per_gas + max_blob_gas_cost
 +/// + value`, in checked 256-bit arithmetic. A cost that overflows makes the transaction invalid
 +/// ([`HandlerError::OverflowPaymentInTransaction`]), as in geth and revm; upstream evm2 saturates
@@ -293,9 +356,11 @@
 +/// max_fee_per_blob_gas`, in checked 256-bit arithmetic (see [`checked_max_upfront_cost`]).
 +pub fn checked_max_blob_gas_cost(blob_gas: U256, max_fee_per_blob_gas: U256) -> HandlerResult<U256> {
 +    blob_gas.checked_mul(max_fee_per_blob_gas).ok_or(HandlerError::OverflowPaymentInTransaction)
- }
- 
++}
++
  /// Loads and validates the sender account, then marks it warm and bumps its nonce.
+ /// Returns the sender's pre-bump state nonce.
+ ///
 --- upstream-1.0.0/src/evm/registry.rs
 +++ n42/src/evm/registry.rs
 @@ -81,6 +81,13 @@

@@ -472,6 +472,27 @@ pub fn post_execution_system_call_state_changes_with_builder_requests<T: EvmType
     Ok(())
 }
 
+/// N42: refuses a block whose request system contracts have no code. A call to such an address
+/// succeeds without output, but EIP-7002, EIP-7251 and EIP-8282 make the block invalid.
+pub(super) fn require_request_contracts<T: EvmTypes>(
+    evm: &mut Evm<'_, T>,
+    spec_id: SpecId,
+    builder_requests: bool,
+) -> Result<(), BlockExecutionError> {
+    let prague = [WITHDRAWAL_REQUEST_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS];
+    let amsterdam = [BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS];
+    let prague = prague.into_iter().filter(|_| spec_id.enables(SpecId::PRAGUE));
+    let amsterdam =
+        amsterdam.into_iter().filter(|_| builder_requests && spec_id.enables(SpecId::AMSTERDAM));
+    for address in prague.chain(amsterdam) {
+        let account = evm.read_account_info(&address).map_err(map_database_error)?;
+        if account.is_none_or(|account| account.is_empty_code_hash()) {
+            return Err(BlockValidationError::other(SystemContractEmpty(address)).into());
+        }
+    }
+    Ok(())
+}
+
 fn execute_system_call<T: EvmTypes>(
     evm: &mut Evm<'_, T>,
     block_state: &mut BlockState,
@@ -676,6 +697,18 @@ impl core::fmt::Display for SystemCallFailed {
 }
 
 impl core::error::Error for SystemCallFailed {}
+
+/// N42: a request system contract without code.
+#[derive(Debug)]
+struct SystemContractEmpty(Address);
+
+impl core::fmt::Display for SystemContractEmpty {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "request system contract {} has no code", self.0)
+    }
+}
+
+impl core::error::Error for SystemContractEmpty {}
 
 #[cfg(test)]
 mod tests {

@@ -253,6 +253,7 @@ Status caveat: `adopted` follows the stage sets named above plus the X22 base se
 |---|---|---|---|---|---|
 | `N42_INGEST_RUNTIME` | off | `1` (or the knob's own value; see code) | Whether the ingest runs on its own runtime (N42_INGEST_RUNTIME=1, off by default). | `tx-ingest:runtime.rs:49` | experimental |
 | `N42_INGEST_RUNTIME_WORKERS` | 8 (clamped 1..=64) | integer | Workers of the ingest's own runtime. | `tx-ingest:runtime.rs:55` | default |
+| `N42_INGEST_SHORT_ADMIT` | off | `1` | With `N42_TX_INGEST_DIRECT=1` and `N42_TX_INGEST_ASYNC=1`: a frame's queue entries, hash index entries and sender checks are made on its recovery thread; the connection's admitter only admits it to the road, one check a sender under the shard locks. Same decisions and order. | `tx-queue:lib.rs` | candidate |
 | `N42_TX_INGEST_ASYNC` | off (any value enables) | presence only (`=0` still counts) | Ingest answers frames asynchronously. | `tx-ingest:lib.rs:1089` | experimental |
 | `N42_TX_INGEST_ASYNC_FRAMES` | ASYNC_FRAMES_IN_FLIGHT | integer | N42_TX_INGEST_ASYNC_FRAMES: frames a connection may have recovering or awaiting admission before its next answer waits; the default above. | `tx-ingest:lib.rs:208` | default |
 | `N42_TX_INGEST_BLOCK_TXS` | 0 | integer | Per-block allowance the ingest gate grants (0 = old gate). | `tx-ingest:lib.rs:1029` | undocumented-before |

@@ -1125,6 +1125,15 @@ fn spawn_stats_reporter() {
                         road_evicted = d(road.evicted, last_road.evicted),
                         road_bounded = d(road.bounded, last_road.bounded),
                         road_taken_live = road.taken_frames,
+                        // The admissions' shard locks over the interval, in
+                        // us: a frame of many senders takes nearly all of
+                        // them, so wait and hold say whether they are the
+                        // ingest's bound. The maximum is since the start.
+                        admit_locks = d(road.admit_locks, last_road.admit_locks),
+                        admit_wait_us = d(road.admit_wait_ns, last_road.admit_wait_ns) / 1_000,
+                        admit_hold_us = d(road.admit_hold_ns, last_road.admit_hold_ns) / 1_000,
+                        admit_wait_max_us = road.admit_wait_max_ns / 1_000,
+                        short_admit = n42_tx_queue::short_admit(),
                         "frame road"
                     );
                     last_road = road;
@@ -1396,7 +1405,7 @@ where
     // its frame k; a builder reading the queue in nonce order then stopped
     // at the hole, and half of a full queue sat behind one (rounds queue3-4).
     let (admit_tx, mut admit_rx) =
-        tokio::sync::mpsc::channel::<tokio::task::JoinHandle<(Vec<P::Transaction>, Option<NewFrame>)>>(
+        tokio::sync::mpsc::channel::<tokio::task::JoinHandle<RecoveredFrame<P::Transaction>>>(
             ASYNC_FRAMES_IN_FLIGHT,
         );
     if asynchronous {
@@ -1406,9 +1415,10 @@ where
             while let Some(recovering) = admit_rx.recv().await {
                 let started = std::time::Instant::now();
                 match recovering.await {
-                    Ok((decoded, frame)) => {
+                    Ok(RecoveredFrame::Plain(decoded, frame)) => {
                         let _ = admit_decoded(&pool, &setup, decoded, frame, started).await;
                     }
+                    Ok(RecoveredFrame::Ready(queue, prepared)) => admit_ready(&queue, *prepared, started),
                     Err(err) => warn!(target: "n42.tx_ingest", %err, "sender recovery task failed"),
                 }
             }
@@ -1606,6 +1616,7 @@ where
             let granted = std::time::Instant::now();
             STATS.acq_ns.fetch_add(granted.duration_since(acquiring).as_nanos() as u64, Ordering::Relaxed);
             let blocking_slots = setup.slots.clone();
+            let short = short_admit_queue(&setup);
             let recovering = tokio::task::spawn_blocking(move || {
                 // Under the ingest runtime the slot is taken here, on the
                 // blocking thread (`acq_us_per_frame` is then this wait and
@@ -1620,10 +1631,18 @@ where
                 if held_slot.is_some() {
                     STATS.acq_ns.fetch_add(busy.duration_since(started).as_nanos() as u64, Ordering::Relaxed);
                 }
-                let decoded = recover_frame::<P>(sent, pooled, claims, &attestations, cache.as_ref());
+                let (decoded, frame) = recover_frame::<P>(sent, pooled, claims, &attestations, cache.as_ref());
+                let recovered = match short {
+                    Some(queue) if !decoded.is_empty() => {
+                        note_scan(frame.as_ref(), &decoded);
+                        let prepared = queue.prepare_frame(decoded, frame);
+                        RecoveredFrame::Ready(queue, Box::new(prepared))
+                    }
+                    _ => RecoveredFrame::Plain(decoded, frame),
+                };
                 STATS.busy_ns.fetch_add(busy.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 drop(held_slot);
-                decoded
+                recovered
             });
             // Full when ASYNC_FRAMES_IN_FLIGHT frames are still recovering or
             // waiting for the pool: the answer waits for a slot, as before.
@@ -1878,6 +1897,53 @@ pub fn set_frame_hook(hook: FrameHook) {
     let _ = FRAME_HOOK.set(hook);
 }
 
+/// A frame's recovery as the connection's admitter receives it.
+enum RecoveredFrame<T: PoolTransaction> {
+    /// The transactions, everything else still to do ([`admit_decoded`]).
+    Plain(Vec<T>, Option<NewFrame>),
+    /// `N42_INGEST_SHORT_ADMIT=1`: made ready for this queue on the recovery
+    /// thread; the push is left, in the connection's order.
+    Ready(TxQueue<T>, Box<n42_tx_queue::PreparedFrame<T>>),
+}
+
+/// The queue a frame is prepared for on its recovery thread: only behind
+/// the direct door, with `N42_INGEST_SHORT_ADMIT=1`.
+fn short_admit_queue<T: PoolTransaction + 'static>(setup: &Setup<T>) -> Option<TxQueue<T>> {
+    if !setup.direct || !n42_tx_queue::short_admit() {
+        return None;
+    }
+    setup.queue.clone().or_else(n42_tx_queue::global::<T>)
+}
+
+/// `N42_FOLLOWER_FRAME_SCAN=1`: the frame's includability facts, summed once
+/// so the vote road's check reads them per frame
+/// (`n42_engine_types::frame_scan`).
+/// The hook takes `decoded` as the `Vec` it is, by its type.
+#[allow(clippy::ptr_arg)]
+fn note_scan<T: 'static>(frame: Option<&NewFrame>, decoded: &Vec<T>) {
+    if let (Some(frame), Some(hook)) = (frame, FRAME_HOOK.get()) {
+        hook(frame.id, &frame.hashes, decoded as &dyn std::any::Any);
+    }
+}
+
+/// [`admit_decoded`] for a frame its recovery thread made ready.
+fn admit_ready<T: PoolTransaction + 'static>(
+    queue: &TxQueue<T>,
+    prepared: n42_tx_queue::PreparedFrame<T>,
+    started: std::time::Instant,
+) {
+    let recovered_at = started.elapsed();
+    let count = prepared.len() as u64;
+    if prepared.is_noted() {
+        STATS.frames_admitted.fetch_add(1, Ordering::Relaxed);
+    }
+    queue.push_prepared(prepared);
+    STATS.frames.fetch_add(1, Ordering::Relaxed);
+    STATS.txs.fetch_add(count, Ordering::Relaxed);
+    STATS.recover_ns.fetch_add(recovered_at.as_nanos() as u64, Ordering::Relaxed);
+    STATS.pool_ns.fetch_add((started.elapsed() - recovered_at).as_nanos() as u64, Ordering::Relaxed);
+}
+
 /// Puts recovered transactions into the pool and counts them; `started` is
 /// when their frame's recovery began.
 async fn admit_decoded<P>(
@@ -1894,12 +1960,7 @@ where
     if decoded.is_empty() {
         return 0;
     }
-    // `N42_FOLLOWER_FRAME_SCAN=1`: the frame's includability facts, summed
-    // once here so the vote road's check reads them per frame
-    // (`n42_engine_types::frame_scan`).
-    if let (Some(frame), Some(hook)) = (&frame, FRAME_HOOK.get()) {
-        hook(frame.id, &frame.hashes, &decoded as &dyn std::any::Any);
-    }
+    note_scan(frame.as_ref(), &decoded);
     // A frame admitted whole, for the queue's frame index: noted after its
     // transactions, whichever door they take into the queue. Nothing reads
     // the index unless the chain builds frame blocks.

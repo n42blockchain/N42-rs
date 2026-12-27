@@ -2075,6 +2075,84 @@ fn hash_index_capacity() -> Option<usize> {
     })
 }
 
+/// `N42_INGEST_SHORT_ADMIT=1` (off by default, a bench switch): the ingest
+/// prepares a frame for the queue on its recovery thread
+/// ([`TxQueue::prepare_frame`]), so that the one admitter a connection has,
+/// and the road's shard locks, are held for the admission alone.
+pub fn short_admit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| n42_env::flag("N42_INGEST_SHORT_ADMIT", false))
+}
+
+/// A frame made ready for [`TxQueue::push_prepared`] by
+/// [`TxQueue::prepare_frame`]. Nothing of it is in the lanes or on the road
+/// yet: frames of one sender must be pushed in the order they arrived,
+/// whatever order they were prepared in.
+pub struct PreparedFrame<T: PoolTransaction> {
+    /// The transactions as they were recovered; `None` when `txs` holds them
+    /// in that very order.
+    staged: Option<Vec<Arc<ValidPoolTransaction<T>>>>,
+    /// Their number.
+    count: usize,
+    frame: Option<NewFrame>,
+    txs: Option<FrameTxs<T>>,
+    /// What the road's admission needs, when the frame can go on the road.
+    ready: Option<ReadyFrame<T>>,
+}
+
+/// The road's part of a [`PreparedFrame`].
+struct ReadyFrame<T: PoolTransaction> {
+    senders: road::SenderRuns,
+    queued: road::RoadFrame<T>,
+}
+
+impl<T: PoolTransaction> PreparedFrame<T> {
+    /// How many transactions it holds.
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Whether it holds none.
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Whether the ingest described it as a whole frame.
+    pub const fn is_noted(&self) -> bool {
+        self.frame.is_some()
+    }
+
+    /// The transactions in the order they were recovered.
+    fn into_staged(self) -> Vec<Arc<ValidPoolTransaction<T>>> {
+        match (self.staged, self.txs) {
+            (Some(staged), _) => staged,
+            (None, Some(txs)) => txs.to_vec(),
+            (None, None) => Vec::new(),
+        }
+    }
+}
+
+impl<T: PoolTransaction> std::fmt::Debug for PreparedFrame<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedFrame")
+            .field("count", &self.count)
+            .field("frame", &self.frame.as_ref().map(|frame| frame.id))
+            .field("ready", &self.ready.is_some())
+            .finish()
+    }
+}
+
+/// Whether a frame's record describes `txs` exactly: the road plans by the
+/// members' nonces and hands out the transactions.
+fn record_matches<T: PoolTransaction>(frame: &NewFrame, txs: Option<&FrameTxs<T>>) -> bool {
+    !frame.members.is_empty()
+        && frame.members.len() == frame.hashes.len()
+        && txs.is_some_and(|txs| {
+            txs.len() == frame.members.len()
+                && txs.iter().zip(&frame.members).all(|(t, (sender, nonce))| t.sender() == *sender && t.nonce() == *nonce)
+        })
+}
+
 /// Wraps a transaction the way a lane holds it.
 ///
 /// `transaction_id`'s sender part is derived from the address rather than
@@ -3004,6 +3082,11 @@ impl<T: PoolTransaction> TxQueue<T> {
             .map(|transaction| valid_for(transaction, now, TransactionOrigin::External))
             .collect();
         let txs = frame.as_ref().filter(|_| frame_arcs()).and_then(|frame| frame_txs_in_order(&frame.hashes, &staged));
+        self.push_staged(staged, frame, txs);
+    }
+
+    /// The road first, the lanes' path otherwise.
+    fn push_staged(&self, staged: Vec<Arc<ValidPoolTransaction<T>>>, frame: Option<NewFrame>, txs: Option<FrameTxs<T>>) {
         let mode = self.road.mode();
         if mode != RoadMode::Off {
             // `N42_FRAME_ROAD=count` decides and counts, and the frame still
@@ -3025,6 +3108,83 @@ impl<T: PoolTransaction> TxQueue<T> {
         }
     }
 
+    /// The part of [`Self::push_frame`] that touches no other frame, for the
+    /// thread that recovered the transactions (`N42_INGEST_SHORT_ADMIT`):
+    /// the queue's entries, the frame's order, its senders reduced to one
+    /// check each, and, for a frame that can go on the road, its hashes in
+    /// the by-hash index. The lanes and the road see nothing of it until
+    /// [`Self::push_prepared`].
+    pub fn prepare_frame(&self, transactions: Vec<T>, frame: Option<NewFrame>) -> PreparedFrame<T> {
+        let now = std::time::Instant::now();
+        let staged: Vec<Arc<ValidPoolTransaction<T>>> = transactions
+            .into_iter()
+            .map(|transaction| valid_for(transaction, now, TransactionOrigin::External))
+            .collect();
+        let count = staged.len();
+        let kept = frame.as_ref().filter(|frame| frame_arcs() && !staged.is_empty() && frame.hashes.len() == count);
+        let (staged, txs) = match kept {
+            // In frame order already: one list, not two that share.
+            Some(frame) if staged.iter().zip(&frame.hashes).all(|(tx, hash)| tx.hash() == hash) => {
+                (None, Some(FrameTxs::from(staged)))
+            }
+            Some(frame) => {
+                let txs = frame_txs_in_order(&frame.hashes, &staged);
+                (Some(staged), txs)
+            }
+            None => (Some(staged), None),
+        };
+        let ready = match (&frame, &txs) {
+            (Some(frame), Some(txs)) if self.road.mode() == RoadMode::On && record_matches(frame, Some(txs)) => {
+                if let Some(index) = self.by_hash.as_ref() {
+                    for valid in txs.iter() {
+                        index.insert(valid);
+                    }
+                }
+                Some(ReadyFrame {
+                    senders: road::SenderRuns::of(&frame.members),
+                    queued: road::RoadFrame::of(frame, Arc::clone(txs)),
+                })
+            }
+            _ => None,
+        };
+        PreparedFrame { staged, count, frame, txs, ready }
+    }
+
+    /// Pushes a frame [`Self::prepare_frame`] made ready: what
+    /// [`Self::push_frame`] does with it, whole on the road or whole on the
+    /// lanes' path. Frames of one sender are to be pushed in their order.
+    pub fn push_prepared(&self, mut prepared: PreparedFrame<T>) {
+        if let (Some(ready), Some(frame), RoadMode::On) = (prepared.ready.take(), prepared.frame.as_ref(), self.road.mode()) {
+            let ReadyFrame { senders, queued } = ready;
+            let mut queued = Some(queued);
+            let mut admit = |seed: bool| {
+                self.road.admit_runs(&senders, frame.gas, frame.members.len(), true, seed, || {
+                    if let Some(frame) = queued.take() {
+                        self.road.queue_frame(frame);
+                    }
+                })
+            };
+            let mut outcome = admit(true);
+            if let road::Admit::Seed(unknown) = &outcome {
+                self.road_seed(unknown);
+                outcome = admit(false);
+            }
+            if self.road_admitted(frame, outcome) {
+                return;
+            }
+            // Refused: the lanes' path, all of it, as an unprepared frame.
+            // The index holds its hashes already and takes none twice.
+            let (frame, txs) = (prepared.frame.take(), prepared.txs.clone());
+            self.index_and_stage(prepared.into_staged());
+            if let Some(frame) = frame {
+                self.stage_frame(frame, txs);
+            }
+            return;
+        }
+        let (frame, txs) = (prepared.frame.take(), prepared.txs.clone());
+        self.push_staged(prepared.into_staged(), frame, txs);
+    }
+
     /// The road's admission of a frame the ingest pushed
     /// (`docs/FRAME_ROAD_DESIGN.md` 2): whether it was admitted. Unknown
     /// senders are seeded first, in one hold of the lanes' lock for the
@@ -3042,14 +3202,7 @@ impl<T: PoolTransaction> TxQueue<T> {
             self.road_note_frameless(staged);
             return false;
         };
-        // The record must describe the transactions exactly: the road plans
-        // by the members' nonces and hands out the transactions.
-        let matched = !frame.members.is_empty()
-            && frame.members.len() == frame.hashes.len()
-            && txs.is_some_and(|txs| {
-                txs.len() == frame.members.len()
-                    && txs.iter().zip(&frame.members).all(|(t, (sender, nonce))| t.sender() == *sender && t.nonce() == *nonce)
-            });
+        let matched = record_matches(frame, txs);
         // Made before the shard locks; queued under them if admitted.
         let mut queued = txs.filter(|_| consume && matched).map(|txs| road::RoadFrame::of(frame, Arc::clone(txs)));
         let road = &self.road;
@@ -3066,11 +3219,17 @@ impl<T: PoolTransaction> TxQueue<T> {
                 }
             });
         }
+        self.road_admitted(frame, outcome)
+    }
+
+    /// Whether `outcome` put `frame` on the road; a refusal's flush is made
+    /// here.
+    fn road_admitted(&self, frame: &NewFrame, outcome: road::Admit) -> bool {
         match outcome {
             road::Admit::Admitted => true,
             road::Admit::Refused { reason, flush } => {
                 if reason == road::Refusal::Oversize {
-                    road.warn_oversize(frame);
+                    self.road.warn_oversize(frame);
                 }
                 if flush {
                     self.road_flush(road::FlushReason::Refused);

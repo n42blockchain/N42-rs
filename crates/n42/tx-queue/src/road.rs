@@ -390,6 +390,71 @@ pub(crate) enum Refusal {
     Oversize = 4,
 }
 
+/// One sender of a frame, as [`Road::admit_runs`] checks it: what
+/// [`Road::admit`] finds by walking the frame's members under the shard
+/// locks, found before them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SenderRun {
+    sender: Address,
+    /// The nonce of the sender's first member, and that member's place.
+    first: u64,
+    first_at: u32,
+    /// The highest nonce among its members.
+    highest: u64,
+    /// The place of its first member that does not carry the nonce after the
+    /// ones before it; `u32::MAX` when they are consecutive.
+    broken_at: u32,
+    /// Whether the frame names the sender more than once.
+    repeated: bool,
+}
+
+/// A frame's senders, one entry each in the order they first appear, and
+/// the shards they live in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SenderRuns {
+    runs: Vec<SenderRun>,
+    mask: u64,
+}
+
+impl SenderRuns {
+    /// Reduces a frame's members; no lock is held or needed.
+    pub(crate) fn of(members: &[(Address, u64)]) -> Self {
+        let mut at: AddressHashMap<usize> = AddressHashMap::default();
+        // The nonce each sender's next member must carry.
+        let mut next: Vec<u64> = Vec::new();
+        let mut out = Self::default();
+        for (place, (sender, nonce)) in members.iter().enumerate() {
+            let place = u32::try_from(place).unwrap_or(u32::MAX - 1);
+            match at.entry(*sender) {
+                alloy_primitives::map::Entry::Vacant(slot) => {
+                    slot.insert(out.runs.len());
+                    next.push(nonce.saturating_add(1));
+                    out.mask |= 1u64 << shard_of(sender);
+                    out.runs.push(SenderRun {
+                        sender: *sender,
+                        first: *nonce,
+                        first_at: place,
+                        highest: *nonce,
+                        broken_at: u32::MAX,
+                        repeated: false,
+                    });
+                }
+                alloy_primitives::map::Entry::Occupied(slot) => {
+                    let i = *slot.get();
+                    let run = &mut out.runs[i];
+                    run.repeated = true;
+                    if next[i] != *nonce && run.broken_at == u32::MAX {
+                        run.broken_at = place;
+                    }
+                    run.highest = run.highest.max(*nonce);
+                    next[i] = next[i].max(nonce.saturating_add(1));
+                }
+            }
+        }
+        out
+    }
+}
+
 /// What [`Road::admit`] decided.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Admit {
@@ -423,6 +488,21 @@ pub(crate) struct RoadCounters {
     pub(crate) evicted: AtomicU64,
     pub(crate) bounded: AtomicU64,
     pub(crate) taken_frames: AtomicU64,
+    /// Admissions' shard locks: how often taken, waited for and held, ns.
+    pub(crate) admit_locks: AtomicU64,
+    pub(crate) admit_wait_ns: AtomicU64,
+    pub(crate) admit_wait_max_ns: AtomicU64,
+    pub(crate) admit_hold_ns: AtomicU64,
+}
+
+impl RoadCounters {
+    fn note_admission(&self, waited: std::time::Duration, held: std::time::Duration) {
+        let waited = waited.as_nanos() as u64;
+        self.admit_locks.fetch_add(1, Ordering::Relaxed);
+        self.admit_wait_ns.fetch_add(waited, Ordering::Relaxed);
+        self.admit_wait_max_ns.fetch_max(waited, Ordering::Relaxed);
+        self.admit_hold_ns.fetch_add(held.as_nanos() as u64, Ordering::Relaxed);
+    }
 }
 
 /// The road's counters as read ([`road_stats`], [`crate::TxQueue::road_stats`]):
@@ -476,6 +556,15 @@ pub struct RoadStats {
     /// Taken frames the road remembers now (a gauge,
     /// `n42_road_taken_frames`).
     pub taken_frames: u64,
+    /// Times an admission took its senders' shard locks (a frame that has
+    /// to seed senders takes them twice).
+    pub admit_locks: u64,
+    /// Waiting for those locks, all admissions together, ns.
+    pub admit_wait_ns: u64,
+    /// The longest single wait since the queue was made, ns.
+    pub admit_wait_max_ns: u64,
+    /// Holding them, all admissions together, ns.
+    pub admit_hold_ns: u64,
 }
 
 impl RoadCounters {
@@ -502,6 +591,10 @@ impl RoadCounters {
             evicted: get(&self.evicted),
             bounded: get(&self.bounded),
             taken_frames: get(&self.taken_frames),
+            admit_locks: get(&self.admit_locks),
+            admit_wait_ns: get(&self.admit_wait_ns),
+            admit_wait_max_ns: get(&self.admit_wait_max_ns),
+            admit_hold_ns: get(&self.admit_hold_ns),
         }
     }
 }
@@ -946,12 +1039,28 @@ impl<T: PoolTransaction> Road<T> {
     /// (stage 1 queues it there, so two frames of one sender queue in the
     /// order they were admitted).
     pub(crate) fn admit(&self, frame: &NewFrame, matched: bool, seed: bool, on_admit: impl FnOnce()) -> Admit {
+        let asked = std::time::Instant::now();
+        let shards = self.lock_senders(frame.members.iter().map(|(sender, _)| sender));
+        let locked = std::time::Instant::now();
+        let outcome = self.admit_locked(shards, frame, matched, seed, on_admit);
+        self.counters.note_admission(locked - asked, locked.elapsed());
+        outcome
+    }
+
+    /// [`Self::admit`] under its locks, which it releases.
+    fn admit_locked(
+        &self,
+        mut shards: ShardGuards<'_>,
+        frame: &NewFrame,
+        matched: bool,
+        seed: bool,
+        on_admit: impl FnOnce(),
+    ) -> Admit {
         // A frame above the block gas limit is refused whole, as any other
         // refusal (its senders move past it; a sender on the road flushes),
         // without seeding its senders first.
         let gas_limit = self.gas_limit.load(Ordering::Relaxed);
         let oversize = gas_limit != 0 && frame.gas > gas_limit;
-        let mut shards = self.lock_senders(frame.members.iter().map(|(sender, _)| sender));
         if seed && !oversize {
             let mut unknown: Vec<(Address, u64)> = Vec::new();
             for (sender, nonce) in &frame.members {
@@ -997,6 +1106,108 @@ impl<T: PoolTransaction> Road<T> {
                         }
                     }
                 }
+                self.counters.refused[reason as usize].fetch_add(1, Ordering::Relaxed);
+                Admit::Refused { reason, flush: was_on_road }
+            }
+        }
+    }
+
+    /// [`Self::admit`] for a frame already reduced to its senders
+    /// ([`SenderRuns::of`]): the same decision, the same reason, the same
+    /// entries afterwards, with each sender looked at once instead of each
+    /// member twice while the shards are locked. `gas` and `txs` are the
+    /// frame's.
+    pub(crate) fn admit_runs(
+        &self,
+        senders: &SenderRuns,
+        gas: u64,
+        txs: usize,
+        matched: bool,
+        seed: bool,
+        on_admit: impl FnOnce(),
+    ) -> Admit {
+        let gas_limit = self.gas_limit.load(Ordering::Relaxed);
+        let oversize = gas_limit != 0 && gas > gas_limit;
+        let asked = std::time::Instant::now();
+        let shards = self.lock_shards(senders.mask);
+        let locked = std::time::Instant::now();
+        let outcome = self.admit_runs_locked(shards, senders, txs, matched, seed, oversize, on_admit);
+        self.counters.note_admission(locked - asked, locked.elapsed());
+        outcome
+    }
+
+    /// [`Self::admit_runs`] under its locks, which it releases.
+    #[allow(clippy::too_many_arguments)]
+    fn admit_runs_locked(
+        &self,
+        mut shards: ShardGuards<'_>,
+        senders: &SenderRuns,
+        txs: usize,
+        matched: bool,
+        seed: bool,
+        oversize: bool,
+        on_admit: impl FnOnce(),
+    ) -> Admit {
+        // Looked at first and written after: an unknown sender ends the
+        // attempt with nothing changed.
+        let mut unknown: Vec<(Address, u64)> = Vec::new();
+        // The refusal of the earliest member that has one, as the walk over
+        // the members finds it.
+        let mut worst: Option<(u32, Refusal)> = None;
+        let mut was_on_road = false;
+        for run in &senders.runs {
+            let fault = match shards.get(&run.sender) {
+                None => {
+                    if seed && !oversize {
+                        unknown.push((run.sender, run.first));
+                    }
+                    Some((run.first_at, Refusal::Unknown))
+                }
+                Some(entry) => {
+                    // A sender's first member puts it on the road, so its
+                    // second always finds it there.
+                    was_on_road |= entry.on_road || run.repeated;
+                    if entry.next != run.first {
+                        Some((run.first_at, Refusal::Gap))
+                    } else if run.broken_at != u32::MAX {
+                        Some((run.broken_at, Refusal::DupSender))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(fault) = fault
+                && worst.is_none_or(|(place, _)| fault.0 < place)
+            {
+                worst = Some(fault);
+            }
+        }
+        if !unknown.is_empty() {
+            return Admit::Seed(unknown);
+        }
+        let reason = (!matched)
+            .then_some(Refusal::NoFrame)
+            .or_else(|| oversize.then_some(Refusal::Oversize))
+            .or_else(|| worst.map(|(_, reason)| reason));
+        let stamp = self.stamps.fetch_add(1, Ordering::Relaxed) + 1;
+        // A refused frame none of whose senders was on the road leaves them
+        // off it.
+        let on_road = reason.is_none() || was_on_road;
+        for run in &senders.runs {
+            if let Some(entry) = shards.get_mut(&run.sender) {
+                entry.next = entry.next.max(run.highest.saturating_add(1));
+                entry.stamp = stamp;
+                entry.on_road = on_road;
+            }
+        }
+        match reason {
+            None => {
+                on_admit();
+                self.counters.frames.fetch_add(1, Ordering::Relaxed);
+                self.counters.txs.fetch_add(txs as u64, Ordering::Relaxed);
+                Admit::Admitted
+            }
+            Some(reason) => {
                 self.counters.refused[reason as usize].fetch_add(1, Ordering::Relaxed);
                 Admit::Refused { reason, flush: was_on_road }
             }

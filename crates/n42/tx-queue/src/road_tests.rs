@@ -915,3 +915,182 @@ fn a_build_waits_for_a_deferred_body_being_made_past_its_own_bound() {
         assert_chain_valid(&[first, second]);
     }
 }
+
+// ---- `N42_INGEST_SHORT_ADMIT`: frames prepared off the admitter. ----
+
+/// A frame's transactions and record; `spoil` gives a wrong first hash.
+fn frame_for(members: &[(Address, u64)], gas: u64, salt: u64, spoil: bool) -> (Vec<EthPooledTransaction>, NewFrame) {
+    let txs: Vec<EthPooledTransaction> = members.iter().map(|(s, n)| tx_hashed(*s, *n)).collect();
+    let mut hashes: Vec<B256> = txs.iter().map(|t| *t.hash()).collect();
+    if spoil {
+        hashes[0] = B256::repeat_byte(0xee);
+    }
+    let id = frame_id(members[0].0, members[0].1.wrapping_mul(7_919) ^ salt);
+    (txs, NewFrame { id, hashes, members: members.to_vec(), gas })
+}
+
+/// The road's counters without the lock times, which differ by nature.
+fn decisions(queue: &TxQueue<EthPooledTransaction>) -> RoadStats {
+    RoadStats { admit_wait_ns: 0, admit_wait_max_ns: 0, admit_hold_ns: 0, ..queue.road_stats() }
+}
+
+/// A frame prepared on its recovery thread is decided as an unprepared one:
+/// the same admissions, reasons, flushes and sender entries, and the same
+/// builds, over frames with gaps, senders named twice (in and out of
+/// order), new senders, wrong records and too much gas.
+#[test]
+fn a_prepared_frame_is_decided_as_an_unprepared_one() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut roll = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut seen = [0u64; 6];
+    for case in 0..60u64 {
+        let (plain, short) = (road_queue(), road_queue());
+        let mut next = [0u64; 24];
+        let mut parent = block_hash(0);
+        for round in 0..40u64 {
+            let mut members = Vec::new();
+            for _ in 0..=roll(30) {
+                let s = roll(24) as usize;
+                // Now and then a nonce is skipped or sent again.
+                let nonce = match roll(150) {
+                    0 => next[s] + 1,
+                    1 => next[s].saturating_sub(1),
+                    _ => next[s],
+                };
+                next[s] = next[s].max(nonce + 1);
+                members.push((sender(s as u64 + 1), nonce));
+            }
+            let gas = if roll(40) == 0 { 10_000 * TX_GAS } else { TX_GAS * members.len() as u64 };
+            let spoil = roll(40) == 0;
+            let salt = case * 1_000 + round;
+            let (txs, frame) = frame_for(&members, gas, salt, spoil);
+            plain.push_frame(txs, Some(frame));
+            let (txs, frame) = frame_for(&members, gas, salt, spoil);
+            let prepared = short.prepare_frame(txs, Some(frame));
+            assert_eq!((prepared.len(), prepared.is_noted()), (members.len(), true));
+            short.push_prepared(prepared);
+            assert_eq!(decisions(&plain), decisions(&short), "case {case} round {round}");
+            for s in 1..=24 {
+                let entry =
+                    |q: &TxQueue<EthPooledTransaction>| q.road.sender(&sender(s)).map(|e| (e.next, e.on_road, e.stamp));
+                assert_eq!(entry(&plain), entry(&short), "case {case} round {round} sender {s}");
+            }
+            if round % 7 == 6 {
+                let (a, _) = build(&plain, parent, 60);
+                let (b, _) = build(&short, parent, 60);
+                assert_eq!(pairs(&a), pairs(&b), "case {case} round {round}");
+                let sealed = commit(&plain, parent, salt + 1, &a);
+                assert_eq!(sealed, commit(&short, parent, salt + 1, &b));
+                parent = sealed;
+            }
+        }
+        let s = decisions(&short);
+        let made =
+            [s.frames, s.refused_gap, s.refused_dup_sender, s.refused_no_frame, s.refused_oversize, s.flushes];
+        seen.iter_mut().zip(made).for_each(|(sum, n)| *sum += n);
+    }
+    // Every kind of decision was made.
+    assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
+}
+
+/// Connections push at once, each its own senders in order, their frames
+/// prepared by other threads in any order: every frame is admitted whole
+/// and each sender's nonces stay in order through the builds.
+#[test]
+fn prepared_frames_of_many_connections_keep_each_senders_order() {
+    const LANES: u64 = 8;
+    const FRAMES: u64 = 40;
+    const SENDERS: u64 = 20;
+    let q = road_queue();
+    std::thread::scope(|scope| {
+        for lane in 0..LANES {
+            let q = &q;
+            scope.spawn(move || {
+                let mut ready: Vec<_> = std::thread::scope(|inner| {
+                    let handles: Vec<_> = (0..FRAMES)
+                        .rev()
+                        .map(|f| {
+                            inner.spawn(move || {
+                                let members: Vec<(Address, u64)> = (0..SENDERS * 3)
+                                    .map(|i| (sender(1 + lane * SENDERS + i % SENDERS), f * 3 + i / SENDERS))
+                                    .collect();
+                                let gas = TX_GAS * members.len() as u64;
+                                let (txs, frame) = frame_for(&members, gas, lane * 100 + f, false);
+                                (f, q.prepare_frame(txs, Some(frame)))
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().expect("prepared")).collect()
+                });
+                ready.sort_by_key(|(f, _)| *f);
+                for (_, prepared) in ready {
+                    q.push_prepared(prepared);
+                }
+            });
+        }
+    });
+    let stats = q.road_stats();
+    let txs = LANES * FRAMES * SENDERS * 3;
+    assert_eq!((stats.frames, stats.txs, stats.flushes), (LANES * FRAMES, txs, 0), "{stats:?}");
+    assert!(stats.admit_locks >= stats.frames && stats.admit_hold_ns > 0, "{stats:?}");
+    let blocks = chain_of(&q, 30, 1_000 * TX_GAS);
+    assert_chain_valid(&blocks);
+    assert_eq!(blocks.iter().map(Vec::len).sum::<usize>() as u64, txs);
+}
+
+/// What the two doors cost with the common corpus's shape (48 connections,
+/// 166 senders each, frames of 500): run by hand,
+/// `cargo test --release -p n42-tx-queue -- --ignored --nocapture short_admit_cost`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn short_admit_cost() {
+    const SENDERS: u64 = 166;
+    const FRAMES: u64 = 300;
+    let lanes: u64 = std::env::var("LANES").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    for short in [false, true, false, true] {
+        let q = TxQueue::with_run_length(8).with_frame_road(RoadMode::On);
+        let start = std::sync::Barrier::new(lanes as usize);
+        let pushing = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for lane in 0..lanes {
+                let (q, start, pushing) = (&q, &start, &pushing);
+                scope.spawn(move || {
+                    let frames: Vec<_> = (0..FRAMES)
+                        .map(|f| {
+                            let members: Vec<(Address, u64)> = (f * 500..(f + 1) * 500)
+                                .map(|i| (sender(1 + lane * SENDERS + i % SENDERS), i / SENDERS))
+                                .collect();
+                            frame_for(&members, TX_GAS * 500, lane * 1_000 + f, false)
+                        })
+                        .collect();
+                    let mut ready: Vec<_> = frames
+                        .into_iter()
+                        .map(|(txs, frame)| if short { Ok(q.prepare_frame(txs, Some(frame))) } else { Err((txs, frame)) })
+                        .collect();
+                    start.wait();
+                    let at = std::time::Instant::now();
+                    for frame in ready.drain(..) {
+                        match frame {
+                            Ok(prepared) => q.push_prepared(prepared),
+                            Err((txs, frame)) => q.push_frame(txs, Some(frame)),
+                        }
+                    }
+                    pushing.fetch_add(at.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+        });
+        let s = q.road_stats();
+        assert_eq!((s.frames, s.flushes), (lanes * FRAMES, 0), "{s:?}");
+        println!(
+            "short {short}: push {} us a frame, shard locks waited {} us, held {} us a frame",
+            pushing.into_inner() / s.frames / 1_000,
+            s.admit_wait_ns / s.frames / 1_000,
+            s.admit_hold_ns as f64 / s.frames as f64 / 1_000.0
+        );
+    }
+}

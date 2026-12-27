@@ -25,7 +25,7 @@ the same diff.
 |---|---|
 | `[patch."https://github.com/alloy-rs/evm2"]`, `[patch."https://github.com/DaniPopes/evm2"]` | **dropped**: evm2 is a crates.io release now |
 | `[patch.crates-io]` of the five reth-core crates to rev `275ce4cf` | **dropped**: 0.9.0 is published |
-| `evm2` (EIP-8282 switch, checked up-front cost) | **rebased** onto 1.0.0, same patch; upstream has neither yet |
+| `evm2` (EIP-8282 switch, checked up-front cost) | **rebased** onto 1.0.0; upstream has neither yet. New: a call frame's memory limit stays as it was |
 | `evm2-inspectors` (`debug_traceCall` beneficiary prestate) | **rebased** onto 1.0.0, same patch |
 | `reth-nippy-jar`, `reth-transaction-pool` | **rebased** onto v2.12.1 |
 | `alloy-rpc-types-engine`, `alloy-rpc-types-beacon` | **rebased** onto 2.7.0 |
@@ -70,7 +70,7 @@ Read file by file, evm2 `66687c18` against 1.0.0. What could show in a block:
 
 | Change | Reach |
 |---|---|
-| the memory of one call frame is limited to 100 MiB (before: 2^32 - 1 bytes) | that much memory costs about 21 G gas; every N42 genesis has a block gas limit far below, and Osaka caps a transaction at 2^24 gas |
+| the memory of one call frame is limited to 100 MiB (before: 2^32 - 1 bytes) | not taken: the vendored evm2 keeps 2^32 - 1. That much memory costs about 21 G gas, which the built-in `n42.json` (no Osaka cap, a genesis gas limit of 2^56 - 1) lets a transaction pay |
 | a sender with EIP-7702 delegation code is exempt from EIP-3607 only from Prague on (before: always) | such code cannot be deployed before Prague; only a genesis alloc could hold it |
 | the EIP-7702 state-gas refund of a chain with EIP-8037 and without EIP-2780 is gone | N42's Amsterdam rules have both |
 | a refund quotient of 0 turns refunds off | no rule set has 0 |

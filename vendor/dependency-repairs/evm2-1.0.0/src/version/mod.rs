@@ -144,7 +144,8 @@ const fn base_max_blobs_per_tx(spec_id: SpecId) -> usize {
     }
 }
 
-const DEFAULT_MEMORY_LIMIT: u64 = 100 * 1024 * 1024;
+// N42: upstream has 100 MiB; a chain without a transaction gas cap can pay for more.
+const DEFAULT_MEMORY_LIMIT: u64 = u32::MAX as u64;
 const DEFAULT_CHAIN_ID: u64 = 1;
 
 static BASE_VERSIONS: [Version; SpecId::COUNT] = {

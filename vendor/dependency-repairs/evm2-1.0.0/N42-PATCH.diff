@@ -312,3 +312,15 @@
      /// Sender account has deployed code.
      #[error("caller has code")]
      RejectCallerWithCode,
+--- upstream-1.0.0/src/version/mod.rs
++++ n42/src/version/mod.rs
+@@ -144,7 +144,8 @@
+     }
+ }
+ 
+-const DEFAULT_MEMORY_LIMIT: u64 = 100 * 1024 * 1024;
++// N42: upstream has 100 MiB; a chain without a transaction gas cap can pay for more.
++const DEFAULT_MEMORY_LIMIT: u64 = u32::MAX as u64;
+ const DEFAULT_CHAIN_ID: u64 = 1;
+ 
+ static BASE_VERSIONS: [Version; SpecId::COUNT] = {

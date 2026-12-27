@@ -7,7 +7,7 @@
 //! 256 bits"), gov5 and revm (`OverflowPaymentInTransaction`) all refuse it.
 //! Upstream evm2 saturated the cost, so a sender with a balance of
 //! 2^256 - 1 paid a value of 2^256 - 1 plus gas; the vendored evm2 checks it
-//! (`vendor/dependency-repairs/evm2-66687c18/N42-PROVENANCE.md`).
+//! (`vendor/dependency-repairs/evm2-1.0.0/N42-PROVENANCE.md`).
 //!
 //! Each transaction type runs through the EVM the node's configuration makes
 //! (`N42EvmConfig::evm_with_env`) from a sender holding 2^256 - 1: a cost of
@@ -160,6 +160,15 @@ fn eip4844(value: U256) -> Signed<TxEip4844> {
 fn assert_overflow(case: &str, refused: Result<bool, String>) {
     let err = refused.expect_err(case);
     assert!(err.contains(OVERFLOW), "{case}: {err}");
+}
+
+/// Another repair of the vendored evm2: upstream ends a call frame at 100 MiB
+/// of memory, which a chain without a transaction gas cap can pay for.
+#[test]
+fn gas_alone_bounds_the_memory_of_a_frame() {
+    for spec in [evm2::SpecId::PRAGUE, evm2::SpecId::OSAKA, evm2::SpecId::AMSTERDAM] {
+        assert_eq!(evm2::Version::base(spec).memory_limit, u64::from(u32::MAX), "{spec:?}");
+    }
 }
 
 #[test]

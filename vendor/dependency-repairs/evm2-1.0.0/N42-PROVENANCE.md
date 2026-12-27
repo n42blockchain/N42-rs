@@ -71,6 +71,16 @@ cost of exactly the balance and one wei over; the P1 includability vector
 `crates/n42-execution/tests/evm2_upfront_overflow.rs`.
 Drop this repair when upstream evm2 checks the cost itself.
 
+Third repair, call-frame memory (consensus, chains without a transaction gas cap):
+
+- `version/mod.rs`: `DEFAULT_MEMORY_LIMIT` is `u32::MAX` bytes, the value of the revision
+  used until reth v2.11.0, instead of 100 MiB.
+
+Why: gas alone bounds memory in the rules. 100 MiB cost about 21 G gas, which a transaction
+can pay where the block gas limit is higher and Osaka's cap is not active, as in the built-in
+`n42.json`; the block would then get another result. Test: `n42-rs`
+`crates/n42/engine-types/src/upfront_overflow.rs`, `gas_alone_bounds_the_memory_of_a_frame`.
+
 Re-applying on an evm2 upgrade (new version R):
 
 1. If upstream evm2 has gained its own embedder switch for the EIP-8282 calls (or gates

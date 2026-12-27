@@ -15,7 +15,10 @@ workspace = true
 # reth's own runner; its reth crates are the vendored ones of this workspace
 ef-tests.workspace = true
 reth-provider.workspace = true
+# evm2's state tests, on the vendored evm2
+evm2-eest.workspace = true
 
 eyre.workspace = true
+rayon.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }

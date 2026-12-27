@@ -243,6 +243,7 @@ where
             // which lifts the finalized check above, and the safe and finalized blocks follow.
             if self.config.unwind_canonical_header() {
                 self.update_latest_block_to_canonical_ancestor(&canonical_header)?;
+                self.finish_disk_reorg().map_err(ProviderError::other)?;
                 if let Err(outcome) = self.ensure_consistent_forkchoice_state(state) {
                     return Ok(Some(TreeOutcome::new(outcome)));
                 }

@@ -122,6 +122,21 @@ where
         Ok(())
     }
 
+    /// N42: waits until no block above the canonical chain is left on disk, so that a lookup by
+    /// number finds none once the head has moved back.
+    pub(super) fn finish_disk_reorg(&mut self) -> Result<(), AdvancePersistenceError> {
+        loop {
+            if let Some((rx, start_time, _)) = self.persistence_state.rx.take() {
+                let result = rx.recv().map_err(|_| AdvancePersistenceError::ChannelClosed)?;
+                self.on_persistence_complete(result, start_time)?;
+            } else if let Some(new_tip_num) = self.find_disk_reorg()? {
+                self.remove_blocks(new_tip_num);
+            } else {
+                return Ok(())
+            }
+        }
+    }
+
     /// Persists all remaining blocks until none are left.
     pub(super) fn persist_until_complete(&mut self) -> Result<(), AdvancePersistenceError> {
         loop {

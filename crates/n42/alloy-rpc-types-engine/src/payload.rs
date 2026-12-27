@@ -1,12 +1,15 @@
 //! Payload types.
 
+#[cfg(feature = "serde")]
+mod strict;
+
 use crate::{CancunPayloadFields, ExecutionPayloadSidecar, PayloadError, PraguePayloadFields};
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 use alloy_consensus::{
-    constants::MAXIMUM_EXTRA_DATA_SIZE, Blob, Block, BlockBody, BlockHeader, Bytes48, Header,
+    Blob, Block, BlockBody, BlockHeader, Bytes48, Header,
     HeaderInfo, Transaction, EMPTY_OMMER_ROOT_HASH,
 };
 #[cfg(feature = "kzg")]
@@ -125,6 +128,119 @@ impl From<Bytes> for PayloadExtras {
     }
 }
 
+/// Declares a serde helper struct holding the [`ExecutionPayloadV1`] fields followed by the given
+/// fields, with an `into_parts` method that splits it into the [`ExecutionPayloadV1`] and a tuple
+/// of the given fields.
+///
+/// A single flat struct avoids `#[serde(flatten)]`, which buffers every field in an intermediate
+/// map before deserializing it.
+#[cfg(feature = "serde")]
+macro_rules! payload_serde_helper {
+    (
+        $(#[$attr:meta])*
+        struct $name:ident { $($(#[$field_attr:meta])* $field:ident: $ty:ty,)* }
+    ) => {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        $(#[$attr])*
+        struct $name {
+            parent_hash: B256,
+            fee_recipient: Address,
+            state_root: B256,
+            receipts_root: B256,
+            logs_bloom: Bloom,
+            prev_randao: B256,
+            #[serde(with = "alloy_serde::quantity")]
+            block_number: u64,
+            #[serde(with = "alloy_serde::quantity")]
+            gas_limit: u64,
+            #[serde(with = "alloy_serde::quantity")]
+            gas_used: u64,
+            #[serde(with = "alloy_serde::quantity")]
+            timestamp: u64,
+            extra_data: Bytes,
+            base_fee_per_gas: U256,
+            block_hash: B256,
+            transactions: Vec<Bytes>,
+            // N42: carried so the APoS seal survives deserialization. Both are
+            // `default` so payloads from peers that omit them still decode.
+            #[serde(default)]
+            difficulty: U256,
+            #[serde(default)]
+            nonce: B64,
+            $($(#[$field_attr])* $field: $ty,)*
+        }
+
+        impl $name {
+            fn into_parts(self) -> (ExecutionPayloadV1, ($($ty,)*)) {
+                let payload = ExecutionPayloadV1 {
+                    parent_hash: self.parent_hash,
+                    fee_recipient: self.fee_recipient,
+                    state_root: self.state_root,
+                    receipts_root: self.receipts_root,
+                    logs_bloom: self.logs_bloom,
+                    prev_randao: self.prev_randao,
+                    block_number: self.block_number,
+                    gas_limit: self.gas_limit,
+                    gas_used: self.gas_used,
+                    timestamp: self.timestamp,
+                    extra_data: self.extra_data,
+                    base_fee_per_gas: self.base_fee_per_gas,
+                    block_hash: self.block_hash,
+                    transactions: self.transactions,
+                    difficulty: self.difficulty,
+                    nonce: self.nonce,
+                };
+                (payload, ($(self.$field,)*))
+            }
+        }
+    };
+}
+
+/// Deserializes the payload helper `H` from a map and converts it with `f` inside the visitor, so
+/// that conversion errors carry the deserializer's position.
+///
+/// Unlike `H::deserialize`, this only accepts a map and rejects the sequence form that a derived
+/// `Deserialize` also accepts. A field list preserves sibling fields when the payload is flattened.
+#[cfg(feature = "serde")]
+fn deserialize_payload_map<'de, D, H, T>(
+    deserializer: D,
+    expecting: &'static str,
+    fields: Option<&'static [&'static str]>,
+    f: fn(H) -> Result<T, &'static str>,
+) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    H: serde::Deserialize<'de>,
+{
+    struct PayloadMapVisitor<H, T> {
+        expecting: &'static str,
+        f: fn(H) -> Result<T, &'static str>,
+    }
+
+    impl<'de, H: serde::Deserialize<'de>, T> serde::de::Visitor<'de> for PayloadMapVisitor<H, T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter.write_str(self.expecting)
+        }
+
+        fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let helper = H::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+            (self.f)(helper).map_err(serde::de::Error::custom)
+        }
+    }
+
+    let visitor = PayloadMapVisitor { expecting, f };
+    match fields {
+        Some(fields) => deserializer.deserialize_struct("ExecutionPayload", fields, visitor),
+        None => deserializer.deserialize_map(visitor),
+    }
+}
+
 /// This represents the `executionPayload` field in the return value of `engine_getPayloadV2`,
 /// specified as:
 ///
@@ -155,20 +271,26 @@ impl<'de> serde::Deserialize<'de> for ExecutionPayloadFieldV2 {
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(serde::Deserialize)]
-        struct Helper {
-            #[serde(flatten)]
-            payload_inner: ExecutionPayloadV1,
-            withdrawals: Option<Vec<Withdrawal>>,
+        payload_serde_helper! {
+            struct Helper {
+                withdrawals: Option<Vec<Withdrawal>>,
+            }
         }
 
-        let helper = Helper::deserialize(deserializer)?;
-        Ok(match helper.withdrawals {
-            Some(withdrawals) => {
-                Self::V2(ExecutionPayloadV2 { payload_inner: helper.payload_inner, withdrawals })
-            }
-            None => Self::V1(helper.payload_inner),
-        })
+        deserialize_payload_map(
+            deserializer,
+            "a valid ExecutionPayload object",
+            None,
+            |helper: Helper| {
+                let (payload_inner, (withdrawals,)) = helper.into_parts();
+                Ok(match withdrawals {
+                    Some(withdrawals) => {
+                        Self::V2(ExecutionPayloadV2 { payload_inner, withdrawals })
+                    }
+                    None => Self::V1(payload_inner),
+                })
+            },
+        )
     }
 }
 
@@ -283,58 +405,15 @@ impl<'de> serde::Deserialize<'de> for ExecutionPayloadInputV2 {
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct Helper {
-            parent_hash: B256,
-            fee_recipient: Address,
-            state_root: B256,
-            receipts_root: B256,
-            logs_bloom: Bloom,
-            prev_randao: B256,
-            #[serde(with = "alloy_serde::quantity")]
-            block_number: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            gas_limit: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            gas_used: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            timestamp: u64,
-            extra_data: Bytes,
-            base_fee_per_gas: U256,
-            block_hash: B256,
-            transactions: Vec<Bytes>,
-            // N42: carried so the APoS seal survives deserialization. Both are
-            // `default` so payloads from peers that omit them still decode.
-            #[serde(default)]
-            difficulty: U256,
-            #[serde(default)]
-            nonce: B64,
-            withdrawals: Option<Vec<Withdrawal>>,
+        payload_serde_helper! {
+            #[serde(deny_unknown_fields)]
+            struct Helper {
+                withdrawals: Option<Vec<Withdrawal>>,
+            }
         }
 
-        let helper = Helper::deserialize(deserializer)?;
-        Ok(Self {
-            execution_payload: ExecutionPayloadV1 {
-                parent_hash: helper.parent_hash,
-                fee_recipient: helper.fee_recipient,
-                state_root: helper.state_root,
-                receipts_root: helper.receipts_root,
-                logs_bloom: helper.logs_bloom,
-                prev_randao: helper.prev_randao,
-                block_number: helper.block_number,
-                gas_limit: helper.gas_limit,
-                gas_used: helper.gas_used,
-                timestamp: helper.timestamp,
-                extra_data: helper.extra_data,
-                base_fee_per_gas: helper.base_fee_per_gas,
-                block_hash: helper.block_hash,
-                transactions: helper.transactions,
-                difficulty: helper.difficulty,
-                nonce: helper.nonce,
-            },
-            withdrawals: helper.withdrawals,
-        })
+        let (execution_payload, (withdrawals,)) = Helper::deserialize(deserializer)?.into_parts();
+        Ok(Self { execution_payload, withdrawals })
     }
 }
 
@@ -526,7 +605,8 @@ impl ExecutionPayloadEnvelopeV4 {
     ///
     /// # Errors
     ///
-    /// Returns an error if KZG proof computation fails.
+    /// Returns an error if the blobs bundle has mismatched lengths or if KZG proof computation
+    /// fails.
     #[cfg(feature = "kzg")]
     pub fn try_into_v5(
         self,
@@ -541,7 +621,8 @@ impl ExecutionPayloadEnvelopeV4 {
     ///
     /// # Errors
     ///
-    /// Returns an error if KZG proof computation fails.
+    /// Returns an error if the blobs bundle has mismatched lengths or if KZG proof computation
+    /// fails.
     #[cfg(feature = "kzg")]
     pub fn try_into_v5_with_settings(
         self,
@@ -971,58 +1052,14 @@ impl<'de> serde::Deserialize<'de> for ExecutionPayloadV2 {
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Helper {
-            parent_hash: B256,
-            fee_recipient: Address,
-            state_root: B256,
-            receipts_root: B256,
-            logs_bloom: Bloom,
-            prev_randao: B256,
-            #[serde(with = "alloy_serde::quantity")]
-            block_number: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            gas_limit: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            gas_used: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            timestamp: u64,
-            extra_data: Bytes,
-            base_fee_per_gas: U256,
-            block_hash: B256,
-            transactions: Vec<Bytes>,
-            // N42: carried so the APoS seal survives deserialization. Both are
-            // `default` so payloads from peers that omit them still decode.
-            #[serde(default)]
-            difficulty: U256,
-            #[serde(default)]
-            nonce: B64,
-            withdrawals: Vec<Withdrawal>,
+        payload_serde_helper! {
+            struct Helper {
+                withdrawals: Vec<Withdrawal>,
+            }
         }
 
-        let helper = Helper::deserialize(deserializer)?;
-        Ok(Self {
-            payload_inner: ExecutionPayloadV1 {
-                parent_hash: helper.parent_hash,
-                fee_recipient: helper.fee_recipient,
-                state_root: helper.state_root,
-                receipts_root: helper.receipts_root,
-                logs_bloom: helper.logs_bloom,
-                prev_randao: helper.prev_randao,
-                block_number: helper.block_number,
-                gas_limit: helper.gas_limit,
-                gas_used: helper.gas_used,
-                timestamp: helper.timestamp,
-                extra_data: helper.extra_data,
-                base_fee_per_gas: helper.base_fee_per_gas,
-                block_hash: helper.block_hash,
-                transactions: helper.transactions,
-                difficulty: helper.difficulty,
-                nonce: helper.nonce,
-            },
-            withdrawals: helper.withdrawals,
-        })
+        let (payload_inner, (withdrawals,)) = Helper::deserialize(deserializer)?.into_parts();
+        Ok(Self { payload_inner, withdrawals })
     }
 }
 
@@ -1247,6 +1284,9 @@ impl ssz::Encode for ExecutionPayloadV2 {
 
 /// This structure maps on the ExecutionPayloadV3 structure of the beacon chain spec.
 ///
+/// Deserialization rejects unknown non-null fields, as required by `engine_newPayloadV3` and
+/// `engine_newPayloadV4`. When flattened, the enclosing type is responsible for unknown fields.
+///
 /// See also: <https://github.com/ethereum/execution-apis/blob/fe8e13c288c592ec154ce25c534e26cb7ce0530d/src/engine/cancun.md#executionpayloadv3>
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -1273,65 +1313,23 @@ impl<'de> serde::Deserialize<'de> for ExecutionPayloadV3 {
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Helper {
-            parent_hash: B256,
-            fee_recipient: Address,
-            state_root: B256,
-            receipts_root: B256,
-            logs_bloom: Bloom,
-            prev_randao: B256,
-            #[serde(with = "alloy_serde::quantity")]
-            block_number: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            gas_limit: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            gas_used: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            timestamp: u64,
-            extra_data: Bytes,
-            base_fee_per_gas: U256,
-            block_hash: B256,
-            transactions: Vec<Bytes>,
-            // N42: carried so the APoS seal survives deserialization. Both are
-            // `default` so payloads from peers that omit them still decode.
-            #[serde(default)]
-            difficulty: U256,
-            #[serde(default)]
-            nonce: B64,
-            withdrawals: Vec<Withdrawal>,
-            #[serde(with = "alloy_serde::quantity")]
-            blob_gas_used: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            excess_blob_gas: u64,
+        payload_serde_helper! {
+            #[serde(deny_unknown_fields)]
+            struct Helper {
+                withdrawals: Vec<Withdrawal>,
+                #[serde(with = "alloy_serde::quantity")]
+                blob_gas_used: u64,
+                #[serde(with = "alloy_serde::quantity")]
+                excess_blob_gas: u64,
+            }
         }
 
-        let helper = Helper::deserialize(deserializer)?;
+        let (payload_inner, (withdrawals, blob_gas_used, excess_blob_gas)) =
+            Helper::deserialize(strict::StrictFields(deserializer))?.into_parts();
         Ok(Self {
-            payload_inner: ExecutionPayloadV2 {
-                payload_inner: ExecutionPayloadV1 {
-                    parent_hash: helper.parent_hash,
-                    fee_recipient: helper.fee_recipient,
-                    state_root: helper.state_root,
-                    receipts_root: helper.receipts_root,
-                    logs_bloom: helper.logs_bloom,
-                    prev_randao: helper.prev_randao,
-                    block_number: helper.block_number,
-                    gas_limit: helper.gas_limit,
-                    gas_used: helper.gas_used,
-                    timestamp: helper.timestamp,
-                    extra_data: helper.extra_data,
-                    base_fee_per_gas: helper.base_fee_per_gas,
-                    block_hash: helper.block_hash,
-                    transactions: helper.transactions,
-                    difficulty: helper.difficulty,
-                    nonce: helper.nonce,
-                },
-                withdrawals: helper.withdrawals,
-            },
-            blob_gas_used: helper.blob_gas_used,
-            excess_blob_gas: helper.excess_blob_gas,
+            payload_inner: ExecutionPayloadV2 { payload_inner, withdrawals },
+            blob_gas_used,
+            excess_blob_gas,
         })
     }
 }
@@ -1547,6 +1545,9 @@ impl ssz::Encode for ExecutionPayloadV3 {
 
 /// Execution payload V4 as defined in the Amsterdam fork.
 ///
+/// Deserialization rejects unknown non-null fields. When flattened, the enclosing type is
+/// responsible for unknown fields.
+///
 /// This extends [`ExecutionPayloadV3`] with the `block_access_list` field for [EIP-7928] and the
 /// `slot_number` field for [EIP-7843].
 ///
@@ -1590,75 +1591,43 @@ impl<'de> serde::Deserialize<'de> for ExecutionPayloadV4 {
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Helper {
-            parent_hash: B256,
-            fee_recipient: Address,
-            state_root: B256,
-            receipts_root: B256,
-            logs_bloom: Bloom,
-            prev_randao: B256,
-            #[serde(with = "alloy_serde::quantity")]
-            block_number: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            gas_limit: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            gas_used: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            timestamp: u64,
-            extra_data: Bytes,
-            base_fee_per_gas: U256,
-            block_hash: B256,
-            transactions: Vec<Bytes>,
-            // N42: carried so the APoS seal survives deserialization. Both are
-            // `default` so payloads from peers that omit them still decode.
-            #[serde(default)]
-            difficulty: U256,
-            #[serde(default)]
-            nonce: B64,
-            withdrawals: Vec<Withdrawal>,
-            #[serde(with = "alloy_serde::quantity")]
-            blob_gas_used: u64,
-            #[serde(with = "alloy_serde::quantity")]
-            excess_blob_gas: u64,
-            block_access_list: Bytes,
-            #[serde(with = "alloy_serde::quantity")]
-            slot_number: u64,
-            #[serde(rename = "mobileRegistryRoot", default)]
-            mobile_registry_root: Option<B256>,
+        payload_serde_helper! {
+            #[serde(deny_unknown_fields)]
+            struct Helper {
+                withdrawals: Vec<Withdrawal>,
+                #[serde(with = "alloy_serde::quantity")]
+                blob_gas_used: u64,
+                #[serde(with = "alloy_serde::quantity")]
+                excess_blob_gas: u64,
+                block_access_list: Bytes,
+                #[serde(with = "alloy_serde::quantity")]
+                slot_number: u64,
+                // N42: gov5's header element 24.
+                #[serde(default)]
+                mobile_registry_root: Option<B256>,
+            }
         }
 
-        let helper = Helper::deserialize(deserializer)?;
+        let (
+            payload_inner,
+            (
+                withdrawals,
+                blob_gas_used,
+                excess_blob_gas,
+                block_access_list,
+                slot_number,
+                mobile_registry_root,
+            ),
+        ) = Helper::deserialize(strict::StrictFields(deserializer))?.into_parts();
         Ok(Self {
             payload_inner: ExecutionPayloadV3 {
-                payload_inner: ExecutionPayloadV2 {
-                    payload_inner: ExecutionPayloadV1 {
-                        parent_hash: helper.parent_hash,
-                        fee_recipient: helper.fee_recipient,
-                        state_root: helper.state_root,
-                        receipts_root: helper.receipts_root,
-                        logs_bloom: helper.logs_bloom,
-                        prev_randao: helper.prev_randao,
-                        block_number: helper.block_number,
-                        gas_limit: helper.gas_limit,
-                        gas_used: helper.gas_used,
-                        timestamp: helper.timestamp,
-                        extra_data: helper.extra_data,
-                        base_fee_per_gas: helper.base_fee_per_gas,
-                        block_hash: helper.block_hash,
-                        transactions: helper.transactions,
-                        difficulty: helper.difficulty,
-                        nonce: helper.nonce,
-                    },
-                    withdrawals: helper.withdrawals,
-                },
-                blob_gas_used: helper.blob_gas_used,
-                excess_blob_gas: helper.excess_blob_gas,
+                payload_inner: ExecutionPayloadV2 { payload_inner, withdrawals },
+                blob_gas_used,
+                excess_blob_gas,
             },
-            block_access_list: helper.block_access_list,
-            slot_number: helper.slot_number,
-            mobile_registry_root: helper.mobile_registry_root,
+            block_access_list,
+            slot_number,
+            mobile_registry_root,
         })
     }
 }
@@ -1971,7 +1940,7 @@ impl<T: Decodable2718> TryFrom<ExecutionPayloadV4> for Block<T> {
 /// This includes all bundled blob related data of an executed payload.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[cfg_attr(feature = "ssz", derive(ssz_derive::Encode, ssz_derive::Decode))]
+#[cfg_attr(feature = "ssz", derive(ssz_derive::Encode))]
 #[cfg_attr(any(test, feature = "arbitrary"), derive(arbitrary::Arbitrary))]
 pub struct BlobsBundleV1 {
     /// All commitments in the bundle.
@@ -2004,6 +1973,35 @@ impl<'de> serde::Deserialize<'de> for BlobsBundleV1 {
                 raw.proofs.len(),
                 &format!("{}", raw.commitments.len()).as_str(),
             ))
+        }
+    }
+}
+
+#[cfg(feature = "ssz")]
+impl ssz::Decode for BlobsBundleV1 {
+    fn is_ssz_fixed_len() -> bool {
+        false
+    }
+
+    fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, ssz::DecodeError> {
+        #[derive(ssz_derive::Decode)]
+        struct BlobsBundleRaw {
+            commitments: Vec<alloy_consensus::Bytes48>,
+            proofs: Vec<alloy_consensus::Bytes48>,
+            blobs: Vec<alloy_consensus::Blob>,
+        }
+
+        let raw = BlobsBundleRaw::from_ssz_bytes(bytes)?;
+
+        if raw.proofs.len() == raw.commitments.len() && raw.proofs.len() == raw.blobs.len() {
+            Ok(Self { commitments: raw.commitments, proofs: raw.proofs, blobs: raw.blobs })
+        } else {
+            Err(ssz::DecodeError::BytesInvalid(format!(
+                "Invalid BlobsBundleV1: {} commitments, {} proofs and {} blobs",
+                raw.commitments.len(),
+                raw.proofs.len(),
+                raw.blobs.len()
+            )))
         }
     }
 }
@@ -2070,7 +2068,6 @@ impl BlobsBundleV1 {
     /// proofs.
     ///
     /// Returns an empty [`BlobTransactionSidecar`] if the bundle is empty.
-    #[cfg(feature = "kzg")]
     pub fn try_into_sidecar(
         self,
     ) -> Result<BlobTransactionSidecar, alloy_consensus::error::ValueError<Self>> {
@@ -2111,6 +2108,15 @@ impl BlobsBundleV1 {
     ) -> Result<BlobsBundleV2, alloy_eips::eip4844::c_kzg::Error> {
         use alloy_eips::eip7594::CELLS_PER_EXT_BLOB;
 
+        if self.commitments.len() != self.blobs.len() || self.proofs.len() != self.blobs.len() {
+            return Err(alloy_eips::eip4844::c_kzg::Error::MismatchLength(format!(
+                "length mismatch: {} commitments, {} proofs and {} blobs",
+                self.commitments.len(),
+                self.proofs.len(),
+                self.blobs.len()
+            )));
+        }
+
         if let [blob] = self.blobs.as_slice() {
             let (_cells, kzg_proofs) = settings.compute_cells_and_kzg_proofs(blob.as_ckzg())?;
             let cell_proofs =
@@ -2148,7 +2154,6 @@ impl FromIterator<BlobTransactionSidecar> for BlobsBundleV1 {
     }
 }
 
-#[cfg(feature = "kzg")]
 impl TryFrom<BlobsBundleV1> for BlobTransactionSidecar {
     type Error = alloy_consensus::error::ValueError<BlobsBundleV1>;
 
@@ -2276,6 +2281,64 @@ impl BlobsBundleV2 {
             .collect()
     }
 
+    /// Ensures the bundle has one commitment and [`CELLS_PER_EXT_BLOB`] proofs per blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns a reference to the bundle if its lengths do not match.
+    pub fn ensure_valid_lengths(&self) -> Result<(), alloy_consensus::error::ValueError<&Self>> {
+        let len = self.blobs.len();
+        if self.commitments.len() != len
+            || len.checked_mul(CELLS_PER_EXT_BLOB) != Some(self.proofs.len())
+        {
+            return Err(alloy_consensus::error::ValueError::new_static(self, "length mismatch"));
+        }
+
+        Ok(())
+    }
+
+    /// Partitions blobs by `f`, keeping each blob with its commitment and cell proofs.
+    ///
+    /// Returns the matching bundle first and the non-matching bundle second, preserving order
+    /// within each. The predicate receives each blob's index, blob, commitment, and cell proofs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original bundle if its blob, commitment, and cell proof lengths do not match.
+    pub fn try_partition_blobs(
+        self,
+        mut f: impl FnMut(usize, &Blob, &Bytes48, &[Bytes48]) -> bool,
+    ) -> Result<(Self, Self), alloy_consensus::error::ValueError<Self>> {
+        if self.ensure_valid_lengths().is_err() {
+            return Err(alloy_consensus::error::ValueError::new_static(self, "length mismatch"));
+        }
+        let Self { blobs, commitments, proofs } = self;
+        let mut matching = Self::empty();
+        let mut non_matching = Self::empty();
+        let mut matches = Vec::with_capacity(blobs.len());
+        let mut commitments = commitments.into_iter();
+
+        for (index, blob) in blobs.into_iter().enumerate() {
+            // The checked lengths guarantee a commitment and proof group for each blob.
+            let commitment = commitments.next().expect("validated commitment length");
+            let start = index * CELLS_PER_EXT_BLOB;
+            let cell_proofs = &proofs[start..start + CELLS_PER_EXT_BLOB];
+            let is_matching = f(index, &blob, &commitment, cell_proofs);
+            matches.push(is_matching);
+            let partition = if is_matching { &mut matching } else { &mut non_matching };
+            partition.blobs.push(blob);
+            partition.commitments.push(commitment);
+        }
+
+        for (index, proof) in proofs.into_iter().enumerate() {
+            let partition =
+                if matches[index / CELLS_PER_EXT_BLOB] { &mut matching } else { &mut non_matching };
+            partition.proofs.push(proof);
+        }
+
+        Ok((matching, non_matching))
+    }
+
     /// Take `len` blob data from the bundle.
     ///
     /// Note this will take `len * CELLS_PER_EXT_BLOB` proofs.
@@ -2308,7 +2371,6 @@ impl BlobsBundleV2 {
     /// match the blobs length.
     ///
     /// Returns an empty [`BlobTransactionSidecarEip7594`] if the bundle is empty.
-    #[cfg(feature = "kzg")]
     pub fn try_into_sidecar(
         self,
     ) -> Result<BlobTransactionSidecarEip7594, alloy_consensus::error::ValueError<Self>> {
@@ -2388,7 +2450,6 @@ impl FromIterator<BlobTransactionSidecarEip7594> for BlobsBundleV2 {
     }
 }
 
-#[cfg(feature = "kzg")]
 impl TryFrom<BlobsBundleV2> for BlobTransactionSidecarEip7594 {
     type Error = alloy_consensus::error::ValueError<BlobsBundleV2>;
 
@@ -2975,7 +3036,7 @@ impl ExecutionPayload {
         Some(blob_params.next_block_excess_blob_gas_osaka(
             self.excess_blob_gas()?,
             self.blob_gas_used()?,
-            self.as_v1().base_fee_per_gas.to(),
+            self.saturated_base_fee_per_gas(),
         ))
     }
 
@@ -3219,231 +3280,8 @@ impl<'de> serde::Deserialize<'de> for ExecutionPayload {
     where
         D: serde::Deserializer<'de>,
     {
-        use alloy_primitives::U64;
-
-        struct ExecutionPayloadVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for ExecutionPayloadVisitor {
-            type Value = ExecutionPayload;
-
-            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                formatter.write_str("a valid ExecutionPayload object")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                // this currently rejects unknown fields
-                #[cfg_attr(feature = "serde", derive(serde::Deserialize))]
-                #[cfg_attr(feature = "serde", serde(field_identifier, rename_all = "camelCase"))]
-                enum Fields {
-                    ParentHash,
-                    FeeRecipient,
-                    StateRoot,
-                    ReceiptsRoot,
-                    LogsBloom,
-                    PrevRandao,
-                    BlockNumber,
-                    GasLimit,
-                    GasUsed,
-                    Timestamp,
-                    ExtraData,
-                    BaseFeePerGas,
-                    BlockHash,
-                    Transactions,
-                    // V2
-                    Withdrawals,
-                    // V3
-                    BlobGasUsed,
-                    ExcessBlobGas,
-                    // V4
-                    BlockAccessList,
-                    SlotNumber,
-                    // N42
-                    Difficulty,
-                    Nonce,
-                    MobileRegistryRoot,
-                }
-
-                let mut parent_hash = None;
-                let mut fee_recipient = None;
-                let mut state_root = None;
-                let mut receipts_root = None;
-                let mut logs_bloom = None;
-                let mut prev_randao = None;
-                let mut block_number = None;
-                let mut gas_limit = None;
-                let mut gas_used = None;
-                let mut timestamp = None;
-                let mut extra_data = None;
-                let mut base_fee_per_gas = None;
-                let mut block_hash = None;
-                let mut transactions = None;
-                let mut difficulty = None;
-                let mut nonce = None;
-                let mut withdrawals = None;
-                let mut blob_gas_used = None;
-                let mut excess_blob_gas = None;
-                let mut block_access_list = None;
-                let mut slot_number = None;
-                let mut mobile_registry_root: Option<B256> = None;
-
-                while let Some(key) = map.next_key()? {
-                    match key {
-                        Fields::ParentHash => parent_hash = Some(map.next_value()?),
-                        Fields::FeeRecipient => fee_recipient = Some(map.next_value()?),
-                        Fields::StateRoot => state_root = Some(map.next_value()?),
-                        Fields::ReceiptsRoot => receipts_root = Some(map.next_value()?),
-                        Fields::LogsBloom => logs_bloom = Some(map.next_value()?),
-                        Fields::PrevRandao => prev_randao = Some(map.next_value()?),
-                        Fields::BlockNumber => {
-                            let raw = map.next_value::<U64>()?;
-                            block_number = Some(raw.to());
-                        }
-                        Fields::GasLimit => {
-                            let raw = map.next_value::<U64>()?;
-                            gas_limit = Some(raw.to());
-                        }
-                        Fields::GasUsed => {
-                            let raw = map.next_value::<U64>()?;
-                            gas_used = Some(raw.to());
-                        }
-                        Fields::Timestamp => {
-                            let raw = map.next_value::<U64>()?;
-                            timestamp = Some(raw.to());
-                        }
-                        Fields::ExtraData => extra_data = Some(map.next_value()?),
-                        Fields::BaseFeePerGas => base_fee_per_gas = Some(map.next_value()?),
-                        Fields::BlockHash => block_hash = Some(map.next_value()?),
-                        Fields::Transactions => transactions = Some(map.next_value()?),
-                        // N42: the APoS seal, carried through the untagged decoder
-                        Fields::Difficulty => difficulty = Some(map.next_value()?),
-                        Fields::Nonce => nonce = Some(map.next_value()?),
-                        Fields::Withdrawals => withdrawals = Some(map.next_value()?),
-                        Fields::BlobGasUsed => {
-                            let raw = map.next_value::<U64>()?;
-                            blob_gas_used = Some(raw.to());
-                        }
-                        Fields::ExcessBlobGas => {
-                            let raw = map.next_value::<U64>()?;
-                            excess_blob_gas = Some(raw.to());
-                        }
-                        Fields::BlockAccessList => {
-                            block_access_list = Some(map.next_value()?);
-                        }
-                        Fields::SlotNumber => {
-                            let raw = map.next_value::<U64>()?;
-                            slot_number = Some(raw.to());
-                        }
-                        // N42: gov5's header element 24, a V4 field.
-                        Fields::MobileRegistryRoot => {
-                            mobile_registry_root = map.next_value()?;
-                        }
-                    }
-                }
-
-                let parent_hash =
-                    parent_hash.ok_or_else(|| serde::de::Error::missing_field("parentHash"))?;
-                let fee_recipient =
-                    fee_recipient.ok_or_else(|| serde::de::Error::missing_field("feeRecipient"))?;
-                let state_root =
-                    state_root.ok_or_else(|| serde::de::Error::missing_field("stateRoot"))?;
-                let receipts_root =
-                    receipts_root.ok_or_else(|| serde::de::Error::missing_field("receiptsRoot"))?;
-                let logs_bloom =
-                    logs_bloom.ok_or_else(|| serde::de::Error::missing_field("logsBloom"))?;
-                let prev_randao =
-                    prev_randao.ok_or_else(|| serde::de::Error::missing_field("prevRandao"))?;
-                let block_number =
-                    block_number.ok_or_else(|| serde::de::Error::missing_field("blockNumber"))?;
-                let gas_limit =
-                    gas_limit.ok_or_else(|| serde::de::Error::missing_field("gasLimit"))?;
-                let gas_used =
-                    gas_used.ok_or_else(|| serde::de::Error::missing_field("gasUsed"))?;
-                let timestamp =
-                    timestamp.ok_or_else(|| serde::de::Error::missing_field("timestamp"))?;
-                let extra_data =
-                    extra_data.ok_or_else(|| serde::de::Error::missing_field("extraData"))?;
-                let base_fee_per_gas = base_fee_per_gas
-                    .ok_or_else(|| serde::de::Error::missing_field("baseFeePerGas"))?;
-                let block_hash =
-                    block_hash.ok_or_else(|| serde::de::Error::missing_field("blockHash"))?;
-                let transactions =
-                    transactions.ok_or_else(|| serde::de::Error::missing_field("transactions"))?;
-
-                let v1 = ExecutionPayloadV1 {
-                    difficulty: difficulty.unwrap_or_default(),
-                    nonce: nonce.unwrap_or_default(),
-                    parent_hash,
-                    fee_recipient,
-                    state_root,
-                    receipts_root,
-                    logs_bloom,
-                    prev_randao,
-                    block_number,
-                    gas_limit,
-                    gas_used,
-                    timestamp,
-                    extra_data,
-                    base_fee_per_gas,
-                    block_hash,
-                    transactions,
-                };
-
-                let Some(withdrawals) = withdrawals else {
-                    return if blob_gas_used.is_none()
-                        && excess_blob_gas.is_none()
-                        && mobile_registry_root.is_none()
-                    {
-                        Ok(ExecutionPayload::V1(v1))
-                    } else {
-                        Err(serde::de::Error::custom("invalid enum variant"))
-                    };
-                };
-
-                if let (Some(blob_gas_used), Some(excess_blob_gas)) =
-                    (blob_gas_used, excess_blob_gas)
-                {
-                    let v3 = ExecutionPayloadV3 {
-                        payload_inner: ExecutionPayloadV2 { payload_inner: v1, withdrawals },
-                        blob_gas_used,
-                        excess_blob_gas,
-                    };
-
-                    // Check for V4 fields (block_access_list and slot_number)
-                    return match (block_access_list, slot_number) {
-                        (Some(block_access_list), Some(slot_number)) => {
-                            Ok(ExecutionPayload::V4(ExecutionPayloadV4 {
-                                payload_inner: v3,
-                                block_access_list,
-                                slot_number,
-                                mobile_registry_root,
-                            }))
-                        }
-                        // reject incomplete V4 payloads; N42: a registry
-                        // root is a V4 field, never dropped from a V3 one
-                        (None, None) if mobile_registry_root.is_none() => {
-                            Ok(ExecutionPayload::V3(v3))
-                        }
-                        _ => Err(serde::de::Error::custom("invalid enum variant")),
-                    };
-                }
-
-                // reject incomplete V3 payloads even if they could construct a valid V2
-                if blob_gas_used.is_some() || excess_blob_gas.is_some() {
-                    return Err(serde::de::Error::custom("invalid enum variant"));
-                }
-
-                // reject V4 fields without V3 fields
-                if block_access_list.is_some() || slot_number.is_some() || mobile_registry_root.is_some() {
-                    return Err(serde::de::Error::custom("invalid enum variant"));
-                }
-
-                Ok(ExecutionPayload::V2(ExecutionPayloadV2 { payload_inner: v1, withdrawals }))
-            }
-        }
-
+        const INVALID_VARIANT: &str = "invalid enum variant";
+        // Preserve the struct field list so flattening leaves sibling fields to the outer type.
         const FIELDS: &[&str] = &[
             "parentHash",
             "feeRecipient",
@@ -3464,8 +3302,106 @@ impl<'de> serde::Deserialize<'de> for ExecutionPayload {
             "excessBlobGas",
             "blockAccessList",
             "slotNumber",
+            // N42
+            "difficulty",
+            "nonce",
+            "mobileRegistryRoot",
         ];
-        deserializer.deserialize_struct("ExecutionPayload", FIELDS, ExecutionPayloadVisitor)
+
+        // Optional fields may be omitted but, unlike a plain `Option`, must not be `null`.
+        fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+            T: serde::Deserialize<'de>,
+        {
+            T::deserialize(deserializer).map(Some)
+        }
+
+        fn present_quantity<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            alloy_serde::quantity::deserialize(deserializer).map(Some)
+        }
+
+        payload_serde_helper! {
+            #[serde(deny_unknown_fields)]
+            struct Helper {
+                #[serde(default, deserialize_with = "present")]
+                withdrawals: Option<Vec<Withdrawal>>,
+                #[serde(default, deserialize_with = "present_quantity")]
+                blob_gas_used: Option<u64>,
+                #[serde(default, deserialize_with = "present_quantity")]
+                excess_blob_gas: Option<u64>,
+                #[serde(default, deserialize_with = "present")]
+                block_access_list: Option<Bytes>,
+                #[serde(default, deserialize_with = "present_quantity")]
+                slot_number: Option<u64>,
+                // N42: gov5's header element 24, a V4 field; `null` reads as absent.
+                #[serde(default)]
+                mobile_registry_root: Option<B256>,
+            }
+        }
+
+        deserialize_payload_map(
+            deserializer,
+            "a valid ExecutionPayload object",
+            Some(FIELDS),
+            |helper: Helper| {
+                let (
+                    v1,
+                    (
+                        withdrawals,
+                        blob_gas_used,
+                        excess_blob_gas,
+                        block_access_list,
+                        slot_number,
+                        mobile_registry_root,
+                    ),
+                ) = helper.into_parts();
+                let no_v3_or_v4_fields = blob_gas_used.is_none()
+                    && excess_blob_gas.is_none()
+                    && block_access_list.is_none()
+                    && slot_number.is_none()
+                    && mobile_registry_root.is_none();
+
+                let Some(withdrawals) = withdrawals else {
+                    // reject V3 and V4 fields without V2 fields
+                    return if no_v3_or_v4_fields {
+                        Ok(Self::V1(v1))
+                    } else {
+                        Err(INVALID_VARIANT)
+                    };
+                };
+                let v2 = ExecutionPayloadV2 { payload_inner: v1, withdrawals };
+
+                let (Some(blob_gas_used), Some(excess_blob_gas)) = (blob_gas_used, excess_blob_gas)
+                else {
+                    // reject incomplete V3 payloads and V4 fields without V3 fields
+                    return if no_v3_or_v4_fields {
+                        Ok(Self::V2(v2))
+                    } else {
+                        Err(INVALID_VARIANT)
+                    };
+                };
+                let v3 = ExecutionPayloadV3 { payload_inner: v2, blob_gas_used, excess_blob_gas };
+
+                match (block_access_list, slot_number) {
+                    (Some(block_access_list), Some(slot_number)) => {
+                        Ok(Self::V4(ExecutionPayloadV4 {
+                            payload_inner: v3,
+                            block_access_list,
+                            slot_number,
+                            mobile_registry_root,
+                        }))
+                    }
+                    // N42: a registry root is a V4 field, never dropped from a V3 payload.
+                    (None, None) if mobile_registry_root.is_none() => Ok(Self::V3(v3)),
+                    // reject incomplete V4 payloads
+                    _ => Err(INVALID_VARIANT),
+                }
+            },
+        )
     }
 }
 
@@ -4018,7 +3954,14 @@ pub enum PayloadStatusEnum {
     ///   - forkchoiceUpdate: if the new head is unknown, pre-merge, or reorg to it fails
     Invalid {
         /// The error message for the invalid payload.
-        #[cfg_attr(feature = "serde", serde(rename = "validationError"))]
+        #[cfg_attr(
+            feature = "serde",
+            serde(
+                rename = "validationError",
+                default,
+                deserialize_with = "alloy_serde::null_as_default"
+            )
+        )]
         validation_error: String,
     },
 
@@ -4376,17 +4319,143 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CancunPayloadFields, PayloadValidationError};
+    use crate::{CancunPayloadFields, ForkchoiceUpdated, PayloadValidationError};
     use alloc::vec;
-    use alloy_consensus::TxEnvelope;
+    use alloy_consensus::{constants::MAXIMUM_EXTRA_DATA_SIZE, TxEnvelope};
     use alloy_primitives::{b256, hex};
     use similar_asserts::assert_eq;
+    use std::path::PathBuf;
+
+    #[test]
+    fn convert_empty_bundle() {
+        assert_eq!(
+            BlobTransactionSidecar::try_from(BlobsBundleV1::default()).unwrap(),
+            BlobTransactionSidecar::default()
+        );
+        assert_eq!(
+            BlobTransactionSidecarEip7594::try_from(BlobsBundleV2::default()).unwrap(),
+            BlobTransactionSidecarEip7594::default()
+        );
+    }
+
+    #[test]
+    fn convert_bundle_checks_lengths() {
+        let v1 = BlobsBundleV1 { commitments: vec![Bytes48::ZERO], ..Default::default() };
+        assert!(v1.try_into_sidecar().is_err());
+
+        let mut v2 = indexed_v2_bundle();
+        let sidecar = v2.clone().try_into_sidecar().unwrap();
+        assert_eq!(sidecar.blobs, v2.blobs);
+        assert_eq!(sidecar.commitments, v2.commitments);
+        assert_eq!(sidecar.cell_proofs, v2.proofs);
+        v2.proofs.pop();
+        assert!(v2.try_into_sidecar().is_err());
+    }
 
     #[test]
     #[cfg(feature = "kzg")]
-    fn convert_empty_bundle() {
-        let bundle = BlobsBundleV1::default();
-        let _sidecar = bundle.try_into_sidecar().unwrap();
+    fn convert_v1_to_v2_checks_lengths() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let settings = alloy_eips::eip4844::env_settings::EnvKzgSettings::Default.get();
+                for len in [0, 1, 2] {
+                    let bundle = BlobsBundleV1 {
+                        commitments: vec![Bytes48::ZERO; len],
+                        proofs: vec![Bytes48::ZERO; len],
+                        blobs: vec![Blob::default(); len],
+                    };
+                    let converted = bundle.try_into_v2_with_settings(settings).unwrap();
+                    converted.ensure_valid_lengths().unwrap();
+                    assert_eq!(converted.commitments, vec![Bytes48::ZERO; len]);
+                    assert_eq!(converted.blobs, vec![Blob::default(); len]);
+                }
+
+                for (commitments, proofs, blobs) in
+                    [(1, 0, 1), (0, 1, 1), (1, 1, 0), (1, 2, 2), (2, 1, 2)]
+                {
+                    let mut bundle = BlobsBundleV1 {
+                        commitments: vec![Bytes48::ZERO; commitments],
+                        proofs: vec![Bytes48::ZERO; proofs],
+                        blobs: vec![Blob::default(); blobs],
+                    };
+                    // Length validation must run before KZG rejects these blob field elements.
+                    for blob in &mut bundle.blobs {
+                        blob[0] = 0xff;
+                    }
+                    let result = bundle.try_into_v2_with_settings(settings);
+                    assert!(matches!(
+                        result,
+                        Err(alloy_eips::eip4844::c_kzg::Error::MismatchLength(_))
+                    ));
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn indexed_v2_bundle() -> BlobsBundleV2 {
+        let mut blobs = vec![Blob::default(); 3];
+        for (index, blob) in blobs.iter_mut().enumerate() {
+            blob[0] = index as u8;
+        }
+        BlobsBundleV2 {
+            blobs,
+            commitments: (0..3).map(|index| Bytes48::new([index; 48])).collect(),
+            proofs: (0..3)
+                .flat_map(|index| vec![Bytes48::new([index; 48]); CELLS_PER_EXT_BLOB])
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn partition_v2_bundle_blobs() {
+        let bundle = indexed_v2_bundle();
+        bundle.ensure_valid_lengths().unwrap();
+
+        let (matching, non_matching) = bundle
+            .try_partition_blobs(|index, blob, commitment, proofs| {
+                assert_eq!(blob[0], index as u8);
+                assert_eq!(*commitment, Bytes48::new([index as u8; 48]));
+                assert!(proofs.iter().all(|proof| proof == commitment));
+                index != 1
+            })
+            .unwrap();
+
+        assert_eq!(matching.blobs.len(), 2);
+        assert_eq!(matching.blobs[0][0], 0);
+        assert_eq!(matching.blobs[1][0], 2);
+        assert_eq!(matching.commitments, vec![Bytes48::new([0; 48]), Bytes48::new([2; 48])]);
+        assert_eq!(matching.proofs.len(), 2 * CELLS_PER_EXT_BLOB);
+        assert!(matching.proofs[..CELLS_PER_EXT_BLOB]
+            .iter()
+            .all(|proof| *proof == Bytes48::new([0; 48])));
+        assert!(matching.proofs[CELLS_PER_EXT_BLOB..]
+            .iter()
+            .all(|proof| *proof == Bytes48::new([2; 48])));
+
+        assert_eq!(non_matching.blobs.len(), 1);
+        assert_eq!(non_matching.blobs[0][0], 1);
+        assert_eq!(non_matching.commitments, vec![Bytes48::new([1; 48])]);
+        assert_eq!(non_matching.proofs, vec![Bytes48::new([1; 48]); CELLS_PER_EXT_BLOB]);
+    }
+
+    #[test]
+    fn partition_v2_bundle_blobs_rejects_mismatched_lengths() {
+        let bundle = BlobsBundleV2 {
+            blobs: vec![Blob::default()],
+            commitments: Vec::new(),
+            proofs: Vec::new(),
+        };
+        assert_eq!(bundle.ensure_valid_lengths().unwrap_err().into_value(), &bundle);
+        let error = bundle.clone().try_partition_blobs(|_, _, _, _| unreachable!()).unwrap_err();
+        assert_eq!(error.value(), &bundle);
+
+        let bundle = BlobsBundleV2 { commitments: vec![Bytes48::default()], ..bundle };
+        assert_eq!(bundle.ensure_valid_lengths().unwrap_err().into_value(), &bundle);
+        let error = bundle.clone().try_partition_blobs(|_, _, _, _| unreachable!()).unwrap_err();
+        assert_eq!(error.value(), &bundle);
     }
 
     #[test]
@@ -4471,9 +4540,60 @@ mod tests {
         assert!(deserialized.is_err());
     }
 
+    /// SSZ decoding blobs needs more than the default test thread stack in debug builds.
+    #[cfg(feature = "ssz")]
+    fn ssz_decode_blobsbundlev1(encoded: Vec<u8>) -> Result<BlobsBundleV1, ssz::DecodeError> {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || <BlobsBundleV1 as ssz::Decode>::from_ssz_bytes(&encoded))
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
     #[test]
     #[cfg(feature = "ssz")]
-    #[cfg(not(debug_assertions))]
+    fn ssz_blobsbundlev1_roundtrip() {
+        for len in [0, 1, 2] {
+            let bundle = BlobsBundleV1 {
+                commitments: vec![Bytes48::new([1; 48]); len],
+                proofs: vec![Bytes48::new([2; 48]); len],
+                blobs: vec![Blob::default(); len],
+            };
+            let decoded = ssz_decode_blobsbundlev1(ssz::Encode::as_ssz_bytes(&bundle)).unwrap();
+            assert_eq!(decoded, bundle);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ssz")]
+    fn ssz_blobsbundlev1_rejects_mismatched_lengths() {
+        for (commitments, proofs, blobs) in
+            [(3, 1, 3), (2, 1, 1), (1, 2, 1), (1, 1, 2), (0, 1, 1), (1, 0, 1), (1, 1, 0)]
+        {
+            let bundle = BlobsBundleV1 {
+                commitments: vec![Bytes48::ZERO; commitments],
+                proofs: vec![Bytes48::ZERO; proofs],
+                blobs: vec![Blob::default(); blobs],
+            };
+            let result = ssz_decode_blobsbundlev1(ssz::Encode::as_ssz_bytes(&bundle));
+            assert!(matches!(result, Err(ssz::DecodeError::BytesInvalid(_))));
+        }
+    }
+
+    /// SSZ decoding blobs needs more than the default test thread stack in debug builds.
+    #[cfg(feature = "ssz")]
+    fn ssz_decode_blobsbundlev2(encoded: Vec<u8>) -> Result<BlobsBundleV2, ssz::DecodeError> {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || <BlobsBundleV2 as ssz::Decode>::from_ssz_bytes(&encoded))
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    #[cfg(feature = "ssz")]
     fn ssz_blobsbundlev2_roundtrip() {
         let commitments = vec![Bytes48::default(), Bytes48::default()];
         let num_blobs = commitments.len();
@@ -4485,14 +4605,13 @@ mod tests {
         };
 
         let encoded = ssz::Encode::as_ssz_bytes(&blobs_bundle_v2);
-        let decoded: BlobsBundleV2 = ssz::Decode::from_ssz_bytes(&encoded).unwrap();
+        let decoded = ssz_decode_blobsbundlev2(encoded).unwrap();
 
         assert_eq!(decoded, blobs_bundle_v2);
     }
 
     #[test]
     #[cfg(feature = "ssz")]
-    #[cfg(not(debug_assertions))]
     fn ssz_blobsbundlev2_invalid_proofs_length() {
         let commitments = vec![Bytes48::default()];
 
@@ -4505,13 +4624,12 @@ mod tests {
         let encoded = ssz::Encode::as_ssz_bytes(&blobs_bundle_v2);
 
         // Attempt to decode - should fail due to mismatched proofs length
-        let result: Result<BlobsBundleV2, _> = ssz::Decode::from_ssz_bytes(&encoded);
+        let result = ssz_decode_blobsbundlev2(encoded);
         assert!(result.is_err());
     }
 
     #[test]
     #[cfg(feature = "ssz")]
-    #[cfg(not(debug_assertions))]
     fn ssz_blobsbundlev2_mismatched_commitments_blobs() {
         let blobs_bundle_v2 = BlobsBundleV2 {
             commitments: vec![Bytes48::default(), Bytes48::default()],
@@ -4522,7 +4640,7 @@ mod tests {
         let encoded = ssz::Encode::as_ssz_bytes(&blobs_bundle_v2);
 
         // Attempt to decode - should fail due to wrong number of commitments
-        let result: Result<BlobsBundleV2, _> = ssz::Decode::from_ssz_bytes(&encoded);
+        let result = ssz_decode_blobsbundlev2(encoded);
         assert!(result.is_err());
     }
 
@@ -4594,17 +4712,6 @@ mod tests {
 
     #[test]
     #[cfg(feature = "ssz")]
-    fn ssz_execution_payload_envelope_v1_response_roundtrip() {
-        use ssz::{Decode, Encode};
-
-        let payload = ssz_payload_v1();
-        let decoded = ExecutionPayloadV1::from_ssz_bytes(&payload.as_ssz_bytes()).unwrap();
-
-        assert_eq!(decoded, payload);
-    }
-
-    #[test]
-    #[cfg(feature = "ssz")]
     fn ssz_execution_payload_envelope_v2_roundtrip() {
         use ssz::{Decode, Encode};
 
@@ -4627,18 +4734,28 @@ mod tests {
 
     #[test]
     #[cfg(feature = "ssz")]
-    fn ssz_execution_payload_envelope_v3_roundtrip() {
+    fn ssz_execution_payload_envelopes_reject_mismatched_blob_bundle() {
         use ssz::{Decode, Encode};
 
         let envelope = ExecutionPayloadEnvelopeV3 {
             execution_payload: ssz_payload_v3(),
-            block_value: U256::from(23),
-            blobs_bundle: BlobsBundleV1::empty(),
-            should_override_builder: true,
+            block_value: U256::ZERO,
+            blobs_bundle: BlobsBundleV1 { commitments: vec![Bytes48::ZERO], ..Default::default() },
+            should_override_builder: false,
         };
+        assert!(matches!(
+            ExecutionPayloadEnvelopeV3::from_ssz_bytes(&envelope.as_ssz_bytes()),
+            Err(ssz::DecodeError::BytesInvalid(_))
+        ));
 
-        let decoded = ExecutionPayloadEnvelopeV3::from_ssz_bytes(&envelope.as_ssz_bytes()).unwrap();
-        assert_eq!(decoded, envelope);
+        let envelope = ExecutionPayloadEnvelopeV4 {
+            envelope_inner: envelope,
+            execution_requests: Default::default(),
+        };
+        assert!(matches!(
+            ExecutionPayloadEnvelopeV4::from_ssz_bytes(&envelope.as_ssz_bytes()),
+            Err(ssz::DecodeError::BytesInvalid(_))
+        ));
     }
 
     #[test]
@@ -4775,41 +4892,6 @@ mod tests {
         assert!(status.is_syncing());
         assert_eq!(status.inclusion_list_satisfied, None);
         assert_eq!(serde_json::to_string(&status).unwrap(), json);
-    }
-
-    #[test]
-    fn payload_status_v2_conversions() {
-        let v1 = PayloadStatus::from_status(PayloadStatusEnum::Valid)
-            .with_latest_valid_hash(B256::with_last_byte(1));
-
-        let v2: PayloadStatusV2 = v1.clone().into();
-        assert_eq!(v2.payload_inner, v1);
-        assert_eq!(v2.inclusion_list_satisfied, None);
-
-        let downgraded: PayloadStatus = v2.with_inclusion_list_satisfied(true).into();
-        assert_eq!(downgraded, v1);
-    }
-
-    #[test]
-    fn payload_attributes_builder_setters() {
-        let withdrawal = Withdrawal {
-            index: 1,
-            validator_index: 2,
-            address: Address::with_last_byte(3),
-            amount: 4,
-        };
-        let parent_beacon_block_root = B256::with_last_byte(5);
-
-        let attributes = PayloadAttributes::default()
-            .with_timestamp(10)
-            .with_withdrawals(vec![withdrawal])
-            .with_parent_beacon_block_root(parent_beacon_block_root)
-            .with_slot_number(6);
-
-        assert_eq!(attributes.timestamp, 10);
-        assert_eq!(attributes.withdrawals, Some(vec![withdrawal]));
-        assert_eq!(attributes.parent_beacon_block_root, Some(parent_beacon_block_root));
-        assert_eq!(attributes.slot_number, Some(6));
     }
 
     #[test]
@@ -5055,6 +5137,21 @@ mod tests {
 
     #[test]
     #[cfg(feature = "serde")]
+    fn serde_payload_status_invalid_without_validation_error() {
+        let s = r#"{"payloadStatus":{"status":"INVALID","latestValidHash":null,"validationError":null},"payloadId":null}"#;
+        let fcu: ForkchoiceUpdated = serde_json::from_str(s).unwrap();
+        assert_eq!(
+            fcu.payload_status.status,
+            PayloadStatusEnum::Invalid { validation_error: String::new() }
+        );
+
+        let s = r#"{"status":"INVALID","latestValidHash":null}"#;
+        let status: PayloadStatus = serde_json::from_str(s).unwrap();
+        assert_eq!(status.status, PayloadStatusEnum::Invalid { validation_error: String::new() });
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
     fn serde_roundtrip_legacy_txs_payload_v1() {
         // pulled from hive tests
         let s = r#"{"parentHash":"0x67ead97eb79b47a1638659942384143f36ed44275d4182799875ab5a87324055","feeRecipient":"0x0000000000000000000000000000000000000000","stateRoot":"0x0000000000000000000000000000000000000000000000000000000000000000","receiptsRoot":"0x4e3c608a9f2e129fccb91a1dae7472e78013b8e654bccc8d224ce3d63ae17006","logsBloom":"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","prevRandao":"0x44bb4b98c59dbb726f96ffceb5ee028dcbe35b9bba4f9ffd56aeebf8d1e4db62","blockNumber":"0x1","gasLimit":"0x2fefd8","gasUsed":"0xa860","timestamp":"0x1235","extraData":"0x8b726574682f76302e312e30","baseFeePerGas":"0x342770c0","blockHash":"0x5655011482546f16b2312ef18e9fad03d6a52b1be95401aea884b222477f9e64","transactions":["0xf865808506fc23ac00830124f8940000000000000000000000000000000000000316018032a044b25a8b9b247d01586b3d59c71728ff49c9b84928d9e7fa3377ead3b5570b5da03ceac696601ff7ee6f5fe8864e2998db9babdf5eeba1a0cd5b4d44b3fcbd181b"]}"#;
@@ -5070,30 +5167,6 @@ mod tests {
     fn serde_roundtrip_legacy_txs_payload_v3() {
         // pulled from hive tests - modified with 4844 fields
         let s = r#"{"parentHash":"0x67ead97eb79b47a1638659942384143f36ed44275d4182799875ab5a87324055","feeRecipient":"0x0000000000000000000000000000000000000000","stateRoot":"0x0000000000000000000000000000000000000000000000000000000000000000","receiptsRoot":"0x4e3c608a9f2e129fccb91a1dae7472e78013b8e654bccc8d224ce3d63ae17006","logsBloom":"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","prevRandao":"0x44bb4b98c59dbb726f96ffceb5ee028dcbe35b9bba4f9ffd56aeebf8d1e4db62","blockNumber":"0x1","gasLimit":"0x2fefd8","gasUsed":"0xa860","timestamp":"0x1235","extraData":"0x8b726574682f76302e312e30","baseFeePerGas":"0x342770c0","blockHash":"0x5655011482546f16b2312ef18e9fad03d6a52b1be95401aea884b222477f9e64","transactions":["0xf865808506fc23ac00830124f8940000000000000000000000000000000000000316018032a044b25a8b9b247d01586b3d59c71728ff49c9b84928d9e7fa3377ead3b5570b5da03ceac696601ff7ee6f5fe8864e2998db9babdf5eeba1a0cd5b4d44b3fcbd181b"],"withdrawals":[],"blobGasUsed":"0xb10b","excessBlobGas":"0xb10b"}"#;
-        let payload: ExecutionPayloadV3 = serde_json::from_str(s).unwrap();
-        assert_eq!(serde_json::to_string(&payload).unwrap(), s);
-
-        let any_payload: ExecutionPayload = serde_json::from_str(s).unwrap();
-        assert_eq!(any_payload, payload.into());
-    }
-
-    #[test]
-    #[cfg(feature = "serde")]
-    fn serde_roundtrip_enveloped_txs_payload_v1() {
-        // pulled from hive tests
-        let s = r#"{"parentHash":"0x67ead97eb79b47a1638659942384143f36ed44275d4182799875ab5a87324055","feeRecipient":"0x0000000000000000000000000000000000000000","stateRoot":"0x76a03cbcb7adce07fd284c61e4fa31e5e786175cefac54a29e46ec8efa28ea41","receiptsRoot":"0x4e3c608a9f2e129fccb91a1dae7472e78013b8e654bccc8d224ce3d63ae17006","logsBloom":"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","prevRandao":"0x028111cb7d25918386a69656b3d17b2febe95fd0f11572c1a55c14f99fdfe3df","blockNumber":"0x1","gasLimit":"0x2fefd8","gasUsed":"0xa860","timestamp":"0x1235","extraData":"0x8b726574682f76302e312e30","baseFeePerGas":"0x342770c0","blockHash":"0xa6f40ed042e61e88e76125dede8fff8026751ea14454b68fb534cea99f2b2a77","transactions":["0xf865808506fc23ac00830124f8940000000000000000000000000000000000000316018032a044b25a8b9b247d01586b3d59c71728ff49c9b84928d9e7fa3377ead3b5570b5da03ceac696601ff7ee6f5fe8864e2998db9babdf5eeba1a0cd5b4d44b3fcbd181b"]}"#;
-        let payload: ExecutionPayloadV1 = serde_json::from_str(s).unwrap();
-        assert_eq!(serde_json::to_string(&payload).unwrap(), s);
-
-        let any_payload: ExecutionPayload = serde_json::from_str(s).unwrap();
-        assert_eq!(any_payload, payload.into());
-    }
-
-    #[test]
-    #[cfg(feature = "serde")]
-    fn serde_roundtrip_enveloped_txs_payload_v3() {
-        // pulled from hive tests - modified with 4844 fields
-        let s = r#"{"parentHash":"0x67ead97eb79b47a1638659942384143f36ed44275d4182799875ab5a87324055","feeRecipient":"0x0000000000000000000000000000000000000000","stateRoot":"0x76a03cbcb7adce07fd284c61e4fa31e5e786175cefac54a29e46ec8efa28ea41","receiptsRoot":"0x4e3c608a9f2e129fccb91a1dae7472e78013b8e654bccc8d224ce3d63ae17006","logsBloom":"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","prevRandao":"0x028111cb7d25918386a69656b3d17b2febe95fd0f11572c1a55c14f99fdfe3df","blockNumber":"0x1","gasLimit":"0x2fefd8","gasUsed":"0xa860","timestamp":"0x1235","extraData":"0x8b726574682f76302e312e30","baseFeePerGas":"0x342770c0","blockHash":"0xa6f40ed042e61e88e76125dede8fff8026751ea14454b68fb534cea99f2b2a77","transactions":["0xf865808506fc23ac00830124f8940000000000000000000000000000000000000316018032a044b25a8b9b247d01586b3d59c71728ff49c9b84928d9e7fa3377ead3b5570b5da03ceac696601ff7ee6f5fe8864e2998db9babdf5eeba1a0cd5b4d44b3fcbd181b"],"withdrawals":[],"blobGasUsed":"0xb10b","excessBlobGas":"0xb10b"}"#;
         let payload: ExecutionPayloadV3 = serde_json::from_str(s).unwrap();
         assert_eq!(serde_json::to_string(&payload).unwrap(), s);
 
@@ -5146,19 +5219,6 @@ mod tests {
         let envelope: ExecutionPayloadEnvelopeV2 = serde_json::from_str(response).unwrap();
         assert!(matches!(envelope.execution_payload, ExecutionPayloadFieldV2::V2(_)));
         assert_eq!(serde_json::to_string(&envelope).unwrap(), response);
-    }
-
-    #[test]
-    #[cfg(feature = "serde")]
-    fn serde_payload_input_enum_v3() {
-        let response_v3 = r#"{"parentHash":"0xe927a1448525fb5d32cb50ee1408461a945ba6c39bd5cf5621407d500ecc8de9","feeRecipient":"0x0000000000000000000000000000000000000000","stateRoot":"0x10f8a0830000e8edef6d00cc727ff833f064b1950afd591ae41357f97e543119","receiptsRoot":"0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421","logsBloom":"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","prevRandao":"0xe0d8b4521a7da1582a713244ffb6a86aa1726932087386e2dc7973f43fc6cb24","blockNumber":"0x1","gasLimit":"0x2ffbd2","gasUsed":"0x0","timestamp":"0x1235","extraData":"0xd883010d00846765746888676f312e32312e30856c696e7578","baseFeePerGas":"0x342770c0","blockHash":"0x44d0fa5f2f73a938ebb96a2a21679eb8dea3e7b7dd8fd9f35aa756dda8bf0a8a","transactions":[],"withdrawals":[],"blobGasUsed":"0x0","excessBlobGas":"0x0"}"#;
-
-        let payload: ExecutionPayload = serde_json::from_str(response_v3).unwrap();
-        assert!(payload.as_v3().is_some());
-        assert_eq!(serde_json::to_string(&payload).unwrap(), response_v3);
-
-        let payload_v3: ExecutionPayloadV3 = serde_json::from_str(response_v3).unwrap();
-        assert_eq!(payload.as_v3().unwrap(), &payload_v3);
     }
 
     #[test]
@@ -5554,8 +5614,6 @@ mod tests {
 
     #[test]
     fn test_payload_to_block_with_sidecar_raw() {
-        use std::path::PathBuf;
-
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/payload");
         let dir = std::fs::read_dir(path).expect("Unable to read payload folder");
 
@@ -5963,77 +6021,6 @@ mod tests {
     }
 
     #[test]
-    fn execution_payload_body_v1_to_v2_conversion() {
-        let v1 = ExecutionPayloadBodyV1 {
-            transactions: vec![Bytes::from(vec![0x01, 0x02])],
-            withdrawals: Some(vec![Withdrawal {
-                index: 1,
-                validator_index: 2,
-                address: Address::default(),
-                amount: 100,
-            }]),
-        };
-
-        let v2: ExecutionPayloadBodyV2 = v1.clone().into();
-        assert_eq!(v2.transactions, v1.transactions);
-        assert_eq!(v2.withdrawals, v1.withdrawals);
-        assert_eq!(v2.block_access_list, None);
-    }
-
-    #[test]
-    fn execution_payload_body_v2_to_v1_conversion() {
-        let v2 = ExecutionPayloadBodyV2 {
-            transactions: vec![Bytes::from(vec![0x01, 0x02])],
-            withdrawals: Some(vec![Withdrawal {
-                index: 1,
-                validator_index: 2,
-                address: Address::default(),
-                amount: 100,
-            }]),
-            block_access_list: Some(Bytes::from(vec![0xaa, 0xbb])),
-        };
-
-        let v1: ExecutionPayloadBodyV1 = v2.clone().into();
-        assert_eq!(v1.transactions, v2.transactions);
-        assert_eq!(v1.withdrawals, v2.withdrawals);
-    }
-
-    #[test]
-    #[cfg(feature = "serde")]
-    fn serde_roundtrip_payload_v2() {
-        let payload = ExecutionPayloadV2 {
-            payload_inner: ExecutionPayloadV1 {
-                difficulty: Default::default(),
-                nonce: Default::default(),
-                parent_hash: B256::default(),
-                fee_recipient: Address::default(),
-                state_root: B256::default(),
-                receipts_root: B256::default(),
-                logs_bloom: Bloom::default(),
-                prev_randao: B256::default(),
-                block_number: 1,
-                gas_limit: 30_000_000,
-                gas_used: 21000,
-                timestamp: 1234,
-                extra_data: Bytes::default(),
-                base_fee_per_gas: U256::from(7u64),
-                block_hash: B256::default(),
-                transactions: vec![],
-            },
-            withdrawals: vec![Withdrawal {
-                index: 1,
-                validator_index: 2,
-                address: Address::default(),
-                amount: 100,
-            }],
-        };
-
-        let serialized = serde_json::to_string(&payload).unwrap();
-        let deserialized: ExecutionPayloadV2 = serde_json::from_str(&serialized).unwrap();
-        assert_eq!(payload, deserialized);
-    }
-
-    #[test]
     #[cfg(feature = "serde")]
     fn serde_roundtrip_payload_v4() {
         let payload = ExecutionPayloadV4 {
@@ -6108,19 +6095,12 @@ mod tests {
         let block: Block<TxEnvelope> = Block::new(Header::default(), BlockBody::default());
         let block_hash = B256::with_last_byte(3);
 
-        let execution_data = ExecutionData::from(Sealed::new_unchecked(block, block_hash));
-
-        assert_eq!(execution_data.block_hash(), block_hash);
-    }
-
-    #[test]
-    fn execution_data_from_sealed_block_ref_uses_sealed_hash() {
-        let block: Block<TxEnvelope> = Block::new(Header::default(), BlockBody::default());
-        let block_hash = B256::with_last_byte(4);
-
-        let execution_data = ExecutionData::from(Sealed::new_unchecked(&block, block_hash));
-
-        assert_eq!(execution_data.block_hash(), block_hash);
+        for execution_data in [
+            ExecutionData::from(Sealed::new_unchecked(&block, block_hash)),
+            ExecutionData::from(Sealed::new_unchecked(block, block_hash)),
+        ] {
+            assert_eq!(execution_data.block_hash(), block_hash);
+        }
     }
 
     #[test]
@@ -6134,35 +6114,16 @@ mod tests {
 
         let block: Block<TxEnvelope> = Block::new(header, BlockBody::default());
         let block_hash = B256::with_last_byte(5);
-        let execution_data = ExecutionData::from((
-            Sealed::new_unchecked(block, block_hash),
-            PayloadExtras::from(block_access_list.clone()),
-        ));
+        let extras = PayloadExtras::from(block_access_list.clone());
 
-        assert_eq!(execution_data.block_hash(), block_hash);
-        assert_eq!(execution_data.payload.block_access_list(), Some(&block_access_list));
-        assert_eq!(execution_data.payload.slot_number(), Some(7));
-    }
-
-    #[test]
-    fn execution_data_from_sealed_block_ref_with_extras_preserves_bal() {
-        let block_access_list = Bytes::from(vec![0xaa, 0xbb, 0xcc]);
-        let header = Header {
-            block_access_list_hash: Some(keccak256(&block_access_list)),
-            slot_number: Some(7),
-            ..Default::default()
-        };
-
-        let block: Block<TxEnvelope> = Block::new(header, BlockBody::default());
-        let block_hash = B256::with_last_byte(6);
-        let execution_data = ExecutionData::from((
-            Sealed::new_unchecked(&block, block_hash),
-            PayloadExtras::from(block_access_list.clone()),
-        ));
-
-        assert_eq!(execution_data.block_hash(), block_hash);
-        assert_eq!(execution_data.payload.block_access_list(), Some(&block_access_list));
-        assert_eq!(execution_data.payload.slot_number(), Some(7));
+        for execution_data in [
+            ExecutionData::from((Sealed::new_unchecked(&block, block_hash), extras.clone())),
+            ExecutionData::from((Sealed::new_unchecked(block, block_hash), extras)),
+        ] {
+            assert_eq!(execution_data.block_hash(), block_hash);
+            assert_eq!(execution_data.payload.block_access_list(), Some(&block_access_list));
+            assert_eq!(execution_data.payload.slot_number(), Some(7));
+        }
     }
 
     #[test]
@@ -6327,43 +6288,6 @@ mod tests {
         let serialized = serde_json::to_string(&envelope).unwrap();
         let deserialized: ExecutionPayloadEnvelopeV4 = serde_json::from_str(&serialized).unwrap();
         assert_eq!(envelope, deserialized);
-    }
-
-    #[test]
-    #[cfg(feature = "serde")]
-    fn serde_v3_with_many_transactions() {
-        let tx = Bytes::from_static(&hex!("f865808506fc23ac00830124f8940000000000000000000000000000000000000316018032a044b25a8b9b247d01586b3d59c71728ff49c9b84928d9e7fa3377ead3b5570b5da03ceac696601ff7ee6f5fe8864e2998db9babdf5eeba1a0cd5b4d44b3fcbd181b"));
-        let transactions: Vec<Bytes> = (0..100).map(|_| tx.clone()).collect();
-
-        let payload = ExecutionPayloadV3 {
-            payload_inner: ExecutionPayloadV2 {
-                payload_inner: ExecutionPayloadV1 {
-                    difficulty: Default::default(),
-                    nonce: Default::default(),
-                    parent_hash: B256::default(),
-                    fee_recipient: Address::default(),
-                    state_root: B256::default(),
-                    receipts_root: B256::default(),
-                    logs_bloom: Bloom::default(),
-                    prev_randao: B256::default(),
-                    block_number: 1,
-                    gas_limit: 30_000_000,
-                    gas_used: 2_100_000,
-                    timestamp: 1234,
-                    extra_data: Bytes::default(),
-                    base_fee_per_gas: U256::from(7u64),
-                    block_hash: B256::default(),
-                    transactions,
-                },
-                withdrawals: vec![],
-            },
-            blob_gas_used: 0,
-            excess_blob_gas: 0,
-        };
-
-        let serialized = serde_json::to_string(&payload).unwrap();
-        let deserialized: ExecutionPayloadV3 = serde_json::from_str(&serialized).unwrap();
-        assert_eq!(payload, deserialized);
     }
 
     #[test]

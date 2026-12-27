@@ -28,8 +28,10 @@
 
 use alloy_primitives::B256;
 use alloy_rpc_types_trace::geth::{
-    GethDebugBuiltInTracerType, GethDebugTracerType, GethDebugTracingOptions, GethTrace, TraceResult,
+    GethDebugBuiltInTracerType, GethDebugTracerType, GethDebugTracingOptions,
 };
+use alloy_rpc_types_trace::common::TraceResult;
+use evm2_inspectors::tracing::DebugTrace;
 use futures::future::BoxFuture;
 use jsonrpsee::types::ErrorObjectOwned;
 use std::{
@@ -39,7 +41,10 @@ use std::{
         Arc, Mutex,
     },
 };
-use tokio::sync::OnceCell;
+use reth_rpc::DebugApi;
+use reth_rpc_api::DebugApiServer;
+use reth_rpc_eth_api::{helpers::{EthTransactions, TraceExt}, RpcTxReq};
+use tokio::sync::{OnceCell, Semaphore};
 
 /// Where a transaction sits: its block's hash, its index there, and the
 /// block's transaction count.
@@ -57,14 +62,44 @@ pub struct TxLocation {
 pub type LocateFn = Arc<dyn Fn(B256) -> BoxFuture<'static, Option<TxLocation>> + Send + Sync>;
 /// Traces a whole block by hash.
 pub type TraceBlockFn = Arc<
-    dyn Fn(B256, GethDebugTracingOptions) -> BoxFuture<'static, Result<Vec<TraceResult>, ErrorObjectOwned>>
+    dyn Fn(B256, GethDebugTracingOptions) -> BoxFuture<'static, Result<Vec<TraceResult<DebugTrace, String>>, ErrorObjectOwned>>
         + Send
         + Sync,
 >;
 /// reth's own per-transaction trace.
 pub type TraceTxFn = Arc<
-    dyn Fn(B256, GethDebugTracingOptions) -> BoxFuture<'static, Result<GethTrace, ErrorObjectOwned>> + Send + Sync,
+    dyn Fn(B256, GethDebugTracingOptions) -> BoxFuture<'static, Result<DebugTrace, ErrorObjectOwned>> + Send + Sync,
 >;
+
+/// Block traces by reth's replay.
+///
+/// reth's served method streams its answer; [`DebugApi::debug_trace_block`] is
+/// the same replay with the traces in hand. It takes none of the node's tracing
+/// permits, so it is held here to as many at a time.
+pub fn trace_block_fn<Eth>(debug: DebugApi<Eth>, max_tracing_requests: usize) -> TraceBlockFn
+where
+    Eth: TraceExt + 'static,
+{
+    let permits = Arc::new(Semaphore::new(max_tracing_requests.max(1)));
+    Arc::new(move |hash, opts| {
+        let (debug, permits) = (debug.clone(), permits.clone());
+        Box::pin(async move {
+            let _permit = permits.acquire_owned().await;
+            debug.debug_trace_block(hash.into(), opts).await.map_err(Into::into)
+        })
+    })
+}
+
+/// reth's own `debug_traceTransaction`, with the tracing permit it takes.
+pub fn trace_tx_fn<Eth>(debug: DebugApi<Eth>) -> TraceTxFn
+where
+    Eth: EthTransactions + TraceExt + 'static,
+{
+    Arc::new(move |hash, opts| {
+        let debug = debug.clone();
+        Box::pin(async move { DebugApiServer::<RpcTxReq<Eth::NetworkTypes>>::debug_trace_transaction(&debug, hash, Some(opts)).await })
+    })
+}
 
 /// Sizing of the cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +132,7 @@ impl TraceCacheConfig {
 
 /// A block's traces: computed once, `Err` when the block trace failed (its
 /// transactions then take the per-transaction path).
-type Entry = Arc<OnceCell<Result<Arc<Vec<TraceResult>>, ()>>>;
+type Entry = Arc<OnceCell<Result<Arc<Vec<TraceResult<DebugTrace, String>>>, ()>>>;
 type Key = (B256, String);
 
 #[derive(Default)]
@@ -163,7 +198,7 @@ impl BlockTraceCache {
         &self,
         hash: B256,
         opts: GethDebugTracingOptions,
-    ) -> BoxFuture<'static, Result<GethTrace, ErrorObjectOwned>> {
+    ) -> BoxFuture<'static, Result<DebugTrace, ErrorObjectOwned>> {
         self.stats.fallbacks.fetch_add(1, Ordering::Relaxed);
         (self.trace_tx)(hash, opts)
     }
@@ -197,7 +232,7 @@ impl BlockTraceCache {
         &self,
         hash: B256,
         opts: GethDebugTracingOptions,
-    ) -> Result<GethTrace, ErrorObjectOwned> {
+    ) -> Result<DebugTrace, ErrorObjectOwned> {
         let Some(key) = (self.config.max_txs > 0).then(|| cache_key(&opts)).flatten() else {
             return self.fallback(hash, opts).await;
         };
@@ -230,7 +265,7 @@ impl BlockTraceCache {
     pub fn into_rpc(self: Arc<Self>) -> jsonrpsee::RpcModule<Arc<Self>> {
         let mut module = jsonrpsee::RpcModule::new(self);
         module
-            .register_async_method("debug_traceTransaction", |params, cache, _| async move {
+            .register_async_method("debug_traceTransaction", |params, cache| async move {
                 let mut seq = params.sequence();
                 let hash: B256 = seq.next()?;
                 let opts: Option<GethDebugTracingOptions> = seq.optional_next()?;

@@ -34,7 +34,9 @@ n42-primitives.workspace = true
 n42-clique.workspace = true
 # reth
 reth-ethereum-cli.workspace = true
+reth-chain-state.workspace = true
 reth-chainspec.workspace = true
+evm2-inspectors.workspace = true
 reth-db = { workspace = true, features = ["mdbx"] }
 reth-provider.workspace = true
 reth-execution-types.workspace = true
@@ -50,7 +52,7 @@ reth-consensus-common.workspace = true
 reth-rpc-builder.workspace = true
 reth-rpc.workspace = true
 reth-rpc-convert.workspace = true
-reth-rpc-api = { workspace = true, features = ["client"] }
+reth-rpc-api.workspace = true
 reth-rpc-eth-types.workspace = true
 reth-rpc-eth-api.workspace = true
 reth-rpc-server-types.workspace = true
@@ -59,6 +61,7 @@ reth-network-api.workspace = true
 reth-tasks.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 sha2 = { workspace = true, features = ["std"] }
 alloy-consensus.workspace = true
 alloy-rlp.workspace = true
@@ -119,6 +122,9 @@ reth-provider = { workspace = true, features = ["test-utils"] }
 similar-asserts.workspace = true
 tempfile.workspace = true
 blake3.workspace = true
+jsonrpsee-client-core.workspace = true
+jsonrpsee-http-client.workspace = true
+jsonrpsee-ws-client.workspace = true
 # `queue_reorg`'s Profile-1 test signs an authorization.
 alloy-signer.workspace = true
 

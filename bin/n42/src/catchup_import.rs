@@ -713,6 +713,7 @@ where
                         .map(|data| {
                             let number = data.payload.block_number();
                             <n42_engine_types::engine_validator::N42EngineValidator<n42_header::N42ChainSpec> as reth_engine_primitives::PayloadValidator<n42_engine_types::N42EngineTypes>>::convert_payload_to_block(&validator, data)
+                                .map(Arc::unwrap_or_clone)
                                 .map_err(|err| format!("block {number}: payload: {err}"))
                         })
                         .collect()

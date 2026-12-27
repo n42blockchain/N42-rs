@@ -29,10 +29,10 @@
 
 use alloy_primitives::B256;
 use jsonrpsee::{
-    core::{server::MethodsError, traits::ToRpcParams},
     types::{ErrorObjectOwned, Params},
     Methods, RpcModule,
 };
+use crate::inner_rpc::{InnerRpc, MethodsError, ToRpcParams};
 use serde_json::{json, value::RawValue, Value};
 use std::sync::Arc;
 
@@ -511,7 +511,7 @@ impl ToRpcParams for Forwarded {
 pub fn lowest_available_module(gate: Arc<SnapshotGate>) -> RpcModule<()> {
     let mut module = RpcModule::new(());
     module
-        .register_method(LOWEST_AVAILABLE_METHOD, move |_, _, _| -> Result<Value, ErrorObjectOwned> {
+        .register_method(LOWEST_AVAILABLE_METHOD, move |_, _| -> Result<Value, ErrorObjectOwned> {
             Ok(gate.lowest_available())
         })
         .expect("one method on a fresh module");
@@ -529,7 +529,7 @@ pub fn gated_module(gate: Arc<SnapshotGate>, inner: &Methods) -> RpcModule<()> {
         let gate = gate.clone();
         let inner = inner.clone();
         module
-            .register_async_method(name, move |params, _, _| {
+            .register_async_method(name, move |params, _| {
                 let gate = gate.clone();
                 let inner = inner.clone();
                 async move { gate.serve(name, params, &inner).await }

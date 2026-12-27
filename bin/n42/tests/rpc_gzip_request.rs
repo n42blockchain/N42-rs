@@ -53,13 +53,13 @@ async fn start(extra: &[&str]) -> RpcServerHandle {
     module
         .register_method(
             "eth_getBlockReceipts",
-            |_, _, _| serde_json::json!([{"status": "0x1"}]),
+            |_, _| serde_json::json!([{"status": "0x1"}]),
         )
         .unwrap();
     module
         .register_method(
             "debug_traceBlockByNumber",
-            |_, _, _| serde_json::json!([{"result": {}}]),
+            |_, _| serde_json::json!([{"result": {}}]),
         )
         .unwrap();
     let modules = TransportRpcModules::default().with_http(module);

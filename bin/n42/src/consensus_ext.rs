@@ -31,8 +31,7 @@ use tracing::{debug, warn};
 /// trait interface for a custom rpc namespace: `consensus`
 ///
 /// This defines an additional namespace where all methods are configured as trait functions.
-#[cfg_attr(not(test), rpc(server, namespace = "consensusExt"))]
-#[cfg_attr(test, rpc(server, client, namespace = "consensusExt"))]
+#[rpc(server, namespace = "consensusExt")]
 pub trait ConsensusExtApi {
     /// Propose in the clique consensus.
     #[method(name = "propose")]
@@ -95,8 +94,7 @@ where
 /// trait interface for a custom rpc namespace: `consensusBeaconExt`
 ///
 /// This defines an additional namespace where all methods are configured as trait functions.
-#[cfg_attr(not(test), rpc(server, namespace = "consensusBeaconExt"))]
-#[cfg_attr(test, rpc(server, client, namespace = "consensusBeaconExt"))]
+#[rpc(server, namespace = "consensusBeaconExt")]
 pub trait ConsensusBeaconExtApi {
     #[subscription(name = "subscribeToVerificationRequest", item = String)]
     /// Subscribes a validator to the stream of blocks that await its verification.
@@ -423,7 +421,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonrpsee::http_client::HttpClientBuilder;
+    use crate::inner_rpc::InnerRpc;
+    use jsonrpsee_client_core::{client::ClientT, rpc_params};
+    use jsonrpsee_http_client::HttpClientBuilder;
     use jsonrpsee::server::ServerBuilder;
     use reth_consensus::noop::NoopConsensus;
     use reth_provider::test_utils::NoopProvider;
@@ -433,7 +433,8 @@ mod tests {
         let server_addr = start_server().await;
         let uri = format!("http://{}", server_addr);
         let client = HttpClientBuilder::default().build(&uri).unwrap();
-        let result = ConsensusExtApiClient::propose(&client, Address::random(), true)
+        let result: () = client
+            .request("consensusExt_propose", rpc_params![Address::random(), true])
             .await
             .unwrap();
         assert_eq!(result, ());
@@ -444,7 +445,8 @@ mod tests {
         let server_addr = start_server().await;
         let uri = format!("http://{}", server_addr);
         let client = HttpClientBuilder::default().build(&uri).unwrap();
-        let result = ConsensusExtApiClient::discard(&client, Address::random())
+        let result: () = client
+            .request("consensusExt_discard", rpc_params![Address::random()])
             .await
             .unwrap();
         assert_eq!(result, ());
@@ -455,7 +457,8 @@ mod tests {
         let server_addr = start_server().await;
         let uri = format!("http://{}", server_addr);
         let client = HttpClientBuilder::default().build(&uri).unwrap();
-        let result = ConsensusExtApiClient::get_snapshot(&client, 0)
+        let result: Snapshot = client
+            .request("consensusExt_get_snapshot", rpc_params![0])
             .await
             .unwrap();
         assert_eq!(result, Snapshot::default());
@@ -466,12 +469,13 @@ mod tests {
         let server_addr = start_server().await;
         let uri = format!("http://{}", server_addr);
         let client = HttpClientBuilder::default().build(&uri).unwrap();
-        let result = ConsensusExtApiClient::proposals(&client).await.unwrap();
+        let result: HashMap<Address, bool> = client.request("consensusExt_proposals", rpc_params![]).await.unwrap();
         assert_eq!(result, HashMap::default());
     }
 
     use alloy_consensus::Header;
     use n42_primitives::Validator;
+    use reth_chain_state::{CanonicalInMemoryState, ChainInfoHeaders};
     use reth_provider::providers::BlockchainProvider;
     use reth_provider::test_utils::{create_test_provider_factory, MockNodeTypesWithDB};
     use reth_provider::BeaconProviderWriter;
@@ -483,7 +487,13 @@ mod tests {
     fn provider() -> TestProvider {
         let factory = create_test_provider_factory();
         let tip = reth_primitives_traits::SealedHeader::new(Header::default(), TIP);
-        BlockchainProvider::with_latest(factory, tip).expect("provider")
+        BlockchainProvider::with_canonical_in_memory_state(
+            factory.clone(),
+            CanonicalInMemoryState::without_writer(
+                ChainInfoHeaders { canonical_head: tip, safe: None, finalized: None },
+                factory.in_memory_state().clone(),
+            ),
+        )
     }
 
     fn beacon_ext(
@@ -514,7 +524,7 @@ mod tests {
         // is opened beside the router's side of the exchange.
         let subscribing = tokio::spawn(async move {
             module
-                .subscribe_unbounded("consensusBeaconExt_subscribeToVerificationRequest", [BLSPubkey::repeat_byte(1)])
+                .subscribe("consensusBeaconExt_subscribeToVerificationRequest", [BLSPubkey::repeat_byte(1)], 8)
                 .await
                 .expect("subscribed")
         });

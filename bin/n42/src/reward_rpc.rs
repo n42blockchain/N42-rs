@@ -12,10 +12,10 @@
 
 use alloy_eips::eip4895::Withdrawal;
 use jsonrpsee::{
-    core::{server::MethodsError, traits::ToRpcParams},
     types::ErrorObjectOwned,
     Methods, RpcModule,
 };
+use crate::inner_rpc::{InnerRpc, MethodsError, ToRpcParams};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
@@ -86,7 +86,7 @@ pub fn wrapped_module(inner: &Methods) -> Result<RpcModule<()>, jsonrpsee::core:
             continue;
         }
         let inner = inner.clone();
-        module.register_async_method(name, move |params, _, _| {
+        module.register_async_method(name, move |params, _| {
             let inner = inner.clone();
             let given = params.as_str().map(|raw| RawValue::from_string(raw.to_owned())).transpose();
             async move {
@@ -136,7 +136,7 @@ mod tests {
         let mut inner = RpcModule::new(());
         for name in METHODS {
             inner
-                .register_method(name, |params, _, _| -> Result<Value, ErrorObjectOwned> {
+                .register_method(name, |params, _| -> Result<Value, ErrorObjectOwned> {
                     let (asked, _full): (String, bool) = params.parse()?;
                     Ok(match asked.as_str() {
                         "0x0" => block("0x0", json!([])),

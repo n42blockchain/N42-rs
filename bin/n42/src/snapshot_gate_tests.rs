@@ -272,14 +272,14 @@ fn inner_methods(calls: Arc<AtomicUsize>) -> Methods {
     for (name, ..) in RULES {
         let calls = calls.clone();
         module
-            .register_method(name, move |params, _, _| -> Result<Value, ErrorObjectOwned> {
+            .register_method(name, move |params, _| -> Result<Value, ErrorObjectOwned> {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Ok(json!({ "echo": params.parse::<Value>().unwrap_or(Value::Null) }))
             })
             .unwrap();
     }
     module
-        .register_method("eth_blockNumber", |_, _, _| -> Result<Value, ErrorObjectOwned> { Ok(json!("0x1")) })
+        .register_method("eth_blockNumber", |_, _| -> Result<Value, ErrorObjectOwned> { Ok(json!("0x1")) })
         .unwrap();
     module.into()
 }
@@ -317,14 +317,14 @@ async fn the_gated_module_refuses_nulls_and_forwards_through_jsonrpsee() {
     let out: Value = module.call("eth_getBlockByNumber", ("0x0", true)).await.unwrap();
     assert_eq!(out, json!({"echo": ["0x0", true]}));
     // No parameters at all are forwarded as none.
-    let out: Value = module.call("eth_getBlockByNumber", jsonrpsee::core::params::ArrayParams::new()).await.unwrap();
+    let out: Value = module.call("eth_getBlockByNumber", Vec::<Value>::new()).await.unwrap();
     assert_eq!(out, json!({"echo": null}));
     assert_eq!(calls.load(Ordering::Relaxed), 5);
 
     // The handler's own errors come back unchanged.
     let mut failing = RpcModule::new(());
     failing
-        .register_method("eth_getBlockByNumber", |_, _, _| -> Result<Value, ErrorObjectOwned> {
+        .register_method("eth_getBlockByNumber", |_, _| -> Result<Value, ErrorObjectOwned> {
             Err(ErrorObjectOwned::owned(-32602, "bad", Some(json!({"x": 1}))))
         })
         .unwrap();
@@ -338,7 +338,7 @@ async fn the_gated_module_refuses_nulls_and_forwards_through_jsonrpsee() {
 
     // n42_lowestAvailableBlock.
     let module = lowest_available_module(gate);
-    let out: Value = module.call(LOWEST_AVAILABLE_METHOD, jsonrpsee::core::params::ArrayParams::new()).await.unwrap();
+    let out: Value = module.call(LOWEST_AVAILABLE_METHOD, Vec::<Value>::new()).await.unwrap();
     assert_eq!(out["number"], hex(H + 1));
     assert_eq!(out["headersFrom"], hex(HEADERS_FROM));
 }
@@ -433,7 +433,7 @@ async fn by_hash_below_the_snapshot_answers_null_never_a_dummy() {
     for name in ["eth_getBlockByHash", "eth_getHeaderByHash"] {
         let chain = chain.clone();
         module
-            .register_method(name, move |params, _, _| -> Result<Value, ErrorObjectOwned> {
+            .register_method(name, move |params, _| -> Result<Value, ErrorObjectOwned> {
                 let hash: B256 = params.sequence().next().unwrap();
                 Ok(chain.block_number(hash).map_or(Value::Null, |n| {
                     json!({ "number": hex(n), "dummy": n != 0 && n < HEADERS_FROM, "emptyBody": n <= H })
@@ -552,18 +552,16 @@ async fn a_filter_below_the_snapshot_without_h_is_refused() {
 async fn named_parameters_never_pass_the_gate() {
     let calls = Arc::new(AtomicUsize::new(0));
     let module = gated_module(Arc::new(gate()), &inner_methods(calls.clone()));
-    let mut named = jsonrpsee::core::params::ObjectParams::new();
-    named.insert("block", hex(5)).unwrap();
-    named.insert("full", false).unwrap();
+    let named = json!({ "block": hex(5), "full": false });
     for method in ["eth_getBlockByNumber", "eth_getHeaderByNumber", "debug_getRawHeader", "eth_getBalance", "eth_getLogs"] {
-        let err = module.call::<_, Value>(method, named.clone()).await.unwrap_err();
+        let err = module.call::<_, Value>(method, Forwarded(Some(named.clone()))).await.unwrap_err();
         let MethodsError::JsonRpc(err) = err else { panic!("{method}: {err:?}") };
         assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE, "{method}");
     }
     assert_eq!(calls.load(Ordering::Relaxed), 0, "no named call reached a handler");
     let genesis = Arc::new(SnapshotGate::new(Arc::new(FakeChain::genesis_synced()), None));
     let module = gated_module(genesis, &inner_methods(calls.clone()));
-    let out: Value = module.call("eth_getBlockByNumber", named).await.unwrap();
+    let out: Value = module.call("eth_getBlockByNumber", Forwarded(Some(named))).await.unwrap();
     assert_eq!(out, json!({"echo": {"block": "0x5", "full": false}}));
 }
 

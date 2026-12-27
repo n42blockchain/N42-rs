@@ -63,10 +63,11 @@ use alloy_primitives::{Bloom, B256};
 use alloy_rpc_types::{BlockNumberOrTag, Filter, FilterBlockOption};
 use futures::future::BoxFuture;
 use jsonrpsee::{
-    core::{server::MethodsError, traits::ToRpcParams, SubscriptionResult},
+    core::SubscriptionResult,
     types::{ErrorObjectOwned, Params},
     Methods, PendingSubscriptionSink, RpcModule, SubscriptionMessage,
 };
+use crate::inner_rpc::{InnerRpc, MethodsError, ToRpcParams};
 use serde_json::{json, value::RawValue, Value};
 use std::{
     any::Any,
@@ -822,7 +823,7 @@ impl DeferredLogs {
             tokio::select! {
                 _ = sink.closed() => break,
                 item = upstream.next::<Value>() => {
-                    let Some(Ok((value, _))) = item else { break };
+                    let Some(Ok(value)) = item else { break };
                     let message = SubscriptionMessage::from(serde_json::value::to_raw_value(&value)?);
                     if sink.send(message).await.is_err() {
                         break;
@@ -913,7 +914,7 @@ pub fn wrapped_module(logs: Arc<DeferredLogs>, inner: &Methods) -> RpcModule<()>
         let logs = logs.clone();
         let inner = inner.clone();
         module
-            .register_async_method(name, move |params, _, _| {
+            .register_async_method(name, move |params, _| {
                 let logs = logs.clone();
                 let inner = inner.clone();
                 async move { logs.serve(name, params, &inner).await }
@@ -923,7 +924,7 @@ pub fn wrapped_module(logs: Arc<DeferredLogs>, inner: &Methods) -> RpcModule<()>
     if inner.method("eth_subscribe").is_some() {
         let inner = inner.clone();
         module
-            .register_subscription("eth_subscribe", "eth_subscription", "eth_unsubscribe", move |params, pending, _, _| {
+            .register_subscription("eth_subscribe", "eth_subscription", "eth_unsubscribe", move |params, pending, _| {
                 let logs = logs.clone();
                 let inner = inner.clone();
                 async move { logs.subscribe(params, pending, inner).await }

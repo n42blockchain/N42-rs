@@ -5,7 +5,7 @@
 //! reading only, and an Engine API that builds nothing.
 
 use jsonrpsee::{
-    core::{server::MethodsError, traits::ToRpcParams, RegisterMethodError},
+    core::RegisterMethodError,
     types::ErrorObjectOwned,
     Methods, RpcModule,
 };
@@ -16,7 +16,10 @@ use std::{
     time::Instant,
 };
 
-use crate::native_rpc::UNSUPPORTED_CODE;
+use crate::{
+    inner_rpc::{InnerRpc, MethodsError, ToRpcParams},
+    native_rpc::UNSUPPORTED_CODE,
+};
 
 /// The `debug` methods an explorer node serves: they read a block or run it
 /// again. Every other one is refused, `debug_setHead` with them.
@@ -79,7 +82,7 @@ fn refusal(name: &str) -> ErrorObjectOwned {
 fn refusals(inner: &Methods, which: fn(&str) -> bool) -> Result<RpcModule<()>, RegisterMethodError> {
     let mut module = RpcModule::new(());
     for name in inner.method_names().filter(|name| which(name)) {
-        module.register_method(name, move |_, _, _| -> Result<(), ErrorObjectOwned> { Err(refusal(name)) })?;
+        module.register_method(name, move |_, _| -> Result<(), ErrorObjectOwned> { Err(refusal(name)) })?;
     }
     Ok(module)
 }
@@ -107,7 +110,7 @@ fn auth_module(inner: &Methods, observer: &Observer) -> Result<RpcModule<()>, Re
     let mut module = refusals(inner, refused_auth)?;
     for name in inner.method_names().filter(|name| for_an_observer(name)) {
         let (inner, observer) = (inner.clone(), observer.clone());
-        module.register_async_method(name, move |params, _, _| {
+        module.register_async_method(name, move |params, _| {
             let inner = inner.clone();
             let alone = !observer.is_there();
             let build = name.starts_with("engine_forkchoiceUpdated") && asks_for_a_build(params.as_str());
@@ -158,7 +161,7 @@ pub fn install(
 /// [`ROLE_METHOD`]: names the role, and takes an observer's word that it is there.
 fn role_module(observer: Observer) -> Result<RpcModule<()>, RegisterMethodError> {
     let mut role = RpcModule::new(());
-    role.register_method(ROLE_METHOD, move |params, _, _| {
+    role.register_method(ROLE_METHOD, move |params, _| {
         if params.sequence().optional_next::<String>().is_ok_and(|who| who.as_deref() == Some(OBSERVER)) {
             observer.seen();
         }
@@ -174,7 +177,7 @@ mod tests {
     fn inner(names: &[&'static str]) -> Methods {
         let mut module = RpcModule::new(());
         for name in names {
-            module.register_method(name, |_, _, _| "served").unwrap();
+            module.register_method(name, |_, _| "served").unwrap();
         }
         module.into()
     }

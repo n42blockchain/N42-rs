@@ -124,8 +124,7 @@ pub struct QmdbProofWindow {
 }
 
 /// The `n42` QMDB proof namespace.
-#[cfg_attr(not(test), rpc(server, namespace = "n42"))]
-#[cfg_attr(test, rpc(server, client, namespace = "n42"))]
+#[rpc(server, namespace = "n42")]
 pub trait QmdbProofApi {
     /// Proves an account and storage slots as they stood after a block.
     #[method(name = "getProof")]
@@ -322,7 +321,6 @@ where
     }
 }
 
-#[jsonrpsee::core::async_trait]
 impl<Provider> QmdbProofApiServer for QmdbProofExt<Provider>
 where
     Provider: HeaderProvider + BlockNumReader + Clone + Send + Sync + 'static,
@@ -352,7 +350,7 @@ where
 pub fn eth_get_proof_refusal() -> jsonrpsee::RpcModule<()> {
     let mut module = jsonrpsee::RpcModule::new(());
     module
-        .register_method("eth_getProof", |_, _, _| -> Result<(), ErrorObjectOwned> {
+        .register_method("eth_getProof", |_, _| -> Result<(), ErrorObjectOwned> {
             Err(error(
                 UNSUPPORTED_CODE,
                 "eth_getProof is not served on a QMDB chain: the Merkle-Patricia trie is not maintained and its proofs \

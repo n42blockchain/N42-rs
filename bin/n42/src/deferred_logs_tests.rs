@@ -257,25 +257,25 @@ const K: u64 = 3;
 /// other subscriptions), each answer marked.
 fn reth_module() -> RpcModule<()> {
     let mut module = RpcModule::new(());
-    module.register_method("eth_getLogs", |_, _, _| -> Result<Value, ErrorObjectOwned> { Ok(json!("reth")) }).unwrap();
-    module.register_method("eth_newFilter", |_, _, _| -> Result<Value, ErrorObjectOwned> { Ok(json!("0x1")) }).unwrap();
+    module.register_method("eth_getLogs", |_, _| -> Result<Value, ErrorObjectOwned> { Ok(json!("reth")) }).unwrap();
+    module.register_method("eth_newFilter", |_, _| -> Result<Value, ErrorObjectOwned> { Ok(json!("0x1")) }).unwrap();
     module
-        .register_method("eth_getFilterChanges", |params, _, _| -> Result<Value, ErrorObjectOwned> {
+        .register_method("eth_getFilterChanges", |params, _| -> Result<Value, ErrorObjectOwned> {
             let list: Vec<String> = params.parse()?;
             if list[0] == "0x1" { Ok(json!("reth changes")) } else { Err(filter_not_found()) }
         })
         .unwrap();
     module
-        .register_method("eth_getFilterLogs", |_, _, _| -> Result<Value, ErrorObjectOwned> { Ok(json!("reth logs")) })
+        .register_method("eth_getFilterLogs", |_, _| -> Result<Value, ErrorObjectOwned> { Ok(json!("reth logs")) })
         .unwrap();
     module
-        .register_method("eth_uninstallFilter", |params, _, _| -> Result<Value, ErrorObjectOwned> {
+        .register_method("eth_uninstallFilter", |params, _| -> Result<Value, ErrorObjectOwned> {
             let list: Vec<String> = params.parse()?;
             Ok(json!(list[0] == "0x1"))
         })
         .unwrap();
     module
-        .register_subscription("eth_subscribe", "eth_subscription", "eth_unsubscribe", |_, pending, _, _| async move {
+        .register_subscription("eth_subscribe", "eth_subscription", "eth_unsubscribe", |_, pending, _| async move {
             let sink = pending.accept().await?;
             sink.send(SubscriptionMessage::from(serde_json::value::to_raw_value(&json!("reth head"))?)).await?;
             sink.closed().await;
@@ -571,22 +571,22 @@ async fn polled_filters_expire() {
     assert!(rig.logs.filters.lock().unwrap().is_empty());
 }
 
-async fn next_logs(sub: &mut jsonrpsee::core::server::Subscription) -> Vec<(u64, bool)> {
+async fn next_logs(sub: &mut crate::inner_rpc::Subscription) -> Vec<(u64, bool)> {
     next_hashed(sub).await.into_iter().map(|(n, _, removed)| (n, removed)).collect()
 }
 
 /// The logs a subscription delivers until it is quiet: block number, block
 /// hash, `removed`.
-async fn next_hashed(sub: &mut jsonrpsee::core::server::Subscription) -> Vec<(u64, B256, bool)> {
+async fn next_hashed(sub: &mut crate::inner_rpc::Subscription) -> Vec<(u64, B256, bool)> {
     let mut seen = Vec::new();
-    while let Ok(Some(Ok((log, _)))) = tokio::time::timeout(Duration::from_millis(100), sub.next::<Log>()).await {
+    while let Ok(Some(Ok(log))) = tokio::time::timeout(Duration::from_millis(100), sub.next::<Log>()).await {
         seen.push((log.block_number.unwrap(), log.block_hash.unwrap(), log.removed));
     }
     seen
 }
 
-async fn subscribe_logs(rig: &Rig, extra: &Value) -> jsonrpsee::core::server::Subscription {
-    let sub = rig.wrapped.subscribe_unbounded("eth_subscribe", Forwarded(Some(json!(["logs", extra])))).await.unwrap();
+async fn subscribe_logs(rig: &Rig, extra: &Value) -> crate::inner_rpc::Subscription {
+    let sub = rig.wrapped.subscribe("eth_subscribe", Forwarded(Some(json!(["logs", extra]))), 1024).await.unwrap();
     // The subscription reads its start (the committed head) first.
     tokio::time::sleep(Duration::from_millis(30)).await;
     sub
@@ -615,8 +615,8 @@ async fn subscriptions_see_block_k_once_committed() {
     }
     // Other subscriptions are reth's.
     let mut heads =
-        rig.wrapped.subscribe_unbounded("eth_subscribe", Forwarded(Some(json!(["newHeads"])))).await.unwrap();
-    let (head, _) = tokio::time::timeout(Duration::from_secs(1), heads.next::<Value>()).await.unwrap().unwrap().unwrap();
+        rig.wrapped.subscribe("eth_subscribe", Forwarded(Some(json!(["newHeads"]))), 1024).await.unwrap();
+    let head = tokio::time::timeout(Duration::from_secs(1), heads.next::<Value>()).await.unwrap().unwrap().unwrap();
     assert_eq!(head, json!("reth head"));
 }
 
@@ -725,7 +725,7 @@ async fn errors_map_as_reths() {
 /// installed over them, and a ws client subscribes and unsubscribes by id.
 #[tokio::test(flavor = "multi_thread")]
 async fn install_replaces_subscribe_and_unsubscribe_together() {
-    use jsonrpsee::core::client::{SubscriptionClientT, SubscriptionKind};
+    use jsonrpsee_client_core::client::{SubscriptionClientT, SubscriptionKind};
     let chain = Chain::new(chain_logs(), 1);
     let mut modules = reth_rpc_builder::TransportRpcModules::default()
         .with_http(reth_module())
@@ -738,9 +738,9 @@ async fn install_replaces_subscribe_and_unsubscribe_together() {
     let server = jsonrpsee::server::Server::builder().build("127.0.0.1:0").await.unwrap();
     let addr = server.local_addr().unwrap();
     let handle = server.start(ws);
-    let client = jsonrpsee::ws_client::WsClientBuilder::default().build(format!("ws://{addr}")).await.unwrap();
-    let mut sub: jsonrpsee::core::client::Subscription<Log> = client
-        .subscribe("eth_subscribe", jsonrpsee::rpc_params!["logs", by_address()], "eth_unsubscribe")
+    let client = jsonrpsee_ws_client::WsClientBuilder::default().build(format!("ws://{addr}")).await.unwrap();
+    let mut sub: jsonrpsee_client_core::client::Subscription<Log> = client
+        .subscribe("eth_subscribe", jsonrpsee_client_core::rpc_params!["logs", by_address()], "eth_unsubscribe")
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -748,23 +748,23 @@ async fn install_replaces_subscribe_and_unsubscribe_together() {
     let log = tokio::time::timeout(Duration::from_secs(2), sub.next()).await.unwrap().unwrap().unwrap();
     assert_eq!(log.block_number, Some(K));
     let SubscriptionKind::Subscription(id) = sub.kind().clone() else { panic!("a subscription id") };
-    let removed: bool = jsonrpsee::core::client::ClientT::request(
+    let removed: bool = jsonrpsee_client_core::client::ClientT::request(
         &client,
         "eth_unsubscribe",
-        jsonrpsee::rpc_params![id.clone()],
+        jsonrpsee_client_core::rpc_params![id.clone()],
     )
     .await
     .unwrap();
     assert!(removed, "the wrapper's unsubscribe knows the wrapper's ids");
     let again: bool =
-        jsonrpsee::core::client::ClientT::request(&client, "eth_unsubscribe", jsonrpsee::rpc_params![id]).await.unwrap();
+        jsonrpsee_client_core::client::ClientT::request(&client, "eth_unsubscribe", jsonrpsee_client_core::rpc_params![id]).await.unwrap();
     assert!(!again);
     // A relayed subscription's id round-trips too.
-    let heads: jsonrpsee::core::client::Subscription<Value> =
-        client.subscribe("eth_subscribe", jsonrpsee::rpc_params!["newHeads"], "eth_unsubscribe").await.unwrap();
+    let heads: jsonrpsee_client_core::client::Subscription<Value> =
+        client.subscribe("eth_subscribe", jsonrpsee_client_core::rpc_params!["newHeads"], "eth_unsubscribe").await.unwrap();
     let SubscriptionKind::Subscription(id) = heads.kind().clone() else { panic!("a subscription id") };
     let removed: bool =
-        jsonrpsee::core::client::ClientT::request(&client, "eth_unsubscribe", jsonrpsee::rpc_params![id]).await.unwrap();
+        jsonrpsee_client_core::client::ClientT::request(&client, "eth_unsubscribe", jsonrpsee_client_core::rpc_params![id]).await.unwrap();
     assert!(removed);
     handle.stop().unwrap();
 }

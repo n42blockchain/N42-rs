@@ -30,7 +30,7 @@ pub const UNSUPPORTED_CODE: i32 = -32004;
 pub fn eth_config_refusal() -> jsonrpsee::RpcModule<()> {
     let mut module = jsonrpsee::RpcModule::new(());
     module
-        .register_method("eth_config", |_, _, _| -> Result<(), ErrorObjectOwned> {
+        .register_method("eth_config", |_, _| -> Result<(), ErrorObjectOwned> {
             Err(ErrorObjectOwned::owned(UNSUPPORTED_CODE, ETH_CONFIG_NATIVE_CHAIN, None::<()>))
         })
         .expect("one method on a fresh module");
@@ -42,7 +42,7 @@ pub fn execution_witness_refusal() -> jsonrpsee::RpcModule<()> {
     let mut module = jsonrpsee::RpcModule::new(());
     for name in ["debug_executionWitness", "debug_executionWitnessByBlockHash"] {
         module
-            .register_method(name, |_, _, _| -> Result<(), ErrorObjectOwned> {
+            .register_method(name, |_, _| -> Result<(), ErrorObjectOwned> {
                 Err(ErrorObjectOwned::owned(
                     UNSUPPORTED_CODE,
                     "execution witnesses are not served on a QMDB chain: they are built from the \
@@ -68,7 +68,7 @@ pub fn rewind_refusal() -> jsonrpsee::RpcModule<()> {
     let mut module = jsonrpsee::RpcModule::new(());
     for name in REWIND_METHODS {
         module
-            .register_method(name, |_, _, _| -> Result<(), ErrorObjectOwned> {
+            .register_method(name, |_, _| -> Result<(), ErrorObjectOwned> {
                 Err(ErrorObjectOwned::owned(
                     UNSUPPORTED_CODE,
                     "head rewinds are refused on a profile-1 chain: a committed block is final; \
@@ -97,7 +97,7 @@ mod tests {
     async fn error_of(module: &jsonrpsee::RpcModule<()>, method: &str) -> (i32, String) {
         let request = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#);
         let (response, _) = module.raw_json_request(&request, 1).await.expect("a response");
-        let value: serde_json::Value = serde_json::from_str(response.get()).expect("json");
+        let value: serde_json::Value = serde_json::from_str(&response).expect("json");
         let error = &value["error"];
         (error["code"].as_i64().expect("a code") as i32, error["message"].as_str().expect("a message").to_owned())
     }

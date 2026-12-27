@@ -396,7 +396,7 @@ where
             {
                 return None;
             }
-            sealed.split_sealed_header_body().0
+            std::sync::Arc::unwrap_or_clone(sealed).split_sealed_header_body().0
         }
     };
     let converted = started.elapsed();
@@ -2141,6 +2141,7 @@ where
             let sealed = match (pre, payload) {
                 (Some(sealed), _) => sealed,
                 (None, Some(payload)) => <n42_engine_types::engine_validator::N42EngineValidator<n42_header::N42ChainSpec> as reth_engine_primitives::PayloadValidator<T>>::convert_payload_to_block(&validator, payload)
+                    .map(std::sync::Arc::unwrap_or_clone)
                     .map_err(|err| format!("conversion: {err}"))?
                     .into(),
                 (None, None) => return Err("no block and no payload to import".to_string()),
@@ -2525,7 +2526,7 @@ where
                             Ok(block) => block,
                             Err(err) => { warn!(target: "n42.payload_serve", %err, "exec probe: conversion failed"); return; }
                         };
-                        let recovered = match converted.try_recover() {
+                        let recovered = match std::sync::Arc::unwrap_or_clone(converted).try_recover() {
                             Ok(block) => block,
                             Err(_) => { warn!(target: "n42.payload_serve", "exec probe: sender recovery failed"); return; }
                         };

@@ -83,8 +83,7 @@ impl ReadyTransactions {
 }
 
 /// The `n42Engine` namespace.
-#[cfg_attr(not(test), rpc(server, namespace = "n42Engine"))]
-#[cfg_attr(test, rpc(server, client, namespace = "n42Engine"))]
+#[rpc(server, namespace = "n42Engine")]
 pub trait N42EngineApi {
     /// The block a `forkchoiceUpdated` with attributes started building, once
     /// the build has finished; `null` for a build this node does not know.
@@ -303,7 +302,6 @@ impl<T: PayloadTypes> std::fmt::Debug for N42EngineExt<T> {
     }
 }
 
-#[jsonrpsee::core::async_trait]
 impl<T> N42EngineApiServer for N42EngineExt<T>
 where
     T: PayloadTypes<BuiltPayload = N42BuiltPayload, PayloadAttributes = PayloadAttributes> + 'static,

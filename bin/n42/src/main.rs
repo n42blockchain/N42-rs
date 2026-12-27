@@ -1180,7 +1180,7 @@ fn main() {
                     // each one (O(n^2) a block). Answer from one block trace
                     // instead (`n42::trace_cache`, docs/EXPLORER_RPC_PERF.md).
                     if ctx.modules.module_config().contains_any(&reth_rpc_server_types::RethRpcModule::Debug) {
-                        use n42::trace_cache::{BlockTraceCache, LocateFn, TraceBlockFn, TraceCacheConfig, TraceTxFn, TxLocation};
+                        use n42::trace_cache::{trace_block_fn, trace_tx_fn, BlockTraceCache, LocateFn, TraceCacheConfig, TxLocation};
                         let config = TraceCacheConfig::from_env();
                         if config.max_txs > 0 {
                             let debug = ctx.registry.debug_api();
@@ -1203,21 +1203,9 @@ fn main() {
                                     .flatten()
                                 })
                             });
-                            let block_debug = debug.clone();
-                            let trace_block: TraceBlockFn = std::sync::Arc::new(move |hash, opts| {
-                                let debug = block_debug.clone();
-                                // The server trait's handlers: boxed `Send` futures, and
-                                // the same tracing permit reth's own methods take.
-                                Box::pin(async move {
-                                    reth_rpc_api::DebugApiServer::debug_trace_block_by_hash(&debug, hash, Some(opts)).await
-                                })
-                            });
-                            let trace_tx: TraceTxFn = std::sync::Arc::new(move |hash, opts| {
-                                let debug = debug.clone();
-                                Box::pin(async move {
-                                    reth_rpc_api::DebugApiServer::debug_trace_transaction(&debug, hash, Some(opts)).await
-                                })
-                            });
+                            let trace_block =
+                                trace_block_fn(debug.clone(), ctx.config().rpc.rpc_max_tracing_requests);
+                            let trace_tx = trace_tx_fn(debug);
                             let cache = std::sync::Arc::new(BlockTraceCache::new(config, locate, trace_block, trace_tx));
                             ctx.modules.replace_configured(cache.into_rpc())?;
                             info!(target: "reth::cli", max_txs = config.max_txs, min_block_txs = config.min_block_txs,

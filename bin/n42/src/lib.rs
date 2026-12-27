@@ -55,6 +55,7 @@ pub mod engine_ext;
 pub mod explorer_node;
 pub mod follower_import;
 pub mod import_once;
+pub mod inner_rpc;
 pub mod native_rpc;
 pub mod own_new_payload;
 /// Profile-1 memory defaults (thread pools, cross-block cache).

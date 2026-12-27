@@ -25,7 +25,13 @@ const FRESH_OFFSETS_LEN: u64 = 9;
 /// file may be the one the node is just making.
 pub(super) fn set_unfinished_file_aside(dir: &Path) -> io::Result<()> {
     let mut segments = StaticFileMap::<Vec<_>>::default();
-    for entry in fs::read_dir(dir)? {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // The first writer makes it.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
         let name = entry?.file_name();
         if let Some((segment, range)) = StaticFileSegment::parse_filename(&name.to_string_lossy()) {
             segments.entry(segment).or_default().push((range.start(), dir.join(name)));

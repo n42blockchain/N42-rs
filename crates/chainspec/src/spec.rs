@@ -1558,7 +1558,8 @@ Post-merge hard forks (timestamp based):
 - Prague                           @1746612311
 - Osaka                            @1764798551
 - Bpo1                             @1765290071
-- Bpo2                             @1767747671"
+- Bpo2                             @1767747671
+- Amsterdam                        @1800974423"
         );
     }
 
@@ -2205,15 +2206,26 @@ Post-merge hard forks (timestamp based):
                         next: 1764798551, // Osaka timestamp
                     },
                 ),
-                // Future block (after all forks)
+                // The last second before Amsterdam, and Amsterdam
                 (
                     Head {
                         number: 20000002,
-                        timestamp: 2000000000,
+                        timestamp: mainnet::MAINNET_AMSTERDAM_TIMESTAMP - 1,
                         ..Default::default()
                     },
                     ForkId {
-                        hash: ForkHash([0x07, 0xc9, 0x46, 0x2e]), // Bpo2 hash (final fork)
+                        hash: ForkHash([0x07, 0xc9, 0x46, 0x2e]), // Bpo2 hash
+                        next: mainnet::MAINNET_AMSTERDAM_TIMESTAMP,
+                    },
+                ),
+                (
+                    Head {
+                        number: 20000006,
+                        timestamp: mainnet::MAINNET_AMSTERDAM_TIMESTAMP,
+                        ..Default::default()
+                    },
+                    ForkId {
+                        hash: ForkHash([0xb5, 0x80, 0x19, 0xc7]), // Amsterdam hash (final fork)
                         next: 0,
                     },
                 ),
@@ -2932,15 +2944,26 @@ Post-merge hard forks (timestamp based):
                         hash: ForkHash([0xc3, 0x76, 0xcf, 0x8b]),
                         next: 1764798551, // Osaka timestamp
                     },
-                ), // Future block (after all forks)
+                ), // The last second before Amsterdam, and Amsterdam
                 (
                     Head {
                         number: 20000004,
-                        timestamp: 2000000000,
+                        timestamp: mainnet::MAINNET_AMSTERDAM_TIMESTAMP - 1,
                         ..Default::default()
                     },
                     ForkId {
-                        hash: ForkHash([0x07, 0xc9, 0x46, 0x2e]), // Bpo2 hash (final fork)
+                        hash: ForkHash([0x07, 0xc9, 0x46, 0x2e]), // Bpo2 hash
+                        next: mainnet::MAINNET_AMSTERDAM_TIMESTAMP,
+                    },
+                ),
+                (
+                    Head {
+                        number: 20000006,
+                        timestamp: mainnet::MAINNET_AMSTERDAM_TIMESTAMP,
+                        ..Default::default()
+                    },
+                    ForkId {
+                        hash: ForkHash([0xb5, 0x80, 0x19, 0xc7]), // Amsterdam hash (final fork)
                         next: 0,
                     },
                 ),
@@ -3682,8 +3705,8 @@ Post-merge hard forks (timestamp based):
 
     #[test]
     fn latest_eth_mainnet_fork_id() {
-        // BPO2
-        assert_eq!(ForkId { hash: ForkHash(hex!("0x07c9462e")), next: 0 }, MAINNET.latest_fork_id())
+        // Amsterdam
+        assert_eq!(ForkId { hash: ForkHash(hex!("0xb58019c7")), next: 0 }, MAINNET.latest_fork_id())
     }
 
     #[test]

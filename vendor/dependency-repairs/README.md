@@ -39,7 +39,7 @@ The codec error payload changes to the maintained encoder/decoder error types. T
      check for any value. Tests: `crates/n42/engine-types/src/upfront_overflow.rs`;
   3. a call frame's memory limit stays at `u32::MAX` bytes (upstream 1.0.0: 100 MiB);
   4. a block is invalid if a request system contract has no code (EIP-7002, EIP-7251, EIP-8282),
-     `EthBlockExecutor::set_request_contracts_required`; N42's executor factory turns it off.
+     only after `enforce_request_contracts`, which the Ethereum programs call.
   It is patched over crates.io, so the lock holds one evm2.
 
 `PATCHES.diff` records changes against the pinned upstream source, excluding

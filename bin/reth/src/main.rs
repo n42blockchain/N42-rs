@@ -62,6 +62,8 @@ fn main() {
         }
     }
 
+    evm2::block::ethereum::execution::enforce_request_contracts();
+
     reth_cli_util::sigsegv_handler::install();
 
     reth_node_core::version::try_init_version_metadata(reth_node_core::reth_version_metadata!())

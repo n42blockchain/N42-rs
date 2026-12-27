@@ -20,12 +20,13 @@ use alloy_eip7928::BlockAccessIndex;
 use alloy_eips::{eip2718::Typed2718, eip4895::Withdrawal, eip7685::Requests};
 use alloy_hardforks::{EthereumHardfork, EthereumHardforks};
 use alloy_primitives::{Address, B256};
-use core::borrow::Borrow;
+use core::{borrow::Borrow, sync::atomic::Ordering};
 
 pub mod dao_fork;
 
 pub mod execution;
 use execution::{
+    REQUEST_CONTRACTS_REQUIRED,
     BlockExecutionContext, BlockSystemCalls, block_requests_from_receipts,
     commit_detached_transaction, commit_pending_state, dao_fork_state_changes,
     execute_transaction_without_commit, map_transaction_error, post_block_balance_state_changes,
@@ -187,8 +188,6 @@ where
     bal_index_offset: u64,
     /// N42: whether the EIP-8282 builder-request system calls run from Amsterdam on.
     eip8282_builder_requests: bool,
-    /// N42: whether a request system contract without code makes the block invalid.
-    request_contracts_required: bool,
 }
 
 impl<'a, T, R> EthBlockExecutor<'a, T, R>
@@ -225,7 +224,6 @@ where
             blob_gas_used: 0,
             bal_index_offset: 0,
             eip8282_builder_requests: true,
-            request_contracts_required: true,
         }
     }
 
@@ -241,13 +239,6 @@ where
     /// N42: whether the EIP-8282 builder-request system calls are enabled.
     pub const fn eip8282_builder_requests(&self) -> bool {
         self.eip8282_builder_requests
-    }
-
-    /// N42: whether a block is invalid if a request system contract it has to call has no code
-    /// (EIP-7002, EIP-7251, EIP-8282). Required by default; a chain that runs these forks
-    /// without the contracts turns it off, and the call then returns no requests.
-    pub const fn set_request_contracts_required(&mut self, required: bool) {
-        self.request_contracts_required = required;
     }
 
     const fn block_context<'ctx>(
@@ -375,7 +366,7 @@ where
             context.withdrawals,
         )?;
 
-        if self.request_contracts_required {
+        if REQUEST_CONTRACTS_REQUIRED.load(Ordering::Relaxed) {
             require_request_contracts(
                 &mut self.evm,
                 self.spec_id,

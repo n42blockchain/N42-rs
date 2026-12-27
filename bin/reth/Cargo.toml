@@ -29,6 +29,7 @@ systemd-units = { enable = false, start = false, unit-name = "reth", unit-script
 workspace = true
 
 [dependencies]
+evm2.workspace = true
 reth-primitives-traits.workspace = true
 # reth
 reth-ethereum-cli.workspace = true

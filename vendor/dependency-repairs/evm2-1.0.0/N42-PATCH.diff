@@ -1,6 +1,18 @@
 --- upstream-1.0.0/src/block/ethereum/execution.rs
 +++ n42/src/block/ethereum/execution.rs
-@@ -111,6 +111,7 @@
+@@ -34,7 +34,10 @@
+ };
+ use alloy_hardforks::EthereumHardforks;
+ use alloy_primitives::{Address, B256, Bytes, Log, U256, b256, map::AddressMap};
+-use core::any::Any;
++use core::{
++    any::Any,
++    sync::atomic::{AtomicBool, Ordering},
++};
+ 
+ /// Size of one encoded EIP-6110 deposit request.
+ pub const DEPOSIT_BYTES_SIZE: usize = 48 + 32 + 8 + 96 + 8;
+@@ -111,6 +114,7 @@
              | HandlerError::GasLimitBelowFloor { .. }
              | HandlerError::IntrinsicGasGreaterThanCap { .. }
              | HandlerError::InsufficientFunds { .. }
@@ -8,7 +20,7 @@
              | HandlerError::RejectCallerWithCode
              | HandlerError::NonceOverflow
              | HandlerError::GasLimitMoreThanBlock { .. }
-@@ -386,6 +387,30 @@
+@@ -386,6 +390,30 @@
      spec_id: SpecId,
      requests: &mut Requests,
  ) -> Result<(), BlockExecutionError> {
@@ -39,7 +51,7 @@
      if !spec_id.enables(SpecId::PRAGUE) {
          return Ok(());
      }
-@@ -416,7 +441,7 @@
+@@ -416,7 +444,7 @@
          consolidation_requests.output.iter().copied(),
      );
  
@@ -48,10 +60,20 @@
          let builder_deposit_requests = execute_system_call(
              evm,
              block_state,
-@@ -447,6 +472,27 @@
+@@ -447,6 +475,37 @@
      Ok(())
  }
  
++/// N42: see [`enforce_request_contracts`]. Off unless the program turns it on.
++pub(super) static REQUEST_CONTRACTS_REQUIRED: AtomicBool = AtomicBool::new(false);
++
++/// N42: from now on a block is invalid in this process if a request system contract it has to call
++/// has no code (EIP-7002, EIP-7251, EIP-8282). An Ethereum program calls this once at its start;
++/// N42's chains run these forks without the contracts.
++pub fn enforce_request_contracts() {
++    REQUEST_CONTRACTS_REQUIRED.store(true, Ordering::Relaxed);
++}
++
 +/// N42: refuses a block whose request system contracts have no code. A call to such an address
 +/// succeeds without output, but EIP-7002, EIP-7251 and EIP-8282 make the block invalid.
 +pub(super) fn require_request_contracts<T: EvmTypes>(
@@ -76,7 +98,7 @@
  fn execute_system_call<T: EvmTypes>(
      evm: &mut Evm<'_, T>,
      block_state: &mut BlockState,
-@@ -652,6 +698,18 @@
+@@ -652,6 +711,18 @@
  
  impl core::error::Error for SystemCallFailed {}
  
@@ -97,7 +119,18 @@
      use super::*;
 --- upstream-1.0.0/src/block/ethereum/mod.rs
 +++ n42/src/block/ethereum/mod.rs
-@@ -29,7 +29,8 @@
+@@ -20,16 +20,18 @@
+ use alloy_eips::{eip2718::Typed2718, eip4895::Withdrawal, eip7685::Requests};
+ use alloy_hardforks::{EthereumHardfork, EthereumHardforks};
+ use alloy_primitives::{Address, B256};
+-use core::borrow::Borrow;
++use core::{borrow::Borrow, sync::atomic::Ordering};
+ 
+ pub mod dao_fork;
+ 
+ pub mod execution;
+ use execution::{
++    REQUEST_CONTRACTS_REQUIRED,
      BlockExecutionContext, BlockSystemCalls, block_requests_from_receipts,
      commit_detached_transaction, commit_pending_state, dao_fork_state_changes,
      execute_transaction_without_commit, map_transaction_error, post_block_balance_state_changes,
@@ -107,23 +140,20 @@
  };
  
  #[cfg(test)]
-@@ -184,6 +185,10 @@
+@@ -184,6 +186,8 @@
      /// Total blob gas used.
      pub blob_gas_used: u64,
      bal_index_offset: u64,
 +    /// N42: whether the EIP-8282 builder-request system calls run from Amsterdam on.
 +    eip8282_builder_requests: bool,
-+    /// N42: whether a request system contract without code makes the block invalid.
-+    request_contracts_required: bool,
  }
  
  impl<'a, T, R> EthBlockExecutor<'a, T, R>
-@@ -219,9 +224,32 @@
+@@ -219,9 +223,24 @@
              separate_block_gas,
              blob_gas_used: 0,
              bal_index_offset: 0,
 +            eip8282_builder_requests: true,
-+            request_contracts_required: true,
          }
      }
  
@@ -141,22 +171,15 @@
 +        self.eip8282_builder_requests
 +    }
 +
-+    /// N42: whether a block is invalid if a request system contract it has to call has no code
-+    /// (EIP-7002, EIP-7251, EIP-8282). Required by default; a chain that runs these forks
-+    /// without the contracts turns it off, and the call then returns no requests.
-+    pub const fn set_request_contracts_required(&mut self, required: bool) {
-+        self.request_contracts_required = required;
-+    }
-+
      const fn block_context<'ctx>(
          rules: &EthBlockRules,
          parent_hash: B256,
-@@ -347,13 +375,21 @@
+@@ -347,13 +366,21 @@
              context.withdrawals,
          )?;
  
 -        post_execution_system_call_state_changes(
-+        if self.request_contracts_required {
++        if REQUEST_CONTRACTS_REQUIRED.load(Ordering::Relaxed) {
 +            require_request_contracts(
 +                &mut self.evm,
 +                self.spec_id,

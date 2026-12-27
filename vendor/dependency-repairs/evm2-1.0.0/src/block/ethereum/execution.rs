@@ -34,7 +34,10 @@ use alloy_eips::{
 };
 use alloy_hardforks::EthereumHardforks;
 use alloy_primitives::{Address, B256, Bytes, Log, U256, b256, map::AddressMap};
-use core::any::Any;
+use core::{
+    any::Any,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 /// Size of one encoded EIP-6110 deposit request.
 pub const DEPOSIT_BYTES_SIZE: usize = 48 + 32 + 8 + 96 + 8;
@@ -470,6 +473,16 @@ pub fn post_execution_system_call_state_changes_with_builder_requests<T: EvmType
     }
 
     Ok(())
+}
+
+/// N42: see [`enforce_request_contracts`]. Off unless the program turns it on.
+pub(super) static REQUEST_CONTRACTS_REQUIRED: AtomicBool = AtomicBool::new(false);
+
+/// N42: from now on a block is invalid in this process if a request system contract it has to call
+/// has no code (EIP-7002, EIP-7251, EIP-8282). An Ethereum program calls this once at its start;
+/// N42's chains run these forks without the contracts.
+pub fn enforce_request_contracts() {
+    REQUEST_CONTRACTS_REQUIRED.store(true, Ordering::Relaxed);
 }
 
 /// N42: refuses a block whose request system contracts have no code. A call to such an address

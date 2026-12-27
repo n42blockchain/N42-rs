@@ -777,6 +777,7 @@ reth 2.7 把 `num_state_masking_blocks` 默认值改为 30，持久化会让哈�
 - `forkchoice.rs` `apply_chain_update`：开关不再需要 `always_process_payload_attributes_on_canonical_head`
   （它会连带关掉“不得低于已定稿块”的检查）；退回后同步更新 safe 与 finalized。
 - `canonical.rs`：退回按普通重组通知交易池和订阅者，被撤下的块（含只在磁盘上的）仍可找回。
+- `download.rs` `LinkedHeaders`（同一开关）：按区间下载时只核对哈希链接与区块体，坏头由树判为 INVALID，不再归咎对端。
 - `persist.rs` `finish_disk_reorg`：磁盘上高于新链头的块清完之后才应答。
 - `bin/reth` 是独立的以太坊程序：`--chain` 拒绝 N42 的链，`n42` 中会建数据目录的命令拒绝以太坊公网
   （`crates/chainspec/src/qmdb.rs` `is_n42_chain` / `is_ethereum_network`）。

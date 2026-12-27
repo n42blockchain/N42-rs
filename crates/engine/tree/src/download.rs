@@ -5,7 +5,7 @@ use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{map::B256Set, B256};
 use futures::FutureExt;
-use reth_consensus::Consensus;
+use reth_consensus::{Consensus, ConsensusError, HeaderValidator};
 use reth_network_p2p::{
     full_block::{
         FetchFullBlockFuture, FetchFullBlockRangeFuture, FetchFullBlockRangeWithBalFuture,
@@ -14,7 +14,7 @@ use reth_network_p2p::{
     },
     BlockAccessListsClient, BlockClient,
 };
-use reth_primitives_traits::{Block, SealedBlockWith};
+use reth_primitives_traits::{Block, GotExpected, SealedBlock, SealedBlockWith, SealedHeader};
 use std::{
     cmp::{Ordering, Reverse},
     collections::{binary_heap::PeekMut, BinaryHeap, VecDeque},
@@ -27,6 +27,44 @@ use tracing::trace;
 // Blocks of a finished range download, or the header that proved its start number wrong.
 type BlockRangeResult<B> =
     Result<Vec<SealedBlockWithAccessList<B>>, StartNumberMismatch<<B as Block>::Header>>;
+
+/// N42: the checks of a download that can only fail by the peer's fault. The requested hash fixes
+/// the whole header chain below it, so a linked header that breaks a rule is the chain's fault: the
+/// tree gets the block and refuses it.
+#[derive(Debug)]
+pub(crate) struct LinkedHeaders<B: Block>(pub(crate) Arc<dyn Consensus<B>>);
+
+impl<B: Block> HeaderValidator<B::Header> for LinkedHeaders<B> {
+    fn validate_header(&self, _: &SealedHeader<B::Header>) -> Result<(), ConsensusError> {
+        Ok(())
+    }
+
+    fn validate_header_against_parent(
+        &self,
+        header: &SealedHeader<B::Header>,
+        parent: &SealedHeader<B::Header>,
+    ) -> Result<(), ConsensusError> {
+        let (got, expected) = (header.parent_hash(), parent.hash());
+        if got != expected {
+            return Err(ConsensusError::ParentHashMismatch(GotExpected { got, expected }.into()))
+        }
+        Ok(())
+    }
+}
+
+impl<B: Block> Consensus<B> for LinkedHeaders<B> {
+    fn validate_body_against_header(
+        &self,
+        body: &B::Body,
+        header: &SealedHeader<B::Header>,
+    ) -> Result<(), ConsensusError> {
+        self.0.validate_body_against_header(body, header)
+    }
+
+    fn validate_block_pre_execution(&self, block: &SealedBlock<B>) -> Result<(), ConsensusError> {
+        self.0.validate_block_pre_execution(block)
+    }
+}
 
 /// A trait that can download blocks on demand.
 pub trait BlockDownloader: Send + Sync {
@@ -526,6 +564,59 @@ mod tests {
                 assert_eq!(blocks[num - 1].number(), num as u64);
             }
         });
+    }
+
+    /// Downloads a chain of three whose middle block breaks the gas limit rule, checking links only.
+    /// The peer's first answers have another header in place of the lowest one if `unlinked`.
+    fn download_linked(unlinked: bool) -> (Vec<u64>, usize) {
+        let client = TestFullBlockClient::default();
+        let consensus = Arc::new(EthBeaconConsensus::new(MAINNET.clone()));
+        let mut chain = Vec::new();
+        let mut parent_hash = B256::ZERO;
+        for (number, gas_limit) in [(1, 30_000_000), (2, 90_000_000), (3, 90_000_000)] {
+            let header = Header { number, gas_limit, parent_hash, ..Default::default() };
+            chain.push(SealedHeader::seal_slow(header));
+            parent_hash = chain.last().unwrap().hash();
+            client.insert(chain.last().unwrap().clone(), Default::default());
+        }
+        assert!(consensus.validate_header_range(&chain).is_err());
+        let lowest = chain[0].clone();
+        if unlinked {
+            let other = Header { gas_used: 1, ..lowest.clone_header() };
+            client.insert(SealedHeader::new(other, lowest.hash()), Default::default());
+        }
+        let (seen, tip) = (client.clone(), chain[2].num_hash());
+        let download = std::thread::spawn(move || {
+            let mut downloader = BasicBlockDownloader::new(client, Arc::new(LinkedHeaders(consensus)));
+            downloader.on_action(DownloadAction::Download(DownloadRequest::block_range(tip, 3)));
+            loop {
+                match futures::executor::block_on(poll_fn(|cx| downloader.poll(cx))) {
+                    DownloadOutcome::Blocks(blocks) => break blocks.iter().map(|b| b.number()).collect(),
+                    outcome => assert_matches!(outcome, DownloadOutcome::NewDownloadStarted { .. }),
+                }
+            }
+        });
+        if unlinked {
+            while seen.bad_messages() == 0 {
+                assert!(!download.is_finished());
+                std::thread::yield_now();
+            }
+            seen.insert(lowest, Default::default());
+        }
+        (download.join().unwrap(), seen.bad_messages())
+    }
+
+    /// The tree gets the invalid block and the peer isn't blamed.
+    #[test]
+    fn a_linked_chain_with_a_broken_rule_reaches_the_tree() {
+        assert_eq!(download_linked(false), (vec![1, 2, 3], 0));
+    }
+
+    #[test]
+    fn headers_that_do_not_link_cost_the_peer() {
+        let (blocks, bad_messages) = download_linked(true);
+        assert_eq!(blocks, [1, 2, 3]);
+        assert!(bad_messages > 0);
     }
 
     #[tokio::test]

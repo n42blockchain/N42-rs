@@ -8,14 +8,14 @@
 use crate::{
     backfill::{BackfillSync, PipelineSync},
     chain::ChainOrchestrator,
-    download::BasicBlockDownloader,
+    download::{BasicBlockDownloader, LinkedHeaders},
     engine::{EngineApiKind, EngineApiRequest, EngineApiRequestHandler, EngineHandler},
     persistence::PersistenceHandle,
     tree::{EngineApiTreeHandler, EngineValidator, TreeConfig, WaitForCaches},
 };
 use futures::Stream;
 use reth_chain_state::CanonicalInMemoryStateWriter;
-use reth_consensus::FullConsensus;
+use reth_consensus::{Consensus, FullConsensus};
 use reth_engine_primitives::BeaconEngineMessage;
 use reth_evm::ConfigureEvm;
 use reth_network_p2p::{BlockAccessListsClient, BlockClient};
@@ -154,7 +154,13 @@ where
         } = self;
 
         let backfill_sync = backfill(pipeline, pipeline_task_spawner)?;
-        let downloader = BasicBlockDownloader::new(client, consensus.clone());
+        // N42: with the switch, an invalid ancestor in a range is found by the tree.
+        let checks: Arc<dyn Consensus<_>> = if tree_config.unwind_canonical_header() {
+            Arc::new(LinkedHeaders(consensus.clone()))
+        } else {
+            consensus.clone()
+        };
+        let downloader = BasicBlockDownloader::new(client, checks);
 
         let persistence_handle =
             PersistenceHandle::<N::Primitives>::spawn_service(provider, pruner, sync_metrics_tx);

@@ -3,7 +3,10 @@
 
 use super::*;
 use crate::{
-    providers::n42_persist, test_utils::create_test_provider_factory, DatabaseProviderFactory,
+    providers::n42_persist, test_utils::{
+        create_test_provider_factory, create_test_provider_factory_with_in_memory_state_writer,
+    },
+    DatabaseProviderFactory,
     ProviderFactory, RocksDBProviderFactory, StaticFileProviderFactory,
 };
 use alloy_consensus::Header;
@@ -12,6 +15,7 @@ use alloy_primitives::{
     U256,
 };
 use reth_chain_state::ExecutedBlock;
+use reth_chainspec::MAINNET;
 use reth_db_api::models::StorageSettings;
 use reth_execution_types::{BlockExecutionOutput, BlockExecutionResult};
 use reth_primitives_traits::SealedBlock;
@@ -409,14 +413,15 @@ fn without_a_qmdb_reader_an_unwind_computes_and_writes_trie_reverts() {
     use reth_stages_types::{FinishCheckpoint, StageCheckpoint, StageId};
 
     assert!(!reth_storage_api::n42_state::qmdb_owns_state());
-    let factory = create_test_provider_factory();
+    let (factory, mut in_memory) =
+        create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
     let blocks = TestBlockBuilder::eth().get_executed_blocks(0..11).collect::<Vec<_>>();
     let provider = factory.provider_rw().unwrap();
     for block in &blocks {
         provider.insert_block(block.recovered_block()).unwrap();
     }
     for block in &blocks[6..] {
-        factory.overlay_manager().insert_block(block.clone());
+        in_memory.insert_executed(block.clone());
     }
     provider
         .save_stage_checkpoint(

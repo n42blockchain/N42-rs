@@ -17,7 +17,7 @@ use alloc::{
 use alloy_chains::{Chain, NamedChain};
 use alloy_consensus::{
     constants::{
-        DEV_GENESIS_HASH, EMPTY_WITHDRAWALS, HOLESKY_GENESIS_HASH, HOODI_GENESIS_HASH,
+        EMPTY_WITHDRAWALS, HOLESKY_GENESIS_HASH, HOODI_GENESIS_HASH,
         MAINNET_GENESIS_HASH, SEPOLIA_GENESIS_HASH,
     },
     Header,
@@ -349,10 +349,7 @@ pub static DEV: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
     let hardforks = DEV_HARDFORKS.clone();
     ChainSpec {
         chain: Chain::dev(),
-        genesis_header: SealedHeader::new(
-            make_genesis_header(&genesis, &hardforks),
-            DEV_GENESIS_HASH,
-        ),
+        genesis_header: SealedHeader::seal_slow(make_genesis_header(&genesis, &hardforks)),
         genesis,
         paris_block_and_final_difficulty: Some((0, U256::ZERO)),
         hardforks,
@@ -971,51 +968,6 @@ impl From<Genesis> for ChainSpec {
             .filter_map(|(hardfork, opt)| opt.map(|block| (hardfork, ForkCondition::Block(block))))
             .collect::<Vec<_>>();
 
-        // We expect no new networks to be configured with the merge, so we ignore the TTD field
-        // and merge netsplit block from external genesis files. All existing networks that have
-        // merged should have a static ChainSpec already (namely mainnet and sepolia).
-        let paris_block_and_final_difficulty = if let Some(ttd) =
-            genesis.config.terminal_total_difficulty
-        {
-            hardforks.push((
-                EthereumHardfork::Paris.boxed(),
-                ForkCondition::TTD {
-                    // NOTE: this will not work properly if the merge is not activated at
-                    // genesis, and there is no merge netsplit block
-                    activation_block_number: genesis
-                        .config
-                        .merge_netsplit_block
-                        .or_else(|| {
-                            // due to this limitation we can't determine the merge block,
-                            // this is the case for perfnet testing for example
-                            // at the time of this fix, only two networks transitioned: MAINNET +
-                            // SEPOLIA and this parsing from genesis is used for shadowforking, so
-                            // we can reasonably assume that if the TTD and the chainid matches
-                            // those networks we use the activation
-                            // blocks of those networks
-                            match genesis.config.chain_id {
-                                1 if ttd == MAINNET_PARIS_TTD => return Some(MAINNET_PARIS_BLOCK),
-                                11155111 if ttd == SEPOLIA_PARIS_TTD => {
-                                    return Some(SEPOLIA_PARIS_BLOCK)
-                                }
-                                _ => {}
-                            };
-                            None
-                        })
-                        .unwrap_or_default(),
-                    total_difficulty: ttd,
-                    fork_block: genesis.config.merge_netsplit_block,
-                },
-            ));
-
-                genesis
-                    .config
-                    .merge_netsplit_block
-                    .map(|block| (block, ttd))
-            } else {
-                None
-            };
-
         // Time-based hardforks
         let time_hardfork_opts = [
             (
@@ -1081,11 +1033,43 @@ impl From<Genesis> for ChainSpec {
                     topic: MAINNET_DEPOSIT_CONTRACT.topic,
                 });
 
-        let hardforks = ChainHardforks::new(ordered_hardforks);
+        let mut hardforks = ChainHardforks::new(ordered_hardforks);
+        // Paris does not contribute any fields to the genesis header.
+        let genesis_header = crate::qmdb::sealed_genesis_header(&genesis, &hardforks);
+        let paris_block_and_final_difficulty =
+            genesis.config.terminal_total_difficulty.and_then(|ttd| {
+                let fork_block = genesis.config.merge_netsplit_block;
+                let known = Self::from_chain_id(genesis.config.chain_id).filter(|spec| {
+                    spec.ethereum_fork_activation(EthereumHardfork::Paris).ttd() == Some(ttd)
+                });
+                // Sepolia's netsplit follows the Merge. Respect an explicitly changed netsplit.
+                let transition = known
+                    .as_ref()
+                    .filter(|spec| {
+                        spec.hardforks.fork_block(EthereumHardfork::Paris) == fork_block &&
+                            spec.genesis_hash() == genesis_header.hash()
+                    })
+                    .and_then(|spec| spec.paris_block_and_final_difficulty)
+                    .or_else(|| fork_block.map(|block| (block, ttd)));
+                // Shadow forks can omit the netsplit block but use a known network's merge height.
+                let activation_block_number = transition
+                    .map(|(block, _)| block)
+                    .or_else(|| known.and_then(|spec| spec.paris_block()))
+                    .unwrap_or_default();
+                hardforks.insert(
+                    EthereumHardfork::Paris,
+                    ForkCondition::TTD {
+                        activation_block_number,
+                        total_difficulty: ttd,
+                        fork_block,
+                    },
+                );
+                transition
+            });
 
         Self {
             chain: genesis.config.chain_id.into(),
-            genesis_header: crate::qmdb::sealed_genesis_header(&genesis, &hardforks),
+            genesis_header,
             genesis,
             hardforks,
             paris_block_and_final_difficulty,
@@ -1483,9 +1467,10 @@ pub fn test_fork_ids(spec: &ChainSpec, cases: &[(Head, ForkId)]) {
 mod tests {
 
     use super::*;
+    use crate::chain_config;
     use alloy_chains::Chain;
     use alloy_eips::{eip4844::BLOB_TX_MIN_BLOB_GASPRICE, eip7840::BlobParams};
-    use alloy_genesis::{ChainConfig, GenesisAccount};
+    use alloy_genesis::{ChainConfig, EthashConfig, GenesisAccount};
     use alloy_primitives::{b256, hex};
     use alloy_trie::{TrieAccount, EMPTY_ROOT_HASH};
     use core::ops::Deref;
@@ -2269,7 +2254,40 @@ Post-merge hard forks (timestamp based):
                         timestamp: hoodi::HOODI_BPO2_TIMESTAMP,
                         ..Default::default()
                     },
-                    ForkId { hash: ForkHash(hex!("0x23aa1351")), next: 0 },
+                    ForkId {
+                        hash: ForkHash(hex!("0x23aa1351")),
+                        next: hoodi::HOODI_AMSTERDAM_TIMESTAMP,
+                    },
+                ),
+                // Last block before Amsterdam.
+                (
+                    Head {
+                        number: 0,
+                        timestamp: hoodi::HOODI_AMSTERDAM_TIMESTAMP - 1,
+                        ..Default::default()
+                    },
+                    ForkId {
+                        hash: ForkHash(hex!("0x23aa1351")),
+                        next: hoodi::HOODI_AMSTERDAM_TIMESTAMP,
+                    },
+                ),
+                // First Amsterdam block.
+                (
+                    Head {
+                        number: 0,
+                        timestamp: hoodi::HOODI_AMSTERDAM_TIMESTAMP,
+                        ..Default::default()
+                    },
+                    ForkId { hash: ForkHash(hex!("0x3ae0b2e6")), next: 0 },
+                ),
+                // After Amsterdam.
+                (
+                    Head {
+                        number: 0,
+                        timestamp: hoodi::HOODI_AMSTERDAM_TIMESTAMP + 1,
+                        ..Default::default()
+                    },
+                    ForkId { hash: ForkHash(hex!("0x3ae0b2e6")), next: 0 },
                 ),
             ],
         )
@@ -2547,7 +2565,7 @@ Post-merge hard forks (timestamp based):
             &DEV,
             &[(
                 Head { number: 0, ..Default::default() },
-                ForkId { hash: ForkHash(hex!("0x45b83612")), next: 0 },
+                ForkId { hash: ForkHash(hex!("0x62d16ad0")), next: 0 },
             )],
         )
     }
@@ -3657,8 +3675,8 @@ Post-merge hard forks (timestamp based):
 
     #[test]
     fn latest_hoodi_mainnet_fork_id() {
-        // BPO2
-        assert_eq!(ForkId { hash: ForkHash(hex!("0x23aa1351")), next: 0 }, HOODI.latest_fork_id())
+        // Amsterdam.
+        assert_eq!(ForkId { hash: ForkHash(hex!("0x3ae0b2e6")), next: 0 }, HOODI.latest_fork_id())
     }
 
     #[test]
@@ -3752,10 +3770,142 @@ Post-merge hard forks (timestamp based):
                 min_blob_fee: BLOB_TX_MIN_BLOB_GASPRICE,
                 blob_base_cost: 0,
             },
+            // Without an osaka entry, Osaka keeps the chain's Prague blob counts.
+            osaka: BlobParams {
+                target_blob_count: 3,
+                max_blob_count: 6,
+                update_fraction: 3338477,
+                min_blob_fee: BLOB_TX_MIN_BLOB_GASPRICE,
+                max_blobs_per_tx: 6,
+                blob_base_cost: 8192,
+            },
             ..Default::default()
         };
         // Verify BlobScheduleBlobParams construction works
         assert_eq!(expected.cancun.max_blob_count, 6);
         assert_eq!(expected.prague.target_blob_count, 3);
+    }
+
+    #[test]
+    fn parse_perf_net_genesis() {
+        let s = r#"{
+    "config": {
+        "chainId": 1,
+        "homesteadBlock": 1150000,
+        "daoForkBlock": 1920000,
+        "daoForkSupport": true,
+        "eip150Block": 2463000,
+        "eip150Hash": "0x2086799aeebeae135c246c65021c82b4e15a2c451340993aacfd2751886514f0",
+        "eip155Block": 2675000,
+        "eip158Block": 2675000,
+        "byzantiumBlock": 4370000,
+        "constantinopleBlock": 7280000,
+        "petersburgBlock": 7280000,
+        "istanbulBlock": 9069000,
+        "muirGlacierBlock": 9200000,
+        "berlinBlock": 12244000,
+        "londonBlock": 12965000,
+        "arrowGlacierBlock": 13773000,
+        "grayGlacierBlock": 15050000,
+        "terminalTotalDifficulty": 58750000000000000000000,
+        "terminalTotalDifficultyPassed": true,
+        "shanghaiTime": 1681338455,
+        "cancunTime": 1710338135,
+        "pragueTime": 1746612311,
+        "ethash": {},
+        "depositContractAddress": "0x00000000219ab540356cBB839Cbe05303d7705Fa",
+        "blobSchedule": {
+            "cancun": {
+                "target": 3,
+                "max": 6,
+                "baseFeeUpdateFraction": 3338477
+            },
+            "prague": {
+                "target": 6,
+                "max": 9,
+                "baseFeeUpdateFraction": 5007716
+            }
+        }
+    },
+    "nonce": "0x42",
+    "timestamp": "0x0",
+    "extraData": "0x11bbe8db4e347b4e8c937c1c8370e4b5ed33adb3db69cbdb7a38e1e50b1b82fa",
+    "gasLimit": "0x1388",
+    "difficulty": "0x400000000",
+    "mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+    "coinbase": "0x0000000000000000000000000000000000000000",
+    "number": "0x0",
+    "gasUsed": "0x0",
+    "parentHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+    "baseFeePerGas": null
+}"#;
+
+        let genesis = serde_json::from_str::<Genesis>(s).unwrap();
+        let chainspec = ChainSpec::from_genesis(genesis);
+        let activation = chainspec.hardforks.fork(EthereumHardfork::Paris);
+        assert_eq!(
+            activation,
+            ForkCondition::TTD {
+                activation_block_number: MAINNET_PARIS_BLOCK,
+                total_difficulty: MAINNET_PARIS_TTD,
+                fork_block: None,
+            }
+        )
+    }
+
+    #[test]
+    fn custom_genesis_keeps_its_paris_transition() {
+        let mut genesis = SEPOLIA.genesis().clone();
+        genesis.config = chain_config(&*SEPOLIA);
+        let fork_block = genesis.config.merge_netsplit_block.unwrap();
+        let ttd = genesis.config.terminal_total_difficulty.unwrap();
+        let mut private_genesis = genesis.clone();
+        private_genesis.extra_data = Default::default();
+        assert_eq!(
+            ChainSpec::from(private_genesis).paris_block_and_final_difficulty,
+            Some((fork_block, ttd))
+        );
+
+        genesis.config.merge_netsplit_block = Some(42);
+        let spec = ChainSpec::from(genesis);
+        assert_eq!(spec.paris_block_and_final_difficulty, Some((42, ttd)));
+        assert_eq!(
+            spec.ethereum_fork_activation(EthereumHardfork::Paris),
+            ForkCondition::TTD {
+                activation_block_number: 42,
+                total_difficulty: ttd,
+                fork_block: Some(42),
+            }
+        );
+    }
+
+    #[test]
+    fn exported_presets_restore_paris_transition() {
+        for preset in [&*MAINNET, &*SEPOLIA, &*HOLESKY, &*HOODI, &*DEV] {
+            let mut genesis = preset.genesis().clone();
+            let config = serde_json::to_vec(&chain_config(preset.as_ref())).unwrap();
+            genesis.config = serde_json::from_slice(&config).unwrap();
+            assert_eq!(
+                ChainSpec::from(genesis).paris_block_and_final_difficulty,
+                preset.paris_block_and_final_difficulty,
+                "{}",
+                preset.chain,
+            );
+        }
+    }
+
+    #[test]
+    fn sepolia_genesis_restores_paris_with_ethash() {
+        let mut genesis = SEPOLIA.genesis().clone();
+        genesis.config = chain_config(&*SEPOLIA);
+        genesis.config.ethash = Some(EthashConfig {});
+        genesis.config.dao_fork_block = None;
+        let spec = ChainSpec::from(genesis);
+
+        assert_eq!(spec.paris_block_and_final_difficulty, SEPOLIA.paris_block_and_final_difficulty);
+        assert_eq!(
+            spec.ethereum_fork_activation(EthereumHardfork::Paris),
+            SEPOLIA.ethereum_fork_activation(EthereumHardfork::Paris)
+        );
     }
 }

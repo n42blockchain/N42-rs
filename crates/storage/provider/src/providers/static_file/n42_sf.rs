@@ -191,7 +191,7 @@ impl EncodedRows {
 
 /// Encodes `txs` into chunks of rows, in order, on the current rayon pool.
 pub(crate) fn encode_parallel<T: Compact + Sync>(txs: &[T]) -> Vec<EncodedRows> {
-    use rayon::prelude::*;
+    use reth_concurrency::sync::rayon::prelude::*;
     if txs.len() < PARALLEL_MIN {
         return vec![EncodedRows::encode(txs)];
     }
@@ -266,7 +266,7 @@ pub(crate) fn append_block_account_changeset<N: NodePrimitives>(
     block_number: u64,
     parallel: bool,
 ) -> ProviderResult<()> {
-    use rayon::prelude::*;
+    use reth_concurrency::sync::rayon::prelude::*;
     use reth_db_api::models::AccountBeforeTx;
     type Revert = (alloy_primitives::Address, Option<evm2::evm::AccountInfo>);
     // `Account::from(&AccountInfo)` is the value `info.clone().map(Into::into)` gives, without

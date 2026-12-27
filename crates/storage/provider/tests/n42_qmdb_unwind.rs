@@ -14,6 +14,7 @@
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{keccak256, Address, BlockNumber, B256, U256};
 use reth_chain_state::test_utils::TestBlockBuilder;
+use reth_chainspec::MAINNET;
 use reth_db_api::{
     cursor::DbCursorRO,
     models::{AccountBeforeTx, BlockNumberAddress},
@@ -22,7 +23,10 @@ use reth_db_api::{
 };
 use reth_primitives_traits::{Account, StorageEntry};
 use reth_provider::{
-    test_utils::create_test_provider_factory, BlockWriter, SaveBlocksInput, StageCheckpointWriter,
+    test_utils::{
+        create_test_provider_factory, create_test_provider_factory_with_in_memory_state_writer,
+    },
+    BlockWriter, SaveBlocksInput, StageCheckpointWriter,
 };
 use reth_stages_types::{FinishCheckpoint, StageCheckpoint, StageId};
 use reth_storage_api::n42_state::{self, N42StateReader};
@@ -73,14 +77,15 @@ fn a_qmdb_unwind_computes_and_writes_no_trie_reverts_and_still_unwinds_the_hashe
     let (reader, _serial) = reader();
     assert!(n42_state::qmdb_owns_state());
 
-    let factory = create_test_provider_factory();
+    let (factory, mut in_memory) =
+        create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
     let blocks = TestBlockBuilder::eth().get_executed_blocks(0..11).collect::<Vec<_>>();
     let provider = factory.provider_rw().unwrap();
     for block in &blocks {
         provider.insert_block(block.recovered_block()).unwrap();
     }
     for block in &blocks[6..] {
-        factory.overlay_manager().insert_block(block.clone());
+        in_memory.insert_executed(block.clone());
     }
     provider
         .save_stage_checkpoint(
@@ -188,7 +193,6 @@ fn a_qmdb_view_is_not_stepped_back_by_an_unwind_that_does_not_commit() {
 /// and still reverts the hashed state to the anchor. Its trie cursors are what asked for them.
 #[test]
 fn a_qmdb_overlay_below_the_persisted_head_computes_no_trie_reverts() {
-    use reth_storage_overlay::OverlayStateProvider;
     use reth_trie::{
         hashed_cursor::{HashedCursor, HashedCursorFactory},
         trie_cursor::TrieCursorFactory,
@@ -220,11 +224,11 @@ fn a_qmdb_overlay_below_the_persisted_head_computes_no_trie_reverts() {
     provider.commit().unwrap();
 
     let computes = n42_state::trie_revert_computes();
-    let provider = factory.provider().unwrap();
-    let overlay = OverlayStateProvider::new_ref(
-        &provider,
-        factory.overlay_manager().overlay_builder(blocks[8].recovered_block().hash()),
-    );
+    let overlays = factory.overlay_manager();
+    let provider = overlays.in_memory_state().snapshot_during(|| factory.provider().unwrap());
+    let overlay = overlays
+        .overlay_builder(blocks[8].recovered_block().hash())
+        .into_provider_ref(&provider);
     overlay.account_trie_cursor().unwrap();
     assert_eq!(n42_state::trie_revert_computes(), computes, "no trie reverts computed");
     let mut accounts = overlay.hashed_account_cursor().unwrap();

@@ -303,7 +303,8 @@ fn a_read_only_open_moves_nothing() {
     std::fs::write(dir.path().join("static_file_receipts_10_19"), b"").unwrap();
     let before = files(dir.path());
     // The file may be the one a running node is just making.
-    assert!(StaticFileProviderBuilder::read_only(dir.path()).build::<EthPrimitives>().is_err());
+    let reader = StaticFileProviderBuilder::read_only(dir.path()).build::<EthPrimitives>().unwrap();
+    assert_eq!(reader.get_highest_static_file_block(StaticFileSegment::Receipts), Some(9));
     assert_eq!(files(dir.path()), before);
 }
 

@@ -5,11 +5,14 @@ use crate::{ChainSpec, DepositContract};
 use alloc::{boxed::Box, vec::Vec};
 use alloy_chains::Chain;
 use alloy_consensus::{BlockHeader as AlloyBlockHeader, Header};
-use alloy_eips::{eip1559::BaseFeeParams, eip7840::BlobParams};
+use alloy_eips::{
+    eip1559::{BaseFeeParams, INITIAL_BASE_FEE},
+    eip7840::BlobParams,
+};
 use alloy_genesis::Genesis;
 use alloy_primitives::{B256, U256};
 use core::fmt::{Debug, Display};
-use reth_ethereum_forks::{BEIJING_FORK, EthereumHardforks, Hardfork};
+use reth_ethereum_forks::{BEIJING_FORK, EthereumHardfork, EthereumHardforks, Hardfork};
 use reth_network_peers::NodeRecord;
 use reth_primitives_traits::BlockHeader;
 
@@ -151,5 +154,15 @@ impl EthChainSpec for ChainSpec {
 
     fn is_n42_attestation_mandatory(&self, timestamp: u64) -> bool {
         self.fork(BEIJING_FORK).active_at_timestamp(timestamp)
+    }
+
+    fn next_block_base_fee(&self, parent: &Self::Header, target_timestamp: u64) -> Option<u64> {
+        // EIP-1559: the first London block has the initial base fee, as its parent has none.
+        if parent.number().checked_add(1).is_some_and(|number| {
+            self.ethereum_fork_activation(EthereumHardfork::London).transitions_at_block(number)
+        }) {
+            return Some(INITIAL_BASE_FEE)
+        }
+        parent.next_block_base_fee(self.base_fee_params_at_timestamp(target_timestamp))
     }
 }

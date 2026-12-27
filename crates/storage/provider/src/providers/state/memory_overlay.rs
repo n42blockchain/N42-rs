@@ -35,8 +35,8 @@ use reth_storage_api::{
     StateProvider, StateProviderBox, StateRootProvider, StorageRootProvider,
 };
 use reth_trie::{
-    updates::TrieUpdates, AccountProof, HashedPostState, HashedStorage, MultiProof,
-    MultiProofTargets, StorageMultiProof, TrieInput, DecodedMultiProofV2, MultiProofTargetsV2,
+    updates::TrieUpdates, AccountProof, DecodedMultiProofV2, HashedPostState, HashedStorage,
+    MultiProofTargetsV2, StorageMultiProof, TrieInputSorted,
 };
 use reth_trie::bundle_state::BundleState;
 use std::{
@@ -80,13 +80,20 @@ fn block_account<'b, N: NodePrimitives>(
     n42_sharded_output::account(shards, &block.execution_output.state, address)
 }
 
+/// N42: opens a provider for the same tip that answers proofs itself (upstream's overlay path);
+/// used by the proof and witness methods, which no longer take the in-memory blocks' trie input.
+pub type ProofFallback = dyn Fn() -> ProviderResult<StateProviderBox> + Send + Sync;
+
+/// The trie nodes and the hashed state of the in-memory blocks, merged oldest first.
+#[derive(Debug, Default, Clone)]
+struct InMemoryTrieData {
+    nodes: TrieUpdates,
+    state: HashedPostState,
+}
+
 /// A state provider that stores references to in-memory blocks along with their state as well as a
 /// reference of the historical state provider for fallback lookups.
 #[allow(missing_debug_implementations)]
-/// N42: opens a provider for the same tip that answers proofs itself (upstream's overlay path);
-/// used by `multiproof_v2`, which no longer takes the in-memory blocks' trie input.
-pub type ProofFallback = dyn Fn() -> ProviderResult<StateProviderBox> + Send + Sync;
-
 pub struct MemoryOverlayStateProviderRef<
     'a,
     N: NodePrimitives,
@@ -96,7 +103,7 @@ pub struct MemoryOverlayStateProviderRef<
     /// The collection of executed parent blocks. Expected order is newest to oldest.
     in_memory: Cow<'a, [ExecutedBlock<N>]>,
     /// Lazy-loaded in-memory trie data.
-    trie_input: OnceLock<TrieInput>,
+    trie_input: OnceLock<InMemoryTrieData>,
     /// N42: the blocks' address filters, in `in_memory`'s order (empty when off).
     filters: Cow<'a, [Option<FilterCell>]>,
     /// N42: the blocks' shard sets, in `in_memory`'s order (empty when no block is elided).
@@ -138,9 +145,9 @@ impl<'a, N: NodePrimitives> MemoryOverlayStateProviderRef<'a, N> {
     }
 
     /// Return lazy-loaded trie state aggregated from in-memory blocks.
-    fn trie_input(&self) -> &TrieInput {
+    fn trie_input(&self) -> &InMemoryTrieData {
         self.trie_input.get_or_init(|| {
-            let mut input = TrieInput::default();
+            let mut input = InMemoryTrieData::default();
             // Iterate from oldest to newest
             for block in self.in_memory.iter().rev() {
                 let data = block.trie_data();
@@ -149,6 +156,14 @@ impl<'a, N: NodePrimitives> MemoryOverlayStateProviderRef<'a, N> {
             }
             input
         })
+    }
+
+    /// The provider that answers proofs over the in-memory blocks, `None` when there are none.
+    fn proof_provider(&self) -> ProviderResult<Option<StateProviderBox>> {
+        if self.in_memory.is_empty() {
+            return Ok(None)
+        }
+        self.proof_fallback.ok_or(ProviderError::UnsupportedProvider)?().map(Some)
     }
 
     fn merged_hashed_storage(&self, address: Address, storage: HashedStorage) -> HashedStorage {
@@ -261,27 +276,30 @@ fn overlay_prefetch_account<N: NodePrimitives, H: AccountReader + ?Sized>(
 
 impl<N: NodePrimitives> StateRootProvider for MemoryOverlayStateProviderRef<'_, N> {
     fn state_root(&self, state: HashedPostState) -> ProviderResult<B256> {
-        self.state_root_from_nodes(TrieInput::from_state(state))
-    }
-
-    fn state_root_from_nodes(&self, mut input: TrieInput) -> ProviderResult<B256> {
-        input.prepend_self(self.trie_input().clone());
-        self.historical.state_root_from_nodes(input)
+        self.state_root_with_updates(state).map(|(root, _)| root)
     }
 
     fn state_root_with_updates(
         &self,
         state: HashedPostState,
     ) -> ProviderResult<(B256, TrieUpdates)> {
-        self.state_root_from_nodes_with_updates(TrieInput::from_state(state))
+        self.state_root_from_nodes_with_updates(TrieInputSorted::from_state(state.into_sorted()))
     }
 
     fn state_root_from_nodes_with_updates(
         &self,
-        mut input: TrieInput,
+        input: TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
-        input.prepend_self(self.trie_input().clone());
-        self.historical.state_root_from_nodes_with_updates(input)
+        // The in-memory blocks' nodes and state go under the caller's; the prefix sets name the
+        // caller's changes only.
+        let InMemoryTrieData { mut nodes, mut state } = self.trie_input().clone();
+        nodes.extend_from_sorted(&input.nodes);
+        state.extend_from_sorted(&input.state);
+        self.historical.state_root_from_nodes_with_updates(TrieInputSorted::new(
+            Arc::new(nodes.into_sorted()),
+            Arc::new(state.into_sorted()),
+            input.prefix_sets,
+        ))
     }
 }
 
@@ -315,24 +333,15 @@ impl<N: NodePrimitives> StorageRootProvider for MemoryOverlayStateProviderRef<'_
     }
 }
 
+/// Proofs and witnesses are taken against the provider's own state and take no trie input, so the
+/// in-memory blocks cannot be layered over the historical provider here: with blocks in memory
+/// they are answered by a provider that holds the tip's trie overlay itself.
 impl<N: NodePrimitives> StateProofProvider for MemoryOverlayStateProviderRef<'_, N> {
-    fn proof(
-        &self,
-        mut input: TrieInput,
-        address: Address,
-        slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
-        input.prepend_self(self.trie_input().clone());
-        self.historical.proof(input, address, slots)
-    }
-
-    fn multiproof(
-        &self,
-        mut input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
-        input.prepend_self(self.trie_input().clone());
-        self.historical.multiproof(input, targets)
+    fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof> {
+        match self.proof_provider()? {
+            Some(provider) => provider.proof(address, slots),
+            None => self.historical.proof(address, slots),
+        }
     }
 
     fn multiproof_v2(
@@ -340,26 +349,21 @@ impl<N: NodePrimitives> StateProofProvider for MemoryOverlayStateProviderRef<'_,
         targets: MultiProofTargetsV2,
         requires_masks: bool,
     ) -> ProviderResult<DecodedMultiProofV2> {
-        // v2.8 proves against the provider's own state and no longer takes a trie input, so the
-        // in-memory blocks cannot be layered over the historical provider here: a proof over
-        // them is answered by a provider that holds the tip's trie overlay itself.
-        if self.in_memory.is_empty() {
-            return self.historical.multiproof_v2(targets, requires_masks)
+        match self.proof_provider()? {
+            Some(provider) => provider.multiproof_v2(targets, requires_masks),
+            None => self.historical.multiproof_v2(targets, requires_masks),
         }
-        let Some(fallback) = self.proof_fallback else {
-            return Err(ProviderError::UnsupportedProvider)
-        };
-        fallback()?.multiproof_v2(targets, requires_masks)
     }
 
     fn witness(
         &self,
-        mut input: TrieInput,
         target: HashedPostState,
         mode: reth_trie::ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
-        input.prepend_self(self.trie_input().clone());
-        self.historical.witness(input, target, mode)
+        match self.proof_provider()? {
+            Some(provider) => provider.witness(target, mode),
+            None => self.historical.witness(target, mode),
+        }
     }
 }
 
@@ -439,7 +443,7 @@ pub struct MemoryOverlayStateProvider<N: NodePrimitives> {
     /// The collection of executed parent blocks. Expected order is newest to oldest.
     in_memory: Vec<ExecutedBlock<N>>,
     /// Lazy-loaded in-memory trie data.
-    trie_input: OnceLock<TrieInput>,
+    trie_input: OnceLock<InMemoryTrieData>,
     /// N42: the blocks' address filters, in `in_memory`'s order (empty when off).
     filters: Vec<Option<FilterCell>>,
     /// N42: the blocks' shard sets, in `in_memory`'s order (empty when no block is elided).

@@ -14,7 +14,8 @@ const FRESH_OFFSETS_LEN: u64 = 9;
 
 /// Renames the last data file of a segment to `<name>.aside`, with its `.off`,
 /// if it has no `.conf` and no row; the next block makes it anew. Any other
-/// file without a `.conf` stays, and loading it is refused as before.
+/// file without a `.conf` stays and the start is refused: it may hold rows, and
+/// upstream would pass over it and let the writer make it anew.
 ///
 /// Files over blocks without a row are empty too. For change sets the `.csoff`
 /// still tells of the blocks, and the file stays; for the other segments the
@@ -42,6 +43,7 @@ pub(super) fn set_unfinished_file_aside(dir: &Path) -> io::Result<()> {
                 unfinished.push(data);
             }
         }
+        let Some(first) = unfinished.first() else { continue };
         let offsets = data.with_extension("off");
         if unfinished != [data] ||
             len(data)? > 0 ||
@@ -49,7 +51,10 @@ pub(super) fn set_unfinished_file_aside(dir: &Path) -> io::Result<()> {
             // Made only after the `.conf`: the file was finished once.
             len(&data.with_extension("csoff"))? > 0
         {
-            continue
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("static file {} has no .conf and is not a new, empty one", first.display()),
+            ))
         }
         warn!(target: "providers::static_file", file = %data.display(), "Setting aside an empty static file without a .conf, left by a kill or a full disk");
         // The data file last: as long as it is there, the next start does this again.

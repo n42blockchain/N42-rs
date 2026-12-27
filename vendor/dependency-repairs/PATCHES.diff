@@ -314,8 +314,8 @@
  ]
 +
 +[workspace]
---- reth-nippy-jar-2.11.0/upstream/Cargo.toml
-+++ reth-nippy-jar-2.11.0/patched/Cargo.toml
+--- reth-nippy-jar-2.12.1/upstream/Cargo.toml
++++ reth-nippy-jar-2.12.1/patched/Cargo.toml
 @@ -1,39 +1,38 @@
  [package]
  name = "reth-nippy-jar"
@@ -325,9 +325,9 @@
 -license.workspace = true
 -homepage.workspace = true
 -repository.workspace = true
-+version = "2.11.0"
++version = "2.12.1"
 +edition = "2024"
-+rust-version = "1.96"
++rust-version = "1.100"
 +license = "MIT OR Apache-2.0"
 +homepage = "https://paradigmxyz.github.io/reth"
 +repository = "https://github.com/paradigmxyz/reth"
@@ -343,7 +343,7 @@
  [dependencies]
  # reth
 -reth-fs-util.workspace = true
-+reth-fs-util = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.11.0" }
++reth-fs-util = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.12.1" }
  
  # compression
 -zstd = { workspace = true, features = ["experimental", "zdict_builder"] }
@@ -376,8 +376,361 @@
  
  [features]
  default = []
---- reth-transaction-pool-2.11.0/upstream/Cargo.toml
-+++ reth-transaction-pool-2.11.0/patched/Cargo.toml
+--- reth-nippy-jar-2.12.1/upstream/src/lib.rs
++++ reth-nippy-jar-2.12.1/patched/src/lib.rs
+@@ -1289,6 +1289,229 @@
+         let _ = NippyJarWriter::new(nippy).unwrap();
+     }
+ 
++    /// N42: `append_encoded_rows` leaves the same data, offsets and config files as one
++    /// `append_column` per row, across chunks, an empty chunk, a mid-file commit and a reopen.
++    #[test]
++    fn append_encoded_rows_matches_per_row_append() {
++        use rand::{rngs::SmallRng, Rng, SeedableRng};
++        let mut rng = SmallRng::seed_from_u64(7);
++        // Chunk sizes in rows; a 3,000-row chunk of ~100 byte rows is well over the 8 KiB buffer.
++        let chunks: Vec<Vec<Vec<u8>>> = [5usize, 0, 3000, 1, 700]
++            .iter()
++            .map(|n| {
++                (0..*n)
++                    .map(|_| {
++                        let len = rng.random_range(0..200usize);
++                        (0..len).map(|_| rng.random::<u8>()).collect()
++                    })
++                    .collect()
++            })
++            .collect();
++
++        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
++        for (which, dir) in dirs.iter().enumerate() {
++            let path = dir.path().join("jar");
++            for (n, chunk) in chunks.iter().enumerate() {
++                let nippy = if n == 0 {
++                    let nippy = NippyJar::new_without_header(1, &path);
++                    nippy.freeze_config().unwrap();
++                    nippy
++                } else {
++                    // Reopen between chunks 2 and 3 only, so both a live and a fresh writer run.
++                    NippyJar::load_without_header(&path).unwrap()
++                };
++                let mut writer = NippyJarWriter::new(nippy).unwrap();
++                if which == 0 {
++                    for row in chunk {
++                        writer.append_column(Some(Ok(row))).unwrap();
++                    }
++                } else {
++                    let rows: Vec<u8> = chunk.iter().flatten().copied().collect();
++                    let lens: Vec<u32> = chunk.iter().map(|r| r.len() as u32).collect();
++                    writer.append_encoded_rows(&rows, &lens).unwrap();
++                }
++                writer.commit().unwrap();
++            }
++        }
++
++        let read = |dir: &Path| {
++            let mut out = std::collections::BTreeMap::new();
++            for entry in std::fs::read_dir(dir).unwrap() {
++                let p = entry.unwrap().path();
++                out.insert(p.file_name().unwrap().to_owned(), std::fs::read(&p).unwrap());
++            }
++            out
++        };
++        let (a, b) = (read(dirs[0].path()), read(dirs[1].path()));
++        assert_eq!(a.len(), 3, "data, offsets and config files");
++        assert_eq!(a, b);
++
++        let total: usize = chunks.iter().map(Vec::len).sum();
++        let max = chunks.iter().flatten().map(Vec::len).max().unwrap();
++        for dir in &dirs {
++            let jar = NippyJar::load_without_header(&dir.path().join("jar")).unwrap();
++            assert_eq!((jar.rows, jar.max_row_size), (total, max));
++        }
++    }
++
++    /// N42: after a deferred prune (reth v2.11.0), `append_encoded_rows` cuts the files first and
++    /// leaves the same files as one `append_column` per row.
++    #[test]
++    fn append_encoded_rows_after_a_deferred_prune_matches_per_row_append() {
++        let rows: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i; 1 + i as usize]).collect();
++        let more: Vec<Vec<u8>> = (0..4u8).map(|i| vec![0xa0 + i; 3]).collect();
++        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
++        for (which, dir) in dirs.iter().enumerate() {
++            let path = dir.path().join("jar");
++            let nippy = NippyJar::new_without_header(1, &path);
++            nippy.freeze_config().unwrap();
++            let mut writer = NippyJarWriter::new(nippy).unwrap();
++            for row in &rows {
++                writer.append_column(Some(Ok(row))).unwrap();
++            }
++            writer.commit().unwrap();
++            writer.prune_rows_deferred(3).unwrap();
++            if which == 0 {
++                for row in &more {
++                    writer.append_column(Some(Ok(row))).unwrap();
++                }
++            } else {
++                let bytes: Vec<u8> = more.iter().flatten().copied().collect();
++                let lens: Vec<u32> = more.iter().map(|r| r.len() as u32).collect();
++                writer.append_encoded_rows(&bytes, &lens).unwrap();
++            }
++            writer.commit().unwrap();
++        }
++
++        let read = |dir: &Path| {
++            let mut out = std::collections::BTreeMap::new();
++            for entry in std::fs::read_dir(dir).unwrap() {
++                let p = entry.unwrap().path();
++                out.insert(p.file_name().unwrap().to_owned(), std::fs::read(&p).unwrap());
++            }
++            out
++        };
++        assert_eq!(read(dirs[0].path()), read(dirs[1].path()));
++        let jar = NippyJar::load_without_header(&dirs[1].path().join("jar")).unwrap();
++        assert_eq!(jar.rows, rows.len() - 3 + more.len());
++    }
++
++    /// `delete` removes the data file first: an end right after it leaves the `.off` and the
++    /// `.conf`, and nothing of them may be taken over by a new jar of the same name.
++    #[test]
++    fn a_new_jar_takes_nothing_over_from_an_interrupted_delete() {
++        let old: Vec<Vec<u8>> = (0..10u8).map(|i| vec![i; 1 + i as usize]).collect();
++        let new: Vec<Vec<u8>> = (0..12u8).map(|i| vec![0xa0 + i; 20 - i as usize]).collect();
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("jar");
++        let write = |rows: &[Vec<u8>]| {
++            let mut writer = NippyJarWriter::new(NippyJar::new_without_header(1, &path)).unwrap();
++            for row in rows {
++                writer.append_column(Some(Ok(row))).unwrap();
++            }
++            writer.commit().unwrap();
++        };
++        write(&old);
++        std::fs::remove_file(&path).unwrap();
++        write(&new);
++
++        // As written, and after the check that every later start makes.
++        for _ in 0..2 {
++            let jar = NippyJar::load_without_header(&path).unwrap();
++            assert_eq!(jar.rows, new.len());
++            let mut cursor = NippyJarCursor::new(&jar).unwrap();
++            for row in &new {
++                assert_eq!(cursor.next_row().unwrap().unwrap()[..], [&row[..]]);
++            }
++            drop(cursor);
++            assert_eq!(NippyJarWriter::new(jar).unwrap().rows(), new.len());
++        }
++    }
++
++    /// The `.off` is fresh before the data file appears, so an end between the two leaves no
++    /// data file beside old offsets.
++    #[test]
++    #[cfg(unix)]
++    fn old_offsets_are_gone_before_the_data_file_is_made() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("jar");
++        let jar = NippyJar::new_without_header(1, &path);
++        std::fs::write(jar.offsets_path(), [8; 89]).unwrap();
++        // The data file cannot be made.
++        std::os::unix::fs::symlink(dir.path().join("none/jar"), &path).unwrap();
++        let offsets = jar.offsets_path();
++        assert!(NippyJarWriter::new(jar).is_err());
++        assert_eq!(std::fs::read(offsets).unwrap(), [8, 0, 0, 0, 0, 0, 0, 0, 0]);
++    }
++
++    /// The same for an old `.conf`, also if it was left alone: beside a new empty data file it
++    /// would speak of rows that are not there.
++    #[test]
++    #[cfg(unix)]
++    fn an_old_config_is_gone_before_the_data_file_is_made() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("jar");
++        let jar = NippyJar::new_without_header(1, &path);
++        jar.freeze_config().unwrap();
++        let config = jar.config_path();
++        // The data file cannot be made.
++        std::os::unix::fs::symlink(dir.path().join("none/jar"), &path).unwrap();
++        assert!(NippyJarWriter::new(jar).is_err());
++        assert!(!config.exists());
++    }
++
++    /// With its data file there, the `.conf` is never away, not even for a moment: an open that
++    /// ends early leaves it.
++    #[test]
++    fn an_open_that_ends_early_leaves_the_config() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("jar");
++        let mut writer = NippyJarWriter::new(NippyJar::new_without_header(1, &path)).unwrap();
++        writer.append_column(Some(Ok(b"row"))).unwrap();
++        writer.commit().unwrap();
++        let jar = writer.into_jar();
++        let before = std::fs::read(jar.config_path()).unwrap();
++
++        // Offsets of another size than the writer's: the open is refused.
++        let mut offsets = std::fs::read(jar.offsets_path()).unwrap();
++        offsets[0] = 4;
++        std::fs::write(jar.offsets_path(), offsets).unwrap();
++        let config = jar.config_path();
++        assert!(matches!(NippyJarWriter::new(jar), Err(NippyJarError::FrozenJar)));
++        assert_eq!(std::fs::read(config).unwrap(), before);
++    }
++
++    /// A data file that cannot be looked at is not an absent one: nothing beside it is touched.
++    #[test]
++    #[cfg(unix)]
++    fn an_unreadable_data_file_is_not_taken_for_an_absent_one() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("jar");
++        let jar = NippyJar::new_without_header(1, &path);
++        jar.freeze_config().unwrap();
++        let (config, offsets) = (jar.config_path(), jar.offsets_path());
++        std::fs::write(&offsets, [8; 89]).unwrap();
++        // A link to itself: every look at it fails, and not with "not found".
++        std::os::unix::fs::symlink(&path, &path).unwrap();
++        assert!(NippyJarWriter::new(jar).is_err());
++        assert_eq!(std::fs::read(offsets).unwrap(), [8; 89]);
++        assert!(config.exists());
++    }
++
++    #[test]
++    fn append_encoded_rows_rejects_other_shapes() {
++        let dir = tempfile::tempdir().unwrap();
++        let nippy = NippyJar::new_without_header(2, &dir.path().join("two"));
++        let mut writer = NippyJarWriter::new(nippy).unwrap();
++        assert!(writer.append_encoded_rows(b"ab", &[2]).is_err());
++
++        let nippy = NippyJar::new_without_header(1, &dir.path().join("one"));
++        let mut writer = NippyJarWriter::new(nippy).unwrap();
++        assert!(writer.append_encoded_rows(b"abc", &[2]).is_err());
++        assert!(!writer.is_dirty());
++        assert_eq!(writer.rows(), 0);
++    }
++
+     fn append_row(writer: &mut NippyJarWriter, col1: &[Vec<u8>], col2: &[Vec<u8>], row: usize) {
+         writer.append_column(Some(Ok(&col1[row]))).unwrap();
+         writer.append_column(Some(Ok(&col2[row]))).unwrap();
+--- reth-nippy-jar-2.12.1/upstream/src/writer.rs
++++ reth-nippy-jar-2.12.1/patched/src/writer.rs
+@@ -137,11 +137,27 @@
+         offsets: &Path,
+         config: &Path,
+     ) -> Result<(File, File, bool), NippyJarError> {
++        let (has_data, has_offsets) = (data.try_exists()?, offsets.try_exists()?);
+         // The config is written last on creation, so a missing one means an interrupted
+         // initialization that has to start over.
+-        let is_created = !data.exists() || !offsets.exists() || !config.exists();
+-
+-        if !data.exists() {
++        let is_created = !has_data || !has_offsets || !config.try_exists()?;
++        // First byte of the offset file is the size of one offset in bytes. The last offset should
++        // always represent the data file len, which is 0 on creation.
++        let mut fresh = [0; 1 + OFFSET_SIZE_BYTES as usize];
++        fresh[0] = OFFSET_SIZE_BYTES;
++
++        // N42: a `delete` that ended after the data file leaves the offsets and the config. They go
++        // before there is a data file for them to be read with.
++        if !has_data && config.try_exists()? {
++            std::fs::remove_file(config)?;
++        }
++        if !has_data && has_offsets {
++            let mut offsets_file = OpenOptions::new().write(true).open(offsets)?;
++            offsets_file.write_all(&fresh)?;
++            offsets_file.set_len(fresh.len() as u64)?;
++        }
++
++        if !has_data {
+             // File::create is write-only (no reading possible)
+             File::create(data)?;
+         }
+@@ -153,7 +169,7 @@
+         }
+         data_file.seek(SeekFrom::End(0))?;
+ 
+-        if !offsets.exists() {
++        if !has_offsets {
+             // File::create is write-only (no reading possible)
+             File::create(offsets)?;
+         }
+@@ -162,21 +178,10 @@
+         if is_created {
+             data_file.set_len(0)?;
+             data_file.seek(SeekFrom::Start(0))?;
+-            offsets_file.set_len(0)?;
+-
+-            let mut buf = Vec::with_capacity(1 + OFFSET_SIZE_BYTES as usize);
+-
+-            // First byte of the offset file is the size of one offset in bytes
+-            buf.write_all(&[OFFSET_SIZE_BYTES])?;
+-
+-            // The last offset should always represent the data file len, which is 0 on
+-            // creation.
+-            buf.write_all(&[0; OFFSET_SIZE_BYTES as usize])?;
+-
+-            offsets_file.write_all(&buf)?;
++            offsets_file.write_all(&fresh)?;
+             // Drop stale offsets left behind by a previous jar at the same path. Truncating after
+             // the header is written never leaves the file empty.
+-            offsets_file.set_len(buf.len() as u64)?;
++            offsets_file.set_len(fresh.len() as u64)?;
+             offsets_file.seek(SeekFrom::End(0))?;
+         }
+ 
+@@ -245,6 +250,54 @@
+             Some(Err(err)) => return Err(err.into()),
+         }
+ 
++        Ok(())
++    }
++
++    /// N42: appends `lens.len()` single-column rows whose bytes are already laid out back to back
++    /// in `rows`, as one write to the data file.
++    ///
++    /// The data file, the offsets and the row count and maximum row size in the configuration end
++    /// up exactly as after that many [`Self::append_column`] calls. Only valid for a jar with one
++    /// column, no compressor, and no partially written row; anything else is an error and nothing
++    /// is written. `fn commit()` should be called to flush offsets and config to disk.
++    pub fn append_encoded_rows(&mut self, rows: &[u8], lens: &[u32]) -> Result<(), NippyJarError> {
++        if self.jar.columns != 1 || self.jar.compressor.is_some() || self.column != 0 {
++            return Err(NippyJarError::Internal(
++                "append_encoded_rows needs a one-column jar without a compressor".into(),
++            ))
++        }
++        let total: u64 = lens.iter().map(|len| u64::from(*len)).sum();
++        if total != rows.len() as u64 {
++            return Err(NippyJarError::Internal(
++                "append_encoded_rows: row bytes do not match their lengths".into(),
++            ))
++        }
++        if lens.is_empty() {
++            return Ok(())
++        }
++        // A prune deferred by `prune_rows_deferred` (reth v2.11.0) must cut the files before any
++        // row is appended, as `append_column` does; otherwise the rows land after the pruned
++        // bytes and the offsets point past them.
++        self.apply_pending_truncation()?;
++        self.dirty = true;
++
++        if self.offsets.is_empty() {
++            // The offset of the first appended row.
++            self.offsets.push(self.data_file.stream_position()?);
++        }
++        // A chunk larger than the BufWriter's capacity bypasses it: one write(2).
++        self.data_file.write_all(rows)?;
++
++        self.offsets.reserve(lens.len());
++        let mut last = *self.offsets.last().expect("qed");
++        let mut max = 0usize;
++        for len in lens {
++            last += u64::from(*len);
++            self.offsets.push(last);
++            max = max.max(*len as usize);
++        }
++        self.jar.max_row_size = self.jar.max_row_size.max(max);
++        self.jar.rows += lens.len();
+         Ok(())
+     }
+ 
+--- reth-transaction-pool-2.12.1/upstream/Cargo.toml
++++ reth-transaction-pool-2.12.1/patched/Cargo.toml
 @@ -1,82 +1,78 @@
  [package]
  name = "reth-transaction-pool"
@@ -387,9 +740,9 @@
 -license.workspace = true
 -homepage.workspace = true
 -repository.workspace = true
-+version = "2.11.0"
++version = "2.12.1"
 +edition = "2024"
-+rust-version = "1.96"
++rust-version = "1.100"
 +license = "MIT OR Apache-2.0"
 +homepage = "https://paradigmxyz.github.io/reth"
 +repository = "https://github.com/paradigmxyz/reth"
@@ -413,18 +766,18 @@
 -reth-storage-api.workspace = true
 -reth-tasks.workspace = true
 -reth-lru.workspace = true
-+reth-chain-state = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.11.0" }
-+reth-ethereum-primitives = { "default-features" = false, "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.11.0" }
-+reth-chainspec = { "default-features" = false, "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.11.0" }
-+reth-eth-wire-types = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.11.0" }
-+reth-evm = { "default-features" = false, "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.11.0" }
-+reth-evm-ethereum = { "default-features" = false, "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.11.0", "features" = ["std"] }
-+reth-primitives-traits = { "version" = "0.8.2", "default-features" = false }
-+reth-execution-types = { "default-features" = false, "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.11.0" }
-+reth-fs-util = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.11.0" }
-+reth-storage-api = { "default-features" = false, "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.11.0" }
-+reth-tasks = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.11.0" }
-+reth-lru = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.11.0" }
++reth-chain-state = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.12.1" }
++reth-ethereum-primitives = { "default-features" = false, "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.12.1" }
++reth-chainspec = { "default-features" = false, "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.12.1" }
++reth-eth-wire-types = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.12.1" }
++reth-evm = { "default-features" = false, "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.12.1" }
++reth-evm-ethereum = { "default-features" = false, "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.12.1", "features" = ["std"] }
++reth-primitives-traits = { "version" = "0.9.0", "default-features" = false }
++reth-execution-types = { "default-features" = false, "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.12.1" }
++reth-fs-util = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.12.1" }
++reth-storage-api = { "default-features" = false, "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.12.1" }
++reth-tasks = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.12.1" }
++reth-lru = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.12.1" }
  
  # ethereum
 -alloy-eips = { workspace = true, features = ["kzg"] }
@@ -432,10 +785,10 @@
 -alloy-rlp.workspace = true
 -alloy-consensus = { workspace = true, features = ["kzg"] }
 -
-+alloy-eips = { "version" = "2.5.0", "default-features" = false, "features" = ["kzg"] }
++alloy-eips = { "version" = "2.7.0", "default-features" = false, "features" = ["kzg"] }
 +alloy-primitives = { "version" = "1.6.1", "default-features" = false, "features" = ["map-foldhash"] }
 +alloy-rlp = { "version" = "0.3.16", "default-features" = false, "features" = ["core-net"] }
-+alloy-consensus = { "version" = "2.5.0", "default-features" = false, "features" = ["kzg"] }
++alloy-consensus = { "version" = "2.7.0", "default-features" = false, "features" = ["kzg"] }
  # async/futures
 -futures-util.workspace = true
 -parking_lot.workspace = true
@@ -445,13 +798,13 @@
 +futures-util = { "version" = "0.3", "default-features" = false }
 +parking_lot = { "version" = "0.12" }
 +pin-project = { "version" = "1.1.12" }
-+tokio = { "version" = "1.52.3", "default-features" = false, "features" = ["sync"] }
++tokio = { "version" = "1.53.3", "default-features" = false, "features" = ["sync"] }
 +tokio-stream = { "version" = "0.1.11" }
  
  # metrics
 -reth-metrics.workspace = true
 -metrics.workspace = true
-+reth-metrics = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.11.0" }
++reth-metrics = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.12.1" }
 +metrics = { "version" = "0.24.0" }
  
  # misc
@@ -502,8 +855,8 @@
 -criterion.workspace = true
 -reth-transaction-pool = { workspace = true, features = ["test-utils"] }
 -
-+evm2 = { "git" = "https://github.com/alloy-rs/evm2", "rev" = "592bf18c4e22fff54ac9b4db606c4ee276e345cb", "default-features" = false }
-+reth-provider = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.11.0", "features" = ["test-utils"] }
++evm2 = { "version" = "1.0.0", "default-features" = false }
++reth-provider = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.12.1", "features" = ["test-utils"] }
 +reth-tracing = { "version" = "0.1.0", "default-features" = false, "features" = ["attributes"] }
 +alloy-primitives = { "version" = "1.6.1", "default-features" = false, "features" = ["map-foldhash", "rand"] }
 +paste = { package = "pastey", version = "0.2.3" }
@@ -512,10 +865,10 @@
 +proptest-arbitrary-interop = { "version" = "0.1.0" }
 +assert_matches = { "version" = "1.5.0" }
 +tempfile = { "version" = "3.20" }
-+tokio = { "version" = "1.52.3", "default-features" = false, "features" = ["rt-multi-thread"] }
++tokio = { "version" = "1.53.3", "default-features" = false, "features" = ["rt-multi-thread"] }
 +futures = { "version" = "0.3" }
 +criterion = { "package" = "codspeed-criterion-compat", "version" = "4.3" }
-+reth-transaction-pool = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.11.0", "features" = ["test-utils"] }
++reth-transaction-pool = { "git" = "https://github.com/paradigmxyz/reth.git", "tag" = "v2.12.1", "features" = ["test-utils"] }
  [features]
  serde = [
      "reth-execution-types/serde",

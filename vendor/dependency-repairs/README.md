@@ -26,19 +26,18 @@ The codec error payload changes to the maintained encoder/decoder error types. T
   The error type now wraps the maintained encoder/decoder errors. Old checkpoint
   and delta fixtures are checked independently. No persisted data migration is
   performed.
-- evm2 (git rev 66687c18, the revision reth v2.11.0 pins) carries two N42 repairs, both in
+- evm2 (1.0.0 from crates.io, the version reth v2.12.1 depends on) carries two N42 repairs, both in
   its `N42-PATCH.diff` and described in its `N42-PROVENANCE.md`:
   1. one switch, `EthBlockExecutor::set_eip8282_builder_requests`, so the executor factory can
      turn off the EIP-8282 builder-request system calls on N42-native chains (standard D2, gov5
-     `UsesEIP8282BuilderRequests`); this part is identical to n42-26's
-     `vendor/dependency-repairs/evm2-66687c18`;
+     `UsesEIP8282BuilderRequests`); n42-26 carries the same switch;
   2. a consensus fix on every chain: the up-front cost of a transaction of types 0-4
      (gas limit times fee cap, plus the blob gas cost, plus value) is computed with checked
      256-bit arithmetic (`ethereum::checked_max_upfront_cost`), and an overflow makes the
      transaction invalid (new variant `HandlerError::OverflowPaymentInTransaction`), as in
      geth, gov5 and revm. Upstream saturates it, so a balance of 2^256 - 1 passed the balance
      check for any value. Tests: `crates/n42/engine-types/src/upfront_overflow.rs`.
-  It is patched over both the alloy-rs and the DaniPopes URL so the lock holds one evm2.
+  It is patched over crates.io, so the lock holds one evm2.
 
 `PATCHES.diff` records changes against the pinned upstream source, excluding
 copied upstream license files and packaging metadata. The vendored code is kept

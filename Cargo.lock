@@ -10659,8 +10659,7 @@ dependencies = [
 
 [[package]]
 name = "reth-engine-tree"
-version = "2.12.1"
-source = "git+https://github.com/paradigmxyz/reth.git?tag=v2.12.1#749867fecaafa39bdc1b176976df0cee2c8f8f37"
+version = "2.1.5"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -10668,26 +10667,39 @@ dependencies = [
  "alloy-primitives",
  "alloy-rlp",
  "alloy-rpc-types-engine",
+ "assert_matches",
  "dashmap",
  "derive-where",
  "derive_more 2.1.1",
  "evm2",
+ "eyre",
  "futures",
  "indexmap 2.14.2",
  "metrics",
+ "metrics-util",
+ "proptest",
+ "rand 0.9.5",
  "reth-chain-state",
  "reth-chainspec",
  "reth-concurrency",
  "reth-consensus",
+ "reth-db",
+ "reth-db-common",
+ "reth-e2e-test-utils",
  "reth-engine-primitives",
  "reth-errors",
+ "reth-ethereum-consensus",
+ "reth-ethereum-engine-primitives",
  "reth-ethereum-primitives",
  "reth-evm",
+ "reth-evm-ethereum",
  "reth-execution-cache",
  "reth-execution-types",
+ "reth-exex-types",
  "reth-lru",
  "reth-metrics",
  "reth-network-p2p",
+ "reth-node-ethereum",
  "reth-payload-builder",
  "reth-payload-primitives",
  "reth-primitives-traits",
@@ -10699,6 +10711,7 @@ dependencies = [
  "reth-static-file",
  "reth-storage-overlay",
  "reth-tasks",
+ "reth-testing-utils",
  "reth-tracing",
  "reth-trie",
  "reth-trie-common",
@@ -10707,6 +10720,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

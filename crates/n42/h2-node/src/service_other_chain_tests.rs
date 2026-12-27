@@ -500,8 +500,8 @@ fn body_of(header: &Header) -> Bytes {
 /// executed back in as a side block, and the marker's chain is the head's.
 #[tokio::test]
 async fn the_journal_replays_the_chain_that_was_carried_out() {
-    for joined in [false, true] {
-        let Chain { mut m, two, three, other } = chain(&format!("journal-{joined}")).await;
+    for (joined, last_first) in [(false, false), (false, true), (true, false)] {
+        let Chain { mut m, two, three, other } = chain(&format!("journal-{joined}-{last_first}")).await;
         // On block 3 (its parent in the journal), or beside block 2.
         let last = if joined { block_with_qc(4, three.0, 9, Vec::new()) } else { other };
         let qc = commit_qc(&m.rig, 9, last.0);
@@ -509,16 +509,16 @@ async fn the_journal_replays_the_chain_that_was_carried_out() {
         m.rig.svc.committed_head_looked = Some(std::time::Instant::now());
         drained(&mut m.rig).await;
         let mut journal = crate::block_journal::BlockJournal::open(m.dir.join("journal")).expect("journal");
-        for (hash, header) in [&m.ours, &two, &three, &last] {
+        // The blocks of one height come back in the order they are added in here.
+        let mut blocks = vec![&m.ours, &two, &three, &last];
+        if last_first {
+            blocks.rotate_right(1);
+        }
+        for (hash, header) in blocks {
             journal.append(header.number, *hash, header.parent_hash, &body_of(header)).expect("append");
         }
-        drop(journal);
-        let journal = m.dir.join("journal");
         let ours = m.ours.1.clone();
-        let (rig, path, dir) = again_with(m, &[&ours], |svc| {
-            svc.with_block_journal(crate::block_journal::BlockJournal::open(&journal).expect("journal"))
-        })
-        .await;
+        let (rig, path, dir) = again_with(m, &[&ours], |svc| svc.with_block_journal(journal)).await;
         assert!(rig.el.calls().iter().any(|call| matches!(call, ElCall::NewPayload(hash) if *hash == last.0)), "{joined}: executed");
         // Halted by the headers of the journal, it moves no head at all.
         assert_eq!(forkchoices(&rig).contains(&three.0), joined, "{joined}: {:?}", forkchoices(&rig));

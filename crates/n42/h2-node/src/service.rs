@@ -10686,7 +10686,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         self.check_restored_commit();
         self.refusal_to_run()?;
         let Some(journal) = self.block_journal.as_ref() else { return Ok(0) };
-        let entries = journal
+        let mut entries = journal
             .entries()
             .map_err(|err| ServiceError::Fatal { reason: "block_journal", detail: err.to_string() })?;
         // Keyed by hash: a block the layer holds is not imported again. One
@@ -10712,6 +10712,9 @@ impl<E: ExecutionLayer> H2Service<E> {
             _ => committed_block,
         };
         let committed_chain = journal_committed_chain(&entries, committed_block);
+        // Of one height the committed chain's block comes first, whatever order the directory
+        // gave them in: a block beside it can halt this node, whose head is then its own block.
+        entries.sort_by_key(|entry| (entry.number, !committed_chain.contains(&entry.hash)));
         let mut imported = 0;
         let mut restored = Vec::new();
         for entry in entries {

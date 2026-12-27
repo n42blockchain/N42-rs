@@ -7798,6 +7798,7 @@ name = "n42-secp256k1-x8"
 version = "2.1.5"
 dependencies = [
  "alloy-consensus",
+ "alloy-eips",
  "alloy-primitives",
  "cc",
  "k256 0.13.4",

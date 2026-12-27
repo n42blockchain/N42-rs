@@ -2284,6 +2284,57 @@ impl<T: PoolTransaction> HashIndex<T> {
         }
     }
 
+    /// [`Self::insert`] for a whole frame: one hold of each shard the frame
+    /// has hashes in, instead of one a transaction. What a shard holds
+    /// afterwards, and in which order, is what single inserts leave.
+    // Measured only, so far: no caller outside the tests.
+    #[cfg(test)]
+    fn insert_all(&self, transactions: &[Arc<ValidPoolTransaction<T>>]) {
+        // Which shard each transaction goes to, sorted by counting, so a
+        // shard's keep their order.
+        let mut ends = [0usize; HASH_INDEX_SHARDS];
+        let shard_at = |valid: &Arc<ValidPoolTransaction<T>>| usize::from(valid.hash().0[0]) % HASH_INDEX_SHARDS;
+        for valid in transactions {
+            ends[shard_at(valid)] += 1;
+        }
+        let mut sum = 0;
+        for end in &mut ends {
+            sum += std::mem::replace(end, sum);
+        }
+        let mut sorted: Vec<Option<(B256, Arc<ValidPoolTransaction<T>>)>> = Vec::new();
+        sorted.resize_with(transactions.len(), || None);
+        for valid in transactions {
+            let place = &mut ends[shard_at(valid)];
+            sorted[*place] = Some((*valid.hash(), Arc::clone(valid)));
+            *place += 1;
+        }
+        // Freed with no shard locked.
+        let mut freed = Vec::new();
+        let mut from = 0;
+        for (shard, end) in self.shards.iter().zip(ends) {
+            if from == end {
+                continue;
+            }
+            let mut shard = shard.write();
+            for (hash, valid) in sorted[from..end].iter_mut().filter_map(Option::take) {
+                if let Some(known) = shard.by_hash.insert(hash, valid) {
+                    freed.push(known);
+                    continue;
+                }
+                shard.order.push_back(hash);
+                while shard.order.len().saturating_sub(shard.removed) > self.per_shard {
+                    let Some(oldest) = shard.order.pop_front() else { break };
+                    match shard.by_hash.remove(&oldest) {
+                        Some(evicted) => freed.push(evicted),
+                        None => shard.removed = shard.removed.saturating_sub(1),
+                    }
+                }
+            }
+            from = end;
+        }
+        drop(freed);
+    }
+
     /// Removes every one of `hashes` the index holds and hands their `Arc`s
     /// back, to be freed by the caller with no shard locked.
     ///

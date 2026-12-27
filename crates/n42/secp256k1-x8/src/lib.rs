@@ -25,6 +25,8 @@
 //! Nothing in the node calls this crate yet. A caller wiring it in is
 //! expected to gate it on [`knob_enabled`] (`N42_SECP_X8`, default off).
 
+pub mod keccak;
+
 use alloy_primitives::{Address, keccak256};
 use secp256k1_030 as secp;
 use std::sync::OnceLock;

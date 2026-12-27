@@ -1094,3 +1094,94 @@ fn short_admit_cost() {
         );
     }
 }
+
+fn valid_frame(first: u64, count: u64) -> Vec<Arc<ValidPoolTransaction<EthPooledTransaction>>> {
+    let now = std::time::Instant::now();
+    (first..first + count).map(|i| valid_for(tx_hashed(sender(1 + i % 166), i), now, TransactionOrigin::External)).collect()
+}
+
+/// A frame indexed in one step leaves what single inserts leave: the same
+/// transactions, the same order for the bound to evict by, over frames that
+/// repeat known transactions, run past the bound and follow removals.
+#[test]
+fn a_frame_indexed_at_once_is_indexed_as_one_by_one() {
+    let (single, whole) = (HashIndex::new(2_000), HashIndex::new(2_000));
+    let mut gone: Vec<B256> = Vec::new();
+    for round in 0..40u64 {
+        // Every third frame starts inside the one before it.
+        let frame = valid_frame(round * 150 - if round % 3 == 2 { 70 } else { 0 }, 1 + (round * 37) % 160);
+        frame.iter().for_each(|valid| single.insert(valid));
+        whole.insert_all(&frame);
+        gone.extend(frame.iter().step_by(3).map(|valid| *valid.hash()));
+        if round % 5 == 4 {
+            let mut a: Vec<B256> = single.remove_all(&gone).iter().map(|t| *t.hash()).collect();
+            let mut b: Vec<B256> = whole.remove_all(&gone).iter().map(|t| *t.hash()).collect();
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(a, b, "round {round}");
+            gone.clear();
+        }
+        for (a, b) in single.shards.iter().zip(&whole.shards) {
+            let (a, b) = (a.read(), b.read());
+            assert_eq!((&a.order, a.removed), (&b.order, b.removed), "round {round}");
+            assert_eq!(a.by_hash.len(), b.by_hash.len(), "round {round}");
+            assert!(a.by_hash.iter().all(|(hash, t)| b.by_hash.get(hash).is_some_and(|other| Arc::ptr_eq(t, other))));
+        }
+    }
+    assert!(!single.shards.iter().all(|shard| shard.read().by_hash.is_empty()));
+}
+
+/// The by-hash index filled one by one and a frame at a time, `THREADS`
+/// threads each pushing its own frames while a block's worth (326,000)
+/// leaves whenever twice that is held: run by hand,
+/// `cargo test --release -p n42-tx-queue -- --ignored --nocapture index_fill_cost`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn index_fill_cost() {
+    const FRAMES: u64 = 2_600;
+    let threads: u64 = std::env::var("THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let share = FRAMES / threads;
+    let frames: Vec<Vec<Vec<_>>> =
+        (0..threads).map(|t| (0..share).map(|f| valid_frame((t * share + f) * 500, 500)).collect()).collect();
+    for whole in [false, true, false, true, false, true] {
+        let index = HashIndex::new(4_000_000);
+        // The maps grown and a window held, outside the clock.
+        for frame in frames.iter().flatten() {
+            index.insert_all(frame);
+        }
+        let all: Vec<B256> = frames.iter().flatten().flatten().map(|valid| *valid.hash()).collect();
+        drop(index.remove_all(&all));
+        let ns = std::sync::atomic::AtomicU64::new(0);
+        let start = std::sync::Barrier::new(threads as usize);
+        std::thread::scope(|scope| {
+            for mine in &frames {
+                let (index, ns, start) = (&index, &ns, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for (at, frame) in mine.iter().enumerate() {
+                        let begun = std::time::Instant::now();
+                        if whole {
+                            index.insert_all(frame);
+                        } else {
+                            frame.iter().for_each(|valid| index.insert(valid));
+                        }
+                        ns.fetch_add(begun.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        // Two blocks behind, a block leaves (this thread's part of it).
+                        let block = (652 / threads as usize).max(1);
+                        if at + 1 >= 2 * block && (at + 1) % block == 0 {
+                            let from = at + 1 - 2 * block;
+                            let hashes: Vec<B256> =
+                                mine[from..from + block].iter().flatten().map(|valid| *valid.hash()).collect();
+                            drop(index.remove_all(&hashes));
+                        }
+                    }
+                });
+            }
+        });
+        println!(
+            "threads {threads}, {}: {:.3} us a transaction",
+            if whole { "a frame at once" } else { "one by one     " },
+            ns.into_inner() as f64 / 1_000.0 / (threads * share * 500) as f64
+        );
+    }
+}

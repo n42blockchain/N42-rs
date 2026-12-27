@@ -95,12 +95,12 @@
   （见模块6）选择
   （reth v2.11.0 起上游把管理器的共享状态收进一个 `Arc<OverlayManagerInner>`；N42 的 `layered`
   标志留在外层结构上，克隆仍只是一次引用计数加一）
-- `vendor/dependency-repairs/reth-nippy-jar-2.11.0/src/writer.rs`：N42 的 `append_encoded_rows`
+- `vendor/dependency-repairs/reth-nippy-jar-2.12.1/src/writer.rs`：N42 的 `append_encoded_rows`
   （静态文件按块整段写入）在写入前先执行 `apply_pending_truncation()`——reth v2.11.0 把回滚时的
   截断推迟到提交（`prune_rows_deferred`），不先截断的话整段追加会写在被裁掉的字节之后；
   测试 `append_encoded_rows_after_a_deferred_prune_matches_per_row_append`。
   `static_file/writer.rs` 在上游的延迟截断之后再做 `N42_SF_DROP_CACHE` 的页缓存释放
-- `vendor/dependency-repairs/reth-nippy-jar-2.11.0/src/writer.rs`：N42 的 `create_or_open_files`——`NippyJar::delete`
+- `vendor/dependency-repairs/reth-nippy-jar-2.12.1/src/writer.rs`：N42 的 `create_or_open_files`——`NippyJar::delete`
   先删数据文件、后删 `.off`，中途被杀掉会留下旧 `.off`；以后再建立同名文件时，上游只改写它的前 9 个字节，新偏移量接在
   旧偏移量之后，读出错误的行。现在先删掉旧 `.conf`、把旧 `.off` 重置为新文件的 9 个字节，再建立数据文件，
   重建途中任何一处被杀掉都落在 `n42_unfinished.rs` 能处理的状态；读不到文件状态（stat 出错）不当作“不存在”。测试

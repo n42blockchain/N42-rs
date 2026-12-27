@@ -239,6 +239,21 @@ fn main() {
             std::process::exit(2);
         }
     }
+    // Every command that can create a datadir.
+    if matches!(
+        cli.command,
+        n42::cli::Commands::Init(_)
+            | n42::cli::Commands::InitState(_)
+            | n42::cli::Commands::Node(_)
+            | n42::cli::Commands::Import(_)
+            | n42::cli::Commands::ImportEra(_)
+            | n42::cli::Commands::Download(_)
+    ) && let Some(spec) = cli.command.chain_spec()
+        && reth_chainspec::qmdb::is_ethereum_network(spec)
+    {
+        eprintln!("error: chain {} is an Ethereum network; run it with the `reth` program", spec.chain);
+        std::process::exit(2);
+    }
     // AM39: on a profile-1 chain the genesis extraData must be the
     // configDigest of its config. `init`, `init-state` and every `node`
     // start refuse anything else (an empty extraData included) here, before
@@ -248,15 +263,10 @@ fn main() {
         cli.command,
         n42::cli::Commands::Init(_) | n42::cli::Commands::InitState(_) | n42::cli::Commands::Node(_)
     ) && let Some(spec) = cli.command.chain_spec()
+        && let Err(err) = n42_qmdb_reth::profile1_digest::check_genesis_config_digest(&spec.genesis)
     {
-        if reth_chainspec::qmdb::is_ethereum_network(spec) {
-            eprintln!("error: chain {} is an Ethereum network; run it with the `reth` program", spec.chain);
-            std::process::exit(2);
-        }
-        if let Err(err) = n42_qmdb_reth::profile1_digest::check_genesis_config_digest(&spec.genesis) {
-            eprintln!("error: profile-1 genesis refused: {err}");
-            std::process::exit(2);
-        }
+        eprintln!("error: profile-1 genesis refused: {err}");
+        std::process::exit(2);
     }
     if let n42::cli::Commands::Node(node) = &cli.command
         && node.engine.allow_unwind_canonical_header

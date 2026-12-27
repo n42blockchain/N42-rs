@@ -110,3 +110,16 @@ fn node_refuses_the_flag_that_moves_the_head_back() {
         assert!(!datadir.exists(), "{chain}: created the datadir");
     }
 }
+
+/// No command makes a datadir for an Ethereum network.
+#[test]
+fn ethereum_networks_are_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let datadir = dir.path().join("datadir");
+    let datadir_str = datadir.to_str().expect("utf-8");
+    for command in [&["init"][..], &["node"], &["import", "blocks.rlp"], &["import-era"], &["download"]] {
+        let (ok, stderr) = run(&[command, &["--chain", "mainnet", "--datadir", datadir_str]].concat(), &[]);
+        assert!(!ok && stderr.contains("is an Ethereum network"), "{command:?}: {stderr}");
+        assert!(!datadir.exists(), "{command:?} created the datadir");
+    }
+}

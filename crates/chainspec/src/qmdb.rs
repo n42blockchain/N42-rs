@@ -93,6 +93,20 @@ pub fn alt_sig_tx_enabled(genesis: &Genesis) -> bool {
         .unwrap_or(false)
 }
 
+/// Genesis `config` key: the first height at which a block may carry the 0x05
+/// Falcon-512 transaction (`docs/spec/N42_TX_0x05.md`). Absent means never.
+pub const PQ_TX_BLOCK_KEY: &str = "pqTxBlock";
+
+/// The [`PQ_TX_BLOCK_KEY`] height, if the genesis names one. Anything but a
+/// whole JSON number from 0 to 2^53-1 is an error, for the caller to refuse.
+pub fn pq_tx_block(genesis: &Genesis) -> Result<Option<u64>, String> {
+    let Some(value) = genesis.config.extra_fields.get(PQ_TX_BLOCK_KEY) else { return Ok(None) };
+    match value.as_u64() {
+        Some(height) if height < 1 << 53 => Ok(Some(height)),
+        _ => Err(format!("config.{PQ_TX_BLOCK_KEY} must be a whole number from 0 to 2^53-1, found {value}")),
+    }
+}
+
 /// Genesis `config` key that makes a frame-aligned block's transactions root
 /// the frame tree (`docs/BREAKTHROUGH_DESIGN.md` step 1): the binary Merkle
 /// root over its frames' roots (`n42_tx_types::frame_tree_root`) instead of

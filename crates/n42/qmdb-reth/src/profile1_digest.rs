@@ -24,6 +24,7 @@
 
 use alloy_genesis::Genesis;
 use alloy_primitives::{keccak256, B256, U256};
+use reth_chainspec::qmdb::PQ_TX_BLOCK_KEY;
 use serde_json::{Map, Value};
 
 use crate::profile1::{Profile1Error, N42_PROFILE_KEY};
@@ -31,8 +32,12 @@ use crate::profile1::{Profile1Error, N42_PROFILE_KEY};
 /// The pre-image's leading bytes.
 pub const CONFIG_DIGEST_MAGIC: &[u8; 8] = b"N42P1CFG";
 
-/// The only encoding version this node implements.
+/// The encoding version of a config without `pqTxBlock`.
 pub const CONFIG_DIGEST_VERSION: u8 = 1;
+
+/// The encoding version of a config with `pqTxBlock`, whose height follows
+/// at the very end as 8 big-endian bytes.
+pub const CONFIG_DIGEST_VERSION_PQ: u8 = 2;
 
 /// The Ethereum fork blocks of the table (fields 4-14), in encoding order.
 const FORK_BLOCKS: &[&str] = &[
@@ -391,6 +396,7 @@ impl<'de> serde::de::Visitor<'de> for Scan {
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         use serde::de::Error as _;
         let names = level_keys(&self.path);
+        let optional = (self.path == "config").then_some(&PQ_TX_BLOCK_KEY);
         let width = value_key_width(&self.path);
         let mut seen = std::collections::HashSet::new();
         let mut values: std::collections::HashMap<U256, String> = std::collections::HashMap::new();
@@ -398,7 +404,7 @@ impl<'de> serde::de::Visitor<'de> for Scan {
             if seen.contains(&key) {
                 return Err(A::Error::custom(format!("{}: duplicate key {key:?} refused (AM39)", self.at())));
             }
-            if let Some(spec) = names.iter().find(|spec| **spec != key && spec.eq_ignore_ascii_case(&key)) {
+            if let Some(spec) = names.iter().chain(optional).find(|spec| **spec != key && spec.eq_ignore_ascii_case(&key)) {
                 return Err(A::Error::custom(format!(
                     "{}: key {key:?} differs only in case from {spec:?}: refused, never normalised (AM39)",
                     self.at()
@@ -482,7 +488,8 @@ pub fn config_digest(config: &Map<String, Value>) -> Result<(B256, Vec<u8>), Pro
 
     let mut out = Vec::with_capacity(1024);
     out.extend_from_slice(CONFIG_DIGEST_MAGIC);
-    out.push(CONFIG_DIGEST_VERSION);
+    let pq_tx_block = config.get(PQ_TX_BLOCK_KEY);
+    out.push(if pq_tx_block.is_some() { CONFIG_DIGEST_VERSION_PQ } else { CONFIG_DIGEST_VERSION });
     out.extend_from_slice(&u64_value(&field(config, "chainId"), "config.chainId")?.to_be_bytes());
     let profile = uint(&field(config, "n42Profile"), "config.n42Profile", 8)?;
     out.push(u8::try_from(profile).map_err(|_| invalid("config.n42Profile", "does not fit 8 bits"))?);
@@ -542,6 +549,12 @@ pub fn config_digest(config: &Map<String, Value>) -> Result<(B256, Vec<u8>), Pro
     let reward = uint(&field(hs, "devBlockReward"), "config.hotstuff.devBlockReward", 256)?;
     out.extend_from_slice(&reward.to_be_bytes::<32>());
     out.extend(fixed(&field(hs, "devFaucetAddress"), "config.hotstuff.devFaucetAddress", 20)?);
+    if let Some(height) = pq_tx_block {
+        if !height.is_number() {
+            return Err(invalid("config.pqTxBlock", format!("must be a JSON number, found {height}")));
+        }
+        out.extend_from_slice(&u64_value(height, "config.pqTxBlock")?.to_be_bytes());
+    }
 
     Ok((keccak256(&out), out))
 }
@@ -723,6 +736,40 @@ mod tests {
         println!("mxa1-am39 genesis hash {hash}");
         assert!(hash.starts_with("0xc9fbc5b6") && hash.ends_with("ab01"), "{hash}");
         assert_eq!(hash, MXA1_AM39_GENESIS_HASH);
+    }
+
+    /// The shared vector of `pqTxBlock`: without the key every byte is as
+    /// before; with it the version byte is 2 and the height is at the end.
+    #[test]
+    fn pq_tx_block_is_bound_by_the_digest() {
+        let vector: Value = serde_json::from_str(include_str!("../testdata/pq_config_digest.json")).expect("json");
+        let genesis = |literal: &str| -> Genesis {
+            let raw = std::fs::read_to_string(am39_dir().join("genesis-mxa1.json")).expect("mxa1");
+            let mut json: Value = serde_json::from_str(&raw).expect("json");
+            json["config"] = vector["config"].clone();
+            if !literal.is_empty() {
+                json["config"]["pqTxBlock"] = serde_json::from_str(literal).expect("a literal");
+            }
+            serde_json::from_value(json).expect("a genesis")
+        };
+        let good = vector["good"].as_array().expect("good");
+        assert_eq!(good.len(), 4);
+        for case in good {
+            let literal = case["pqTxBlock"].as_str().expect("a literal");
+            let genesis = genesis(literal);
+            let (digest, bytes) = genesis_config_digest(&genesis).unwrap_or_else(|err| panic!("{literal}: {err}"));
+            assert_eq!(alloy_primitives::hex::encode(bytes), case["bytes"].as_str().expect("bytes"), "{literal}");
+            assert_eq!(digest.to_string(), case["digest"].as_str().expect("a digest"), "{literal}");
+            assert_eq!(reth_chainspec::qmdb::pq_tx_block(&genesis), Ok(literal.parse().ok()), "{literal}");
+        }
+        for literal in vector["refused"].as_array().expect("refused") {
+            let genesis = genesis(literal.as_str().expect("a literal"));
+            assert!(reth_chainspec::qmdb::pq_tx_block(&genesis).is_err(), "{literal}");
+            assert!(genesis_config_digest(&genesis).is_err(), "{literal}");
+            assert!(crate::profile1::profile1(&genesis).is_err(), "{literal}");
+        }
+        assert!(check_raw_keys(r#"{"config":{"pqTxBlock":50}}"#).is_ok());
+        assert!(check_raw_keys(r#"{"config":{"pqtxblock":50}}"#).is_err(), "another case is another key");
     }
 
     /// v1.4 draft (V14-2's activation): a profile-2 genesis must not load on

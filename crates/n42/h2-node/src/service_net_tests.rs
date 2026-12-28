@@ -2590,7 +2590,7 @@ fn the_redrive_pause_backs_off_and_is_bounded() {
 }
 
 /// AM42 item 4: a leader that reaches its view but cannot build there -- the
-/// block its highest QC certifies is not here -- times the view out at once
+/// block its highest QC certifies was refused -- times the view out at once
 /// (still asking for the block) instead of skipping it until its timer.
 #[tokio::test]
 async fn a_leader_that_cannot_build_times_its_view_out_at_once() {
@@ -2604,6 +2604,7 @@ async fn a_leader_that_cannot_build_times_its_view_out_at_once() {
     let wire = prepare_qc(&rig.svc, &keys, &[0, 1, 2], 1, unknown);
     let qc = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC");
     assert!(rig.svc.engine.adopt_qc(&qc), "the lock names a block this node does not have");
+    rig.svc.refused_blocks.insert(unknown);
     let mut events = Vec::new();
     within(rig.svc.propose_if_leader(&mut events)).await.expect("ok");
     assert_eq!(rig.svc.engine.current_phase(), n42_h2_consensus::Phase::TimedOut, "Timeout(1) at once");

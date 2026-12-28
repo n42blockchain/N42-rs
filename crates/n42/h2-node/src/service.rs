@@ -6903,8 +6903,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// AM42 item 4: a leader that reached its view but cannot build there
     /// broadcasts Timeout(v) at once instead of skipping the view silently
     /// until its timer. Not for a parent still importing here, which lands
-    /// in milliseconds and is retried. The view is not proposed in again: the
-    /// Timeout forbids the leader's own vote (E7a).
+    /// in milliseconds and is retried, nor for one whose body may still come.
+    /// The view is not proposed in again: the Timeout forbids the leader's own
+    /// vote (E7a).
     fn leader_cannot_build(&mut self, view: u64, reason: &'static str) -> Result<(), ServiceError> {
         self.proposed_view = Some(view);
         self.proposal_deferred = false;
@@ -7033,13 +7034,20 @@ impl<E: ExecutionLayer> H2Service<E> {
         // The genesis block is every execution layer's from the start; it is
         // never asked for (no peer serves it as a body).
         if head != self.driver.head() && head != self.identity.genesis_hash && head_header.is_none() {
-            warn!(target: "n42.h2.node", view, certified = ?head, imported = ?self.driver.head(), "the block our highest QC certifies is not imported; asking for it before proposing");
             if self.await_body(head) {
+                warn!(target: "n42.h2.node", view, certified = ?head, imported = ?self.driver.head(), "the block our highest QC certifies is not imported; asking for it before proposing");
                 for peer in self.transport.connected_peer_ids() {
                     self.request_body(peer, head);
                 }
             }
             self.defer_reason = Some("the QC's block is not imported here");
+            // As a rule its body is on the way: asked again at the next step,
+            // while half a view timeout is left to build and collect votes.
+            let pacemaker = self.engine.pacemaker();
+            if !self.refused_blocks.contains(&head) && pacemaker.remaining() > pacemaker.timeout_duration(0) / 2 {
+                self.proposal_deferred = true;
+                return Ok(());
+            }
             self.leader_cannot_build(view, "the QC's block is not imported here")?;
             return Ok(());
         }

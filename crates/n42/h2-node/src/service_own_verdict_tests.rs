@@ -522,6 +522,70 @@ async fn a_leader_builds_nothing_on_a_child_of_a_standing_invalid() {
     }
 }
 
+/// The block the leader's highest QC certifies is not here yet. Its body comes:
+/// the leader proposes on it. It never comes: one Timeout while the view still
+/// has time, and no proposal after it. Its import fails: a Timeout at once.
+#[tokio::test]
+async fn a_leader_waits_for_the_body_of_its_parent() {
+    for case in ["comes", "never", "fails"] {
+        let (keys, set) = keys(4);
+        let probe = node_in(&keys, &set, 0, None).await;
+        let leader = probe.svc.engine.leader_of_view(2) as usize;
+        drop(probe);
+        let mut rig = node_in(&keys, &set, leader, None).await;
+        let behaviour = if case == "fails" { invalid() } else { MockBehaviour::default() };
+        rig.el.set_behaviour(MockBehaviour { syncing_above: Some(ID.genesis_hash), ..behaviour });
+        rig.svc = rig.svc.with_payload_attributes(|context| Some(attributes(&context)));
+        rig.svc.meshed = true;
+        let (parent, _, rlp) = super::block(1, ID.genesis_hash);
+        let wire = super::net_tests::prepare_qc(&rig.svc, &rig.keys, &[0, 1, 2], 1, parent);
+        let qc = wire_bridge::qc_to_engine(&n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC"), 4, "test").expect("an engine QC");
+        assert!(rig.svc.engine.adopt_qc(&qc), "{case}: the lock names a block this node does not have");
+        let message = rig.svc.engine.signing_profile().timeout_message(1);
+        for sender in (0..4u32).filter(|i| *i as usize != leader) {
+            let signature = rig.keys[sender as usize].sign_h2_v4(&message);
+            let timeout = n42_h2_primitives::consensus::TimeoutMessage { view: 1, high_qc: qc.clone(), sender, signature };
+            rig.svc.engine.process_event(ConsensusEvent::Message(Msg::Timeout(timeout))).expect("a Timeout");
+        }
+        assert_eq!(rig.svc.engine.current_view(), 2, "{case}");
+        let since = std::time::Instant::now();
+        within(rig.svc.propose_if_leader(&mut Vec::new())).await.expect("ok");
+        assert!(rig.svc.proposal_deferred && rig.svc.awaiting_bodies.contains(&parent), "{case}: waits and asks");
+        rig.svc.outbox.clear();
+        if case != "never" {
+            let data = n42_h2_net::compress_block_rlp(&rlp).expect("snappy");
+            rig.svc.handle_transport_event(TransportEvent::Block { from: None, data }).expect("ok");
+        }
+        // Of this view: the one it joined the others with in view 1 may still be queued.
+        let own_timeout: fn(&Msg) -> bool = |m| matches!(m, Msg::Timeout(t) if t.view == 2);
+        let count = |rig: &Rig, of: fn(&Msg) -> bool| rig.svc.outbox.iter().filter(|m| of(m)).count();
+        within(async {
+            while count(&rig, |m| matches!(m, Msg::Proposal(_))) + count(&rig, own_timeout) == 0 {
+                // Without a step no timer fires: the Timeout is the leader's giving up.
+                if case == "never" {
+                    rig.svc.propose_if_leader(&mut Vec::new()).await.expect("ok");
+                    rig.svc.drain_outputs(&mut Vec::new()).await.expect("drained");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                } else {
+                    rig.svc.step().await.expect("a step");
+                }
+            }
+        })
+        .await;
+        assert!(case != "never" || since.elapsed() < rig.svc.engine.pacemaker().timeout_duration(0), "with time left in the view");
+        // A step that times out waits on, and the timer sends the same Timeout again.
+        let timeouts = count(&rig, own_timeout);
+        assert!(if case == "never" { timeouts == 1 } else { (timeouts > 0) == (case == "fails") }, "{case}: {timeouts}");
+        for _ in 0..3 {
+            within(rig.svc.propose_if_leader(&mut Vec::new())).await.expect("ok");
+            within(rig.svc.drain_outputs(&mut Vec::new())).await.expect("drained");
+        }
+        let proposals = count(&rig, |m| matches!(m, Msg::Proposal(_)));
+        assert_eq!((proposals, count(&rig, own_timeout)), (usize::from(case == "comes"), timeouts), "{case}");
+        assert_eq!(rig.svc.engine.current_view(), 2, "{case}");
+    }
+}
+
 /// How a commit is learnt.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Road {

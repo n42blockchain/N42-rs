@@ -140,6 +140,11 @@ fn main() {
         // configuration once, at its own initialisation, before `main`).
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
     }
+    // 8 MiB of stack for every thread, unless RUST_MIN_STACK is set.
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        // SAFETY: as above, no thread of this program exists yet.
+        unsafe { std::env::set_var("RUST_MIN_STACK", "8388608") };
+    }
     // `--cpu-cores N` sizes reth's runtime (tokio workers and every reth
     // pool); it sizes rayon's global pool too (QMDB roots, hashed state,
     // the chain parser's genesis root), unless RAYON_NUM_THREADS is set. Read

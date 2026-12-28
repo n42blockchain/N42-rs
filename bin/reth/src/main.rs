@@ -81,6 +81,10 @@ fn main() {
     if std::env::var_os("RUST_BACKTRACE").is_none() {
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
     }
+    // N42: 8 MiB of stack for every thread, unless RUST_MIN_STACK is set.
+    if std::env::var_os("RUST_MIN_STACK").is_none() {
+        unsafe { std::env::set_var("RUST_MIN_STACK", "8388608") };
+    }
 
     // N42: a forkchoice update to an older block of the canonical chain moves the head back to it,
     // as the execution APIs ask; upstream answers VALID and leaves the head where it is.

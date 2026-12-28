@@ -58,6 +58,24 @@ pub fn encode_tx_batch(transactions: &[Bytes]) -> Result<Vec<u8>, TxGossipError>
     Ok(out)
 }
 
+/// `transactions` cut into runs [`encode_tx_batch`] takes, by number and by
+/// bytes. A transaction too large for a batch of its own is a run by itself.
+pub fn tx_batches(transactions: &[Bytes]) -> impl Iterator<Item = &[Bytes]> {
+    // The marker and the list's header, at most four bytes below 16 MiB.
+    const ROOM: usize = TX_BATCH_MAX_BYTES - 5;
+    let mut rest = transactions;
+    std::iter::from_fn(move || {
+        let mut bytes = 0;
+        let fits = rest.iter().take(TX_BATCH_MAX_TXS).take_while(|tx| {
+            bytes += tx.length();
+            bytes <= ROOM
+        });
+        let (run, left) = rest.split_at(fits.count().max(1).min(rest.len()));
+        rest = left;
+        (!run.is_empty()).then_some(run)
+    })
+}
+
 /// The transactions of a decompressed message: a batch, or one transaction
 /// as gov5's older nodes sent them. The transactions themselves are not
 /// decoded here; the execution layer's pool judges them.
@@ -114,6 +132,20 @@ mod tests {
         assert_eq!(decode_tx_batch(&[0xf8, 0x02, 0x03]).unwrap(), vec![Bytes::from_static(&[0xf8, 0x02, 0x03])]);
         assert_eq!(decode_tx_batch(&[]), Err(TxGossipError::Empty));
         assert_eq!(decode_tx_batch(&[TX_BATCH_MARKER, 0xc0]), Err(TxGossipError::InvalidBatch));
+    }
+
+    #[test]
+    fn a_run_fits_a_batch_by_number_and_by_bytes() {
+        let sizes = |txs: &[Bytes]| tx_batches(txs).map(<[Bytes]>::len).collect::<Vec<_>>();
+        assert!(sizes(&[]).is_empty());
+        assert_eq!(sizes(&vec![Bytes::from(vec![2; 110]); 600]), [256, 256, 88]);
+        let falcons = vec![Bytes::from(vec![5; 1_660]); 210];
+        assert_eq!(sizes(&falcons), [157, 53]);
+        for run in tx_batches(&falcons) {
+            assert_eq!(decode_tx_batch(&encode_tx_batch(run).unwrap()).unwrap(), run);
+        }
+        let (small, big) = (Bytes::from(vec![2; 110]), Bytes::from(vec![2; TX_BATCH_MAX_BYTES]));
+        assert_eq!(sizes(&[small.clone(), big, small]), [1, 1, 1]);
     }
 
     #[test]

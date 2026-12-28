@@ -4849,7 +4849,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         if fresh.is_empty() {
             return;
         }
-        for chunk in fresh.chunks(n42_h2_net::TX_BATCH_MAX_TXS) {
+        for chunk in n42_h2_net::tx_batches(&fresh) {
             let encoded = match encode_tx_batch(chunk).and_then(|payload| {
                 compress_block_rlp(&payload).map_err(|_| n42_h2_net::TxGossipError::TooLarge(payload.len()))
             }) {

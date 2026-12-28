@@ -66,4 +66,4 @@ pub use view_cert::{ViewCertChannel, ViewCertResponse, VIEW_CERT_PROTOCOL};
 pub use view_report::{ViewReportChannel, VIEW_REPORT_PROTOCOL};
 pub use validate::{CommitViewHint, GossipVerdict, MobilePacketCheck, MobilePacketGate, Profile1Gossip};
 pub use pump::{INBOUND_CAPACITY, PUBLISH_CAPACITY, RETRY_CAPACITY};
-pub use tx_gossip::{decode_tx_batch, encode_tx_batch, TxGossipError, TX_BATCH_MAX_BYTES, TX_BATCH_MAX_TXS};
+pub use tx_gossip::{decode_tx_batch, encode_tx_batch, tx_batches, TxGossipError, TX_BATCH_MAX_BYTES, TX_BATCH_MAX_TXS};

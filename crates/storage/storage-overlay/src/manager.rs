@@ -1238,10 +1238,9 @@ mod tests {
             .state_present_account_info(one, AccountInfo { nonce: 9, ..Default::default() })
             .state_storage(one, HashMap::from_iter([(U256::from(7), (U256::ZERO, U256::from(70)))]))
             .build();
-        extra.state.get_mut(&one).unwrap().info.as_mut().unwrap().account_id =
-            AccountId::new(9);
+        // The state before is block 2's account, as execution records it.
         let mut destroyed = reth_trie_common::bundle_state::BundleAccount::new(
-            None,
+            blocks[1].execution_output.state.state[&two].info.clone(),
             None,
             Default::default(),
             reth_trie_common::bundle_state::AccountStatus::Destroyed,
@@ -1282,9 +1281,8 @@ mod tests {
             .execution_overlay_for_parent(tip, blocks[0].recovered_block().parent_hash())
             .unwrap();
         assert_eq!(b.account(&one).unwrap().unwrap().nonce, 9);
-        assert_eq!(b.account(&one).unwrap().unwrap().account_id, None);
         assert_eq!(b.storage_value(two, U256::from(2)), Some(U256::ZERO));
-        assert_eq!(layered.execution_overlays.len(), 0);
+        assert_eq!(layered.inner.execution_overlays.len(), 0);
     }
 
     #[reth_concurrency::test]

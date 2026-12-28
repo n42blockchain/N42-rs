@@ -12,6 +12,9 @@ beneficiary from the pre-execution database when fee-disabled call execution
 accounts, diff mode and disableCode behaviour are unchanged. No execution
 state, signatures, wire format, or QMDB commitment is changed.
 
+The raw struct log frame writes its three gas totals as alloy-rpc-types-trace 2.9
+does (`regularGasUsed`, numbers), so both modes give one JSON.
+
 This carries the repair that lived in `revm-inspectors-0.44.3` (reth <= v2.8.1)
 over to evm2's inspectors, where the same omission exists
 (`geth_prestate_pre_traces` lists only the accounts in the pending state).

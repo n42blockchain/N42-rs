@@ -7924,6 +7924,8 @@ dependencies = [
  "n42-qmdb-reth",
  "n42-qmdb-state",
  "n42-tx-types",
+ "pqcrypto-falcon",
+ "pqcrypto-traits",
  "rand 0.9.5",
  "reth",
  "reth-basic-payload-builder",

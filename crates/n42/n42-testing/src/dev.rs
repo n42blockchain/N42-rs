@@ -2777,3 +2777,198 @@ async fn test_altsig_transfer__is_mined_and_typed_0x50() -> eyre::Result<()> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+/// A 0x05 (Falcon-512) transfer on a chain whose `pqTxBlock` is 2: the pool
+/// refuses it while block 1 is next and admits it after, the builder mines it,
+/// the stored block and receipt carry the type, and the RPC finds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_falcon_transfer__is_mined_and_typed_0x05() -> eyre::Result<()> {
+    use n42_qmdb_reth::{with_declared_state_scheme, QmdbNodeState};
+    use pqcrypto_traits::sign::PublicKey as _;
+    use n42_tx_types::ALG_FALCON512;
+    use reth_provider::{BlockReader, ReceiptProvider};
+
+    reth_tracing::init_test_tracing();
+    let runtime = Runtime::test();
+    let mut accounts = TesterAccountPool::new();
+    let base = CliqueTest {
+        signers: vec!["A".to_string()],
+        ..Default::default()
+    };
+    let mut chainspec = base.gen_chainspec(&mut accounts);
+
+    let (public, secret) = pqcrypto_falcon::falconpadded512::keypair();
+    let pubkey = alloy_primitives::Bytes::copy_from_slice(public.as_bytes());
+    let ed_sender = Address::from_slice(&alloy_primitives::keccak256(&pubkey)[12..]);
+    let other = PrivateKeySigner::random();
+    for funded in [ed_sender, other.address()] {
+        chainspec.genesis.alloc.insert(
+            funded,
+            alloy_genesis::GenesisAccount { balance: U256::from(10u128.pow(18)), ..Default::default() },
+        );
+    }
+    // Room for one 0x05 transaction a block.
+    chainspec.genesis.gas_limit = 100_000;
+    let mut header = chainspec.genesis_header.clone_header();
+    header.gas_limit = 100_000;
+    chainspec.genesis_header = SealedHeader::seal_slow(header);
+    chainspec
+        .genesis
+        .config
+        .extra_fields
+        .insert_value("stateScheme".to_string(), "qmdb")?;
+    chainspec
+        .genesis
+        .config
+        .extra_fields
+        .insert_value("pqTxBlock".to_string(), 2)?;
+    let chainspec = with_declared_state_scheme(chainspec)?;
+    assert_eq!(reth_chainspec::qmdb::pq_tx_block(&chainspec.genesis), Ok(Some(2)), "the height is read back");
+    let chainspec = Arc::new(chainspec);
+
+    let dir = std::env::temp_dir().join(format!("n42-falcon-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let qmdb = QmdbNodeState::new(chainspec.clone(), &dir);
+
+    let mut node_config = NodeConfig::new(chainspec.clone())
+        .with_network(NetworkArgs {
+            discovery: DiscoveryArgs {
+                disable_discovery: true,
+                ..DiscoveryArgs::default()
+            },
+            ..NetworkArgs::default()
+        })
+        .with_unused_ports()
+        .with_rpc(RpcServerArgs::default().with_unused_ports().with_http())
+        .with_dev(DevArgs {
+            dev: false,
+            consensus_signer_private_key: Some(B256::random().to_string()),
+            ..Default::default()
+        });
+    node_config.engine.cross_block_cache_size = TEST_CROSS_BLOCK_CACHE_MB;
+
+    let capturing_consensus = CapturingConsensusBuilder::default();
+    let types = N42Node::with_qmdb(Some(qmdb.clone()));
+    // `pqTxBlock` is process-wide as the 0x50 flag is: held to the end.
+    let _alt_sig_guard = ALT_SIG_FLAG_LOCK.lock().await;
+    let NodeHandle { node, .. } = NodeBuilder::new(node_config)
+        .map_chainspec(n42_header::N42ChainSpec::from)
+        .testing_node(runtime.clone())
+        .with_types::<N42Node>()
+        .with_components(
+            types
+                .components_builder()
+                .consensus(capturing_consensus.clone())
+                .payload(
+                    n42_engine_types::N42PayloadServiceBuilder::new(capturing_consensus.clone())
+                        .with_qmdb(Some(qmdb.clone())),
+                ),
+        )
+        .with_add_ons(types.add_ons())
+        .launch()
+        .await?;
+    let genesis_hash = node.provider.block_hash(0)?.expect("genesis is stored");
+    qmdb.initialize((0, genesis_hash))?;
+    assert!(n42_tx_types::pq_tx_valid_at(2) && !n42_tx_types::pq_tx_valid_at(1), "the node read the genesis height");
+
+    let falcon = |nonce| n42_tx_types::TxFalcon {
+        chain_id: chainspec.chain().id(),
+        nonce,
+        max_priority_fee_per_gas: 1_000_000_000,
+        max_fee_per_gas: 10_000_000_000,
+        gas_limit: 21_000,
+        to: Address::with_last_byte(0x77),
+        value: U256::from(1_000u64),
+        input: Default::default(),
+        access_list: Default::default(),
+        alg_type: ALG_FALCON512,
+        pubkey_mode: 0,
+        pubkey: pubkey.clone(),
+    }
+    .sign_falcon(&secret);
+    let tx = falcon(0);
+    let tx_hash = *tx.hash();
+    let raw = alloy_eips::eip2718::Encodable2718::encoded_2718(&tx);
+    let signed = <n42_tx_types::N42TxEnvelope as alloy_eips::eip2718::Decodable2718>::decode_2718_exact(&raw)?;
+    assert_eq!(reth_primitives_traits::SignerRecoverable::recover_signer(&signed)?, ed_sender);
+    let mut invalid = raw.clone();
+    *invalid.last_mut().unwrap() ^= 1;
+    assert!(reth_rpc_api::EthApiServer::send_raw_transaction(node.eth_api(), invalid.into()).await.is_err(),
+        "RPC must reject invalid Falcon signatures before pool admission");
+    let key = hex::encode(accounts.secret_key("A").secret_bytes());
+    let early = reth_rpc_api::EthApiServer::send_raw_transaction(node.eth_api(), raw.clone().into()).await;
+    assert!(early.is_err(), "block 1 is next: {early:?}");
+    new_block(&node, key.clone(), None, &capturing_consensus).await?;
+    let first = node.provider.latest_header()?.expect("a head");
+    qmdb.on_canonical(first.hash())?;
+    for _ in 0..100 {
+        if n42_tx_types::pq_tx_admitted() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let submitted = reth_rpc_api::EthApiServer::send_raw_transaction(node.eth_api(), raw.into()).await?;
+    assert_eq!(submitted, tx_hash, "RPC returns the canonical signed wire hash");
+    let pooled = reth_rpc_api::EthApiServer::transaction_by_hash(node.eth_api(), tx_hash).await?.expect("found in the pool");
+    let pooled = serde_json::to_value(pooled)?;
+    assert_eq!((&pooled["type"], &pooled["gas"], &pooled["blockHash"]), (&"0x5".into(), &"0x5208".into(), &serde_json::Value::Null));
+    let pending = Some(alloy_eips::BlockId::pending());
+    assert_eq!(reth_rpc_api::EthApiServer::transaction_count(node.eth_api(), ed_sender, pending).await?, U256::from(1u64));
+    let request = reth::rpc::types::TransactionRequest::default().from(ed_sender).to(Address::with_last_byte(0x77)).value(U256::from(1u64));
+    assert_eq!(reth_rpc_api::EthApiServer::estimate_gas(node.eth_api(), request.into(), None, None, None).await?, U256::from(21_000u64));
+    let status = reth_transaction_pool::TransactionPool::pool_size(&node.pool);
+    assert_eq!(status.pending, 1, "the transaction is pending, not queued: {status:?}");
+
+    new_block(&node, key.clone(), None, &capturing_consensus).await?;
+    let header = node.provider.latest_header()?.expect("a head");
+    assert_eq!(header.number, 2);
+    assert_eq!(header.gas_used, 21_000, "block 2 must have included the 0x05 transfer");
+    let block = node.provider.block(2u64.into())?.expect("block 2 is stored");
+    assert_eq!(block.body.transactions.len(), 1);
+    assert!(matches!(block.body.transactions[0], n42_tx_types::N42TxEnvelope::Falcon(_)));
+    assert_eq!(*block.body.transactions[0].hash(), tx_hash);
+    let receipts = node.provider.receipts_by_block(2u64.into())?.expect("receipts of block 2");
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].tx_type, n42_tx_types::N42TxType::Falcon);
+    assert!(receipts[0].success);
+    qmdb.on_canonical(header.hash())?;
+    assert_eq!(reth_rpc_api::EthApiServer::balance(node.eth_api(), Address::with_last_byte(0x77), None).await?, U256::from(1_000u64));
+    assert_eq!(reth_rpc_api::EthApiServer::transaction_count(node.eth_api(), ed_sender, None).await?, U256::from(1u64));
+    let paid_gas = U256::from(21_000u64) * U256::from(header.base_fee_per_gas.unwrap() + 1_000_000_000);
+    let expected_balance = U256::from(10u128.pow(18)) - U256::from(1_000u64) - paid_gas;
+    assert_eq!(reth_rpc_api::EthApiServer::balance(node.eth_api(), ed_sender, None).await?, expected_balance);
+    let mined = reth_rpc_api::EthApiServer::transaction_by_hash(node.eth_api(), tx_hash).await?.expect("found in block 2");
+    let mined = serde_json::to_value(mined)?;
+    assert_eq!((&mined["blockNumber"], &mined["from"]), (&"0x2".into(), &serde_json::to_value(ed_sender)?));
+
+    // Two more and a cheaper type 0x02: block 3 takes the first and the type
+    // 0x02, block 4 the second.
+    for nonce in [1, 2] {
+        let raw = alloy_eips::eip2718::Encodable2718::encoded_2718(&falcon(nonce));
+        reth_rpc_api::EthApiServer::send_raw_transaction(node.eth_api(), raw.into()).await?;
+    }
+    let cheap = alloy_consensus::TxEip1559 {
+        chain_id: chainspec.chain().id(),
+        gas_limit: 21_000,
+        max_fee_per_gas: 10_000_000_000,
+        max_priority_fee_per_gas: 500_000_000,
+        to: Address::with_last_byte(0x78).into(),
+        ..Default::default()
+    };
+    let signature =
+        alloy_signer::SignerSync::sign_hash_sync(&other, &alloy_consensus::SignableTransaction::signature_hash(&cheap))?;
+    let cheap = reth_ethereum_primitives::TransactionSigned::new_unhashed(cheap.into(), signature);
+    let raw = alloy_eips::eip2718::Encodable2718::encoded_2718(&cheap);
+    reth_rpc_api::EthApiServer::send_raw_transaction(node.eth_api(), raw.into()).await?;
+    for (number, types) in [(3u64, vec![5u8, 2]), (4, vec![5])] {
+        new_block(&node, key.clone(), None, &capturing_consensus).await?;
+        qmdb.on_canonical(node.provider.latest_header()?.expect("a head").hash())?;
+        let block = node.provider.block(number.into())?.expect("the block is stored");
+        assert_eq!(n42_tx_types::pq_tx_limit(number, block.header.gas_limit), 1);
+        let got: Vec<u8> = block.body.transactions.iter().map(alloy_consensus::Typed2718::ty).collect();
+        assert_eq!(got, types, "block {number}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

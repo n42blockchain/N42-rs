@@ -10951,7 +10951,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.request_body(peer, block_hash);
         }
         info!(target: "n42.h2.node", ?block_hash, view = self.engine.current_view(),
-              "standing proposal: its body is gone; asking peers by hash (AM42 item 3)");
+              "standing proposal: its body is not here yet; asking peers by hash (AM42 item 3)");
         events.push(ServiceEvent::PayloadMissing { block_hash });
     }
 

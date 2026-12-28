@@ -2919,6 +2919,22 @@ async fn test_falcon_transfer__is_mined_and_typed_0x05() -> eyre::Result<()> {
     let status = reth_transaction_pool::TransactionPool::pool_size(&node.pool);
     assert_eq!(status.pending, 1, "the transaction is pending, not queued: {status:?}");
 
+    // Another block 1, made while the pool holds the transaction for block 2.
+    let signer = PrivateKeySigner::from_bytes(&FixedBytes::from_str(&key)?)?.address();
+    capturing_consensus.arm(&key, None)?;
+    let sibling = node
+        .payload_builder_handle
+        .send_new_payload(reth_payload_builder::BuildNewPayload {
+            attributes: n42_payload_attributes(first.timestamp + 1, genesis_hash, signer).into(),
+            parent_hash: genesis_hash,
+            resources: Default::default(),
+        })
+        .await??;
+    let sibling = node.payload_builder_handle.resolve_kind(sibling, PayloadKind::default()).await.expect("a payload")?;
+    assert_eq!((sibling.block().number, sibling.block().parent_hash), (1, genesis_hash));
+    assert_eq!(sibling.block().body().transactions.len(), 0, "block 1 is below pqTxBlock");
+    assert!(reth_transaction_pool::TransactionPool::contains(&node.pool, &tx_hash), "it stays in the pool");
+
     new_block(&node, key.clone(), None, &capturing_consensus).await?;
     let header = node.provider.latest_header()?.expect("a head");
     assert_eq!(header.number, 2);

@@ -926,6 +926,46 @@ mod glamsterdam_execution_tests {
         assert!(!c.chain_spec().is_amsterdam_active_at_timestamp(u64::MAX));
     }
 
+    /// The shared vectors of single 0x05 transactions under Amsterdam: how far
+    /// each one gets is the reason its name gives.
+    #[test]
+    fn single_falcon_transactions_get_the_shared_verdict() {
+        use alloy_eips::eip2718::Decodable2718;
+        let file: serde_json::Value =
+            serde_json::from_str(include_str!("../../tx-types/tests/testdata/falcon512_gaps.json")).expect("vectors");
+        let c = config_for(
+            r#"{"config":{"chainId":1,"homesteadBlock":0,"eip150Block":0,"eip155Block":0,"eip158Block":0,"byzantiumBlock":0,"constantinopleBlock":0,"petersburgBlock":0,"istanbulBlock":0,"berlinBlock":0,"londonBlock":0,"mergeNetsplitBlock":0,"terminalTotalDifficulty":0,"terminalTotalDifficultyPassed":true,"shanghaiTime":0,"cancunTime":0,"pragueTime":0,"osakaTime":0,"consensus":"hotstuff","glamsterdamTime":0},"alloc":{}}"#,
+        );
+        let mut db = CacheDB::new(EmptyDB::default());
+        for account in ["7926ef8762a509d12e13a271d40781a08d0ea47e", "c94e7ef1d61d8267f0a5c854f7e0447c008084c0"] {
+            let info = AccountInfo { balance: U256::from(10u64.pow(18)), ..Default::default() };
+            db.insert_account_info(&account.parse::<Address>().expect("address"), info);
+        }
+        let verdict = |case: &serde_json::Value| -> String {
+            let raw = alloy_primitives::hex::decode(case["transactions"][0].as_str().expect("hex")).expect("hex");
+            let Ok(tx) = n42_tx_types::N42TxEnvelope::decode_2718_exact(&raw) else { return "encoding".into() };
+            let mut header = header_at(100);
+            header.parent_beacon_block_root = Some(B256::ZERO);
+            let body = alloy_consensus::BlockBody { transactions: vec![tx], ommers: Vec::new(), withdrawals: Some(Default::default()) };
+            let block = SealedBlock::seal_slow(n42_tx_types::Block { header, body });
+            let Ok(block) = block.try_recover() else { return "signature".into() };
+            match c.executor(db.clone()).execute(&block) {
+                Ok(output) => format!("valid {}", output.receipts[0].success),
+                Err(err) => err.to_string(),
+            }
+        };
+        let wanted = [
+            "valid true", "encoding", "encoding", "valid true", "signature", "signature", "intrinsic gas", "base fee",
+        ];
+        let cases = file["cases"].as_array().expect("cases");
+        assert_eq!(cases.len(), wanted.len());
+        for (case, wanted) in cases.iter().zip(wanted) {
+            let got = verdict(case);
+            assert!(got.contains(wanted), "{}: {got}", case["name"]);
+            assert_eq!(got == "valid true", case["valid"] == true, "{}", case["name"]);
+        }
+    }
+
     /// A block built through the default builder (`eth_simulateV1`) executes
     /// quietly; one that is imported or built from the factory does not.
     #[test]

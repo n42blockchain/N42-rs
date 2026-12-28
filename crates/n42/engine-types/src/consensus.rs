@@ -229,8 +229,18 @@ where
 }
 
 /// A block carrying a 0x50 transaction is valid only on a chain whose genesis
-/// enables the type (`altSigTx: true`).
+/// enables the type (`altSigTx: true`), 0x05 transactions only
+/// from the genesis' `pqTxBlock` on and at most [`n42_tx_types::pq_tx_limit`].
 fn alt_sig_allowed(block: &SealedBlock<EthBlock>) -> Result<(), ConsensusError> {
+    use rayon::prelude::*;
+    let falcons = block.body().transactions.par_iter().filter(|tx| tx.as_falcon().is_some()).count() as u64;
+    let limit = n42_tx_types::pq_tx_limit(block.number, block.gas_limit);
+    if falcons > limit {
+        return Err(ConsensusError::Other(Arc::new(std::io::Error::other(format!(
+            "{falcons} transactions of type 0x05 in block {}, which may carry {limit}",
+            block.number
+        )))));
+    }
     if !n42_tx_types::alt_sig_enabled() && block.body().transactions().any(|tx| tx.is_alt_sig()) {
         return Err(ConsensusError::Other(Arc::new(std::io::Error::other(
             "0x50 alternative-signature transactions are not enabled on this chain",
@@ -297,6 +307,9 @@ where
     async fn build_consensus(self, ctx: &BuilderContext<Node>) -> eyre::Result<Self::Consensus> {
         let chain_spec = ctx.chain_spec();
         n42_tx_types::set_alt_sig_enabled(reth_chainspec::qmdb::alt_sig_tx_enabled(chain_spec.genesis()));
+        n42_tx_types::set_pq_tx_block(
+            reth_chainspec::qmdb::pq_tx_block(chain_spec.genesis()).map_err(|err| eyre::eyre!("refusing to start: {err}"))?,
+        );
         n42_tx_types::set_n42_native(reth_chainspec::qmdb::is_n42_native(chain_spec.genesis()));
         // Profile 1's body shape (stage H: no verifier entry, no fifth item)
         // for every gov5 body this execution layer decodes.
@@ -350,5 +363,31 @@ mod tests {
         assert!(refused.to_string().contains(n42_tx_types::BLOB_TX_ON_NATIVE_CHAIN), "{refused}");
         assert!(refuse_blob_txs(true, &without).is_ok());
         assert!(refuse_blob_txs(false, &with_blob).is_ok(), "an Ethereum chain keeps EIP-4844");
+    }
+
+    /// 0x05 transactions are valid from `pqTxBlock` on, one for every 80,000
+    /// gas of the block's limit, and nowhere on a chain without the key.
+    #[test]
+    fn a_0x05_transaction_is_valid_from_its_height_on() {
+        let tx = n42_tx_types::FalconTx::new(n42_tx_types::TxFalcon::default(), Default::default());
+        let at = |number: u64, count: usize| {
+            let mut block = block_with(vec![tx.clone().into(); count]).into_block();
+            block.header.inner.number = number;
+            block.header.inner.gas_limit = 399_999;
+            alt_sig_allowed(&SealedBlock::seal_slow(block))
+        };
+        assert!(at(u64::MAX - 1, 1).is_err(), "no pqTxBlock");
+        n42_tx_types::set_pq_tx_block(Some(50));
+        assert!(at(49, 1).is_err());
+        assert!(at(49, 0).is_ok());
+        assert!(at(50, 4).is_ok());
+        assert!(at(50, 5).is_err());
+        assert_eq!(n42_tx_types::pq_tx_limit(51, 30_000_000), 375);
+        n42_tx_types::set_pq_tx_head(48);
+        assert!(!n42_tx_types::pq_tx_admitted());
+        n42_tx_types::set_pq_tx_head(49);
+        assert!(n42_tx_types::pq_tx_admitted());
+        n42_tx_types::set_pq_tx_block(None);
+        n42_tx_types::set_pq_tx_head(0);
     }
 }

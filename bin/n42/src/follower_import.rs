@@ -2018,6 +2018,23 @@ where
     let owned_block: Arc<RecoveredBlock<Block>> = match owned {
         None => return Err("no block to import".to_string()),
         Some(sealed) => {
+            // Every 0x05 transaction's signature is checked here, on whatever
+            // road the block came; the sender it names is held against the
+            // one the road below settles on. Below `pqTxBlock` the block is
+            // refused by the body's rules (`pre_execution_checks`).
+            let falcons: Vec<(usize, Address)> = if n42_tx_types::pq_tx_valid_at(sealed.number) {
+                use rayon::prelude::*;
+                let txs = &sealed.body().transactions;
+                txs.par_iter()
+                    .enumerate()
+                    .filter_map(|(at, tx)| tx.as_falcon().map(|falcon| (at, falcon)))
+                    .map(|(at, falcon)| {
+                        falcon.verify().map(|sender| (at, sender)).map_err(|err| format!("sender of {}: {err}", falcon.hash()))
+                    })
+                    .collect::<Result<_, String>>()?
+            } else {
+                Vec::new()
+            };
             let recovered = match given_senders {
                 Some(senders) if senders.len() != tx_count => {
                     return Err(format!("given {} senders for {tx_count} transactions", senders.len()));
@@ -2081,6 +2098,8 @@ where
                                     TransactionSigned::AltSig(alt) => Ok(alt_cache.get(alt.hash()).inspect(|_| {
                                         cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     })),
+                                    // Its signature was checked above.
+                                    TransactionSigned::Falcon(falcon) => Ok(Some(falcon.sender())),
                                     TransactionSigned::Eth(_) => {
                                         if let Some(sender) = senders_cache.and_then(|cache| cache.get(tx.tx_hash())) {
                                             cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2149,6 +2168,9 @@ where
                     RecoveredBlock::new_sealed(sealed, senders)
                 }
             };
+            if let Some((at, sender)) = falcons.iter().find(|(at, sender)| recovered.senders().get(*at) != Some(sender)) {
+                return Err(format!("transaction {at}: its signature says {sender}, this node was told another sender"));
+            }
             // Shared from here on: the executed block hands the engine this same
             // `Arc`, and a plan made ahead of the execution holds it meanwhile.
             Arc::new(recovered)

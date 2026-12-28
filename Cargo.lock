@@ -8000,6 +8000,7 @@ dependencies = [
  "reth-primitives-traits",
  "reth-transaction-pool",
  "secp256k1 0.33.1",
+ "serde_json",
  "tokio",
  "tracing",
 ]

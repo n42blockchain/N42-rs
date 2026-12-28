@@ -50,6 +50,21 @@ fn alt_sig_ref_as_eip1559(inner: &crate::alt_sig::TxAltSig) -> TxEip1559 {
     }
 }
 
+/// The EIP-1559 transaction evm2 executes for a 0x05 transaction.
+fn falcon_as_eip1559(inner: &crate::TxFalcon) -> TxEip1559 {
+    TxEip1559 {
+        chain_id: inner.chain_id,
+        nonce: inner.nonce,
+        gas_limit: inner.gas_limit,
+        max_fee_per_gas: inner.max_fee_per_gas,
+        max_priority_fee_per_gas: inner.max_priority_fee_per_gas,
+        to: TxKind::Call(inner.to),
+        value: inner.value,
+        access_list: inner.access_list.clone(),
+        input: inner.input.clone(),
+    }
+}
+
 /// The EVM's transaction for `tx`, made from a reference:
 /// `TxEnvelope::from(tx.clone())` without cloning the signature and the
 /// hash only to drop them. The parallel build converts every candidate on
@@ -64,6 +79,7 @@ pub fn evm_tx_of(tx: &N42TxEnvelope) -> TxEnvelope {
         // Blob and set-code transactions through the stock conversion.
         N42TxEnvelope::Eth(tx) => tx.clone().into(),
         N42TxEnvelope::AltSig(tx) => TxEnvelope::Eip1559(alt_sig_ref_as_eip1559(tx.tx())),
+        N42TxEnvelope::Falcon(tx) => TxEnvelope::Eip1559(falcon_as_eip1559(tx.tx())),
     }
 }
 
@@ -78,6 +94,7 @@ impl From<N42TxEnvelope> for TxEnvelope {
         match tx {
             N42TxEnvelope::Eth(tx) => tx.into(),
             N42TxEnvelope::AltSig(tx) => tx.into(),
+            N42TxEnvelope::Falcon(tx) => Self::Eip1559(falcon_as_eip1559(tx.tx())),
         }
     }
 }

@@ -395,6 +395,12 @@ where
         // genesis enables it; elsewhere the pool refuses the type.
         let alt_sig = reth_chainspec::qmdb::alt_sig_tx_enabled(ctx.chain_spec().genesis());
         n42_tx_types::set_alt_sig_enabled(alt_sig);
+        // The 0x05 Falcon-512 transaction: admitted once the next block's
+        // height reaches the genesis' `pqTxBlock` (`P1AdmissionValidator`).
+        let pq_tx_block = reth_chainspec::qmdb::pq_tx_block(ctx.chain_spec().genesis())
+            .map_err(|err| eyre::eyre!("refusing to start: {err}"))?;
+        n42_tx_types::set_pq_tx_block(pq_tx_block);
+        n42_tx_types::set_pq_tx_head(reth_provider::BlockNumReader::best_block_number(ctx.provider())?);
         // An N42-native chain admits no blob transaction at any fork, and
         // its pool, like gov5's, has no EIP-3860 initcode cap of its own
         // (`docs/PROTOCOL_CONFORMANCE_2026_11.md` D4, D5;
@@ -406,6 +412,9 @@ where
         let mut validator = TransactionValidationTaskExecutor::eth_builder(ctx.provider().clone(), evm_config);
         if alt_sig {
             validator = validator.with_custom_tx_type(n42_tx_types::ALT_SIG_TX_TYPE_ID);
+        }
+        if pq_tx_block.is_some() {
+            validator = validator.with_custom_tx_type(n42_tx_types::FALCON_TX_TYPE_ID);
         }
         if native {
             validator = validator.no_eip4844();

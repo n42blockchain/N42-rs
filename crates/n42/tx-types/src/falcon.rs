@@ -20,6 +20,7 @@ use alloy_rlp::{BufMut, Decodable, Encodable, Header};
 use pqcrypto_falcon::falconpadded512 as falcon;
 use pqcrypto_traits::sign::{DetachedSignature, PublicKey};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// N42 extended transaction discriminator.
 pub const FALCON_TX_TYPE_ID: u8 = 0x05;
@@ -434,4 +435,37 @@ impl SignerRecoverable for FalconTx {
     fn recover_signer_unchecked(&self) -> Result<Address, RecoveryError> {
         Ok(self.verify()?)
     }
+}
+
+/// The first height at which a block may carry a 0x05 transaction
+/// (`config.pqTxBlock`); `u64::MAX`, no block's height, while there is none.
+static PQ_TX_BLOCK: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The height of this node's canonical head.
+static HEAD: AtomicU64 = AtomicU64::new(0);
+
+/// Records the genesis' `pqTxBlock`; `None` keeps the type off.
+pub fn set_pq_tx_block(height: Option<u64>) {
+    PQ_TX_BLOCK.store(height.unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+/// Records the height of the canonical head.
+pub fn set_pq_tx_head(height: u64) {
+    HEAD.store(height, Ordering::Relaxed);
+}
+
+/// Whether a block at `height` may carry 0x05 transactions.
+pub fn pq_tx_valid_at(height: u64) -> bool {
+    height >= PQ_TX_BLOCK.load(Ordering::Relaxed)
+}
+
+/// How many 0x05 transactions a block at `height` with `gas_limit` may carry:
+/// one for every 80,000 gas of the limit, none below `pqTxBlock`.
+pub fn pq_tx_limit(height: u64, gas_limit: u64) -> u64 {
+    if pq_tx_valid_at(height) { gas_limit / 80_000 } else { 0 }
+}
+
+/// Whether the block after the canonical head may carry them: what the pool
+/// and the ingest admit by, and what `n42_getPQCapabilities` calls `enabled`.
+pub fn pq_tx_admitted() -> bool {
+    pq_tx_valid_at(HEAD.load(Ordering::Relaxed) + 1)
 }

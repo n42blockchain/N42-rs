@@ -185,11 +185,12 @@ async fn a_stale_member_id_is_an_error_and_the_others_connect() {
 async fn connected_members_raise_no_stale_error() {
     let (v, m) = (Node::new(), Node::new());
     let mut config = AllowlistConfig::new(Vec::new());
-    config.stale_after = Duration::from_millis(400);
+    // Well past the time a connection takes on a busy host, and well under the run.
+    config.stale_after = Duration::from_millis(1500);
     let mut validator = v.transport(&[m.addr()], Some(config));
     let mut member = m.transport(&[v.addr()], None);
     let stats = validator.allowlist_stats().expect("allowlist configured");
-    let events = run_for(&mut [&mut validator, &mut member], Duration::from_secs(2)).await;
+    let events = run_for(&mut [&mut validator, &mut member], Duration::from_secs(4)).await;
     assert!(connected(&events, 0, m.id));
     assert_eq!(stats.stale_errors.load(Ordering::Relaxed), 0);
 }

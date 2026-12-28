@@ -459,6 +459,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut header_rules = n42_h2_consensus::HeaderRules::default();
     // The gas limit of the genesis header, for the room block bodies get.
     let mut genesis_gas_limit: Option<u64> = None;
+    let mut pq_transactions = false;
     if chain_path.is_none() {
         // No genesis to read a feature from: the chain-gated knobs a profile
         // set are withdrawn.
@@ -502,6 +503,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             header_rules = n42_qmdb_reth::profile1::header_rules(&spec.genesis);
             genesis_gas_limit = Some(spec.genesis.gas_limit);
+            pq_transactions = n42_qmdb_reth::pq_tx_block(&spec.genesis)?.is_some();
             deferred_execution_time = n42_qmdb_reth::deferred_execution_time(&spec.genesis);
             // `deferredExecutionDepth` (docs/DEFERRED_DEPTH_2_DESIGN.md):
             // refused when malformed or not run by this build, never read as 1.
@@ -625,6 +627,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if gov5_profile { n42_h2_net::HeaderProfile::Gov5H2 } else { n42_h2_net::HeaderProfile::Ethereum };
         let mut gossip = n42_h2_net::Profile1Gossip::new(validator_count, header_profile).with_header_rules(header_rules.clone());
         gossip.mobile_packets = mobile_packet_gate.clone();
+        gossip.pq_transactions = pq_transactions;
         config = config.with_profile1(gossip);
         println!("gossip       : validated before forwarding (profile 1, AM36)");
         if header_rules.proposers.is_none() {

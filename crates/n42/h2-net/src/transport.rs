@@ -1928,7 +1928,7 @@ impl TransportCore {
             let verdict = profile1.block_verdict(&message.data);
             (verdict, Some(TransportEvent::Block { from: message.source, data: message.data }))
         } else if *topic == self.tx_topic.hash() {
-            let verdict = transactions_verdict(&message.data);
+            let verdict = transactions_verdict(&message.data, profile1.pq_transactions);
             (verdict, Some(TransportEvent::Transactions { from: Some(propagation_source), data: message.data }))
         } else if let Some(kind) = self.mobile_topic_of(topic) {
             let verdict = profile1.mobile_verdict(kind, &message.data);

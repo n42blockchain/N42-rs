@@ -1311,7 +1311,7 @@ fn main() {
                     }
                     let chain_id = format!("0x{:x}", ctx.config().chain.chain().id());
                     let mut pq = jsonrpsee::RpcModule::new(());
-                    pq.register_method("n42_getPQCapabilities", move |_, _, _| {
+                    pq.register_method("n42_getPQCapabilities", move |_, _| {
                         serde_json::json!({
                             "protocol": "n42-pq-v1", "transactionType": "0x05", "algorithm": "Falcon-512",
                             "signatureEncoding": "padded-666", "publicKeyMode": 0, "chainId": chain_id,

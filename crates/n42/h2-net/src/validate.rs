@@ -138,6 +138,9 @@ pub struct Profile1Gossip {
     /// up ([`crate::body_check`]); without, a gossiped one is passed on once
     /// it decodes.
     pub header_rules: Option<Arc<n42_h2_consensus::HeaderRules>>,
+    /// Whether the genesis names a `pqTxBlock`: type 0x05 is then in the
+    /// chain's set. From which height is the pool's to judge.
+    pub pq_transactions: bool,
 }
 
 impl Profile1Gossip {
@@ -149,6 +152,7 @@ impl Profile1Gossip {
             views: Default::default(),
             mobile_packets: MobilePacketGate::new(),
             header_rules: None,
+            pq_transactions: false,
         }
     }
 
@@ -437,7 +441,8 @@ fn check_block_header(data: &[u8], profile: HeaderProfile) -> Result<u64, String
 /// profile 1's set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TxClass {
-    /// Legacy, 2930, 1559 or 7702, and it decodes.
+    /// Legacy, 2930, 1559 or 7702, or 0x05 on a chain that names its height,
+    /// and it decodes.
     InSet,
     /// A well-formed transaction of another type, or an EIP-2718 type this
     /// client cannot decode at all.
@@ -452,7 +457,7 @@ fn decodes_fully(bytes: &[u8]) -> bool {
     TxEnvelope::decode_2718(&mut cursor).is_ok() && cursor.is_empty()
 }
 
-fn classify_tx(bytes: &[u8]) -> TxClass {
+fn classify_tx(bytes: &[u8], pq_transactions: bool) -> TxClass {
     match bytes.first() {
         None => TxClass::Malformed,
         // A legacy transaction: an RLP list.
@@ -466,6 +471,9 @@ fn classify_tx(bytes: &[u8]) -> TxClass {
         Some(0x03) => {
             if decodes_fully(bytes) { TxClass::Outside } else { TxClass::Malformed }
         }
+        Some(&n42_tx_types::FALCON_TX_TYPE_ID) if pq_transactions => {
+            if n42_tx_types::N42TxEnvelope::decode_2718_exact(bytes).is_ok() { TxClass::InSet } else { TxClass::Malformed }
+        }
         // Any other EIP-2718 type byte, 0x50 included: outside the set.
         Some(0x00..=0x7f) => TxClass::Outside,
         // 0x80..0xbf: an RLP byte string, neither form.
@@ -476,8 +484,8 @@ fn classify_tx(bytes: &[u8]) -> TxClass {
 /// AM36 item 8 for `transaction_v2` (raw snappy over one transaction or a
 /// `0x7e` batch): bytes that do not decode as a transaction reject the
 /// message; a batch that decodes but names a type outside {0x00, 0x01, 0x02,
-/// 0x04}, or carries nothing, is ignored.
-pub fn transactions_verdict(data: &[u8]) -> GossipVerdict {
+/// 0x04}, or 0x05 with `pq_transactions`, or carries nothing, is ignored.
+pub fn transactions_verdict(data: &[u8], pq_transactions: bool) -> GossipVerdict {
     let payload = match decompress_block_gossip(data) {
         Ok(payload) => payload,
         Err(e) => return GossipVerdict::Reject(format!("transactions: {e}")),
@@ -491,7 +499,7 @@ pub fn transactions_verdict(data: &[u8]) -> GossipVerdict {
     };
     let mut outside = false;
     for tx in &transactions {
-        match classify_tx(tx) {
+        match classify_tx(tx, pq_transactions) {
             TxClass::InSet => {}
             TxClass::Outside => outside = true,
             TxClass::Malformed => return GossipVerdict::Reject("transactions: an entry does not decode".into()),
@@ -696,10 +704,11 @@ mod tests {
 
     #[test]
     fn transactions_follow_item_8() {
+        let transactions_verdict = |data: &[u8]| super::transactions_verdict(data, false);
         let good = signed_1559();
         assert_eq!(transactions_verdict(&snappy(&good)), GossipVerdict::Accept);
         assert_eq!(transactions_verdict(&batch(&[good.clone(), good.clone()])), GossipVerdict::Accept);
-        // A type this client cannot decode, 0x05 and 0x50: ignored.
+        // 0x05 without `pqTxBlock`, and 0x50: ignored.
         assert!(matches!(transactions_verdict(&batch(&[good.clone(), vec![0x05, 0xc0]])), GossipVerdict::Ignore(_)));
         assert!(matches!(transactions_verdict(&batch(&[vec![0x50, 1, 2, 3]])), GossipVerdict::Ignore(_)));
         // An empty batch: ignored.
@@ -711,6 +720,18 @@ mod tests {
         assert!(matches!(transactions_verdict(&batch(&[good, truncated])), GossipVerdict::Reject(_)));
         assert!(matches!(transactions_verdict(&batch(&[vec![0x85, 1, 2, 3, 4, 5]])), GossipVerdict::Reject(_)));
         assert!(matches!(transactions_verdict(b"\xffnot snappy"), GossipVerdict::Reject(_)));
+    }
+
+    #[test]
+    fn a_0x05_transaction_passes_on_a_chain_that_names_its_height() {
+        let vector: serde_json::Value =
+            serde_json::from_str(include_str!("../../tx-types/tests/testdata/falcon512_go_v1.json")).unwrap();
+        let falcon = hex::decode(vector["rawTransaction"].as_str().unwrap().trim_start_matches("0x")).unwrap();
+        let mixed = batch(&[signed_1559(), falcon.clone()]);
+        assert_eq!(transactions_verdict(&mixed, true), GossipVerdict::Accept);
+        assert!(matches!(transactions_verdict(&mixed, false), GossipVerdict::Ignore(_)));
+        let truncated = batch(&[falcon[..falcon.len() - 3].to_vec()]);
+        assert!(matches!(transactions_verdict(&truncated, true), GossipVerdict::Reject(_)));
     }
 
     #[test]

@@ -15,6 +15,7 @@ description = "gov5-compatible GossipSub transport for HotStuff-2 v4 finality ob
 n42-h2-primitives.workspace = true
 n42-h2-wire.workspace = true
 n42-h2-consensus.workspace = true
+n42-tx-types.workspace = true
 
 # secp256k1 is REQUIRED, not optional: gov5 nodes carry secp256k1 libp2p
 # identities, and without this feature the Noise handshake fails at

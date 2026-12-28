@@ -6533,6 +6533,42 @@ mod tests {
         assert_eq!(engine.current_phase(), Phase::Voting);
     }
 
+    /// In both rounds the leader counts a vote only with the others for the
+    /// same block: with one vote missing, a valid vote for another block makes
+    /// no certificate, and the missing vote then does.
+    #[test]
+    fn a_vote_for_another_block_never_completes_a_certificate() {
+        use crate::protocol::quorum::{commit_signing_message, signing_message};
+
+        let (block, other, view) = (B256::repeat_byte(0xA3), B256::repeat_byte(0xB3), 1u64);
+        // The leader's own vote is the first of the three that are needed.
+        let (mut engine, sks, _, mut rx) = make_engine(4, 1);
+        engine.process_event(ConsensusEvent::BlockReady(block, None)).expect("the leader's block");
+        let mut certified = |message: ConsensusMessage| -> Vec<B256> {
+            engine.process_event(ConsensusEvent::Message(message)).expect("a valid vote is taken");
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|output| match output {
+                    EngineOutput::BroadcastMessage(ConsensusMessage::PrepareQC(pqc)) => Some(pqc.block_hash),
+                    EngineOutput::BlockCommitted { block_hash, .. } => Some(block_hash),
+                    _ => None,
+                })
+                .collect()
+        };
+        let vote = |voter: u32, block_hash: B256| {
+            let signature = sks[voter as usize].sign(&signing_message(view, &block_hash));
+            ConsensusMessage::Vote(Vote { view, block_hash, voter, signature })
+        };
+        let commit = |voter: u32, block_hash: B256| {
+            let signature = sks[voter as usize].sign(&commit_signing_message(view, &block_hash, &B256::ZERO));
+            ConsensusMessage::CommitVote(CommitVote { view, block_hash, voter, signature })
+        };
+        for (round, cast) in [("vote", &vote as &dyn Fn(u32, B256) -> ConsensusMessage), ("commit vote", &commit)] {
+            assert!(certified(cast(0, block)).is_empty(), "{round}: one is missing");
+            assert!(certified(cast(2, other)).is_empty(), "{round}: another block's does not stand in for it");
+            assert_eq!(certified(cast(3, block)), [block], "{round}: the missing one completes it");
+        }
+    }
+
     #[test]
     fn test_r1_equivocation_evidence_is_arrival_order_independent() {
         use crate::protocol::quorum::signing_message;

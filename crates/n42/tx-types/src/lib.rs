@@ -24,6 +24,7 @@ pub mod alt_sig;
 mod compact;
 pub mod envelope;
 pub mod evm;
+pub mod falcon;
 pub mod frame;
 pub mod p1_admission;
 pub mod primitives;
@@ -36,6 +37,7 @@ pub use alt_sig::{
     verify_batch, AltSigError, AltSigTx, TxAltSig, ALG_ED25519, ALT_SIG_TX_TYPE_ID,
     ED25519_PUBKEY_LEN, ED25519_SIGNATURE_LEN,
 };
+pub use falcon::{FalconError, FalconTx, TxFalcon, ALG_FALCON512, FALCON_TX_TYPE_ID};
 pub use frame::{
     binary_merkle_root, duplicate_given_sorted_prefixes, frame_attest_message, frame_blocks_requested,
     frame_root, frame_tree_root, frame_tree_root_of, has_duplicate_hash, hash_prefix, AttestVerdict,

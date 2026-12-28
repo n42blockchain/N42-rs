@@ -341,7 +341,7 @@ impl AltSigTx {
 /// Here the buffer is shared from the start, one allocation for both parts,
 /// and every clone is a reference-count increment. The contents, and so
 /// equality, hashing and encoding, are unchanged.
-fn shared_key_and_signature(pubkey: &[u8], signature: &[u8]) -> (Bytes, Bytes) {
+pub(crate) fn shared_key_and_signature(pubkey: &[u8], signature: &[u8]) -> (Bytes, Bytes) {
     if pubkey.is_empty() && signature.is_empty() {
         return (Bytes::new(), Bytes::new());
     }

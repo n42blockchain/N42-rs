@@ -1309,6 +1309,16 @@ fn main() {
                         n42::explorer_node::install(ctx.modules, ctx.auth_module)?;
                         info!(target: "reth::cli", debug = ?n42::explorer_node::DEBUG_METHODS, "explorer node: builds nothing, debug reads only");
                     }
+                    let chain_id = format!("0x{:x}", ctx.config().chain.chain().id());
+                    let mut pq = jsonrpsee::RpcModule::new(());
+                    pq.register_method("n42_getPQCapabilities", move |_, _, _| {
+                        serde_json::json!({
+                            "protocol": "n42-pq-v1", "transactionType": "0x05", "algorithm": "Falcon-512",
+                            "signatureEncoding": "padded-666", "publicKeyMode": 0, "chainId": chain_id,
+                            "enabled": n42_tx_types::pq_tx_admitted(),
+                        })
+                    })?;
+                    ctx.modules.merge_configured(pq)?;
 
                     info!(target: "reth::cli", "consensus rpc extension enabled");
 

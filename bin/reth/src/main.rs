@@ -11,7 +11,7 @@ use reth_cli_util::allocator::tikv_jemalloc_sys as _;
 #[unsafe(export_name = "malloc_conf")]
 static MALLOC_CONF: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:19\0";
 
-use clap::Parser;
+use clap::{builder::TypedValueParser, Parser};
 use reth::cli::Cli;
 use reth_chainspec::ChainSpec;
 use reth_cli::chainspec::ChainSpecParser;
@@ -32,14 +32,22 @@ impl ChainSpecParser for EthereumOnlyChainSpecParser {
     const SUPPORTED_CHAINS: &'static [&'static str] = EthereumChainSpecParser::SUPPORTED_CHAINS;
 
     fn parse(s: &str) -> eyre::Result<Arc<ChainSpec>> {
-        let spec = EthereumChainSpecParser::parse(s)?;
-        eyre::ensure!(
-            !reth_chainspec::qmdb::is_n42_chain(&spec),
-            "chain {} is an N42 chain; run it with the `n42` program",
-            spec.chain
-        );
-        Ok(spec)
+        ethereum_only(EthereumChainSpecParser::parse(s)?)
     }
+
+    fn genesis_parser() -> impl TypedValueParser<Value = Arc<Self::ChainSpec>> {
+        EthereumChainSpecParser::genesis_parser().try_map(ethereum_only)
+    }
+}
+
+/// Refuses an N42 chain.
+fn ethereum_only(spec: Arc<ChainSpec>) -> eyre::Result<Arc<ChainSpec>> {
+    eyre::ensure!(
+        !reth_chainspec::qmdb::is_n42_chain(&spec),
+        "chain {} is an N42 chain; run it with the `n42` program",
+        spec.chain
+    );
+    Ok(spec)
 }
 
 fn main() {

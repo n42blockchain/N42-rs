@@ -31,6 +31,7 @@
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, U256};
 pub use reth_chainspec::qmdb::{is_profile1, N42_PROFILE_1, N42_PROFILE_KEY};
+use reth_chainspec::qmdb::PQ_TX_BLOCK_KEY;
 use serde_json::{Map, Value};
 use std::ffi::OsString;
 
@@ -191,6 +192,7 @@ pub const ACTIVATIONS: &[(&str, bool, &str)] = &[
     ("unchanged-account no-op, storage net change", true, "unconditional in n42-qmdb-state (no switch)"),
     ("type 0x50 AltSig", false, "reth_chainspec::qmdb::alt_sig_tx_enabled"),
     ("frame blocks", false, "reth_chainspec::qmdb::frame_blocks_enabled"),
+    ("type 0x05 Falcon-512, from pqTxBlock on where the genesis names one", false, "reth_chainspec::qmdb::pq_tx_block"),
 ];
 
 // ------------------------------------------------------------------- errors --
@@ -368,8 +370,10 @@ pub fn profile1(genesis: &Genesis) -> Result<Option<Profile1Config>, Profile1Err
     check_keys(config, "config", CONFIG_KEYS, LEGACY_CONFIG_FIELDS, |key, value| {
         // alloy writes `daoForkSupport: false` for every config; only a true
         // one is a key the genesis set.
-        key == "daoForkSupport" && value == &Value::Bool(false)
+        (key == "daoForkSupport" && value == &Value::Bool(false)) || key == PQ_TX_BLOCK_KEY
     })?;
+    // The one optional activation height, its value checked where it is read.
+    reth_chainspec::qmdb::pq_tx_block(genesis).map_err(|err| invalid(format!("config.{PQ_TX_BLOCK_KEY}"), err))?;
     for field in ZERO_FORK_FIELDS {
         let value = u64_field(config, "config", field)?;
         if value != 0 {
@@ -1115,6 +1119,7 @@ mod tests {
         assert_eq!(qmdb::state_scheme(g), qmdb::StateScheme::Qmdb);
         assert!(!qmdb::alt_sig_tx_enabled(g));
         assert!(!qmdb::frame_blocks_enabled(g));
+        assert_eq!(qmdb::pq_tx_block(g), Ok(None));
         // AM1: amsterdamTime is gov5's Glamsterdam set, not reth's bundle.
         assert!(!spec.is_amsterdam_active_at_timestamp(ts));
         assert!(spec.is_osaka_active_at_timestamp(ts));
@@ -1146,7 +1151,7 @@ mod tests {
         assert!(pool.config().expect("a seed").is_some());
         assert_eq!(hotstuff.dev_block_reward, U256::from(10u64).pow(U256::from(18)));
         assert_eq!(hotstuff.block_rewards(Address::repeat_byte(7)).len(), 2);
-        assert_eq!(ACTIVATIONS.len(), 14);
+        assert_eq!(ACTIVATIONS.len(), 15);
     }
 
     /// Profile 1 always signs H2-v4 (A14): its genesis does not carry

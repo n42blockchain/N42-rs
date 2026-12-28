@@ -901,7 +901,9 @@ fn plain_transfer_key<P: PoolTransaction<Consensus = TransactionSigned>>(
         && !inner.is_create()
         && inner.access_list().is_none_or(|list| list.is_empty())
         && !inner.is_eip4844()
-        && !inner.is_eip7702())
+        && !inner.is_eip7702()
+        // Through the one-by-one road, which counts them.
+        && inner.ty() != n42_tx_types::FALCON_TX_TYPE_ID)
     .then(|| (tx.sender(), inner.to().unwrap_or_default()))
 }
 
@@ -1785,6 +1787,8 @@ where
     } else {
         crate::byte_budget::ByteBudget::unlimited()
     };
+    // How many 0x05 transactions the block still takes.
+    let mut falcons_left = n42_tx_types::pq_tx_limit(parent_header.number + 1, block_gas_limit);
     // Whether the budget cut this block: it is then full, as at the gas limit.
     let mut bytes_full = false;
 
@@ -4379,6 +4383,14 @@ where
             continue;
         }
 
+        // The block's number of 0x05 transactions is reached: the sender's go
+        // back for a later block, the other types go on.
+        let is_falcon = tx.as_falcon().is_some();
+        if is_falcon && falcons_left == 0 {
+            refuse!(&pool_tx, InvalidPoolTransactionError::ExceedsGasLimit(pool_tx.gas_limit(), block_gas_limit));
+            continue;
+        }
+
         // There's only limited amount of blob space available per block, so we need to check if
         // the EIP-4844 can still fit in the block
         if let Some(blob_tx) = tx.as_eth().and_then(|tx| tx.as_eip4844()) {
@@ -4585,6 +4597,7 @@ where
         cumulative_gas_used += tx_gas_used;
         gas_budget.admit(pool_tx.gas_limit());
         byte_budget.add(tx_bytes);
+        falcons_left -= u64::from(is_falcon);
         if let Some(admitted) = admitted {
             admitted.commit();
         }

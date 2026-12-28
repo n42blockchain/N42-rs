@@ -40,7 +40,9 @@ use futures_util::{Stream, StreamExt as _};
 use n42_tx_types::p1_admission;
 use reth_chain_state::CanonStateNotification;
 use reth_execution_types::Chain;
-use reth_primitives_traits::{BlockBody as _, NodePrimitives, SealedBlock};
+use reth_primitives_traits::{
+    transaction::error::InvalidTransactionError, AlloyBlockHeader as _, BlockBody as _, NodePrimitives, SealedBlock,
+};
 use reth_storage_api::{AccountReader as _, StateProviderBox, StateProviderFactory};
 use reth_transaction_pool::{
     error::{InvalidPoolTransactionError, PoolTransactionError},
@@ -104,9 +106,7 @@ pub fn sender_code_refusal<T: PoolTransaction>(
         }
         TransactionValidationOutcome::Invalid(
             tx,
-            InvalidPoolTransactionError::Consensus(
-                reth_primitives_traits::transaction::error::InvalidTransactionError::SignerAccountHasBytecode,
-            ),
+            InvalidPoolTransactionError::Consensus(InvalidTransactionError::SignerAccountHasBytecode),
         ) => TransactionValidationOutcome::Invalid(tx, refusal()),
         outcome => outcome,
     }
@@ -137,6 +137,10 @@ impl<V> P1AdmissionValidator<V> {
     where
         V: TransactionValidator,
     {
+        // On any chain: a 0x05 transaction before the next block may carry it.
+        if alloy_consensus::Typed2718::ty(tx) == n42_tx_types::FALCON_TX_TYPE_ID && !n42_tx_types::pq_tx_admitted() {
+            return Some(InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported));
+        }
         admission_refusal(self.profile1, tx, tx.sender())
     }
 
@@ -213,6 +217,7 @@ where
     }
 
     fn on_new_head_block(&self, new_tip_block: &SealedBlock<Self::Block>) {
+        n42_tx_types::set_pq_tx_head(new_tip_block.number());
         self.inner.on_new_head_block(new_tip_block);
     }
 }

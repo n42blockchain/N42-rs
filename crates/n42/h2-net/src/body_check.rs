@@ -60,7 +60,7 @@ struct Room {
 }
 
 /// The least room: enough while the largest body, compressed and expanded, is
-/// no longer than `first`, up to a gas limit of 40M.
+/// no longer than `first`, up to a gas limit of 16M.
 const LEAST_ROOM: Room = Room { all: 192 << 20, peer: 128 << 20, first: 8 << 20 };
 
 impl Room {

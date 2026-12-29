@@ -419,8 +419,8 @@ mod tests {
         }
     }
 
-    /// Profile 1 before its `amsterdamTime` (100): Osaka with EIP-3860's cap
-    /// and without EIP-7825's; from it on Amsterdam.
+    /// Profile 1 before its `amsterdamTime` (100): plain Osaka, EIP-3860's cap
+    /// included; from it on Amsterdam.
     #[test]
     fn profile1_runs_osaka_until_its_amsterdam_time() {
         let c = config(r#","n42Profile":1,"amsterdamTime":100"#);
@@ -439,16 +439,14 @@ mod tests {
             evm.transact(&call(gas_limit)).map(|executed| executed.detach().result.status).map_err(|err| err.to_string())
         };
         // STOP: a declared limit of 29M that uses little.
-        for ts in [99, 100] {
-            assert_eq!(run_code(&c, ts, &[0x00], 29_000_000), Ok(true), "{ts}");
-        }
-        assert!(run_code(&config(""), 99, &[0x00], 29_000_000).is_err(), "EIP-7825 on an Ethereum chain");
+        assert!(run_code(&c, 99, &[0x00], 29_000_000).is_err(), "EIP-7825");
+        assert_eq!(run_code(&c, 99, &[0x00], 1 << 24), Ok(true));
+        assert_eq!(run_code(&c, 100, &[0x00], 29_000_000), Ok(true));
         // 800,000 turns of a 26-gas loop, 20.8M gas: PUSH3 n; JUMPDEST,
         // PUSH1 1, SWAP1, SUB, DUP1, PUSH1 4, JUMPI; STOP.
         let burn = [0x62, 0x0c, 0x35, 0x00, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57, 0x00];
-        assert_eq!(run_code(&c, 99, &burn, 29_000_000), Ok(true), "more than 2^24 used");
         assert_eq!(run_code(&c, 100, &burn, 29_000_000), Ok(false), "2^24 of regular gas");
-        // No EIP-7623 floor: 1,000 non-zero bytes cost 16 gas each.
+        // 1,000 non-zero bytes cost EIP-7623's floor of 40 gas each.
         let calldata = |timestamp: u64| {
             let tx = TxEip1559 {
                 chain_id: 1143,
@@ -462,7 +460,7 @@ mod tests {
             let tx = eth(Signed::new_unchecked(tx, Signature::test_signature(), B256::ZERO));
             evm.transact(&tx).expect("runs").detach().result.tx_gas_used()
         };
-        assert_eq!(calldata(99), 37_000);
+        assert_eq!(calldata(99), 61_000);
         assert!(calldata(100) > 61_000, "Amsterdam's floor");
         // SLOTNUM (EIP-7843).
         assert_eq!(run_code(&c, 99, &[0x4b, 0x00], 100_000), Ok(false));

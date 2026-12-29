@@ -561,8 +561,6 @@ impl<C, EvmF> N42EvmConfig<C, EvmF> {
         if let Some(blob_params) = blob_params {
             version.max_blobs_per_tx = blob_params.max_blobs_per_tx as usize;
         }
-        let profile1 = reth_chainspec::qmdb::is_profile1(self.chain_spec().genesis());
-        crate::frame_scan::TxGasRules { spec, profile1 }.apply(&mut version);
         EthEvmEnv::new_with_version(factory.spec_id(spec), factory.block_env(block), version)
     }
 }
@@ -1060,21 +1058,19 @@ mod glamsterdam_execution_tests {
     }
 
     /// Profile 1 with `amsterdamTime` 100: the EVM and the pool follow each
-    /// block's own time, without EIP-7825's cap before it; the pool judges by
-    /// the block after the head.
+    /// block's own time, plain Osaka before it; the pool judges by the block
+    /// after the head.
     #[test]
-    fn profile1_follows_its_amsterdam_time_without_a_gas_cap_before_it() {
+    fn profile1_follows_its_amsterdam_time() {
         let c = config_with(r#","n42Profile":1,"amsterdamTime":100"#);
         let limits = |c: &Config, at: u64| {
             let env = c.evm_env(&header_at(at)).expect("env");
             (env.spec, env.version.tx_gas_caps().0, env.transaction_validation_limits().tx_gas_limit_cap)
         };
-        let (total, ethereum) = (u64::from(u32::MAX), config_with(""));
-        assert_eq!(limits(&c, 99).0, SpecId::OSAKA);
-        assert_eq!(limits(&c, 99).1, u64::MAX);
-        assert!([0, u64::MAX].contains(&limits(&c, 99).2), "the pool applies no cap");
+        let total = u64::from(u32::MAX);
+        assert_eq!(limits(&c, 99), limits(&config_with(""), 99), "Osaka as an Ethereum chain has it");
+        assert_eq!((limits(&c, 99).0, limits(&c, 99).2), (SpecId::OSAKA, MAX_TX_GAS_LIMIT_OSAKA));
         assert_eq!(limits(&c, 100), (SpecId::AMSTERDAM, total, total));
-        assert_eq!(limits(&ethereum, 99).2, MAX_TX_GAS_LIMIT_OSAKA);
         assert_eq!(c.next_evm_env(&header_at(92), &next_at(99)).expect("env").spec, SpecId::OSAKA);
         assert_eq!(c.next_evm_env(&header_at(92), &next_at(100)).expect("env").spec, SpecId::AMSTERDAM);
         assert_eq!(c.execution_rules(99, 5).next_change(), "Amsterdam from block time 100");

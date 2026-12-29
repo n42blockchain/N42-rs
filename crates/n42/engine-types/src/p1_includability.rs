@@ -25,8 +25,8 @@ use n42_tx_types::N42TxEnvelope;
 const ALT_SIG_TX_TYPE: u8 = 0x50;
 
 /// EIP-8037's regular-gas cap, which binds the intrinsic and floor gas on
-/// Profile 1 from Amsterdam on (`execution_gas_cap`); before it only the
-/// block's gas limit bounds a transaction.
+/// Profile 1 from Amsterdam on (`execution_gas_cap`); before it the same
+/// number is EIP-7825's cap on the declared gas limit.
 pub const EXECUTION_GAS_CAP: u64 = 1 << 24;
 
 /// What the check reads of a sender in the parent's post-state. An absent
@@ -97,8 +97,13 @@ impl BlockContext {
 
 /// The EVM version whose transaction rules a block is checked by.
 fn version_of(amsterdam: bool) -> evm2::Version {
-    let spec = if amsterdam { evm2::SpecId::AMSTERDAM } else { evm2::SpecId::OSAKA };
-    crate::frame_scan::TxGasRules { spec, profile1: true }.version()
+    evm2::Version::new(if amsterdam { evm2::SpecId::AMSTERDAM } else { evm2::SpecId::OSAKA })
+}
+
+/// The gas of a transaction [`EXECUTION_GAS_CAP`] binds: what it needs at the
+/// least from Amsterdam on, what it declares before.
+fn capped_gas(amsterdam: bool, declared: u64, intrinsic: u64, floor: u64) -> u64 {
+    if amsterdam { intrinsic.max(floor) } else { declared }
 }
 
 /// `(intrinsic incl. EIP-7702 authorizations, floor)` of `tx` from `caller`,
@@ -203,11 +208,12 @@ pub fn check<T: alloy_consensus::Transaction, E>(
         if gas < floor {
             return Ok(refuse("floor_gas", Some(index), format!("gas limit {gas} under the calldata floor {floor}")));
         }
-        if ctx.amsterdam && intrinsic.max(floor) > EXECUTION_GAS_CAP {
+        let capped = capped_gas(ctx.amsterdam, gas, intrinsic, floor);
+        if capped > EXECUTION_GAS_CAP {
             return Ok(refuse(
                 "execution_gas_cap",
                 Some(index),
-                format!("required gas {} over {EXECUTION_GAS_CAP}", intrinsic.max(floor)),
+                format!("gas {capped} over {EXECUTION_GAS_CAP}"),
             ));
         }
     }
@@ -339,7 +345,7 @@ impl BuilderRules {
         if tx.gas_limit() < floor {
             return Ok(Some("floor_gas"));
         }
-        if amsterdam && intrinsic.max(floor) > EXECUTION_GAS_CAP {
+        if capped_gas(amsterdam, tx.gas_limit(), intrinsic, floor) > EXECUTION_GAS_CAP {
             return Ok(Some("execution_gas_cap"));
         }
         if self.authorities.contains(&sender) {
@@ -717,8 +723,7 @@ mod tests {
         assert_eq!(run(&[with_data(30_000_000, len)], rich), Err("execution_gas_cap"));
     }
 
-    /// A block before Amsterdam is held to Osaka's rules without EIP-7825's
-    /// cap and EIP-7623's floor.
+    /// A block before Amsterdam is held to Osaka's rules.
     #[test]
     fn a_block_before_amsterdam_is_checked_by_osakas_rules() {
         let signer = key(1);
@@ -736,14 +741,16 @@ mod tests {
             assert_eq!(checked.err(), screened, "the builder's screen agrees");
             screened
         };
-        // 21,000 + 16 a non-zero byte before, EIP-7976's floor from it.
+        // 16 gas a non-zero byte, EIP-7623's floor of 40, EIP-7976's of 64.
         assert_eq!(at(false, data(call, 36_999, 1_000)), Some("intrinsic_gas"));
-        assert_eq!(at(false, data(call, 37_000, 1_000)), None);
+        assert_eq!(at(false, data(call, 60_999, 1_000)), Some("floor_gas"));
+        assert_eq!(at(false, data(call, 61_000, 1_000)), None);
         assert_eq!(at(true, data(call, 61_000, 1_000)), Some("floor_gas"));
-        // No 2^24 bound on the declared nor on the required gas before.
-        assert_eq!(at(false, data(call, 29_000_000, 0)), None);
+        // 2^24 bounds the declared gas before, the required gas from it.
+        assert_eq!(at(false, data(call, EXECUTION_GAS_CAP, 0)), None);
+        assert_eq!(at(false, data(call, EXECUTION_GAS_CAP + 1, 0)), Some("execution_gas_cap"));
+        assert_eq!(at(true, data(call, 29_000_000, 0)), None);
         let len = (EXECUTION_GAS_CAP / 16) as usize + 1_000;
-        assert_eq!(at(false, data(call, 40_000_000, len)), None);
         assert_eq!(at(true, data(call, 100_000_000, len)), Some("execution_gas_cap"));
         // EIP-3860's initcode size before, EIP-7954's from it.
         assert_eq!(at(false, data(TxKind::Create, 10_000_000, 49_152)), None);

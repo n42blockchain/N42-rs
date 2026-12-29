@@ -6430,7 +6430,7 @@ mod includability_tests {
     }
 
     /// The builder judges by the time of the block it builds: calldata paid at
-    /// its intrinsic gas goes into a block before `amsterdamTime`; in the first
+    /// Osaka's floor goes into a block before `amsterdamTime`; in the first
     /// one from it on the transaction is left out and the rest go in.
     #[tokio::test]
     async fn profile1_leaves_out_at_amsterdam_what_it_makes_invalid() {
@@ -6455,7 +6455,7 @@ mod includability_tests {
             let len = alloy_eips::eip2718::Encodable2718::encode_2718_len(&tx);
             crate::N42PooledTransaction::new(Recovered::new_unchecked(tx, from.address()), len)
         };
-        let (floor, transfer) = (signed(&data, 37_000, vec![1; 1_000]), signed(&plain, 21_000, Vec::new()));
+        let (floor, transfer) = (signed(&data, 61_000, vec![1; 1_000]), signed(&plain, 21_000, Vec::new()));
         let accounts = [(data.address(), 0, RICH), (plain.address(), 0, RICH)];
         for (at, want) in [
             (TIMESTAMP + 1, vec![*floor.hash(), *transfer.hash()]),

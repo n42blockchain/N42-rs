@@ -600,6 +600,8 @@ where
             // Genesis carries no consensus fields, in gov5 as here.
             return Ok(());
         }
+        reth_chainspec::qmdb::check_execution_time(self.chain_spec.genesis(), header.timestamp)
+            .map_err(ConsensusError::msg)?;
         validate_gov5_h2_header(header).map_err(|err| ConsensusError::Other(Arc::new(err)))?;
         // The slot number and `mobileRegistryRoot`, present exactly when the
         // genesis schedule says so; the root's value is not checked
@@ -1975,6 +1977,21 @@ mod tests {
         let c = hotstuff_consensus_for(genesis).expect("a pool that builds");
         assert_eq!(c.committee_pool().expect("the pool").config().pool_size, 64);
         assert!(c.without_header_signatures().committee_pool().is_some());
+    }
+
+    /// A block before the genesis' `osakaTime` is refused, naming it, by the
+    /// lean rules too; one at that time is judged by the other rules.
+    #[test]
+    fn profile1_refuses_a_block_before_its_first_execution_time() {
+        let mut genesis =
+            profile1_genesis_with_pool(Some(serde_json::json!({"seedHex": SEED, "poolSize": 64, "committeeSize": 8})));
+        genesis.config.osaka_time = Some(2_000);
+        let c = hotstuff_consensus_for(genesis).expect("a pool that builds");
+        for c in [c.without_header_signatures(), c] {
+            let refused = |at: u64| c.validate_header(&sealed(good_header(5, at))).err().map(|err| err.to_string()).unwrap_or_default();
+            assert!(refused(1_999).contains("before osakaTime 2000"), "{}", refused(1_999));
+            assert!(!refused(2_000).contains("osakaTime"), "{}", refused(2_000));
+        }
     }
 
     /// Off profile 1: an enabled pool that cannot be built is refused too; a

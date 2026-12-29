@@ -1382,6 +1382,8 @@ where
         payload_id,
         attributes,
     } = config;
+    reth_chainspec::qmdb::check_execution_time(client.chain_spec().genesis(), attributes.timestamp)
+        .map_err(|err| PayloadBuilderError::other(std::io::Error::other(err)))?;
 
     let parent_hash_for_state = parent_header.hash();
     // The parent's road from its seal to this build (`post_seal`): read by
@@ -6477,6 +6479,18 @@ mod includability_tests {
             want.sort();
             assert_eq!(mined, want, "amsterdamTime {at}, block time {TIMESTAMP}");
         }
+    }
+
+    /// No block is built before the genesis' `osakaTime`.
+    #[test]
+    #[should_panic(expected = "is before osakaTime")]
+    fn profile1_builds_no_block_before_its_first_execution_time() {
+        let mut genesis = alloy_genesis::Genesis::default();
+        genesis.config.extra_fields.insert(reth_chainspec::qmdb::N42_PROFILE_KEY.to_owned(), serde_json::json!(1));
+        genesis.config.osaka_time = Some(TIMESTAMP + 1);
+        let spec = Arc::new(ChainSpecBuilder::mainnet().genesis(genesis).osaka_activated().build());
+        let best = NoopTransactionPool::<Pooled>::new().best_transactions();
+        build_from_with(spec, chain(false), Some(1_000_000_001), Some(B256::ZERO), &[], best);
     }
 
     /// Profile 1, the cross-transaction half of stage 3 (coordinator ruling

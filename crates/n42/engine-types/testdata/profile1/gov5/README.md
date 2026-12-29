@@ -28,6 +28,11 @@ Byte-exact contracts: compare by SHA-256 of the raw bytes, never edit. Checked b
 | `1b83546ce9643ad786a8148e1f3f18c41a5172cd1285ccbf1e3541f7be71dec0` | `status0/R1.json` |
 | `87381fce121059b35960884de22db3e449d198a683c9431622419afcd9e2e4e8` | `status0/R2.json` |
 | `225786b6715568b685bd4e8492c3882287f637d1388e68f2097ab184a6b937dc` | `status0/R3.json` |
+| `713737a78caffe9baa64bfe8233dbd8fbecc4ba1285650ce2165e3a02e63e948` | `V12/README.md` |
+| `9f9741d799f62bc2868e368ecbf2ff1f408509009fc2ba848c6376d8adaa3c17` | `V12/amsterdam_time.json` |
+| `18d20551c09637b264e77943e6e90fef76ee52ae9bbf4dc897495b63cc3069bc` | `fork_chains/README.md` |
+| `479e6355f6cd9294d4ad4a87fee01873a5530d0047ee06aefe9594d488159dc8` | `fork_chains/fork_chain_t.json` |
+| `107e427465ea6251f9a2ac0a3f1df190bc0b1aad13b68c3ac8122be8230cf73f` | `fork_chains/fork_chain_s.json` |
 
 V5 (header validity: B4, B9, B13, B14, A23; gov5's `TestProfile1VectorV5`) was copied unchanged
 from the same directory on 2026-11-24. It runs on V1's `genesis_8s.json` itself plus its

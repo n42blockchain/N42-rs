@@ -136,6 +136,8 @@ mod profile1_v10;
 #[cfg(test)]
 mod profile1_v11;
 #[cfg(test)]
+mod profile1_fork_times;
+#[cfg(test)]
 mod profile1_status0;
 #[cfg(test)]
 mod profile1_node_paths;

@@ -30,6 +30,7 @@
 
 use crate::{
     hotstuff_consensus::gov5_receipt_root_bloom,
+    p1_includability::{check, BlockContext, ParentAccount},
     profile1_v10::base64,
     profile1_vectors::{apply, b256, block_of, chain, config, decode, genesis_state, gov5_dir, hex},
 };
@@ -58,7 +59,11 @@ fn v11() -> &'static Value {
 
 /// The vector's `allocAdditions` with each base64 `code` turned into hex.
 fn alloc_additions() -> Value {
-    let mut additions = v11()["allocAdditions"].clone();
+    hex_code(&v11()["allocAdditions"])
+}
+
+pub(crate) fn hex_code(additions: &Value) -> Value {
+    let mut additions = additions.clone();
     for account in additions.as_object_mut().expect("allocAdditions").values_mut() {
         if let Some(code) = account.get("code").and_then(Value::as_str) {
             let code = format!("0x{}", alloy_primitives::hex::encode(base64(code)));
@@ -132,38 +137,42 @@ fn prober_expectations(what: &str, expect: &[Value], log: Option<&Log>, differen
 
 /// What one V11 block came to on this node, and its differences from gov5.
 #[derive(Debug)]
-struct Case {
-    name: String,
-    differences: Vec<String>,
+pub(crate) struct Case {
+    pub(crate) name: String,
+    pub(crate) differences: Vec<String>,
 }
 
-/// One refusal: its case and this node's error (`None` = applied).
+/// One refusal: its case, this node's error and its vote check's (`None` = applied).
 #[derive(Debug)]
-struct Refusal {
-    name: String,
-    ours: Option<String>,
+pub(crate) struct Refusal {
+    pub(crate) name: String,
+    pub(crate) ours: Option<String>,
+    pub(crate) vote: Option<String>,
 }
 
 #[derive(Debug)]
-struct Run {
+pub(crate) struct Run {
     /// The genesis QMDB root: ours, gov5's.
-    genesis: (B256, B256),
-    blocks: Vec<Case>,
-    refusals: Vec<Refusal>,
+    pub(crate) genesis: (B256, B256),
+    pub(crate) blocks: Vec<Case>,
+    pub(crate) refusals: Vec<Refusal>,
 }
 
 fn storage_of(db: &evm2::evm::CacheDB<evm2::evm::EmptyDB>, who: &Address, slot: U256) -> U256 {
     db.cache.storage.get(who).and_then(|storage| storage.slots.get(&slot)).copied().unwrap_or_default()
 }
 
-/// Runs every block in order, then the refusals on the final state. Never
-/// panics on a difference: each is recorded against its block.
 fn run() -> &'static Run {
     static RUN: OnceLock<Run> = OnceLock::new();
-    RUN.get_or_init(|| {
-        let vector = v11();
-        let spec = chain(&alloc_additions());
-        let c = config(&spec);
+    RUN.get_or_init(|| run_vector(v11(), &chain(&alloc_additions())))
+}
+
+/// Runs every block in order, each refusal on the state after its `block`
+/// (V11 names none: the last). Never panics on a difference: each is
+/// recorded against its block.
+pub(crate) fn run_vector(vector: &Value, spec: &std::sync::Arc<reth_chainspec::ChainSpec>) -> Run {
+    {
+        let c = config(spec);
         let blocks = vector["blocks"].as_array().expect("blocks");
 
         let genesis_hash = b256(&blocks[0]["header"]["parentHash"]);
@@ -176,20 +185,19 @@ fn run() -> &'static Run {
         let mut db = genesis_state(&spec);
         let mut parent = genesis_hash;
         let mut out = Vec::new();
-        let mut complete = true;
+        let mut refusals = Vec::new();
         for (i, block) in blocks.iter().enumerate() {
             let name = block["case"].as_str().expect("case").to_owned();
             let mut differences = Vec::new();
             let expected_txs = block["transactions"].as_array().expect("transactions");
             let txs =
                 expected_txs.iter().map(|tx| decode(&hex(&tx["raw"])).expect("a V11 transaction decodes")).collect();
-            let recovered = block_of(&spec, &block["header"], txs).expect("a V11 block");
+            let recovered = block_of(spec, &block["header"], txs).expect("a V11 block");
             let output = match c.executor(db.clone()).execute(&recovered) {
                 Ok(output) => output,
                 Err(e) => {
                     differences.push(format!("{name}: execution refused the block: {e}"));
                     out.push(Case { name, differences });
-                    complete = false;
                     // The rest of the chain stands on this block; stop here.
                     break;
                 }
@@ -253,7 +261,7 @@ fn run() -> &'static Run {
             }
 
             // QMDB state root.
-            let leaf = n42_qmdb_reth::system_caller_leaf_at(&*spec, recovered.header().timestamp);
+            let leaf = n42_qmdb_reth::system_caller_leaf_at(&**spec, recovered.header().timestamp);
             let ops = n42_qmdb_reth::sorted_operations_from_execution(&output.state, leaf);
             let prepared = forest.compute_operations(parent, ops).expect("the block applies");
             let their_root = b256(&block["qmdbStateRoot"]);
@@ -311,24 +319,31 @@ fn run() -> &'static Run {
                 }
             }
             out.push(Case { name, differences });
-        }
 
-        // Refusals: each alone in block 11 on the final state.
-        let mut refusals = Vec::new();
-        if complete {
-            let last = &blocks.last().expect("a block")["header"];
-            let mut fields = last.clone();
-            let number = last["number"].as_u64().expect("number") + 1;
-            fields["number"] = number.into();
-            fields["slotNumber"] = number.into();
-            fields["timestamp"] = (last["timestamp"].as_u64().expect("timestamp") + 1).into();
-            fields["parentHash"] = Value::String(format!("{parent}"));
+            let number = recovered.header().number;
             for refusal in vector["refusals"].as_array().expect("refusals") {
-                let name = refusal["case"].as_str().expect("case").to_owned();
+                let mut fields = block["header"].clone();
+                match refusal["block"].as_u64() {
+                    Some(at) if at == number => {}
+                    None if i + 1 == blocks.len() => {
+                        fields["number"] = (number + 1).into();
+                        fields["slotNumber"] = (number + 1).into();
+                        fields["timestamp"] = (recovered.header().timestamp + 1).into();
+                        fields["parentHash"] = Value::String(format!("{parent}"));
+                    }
+                    _ => continue,
+                }
                 let tx = decode(&hex(&refusal["raw"])).expect("a refusal decodes");
-                let recovered = block_of(&spec, &fields, vec![tx]).expect("a refusal block");
-                let ours = c.executor(db.clone()).execute(&recovered).err().map(|e| e.to_string());
-                refusals.push(Refusal { name, ours });
+                let block = block_of(spec, &fields, vec![tx]).expect("a refusal block");
+                let ours = c.executor(db.clone()).execute(&block).err().map(|e| e.to_string());
+                let account = |who: Address| {
+                    let info = db.account_info(&who).cloned().unwrap_or_default();
+                    Ok::<_, std::convert::Infallible>(ParentAccount { nonce: info.nonce, balance: info.balance, has_code: false })
+                };
+                let ctx = BlockContext::of(&**spec, block.header());
+                let Ok(vote) = check(ctx, &block.body().transactions, block.senders(), account);
+                let vote = vote.err().map(|refusal| refusal.to_string());
+                refusals.push(Refusal { name: refusal["case"].as_str().expect("case").to_owned(), ours, vote });
             }
         }
 
@@ -340,10 +355,11 @@ fn run() -> &'static Run {
         }
         for refusal in &refusals {
             println!("refusal {:28} {}", refusal.name, refusal.ours.as_deref().unwrap_or("APPLIED"));
+            println!("    vote check: {}", refusal.vote.as_deref().unwrap_or("ACCEPTED"));
         }
         println!("genesis QMDB root ours {} gov5 {}", genesis.0, genesis.1);
         Run { genesis, blocks: out, refusals }
-    })
+    }
 }
 
 fn assert_case(name: &str) {

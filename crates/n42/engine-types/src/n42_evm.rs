@@ -320,7 +320,8 @@ where
         let config = self.evm_factory.execution_config(spec, env.version);
         let mut registry = self.evm_factory.n42_tx_registry(spec);
         if *self.native.get_or_init(|| reth_chainspec::qmdb::is_n42_native(self.chain_spec.genesis())) {
-            registry = self.evm_factory.n42_native_tx_registry(spec, registry);
+            let profile1 = reth_chainspec::qmdb::is_profile1(self.chain_spec.genesis());
+            registry = self.evm_factory.n42_native_tx_registry(spec, profile1, registry);
         }
         let precompiles = self.evm_factory.precompiles(spec);
         let mut evm =
@@ -340,13 +341,15 @@ pub trait TxRegistrySource: EvmFactory {
     }
 
     /// `base` with an N42-native chain's transaction rules
-    /// ([`crate::native_tx_rules`]); `base` unchanged by default.
+    /// ([`crate::native_tx_rules`]; profile 1 keeps EIP-3860's cap); `base`
+    /// unchanged by default.
     fn n42_native_tx_registry(
         &self,
         spec: Self::SpecId,
+        profile1: bool,
         base: evm2::registry::TxRegistry<Self::Types, evm2::TxResult<Self::Types>>,
     ) -> evm2::registry::TxRegistry<Self::Types, evm2::TxResult<Self::Types>> {
-        let _ = spec;
+        let _ = (spec, profile1);
         base
     }
 }
@@ -364,9 +367,10 @@ impl TxRegistrySource for RethEvmFactory {
     fn n42_native_tx_registry(
         &self,
         spec: Self::SpecId,
+        profile1: bool,
         base: evm2::registry::TxRegistry<Self::Types, evm2::TxResult<Self::Types>>,
     ) -> evm2::registry::TxRegistry<Self::Types, evm2::TxResult<Self::Types>> {
-        crate::native_tx_rules::registry(spec, base)
+        crate::native_tx_rules::registry(crate::native_tx_rules::initcode_uncapped(spec) && !profile1, base)
     }
 }
 
@@ -410,6 +414,18 @@ impl<C, EvmF> N42EvmConfig<C, EvmF> {
     /// The chain spec.
     pub const fn chain_spec(&self) -> &Arc<C> {
         self.executor_factory.spec()
+    }
+
+    /// This configuration with the Amsterdam execution `lead` seconds early:
+    /// the environment of a head is then that of the block `lead` seconds
+    /// after it, by which a pool judges.
+    pub fn ahead_by(mut self, lead: u64) -> Self
+    where
+        C: EthChainSpec,
+    {
+        let at = glamsterdam_execution_time(self.chain_spec().genesis()).map(|at| at.saturating_sub(lead));
+        self.glamsterdam_execution = std::sync::OnceLock::from(at);
+        self
     }
 
     /// The beneficiary an executed block credits: on an APoS chain the signer
@@ -545,6 +561,8 @@ impl<C, EvmF> N42EvmConfig<C, EvmF> {
         if let Some(blob_params) = blob_params {
             version.max_blobs_per_tx = blob_params.max_blobs_per_tx as usize;
         }
+        let profile1 = reth_chainspec::qmdb::is_profile1(self.chain_spec().genesis());
+        crate::frame_scan::TxGasRules { spec, profile1 }.apply(&mut version);
         EthEvmEnv::new_with_version(factory.spec_id(spec), factory.block_env(block), version)
     }
 }
@@ -1039,6 +1057,34 @@ mod glamsterdam_execution_tests {
             assert_eq!(got.block, want.block);
             assert_eq!(got.spec, SpecId::OSAKA);
         }
+    }
+
+    /// Profile 1 with `amsterdamTime` 100: the EVM and the pool follow each
+    /// block's own time, without EIP-7825's cap before it; the pool judges by
+    /// the block after the head.
+    #[test]
+    fn profile1_follows_its_amsterdam_time_without_a_gas_cap_before_it() {
+        let c = config_with(r#","n42Profile":1,"amsterdamTime":100"#);
+        let limits = |c: &Config, at: u64| {
+            let env = c.evm_env(&header_at(at)).expect("env");
+            (env.spec, env.version.tx_gas_caps().0, env.transaction_validation_limits().tx_gas_limit_cap)
+        };
+        let (total, ethereum) = (u64::from(u32::MAX), config_with(""));
+        assert_eq!(limits(&c, 99).0, SpecId::OSAKA);
+        assert_eq!(limits(&c, 99).1, u64::MAX);
+        assert!([0, u64::MAX].contains(&limits(&c, 99).2), "the pool applies no cap");
+        assert_eq!(limits(&c, 100), (SpecId::AMSTERDAM, total, total));
+        assert_eq!(limits(&ethereum, 99).2, MAX_TX_GAS_LIMIT_OSAKA);
+        assert_eq!(c.next_evm_env(&header_at(92), &next_at(99)).expect("env").spec, SpecId::OSAKA);
+        assert_eq!(c.next_evm_env(&header_at(92), &next_at(100)).expect("env").spec, SpecId::AMSTERDAM);
+        assert_eq!(c.execution_rules(99, 5).next_change(), "Amsterdam from block time 100");
+        let pool = c.ahead_by(8);
+        assert_eq!(limits(&pool, 91).0, SpecId::OSAKA);
+        assert_eq!(limits(&pool, 92).0, SpecId::AMSTERDAM);
+        // From block 0: no other rule at any time.
+        let zero = config_with(r#","n42Profile":1,"amsterdamTime":0"#);
+        assert_eq!(limits(&zero, 0), (SpecId::AMSTERDAM, total, total));
+        assert_eq!(limits(&zero.ahead_by(8), 0).0, SpecId::AMSTERDAM);
     }
 
     /// The pool's rules come from this configuration: reth's validator

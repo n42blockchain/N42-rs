@@ -55,10 +55,11 @@ pub fn initcode_uncapped(spec: SpecId) -> bool {
     spec.enables(SpecId::SHANGHAI) && !spec.enables(SpecId::AMSTERDAM)
 }
 
-/// `base` (the registry an EVM at `spec` would get) with a native chain's
-/// rules: type 3 refused, and before Amsterdam types 0, 1 and 2 wrapped so a
-/// creation with initcode over the cap is not refused for it.
-pub fn registry<T: EvmTypes<Tx = TxEnvelope>>(spec: SpecId, base: TxRegistry<T, TxResult<T>>) -> TxRegistry<T, TxResult<T>> {
+/// `base` (the registry an EVM would get) with a native chain's rules: type 3
+/// refused, and with `uncapped` ([`initcode_uncapped`], never on profile 1)
+/// types 0, 1 and 2 wrapped so a creation with initcode over the cap is not
+/// refused for it.
+pub fn registry<T: EvmTypes<Tx = TxEnvelope>>(uncapped: bool, base: TxRegistry<T, TxResult<T>>) -> TxRegistry<T, TxResult<T>> {
     let mut registry = base.clone().with_handler(
         3,
         TxEnvelope::as_eip4844,
@@ -71,7 +72,7 @@ pub fn registry<T: EvmTypes<Tx = TxEnvelope>>(spec: SpecId, base: TxRegistry<T, 
             },
         ),
     );
-    if initcode_uncapped(spec) {
+    if uncapped {
         if let Some(inner) = base.get_by_type(0) {
             registry = registry.with_handler(0, TxEnvelope::as_legacy, InitcodeUncapped { inner });
         }
@@ -416,6 +417,56 @@ mod tests {
             let refused = run(&c, 99, 0, &create(CAP + 1)).expect_err("over the cap");
             assert!(refused.to_lowercase().contains("initcode"), "{extra}: {refused}");
         }
+    }
+
+    /// Profile 1 before its `amsterdamTime` (100): Osaka with EIP-3860's cap
+    /// and without EIP-7825's; from it on Amsterdam.
+    #[test]
+    fn profile1_runs_osaka_until_its_amsterdam_time() {
+        let c = config(r#","n42Profile":1,"amsterdamTime":100"#);
+        assert_eq!(run(&c, 99, 0, &create(CAP)), Ok(true));
+        assert!(run(&c, 99, 0, &create(CAP + 1)).is_err(), "over EIP-3860's cap");
+        assert_eq!(run(&c, 100, 0, &create(CAP + 1)), Ok(true), "under EIP-7954's cap");
+
+        let call = |gas_limit: u64| {
+            let tx = TxEip1559 { chain_id: 1143, gas_limit, max_fee_per_gas: 100, to: TxKind::Call(CREATOR), ..Default::default() };
+            eth(Signed::new_unchecked(tx, Signature::test_signature(), B256::ZERO))
+        };
+        let run_code = |c: &Config, timestamp: u64, code: &[u8], gas_limit: u64| {
+            let mut db = parent(0);
+            db.insert_account_info(&CREATOR, AccountInfo::default().with_code(Bytecode::new_raw(Bytes::copy_from_slice(code))));
+            let mut evm = c.evm_with_env(db, c.evm_env(&header_at(timestamp)).expect("env"));
+            evm.transact(&call(gas_limit)).map(|executed| executed.detach().result.status).map_err(|err| err.to_string())
+        };
+        // STOP: a declared limit of 29M that uses little.
+        for ts in [99, 100] {
+            assert_eq!(run_code(&c, ts, &[0x00], 29_000_000), Ok(true), "{ts}");
+        }
+        assert!(run_code(&config(""), 99, &[0x00], 29_000_000).is_err(), "EIP-7825 on an Ethereum chain");
+        // 800,000 turns of a 26-gas loop, 20.8M gas: PUSH3 n; JUMPDEST,
+        // PUSH1 1, SWAP1, SUB, DUP1, PUSH1 4, JUMPI; STOP.
+        let burn = [0x62, 0x0c, 0x35, 0x00, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57, 0x00];
+        assert_eq!(run_code(&c, 99, &burn, 29_000_000), Ok(true), "more than 2^24 used");
+        assert_eq!(run_code(&c, 100, &burn, 29_000_000), Ok(false), "2^24 of regular gas");
+        // No EIP-7623 floor: 1,000 non-zero bytes cost 16 gas each.
+        let calldata = |timestamp: u64| {
+            let tx = TxEip1559 {
+                chain_id: 1143,
+                gas_limit: 100_000,
+                max_fee_per_gas: 100,
+                to: TxKind::Call(Address::repeat_byte(0x22)),
+                input: vec![1; 1_000].into(),
+                ..Default::default()
+            };
+            let mut evm = c.evm_with_env(parent(0), c.evm_env(&header_at(timestamp)).expect("env"));
+            let tx = eth(Signed::new_unchecked(tx, Signature::test_signature(), B256::ZERO));
+            evm.transact(&tx).expect("runs").detach().result.tx_gas_used()
+        };
+        assert_eq!(calldata(99), 37_000);
+        assert!(calldata(100) > 61_000, "Amsterdam's floor");
+        // SLOTNUM (EIP-7843).
+        assert_eq!(run_code(&c, 99, &[0x4b, 0x00], 100_000), Ok(false));
+        assert_eq!(run_code(&c, 100, &[0x4b, 0x00], 100_000), Ok(true));
     }
 
     /// The opcode keeps EIP-3860's cap on a native chain (gov5's

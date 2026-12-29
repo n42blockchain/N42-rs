@@ -15,6 +15,7 @@
 //! engine as an executed block; the engine's own `newPayload` then finds it
 //! in the tree, and executes it itself if anything here was refused.
 
+use n42_engine_types::frame_scan::TxGasRules;
 use std::sync::Arc;
 
 use alloy_primitives::{Address, B256};
@@ -789,6 +790,15 @@ fn spec_for_intrinsic_gas<ChainSpec: reth_chainspec::EthereumHardforks + reth_ch
     }
 }
 
+/// The rules a block stamped `timestamp` judges a transaction's gas by.
+fn tx_gas_rules<ChainSpec: reth_chainspec::EthereumHardforks + reth_chainspec::EthChainSpec>(
+    chain_spec: &ChainSpec,
+    timestamp: u64,
+) -> TxGasRules {
+    let profile1 = reth_chainspec::qmdb::is_profile1(chain_spec.genesis());
+    TxGasRules { spec: spec_for_intrinsic_gas(chain_spec, timestamp), profile1 }
+}
+
 /// The first thing wrong with a block, at the transaction it is wrong at.
 /// Sorting these by index picks the same transaction the serial loops this
 /// replaced would have stopped at.
@@ -852,7 +862,7 @@ fn check_includable<Provider>(
 where
     Provider: StateProviderFactory + Sync,
 {
-    check_includable_timed(provider, parent_hash, parent_output, block, chain_id, spec, &mut CheckTimes::default())
+    check_includable_timed(provider, parent_hash, parent_output, block, chain_id, spec.into(), &mut CheckTimes::default())
 }
 
 /// The header and the body by the consensus rules the engine would apply,
@@ -898,7 +908,7 @@ fn check_includable_timed<Provider>(
     parent_output: Option<ParentBundles<'_>>,
     block: &RecoveredBlock<Block>,
     chain_id: u64,
-    spec: evm2::SpecId,
+    spec: TxGasRules,
     times: &mut CheckTimes,
 ) -> Result<(), String>
 where
@@ -917,7 +927,7 @@ fn check_includable_laid_out<Provider>(
     parent_output: Option<ParentBundles<'_>>,
     block: &RecoveredBlock<Block>,
     chain_id: u64,
-    spec: evm2::SpecId,
+    spec: TxGasRules,
     layout: Option<&[(B256, usize, bool)]>,
     times: &mut CheckTimes,
 ) -> Result<(), String>
@@ -957,7 +967,7 @@ fn scan_by_frames(
     block: &RecoveredBlock<Block>,
     layout: &[(B256, usize, bool)],
     chain_id: u64,
-    spec: evm2::SpecId,
+    spec: TxGasRules,
     times: &mut CheckTimes,
 ) -> Vec<ChunkScan> {
     use rayon::prelude::*;
@@ -979,7 +989,7 @@ fn scan_by_frames(
             let summary = summary.as_deref().filter(|summary| {
                 *whole
                     && summary.len == *count
-                    && summary.usable(chain_id, spec, base_fee)
+                    && summary.usable(chain_id, spec.spec, base_fee)
                     && summary.runs.iter().all(|run| senders.get(start + run.offset as usize) == Some(&run.sender))
             });
             match summary {
@@ -1024,10 +1034,11 @@ fn scan_by_frames(
 fn scan_transactions(
     block: &RecoveredBlock<Block>,
     chain_id: u64,
-    spec: evm2::SpecId,
+    spec: impl Into<TxGasRules>,
 ) -> Vec<ChunkScan> {
     use rayon::prelude::*;
 
+    let spec = spec.into();
     let base_fee = u128::from(block.header().base_fee_per_gas.unwrap_or(0));
     let txs = &block.body().transactions;
     let senders = block.senders();
@@ -1055,7 +1066,7 @@ fn scan_range(
     base: usize,
     base_fee: u128,
     chain_id: u64,
-    spec: evm2::SpecId,
+    spec: TxGasRules,
 ) -> ChunkScan {
     use alloy_consensus::Transaction as _;
     let mut scan = ChunkScan { runs: Vec::with_capacity(txs.len() / 8 + 1), ..Default::default() };
@@ -1720,7 +1731,7 @@ fn timed_check<Provider>(
     parent_output: Option<ParentBundles<'_>>,
     block: &RecoveredBlock<Block>,
     chain_id: u64,
-    spec: evm2::SpecId,
+    spec: impl Into<TxGasRules>,
     times: &mut CheckTimes,
 ) -> Result<(u64, u64), String>
 where
@@ -1732,7 +1743,7 @@ where
     }
     let header_us = header_at.elapsed().as_micros() as u64;
     let include_at = std::time::Instant::now();
-    check_includable_timed(provider, parent_hash, parent_output, block, chain_id, spec, times)?;
+    check_includable_timed(provider, parent_hash, parent_output, block, chain_id, spec.into(), times)?;
     Ok((header_us, include_at.elapsed().as_micros() as u64))
 }
 
@@ -2316,7 +2327,7 @@ where
                 parent_state,
                 recovered,
                 chain_spec.chain().id(),
-                spec_for_intrinsic_gas(chain_spec, recovered.timestamp),
+                tx_gas_rules(chain_spec, recovered.timestamp),
                 &mut times,
             )?;
             // Set on the deferred path, where the vote is the check; zero before
@@ -2560,7 +2571,7 @@ where
             let parent_fields_wait_us = &parent_fields_wait_us;
             let owned_block = &owned_block;
             let chain_id = chain_spec.chain().id();
-            let spec = spec_for_intrinsic_gas(chain_spec, head.timestamp);
+            let spec = tx_gas_rules(chain_spec, head.timestamp);
             two_roads(
                 number,
                 roads_at,
@@ -4789,7 +4800,7 @@ mod tests {
                 None,
                 &case.block,
                 CHAIN_ID,
-                SpecId::OSAKA,
+                SpecId::OSAKA.into(),
                 Some(layout.as_slice()),
                 &mut times,
             );

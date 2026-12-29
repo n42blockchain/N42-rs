@@ -33,6 +33,39 @@ use n42_tx_types::N42TxEnvelope as TransactionSigned;
 /// other is scanned per transaction.
 pub const SUMMARY_SPEC: SpecId = SpecId::OSAKA;
 
+/// The rules a transaction's own gas is judged by: a spec's, or profile 1's
+/// before Amsterdam (Osaka with neither EIP-7825's cap nor EIP-7623's floor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxGasRules {
+    /// The spec the block executes under.
+    pub spec: SpecId,
+    /// Whether the chain is a profile-1 one.
+    pub profile1: bool,
+}
+
+impl From<SpecId> for TxGasRules {
+    fn from(spec: SpecId) -> Self {
+        Self { spec, profile1: false }
+    }
+}
+
+impl TxGasRules {
+    /// Changes `version`, the spec's own, to these rules.
+    pub fn apply(self, version: &mut evm2::Version) {
+        if self.profile1 && self.spec == SpecId::OSAKA {
+            version.tx_gas_limit_cap = u64::MAX;
+            version.features.remove(evm2::EvmFeatures::EIP7623);
+        }
+    }
+
+    /// The EVM version with these rules.
+    pub fn version(self) -> evm2::Version {
+        let mut version = evm2::Version::new(self.spec);
+        self.apply(&mut version);
+        version
+    }
+}
+
 /// How many summaries are kept; the oldest leave first. Twice the queue's
 /// frame index bound: a frame is read once, by the block that carries it.
 const MAX_SUMMARIES: usize = 32_768;
@@ -88,7 +121,7 @@ pub fn intrinsic_gas_shortfall(tx: &TransactionSigned, spec: SpecId) -> Option<u
 /// the value and on whether the transaction calls its own sender (12,000 for
 /// a self-transfer, +3,000 for another recipient, +6,000 with value); without
 /// the sender a call is priced as one to another account.
-pub fn intrinsic_gas_shortfall_from(tx: &TransactionSigned, sender: Option<Address>, spec: SpecId) -> Option<u64> {
+pub fn intrinsic_gas_shortfall_from(tx: &TransactionSigned, sender: Option<Address>, rules: impl Into<TxGasRules>) -> Option<u64> {
     use alloy_consensus::Transaction as _;
 
     let (al_accounts, al_storages) = tx
@@ -99,7 +132,7 @@ pub fn intrinsic_gas_shortfall_from(tx: &TransactionSigned, sender: Option<Addre
     // handlers validate with), plus EIP-7702's per-authorization charge as
     // reth's `EvmTransactionValidationGasRules` adds it. evm2 charges no state
     // gas at the intrinsic phase (EIP-2780 moved it to the runtime phase).
-    let version = evm2::Version::new(spec);
+    let version = rules.into().version();
     // Without the sender a call is priced as one to another account.
     let caller = sender.unwrap_or_else(|| match tx.kind().to() {
         Some(to) if to.is_zero() => Address::with_last_byte(1),

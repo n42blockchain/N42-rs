@@ -219,7 +219,8 @@ where
         Commands::Init(command) => runner.run_blocking_until_ctrl_c(command.execute::<N>(rt)),
         Commands::InitState(command) => runner.run_blocking_until_ctrl_c(command.execute::<N>(rt)),
         Commands::Import(command) => {
-            runner.run_blocking_until_ctrl_c(command.execute::<N, _>(components, rt))
+            // Waits for the runtime: the body downloader's task holds the database.
+            runner.run_blocking_command_until_exit(|_| command.execute::<N, _>(components, rt))
         }
         Commands::ImportEra(command) => runner.run_blocking_until_ctrl_c(command.execute::<N>(rt)),
         Commands::ExportEra(command) => runner.run_blocking_until_ctrl_c(command.execute::<N>(rt)),

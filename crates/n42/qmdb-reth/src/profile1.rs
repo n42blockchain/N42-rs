@@ -73,8 +73,8 @@ pub const CONFIG_KEYS: &[&str] = &[
 ];
 
 /// The Ethereum fork fields a profile-1 genesis must carry, each `0`: they
-/// name the EVM rule set and nothing else (P2, A4). `amsterdamTime` is
-/// mandatory too and may be any time.
+/// name the EVM rule set and nothing else (P2, A4). The fork times are
+/// mandatory too: [`EQUAL_FORK_TIMES`] and `amsterdamTime`.
 pub const ZERO_FORK_FIELDS: &[&str] = &[
     "homesteadBlock",
     "eip150Block",
@@ -87,11 +87,11 @@ pub const ZERO_FORK_FIELDS: &[&str] = &[
     "berlinBlock",
     "londonBlock",
     "mergeNetsplitBlock",
-    "shanghaiTime",
-    "cancunTime",
-    "pragueTime",
-    "osakaTime",
 ];
+
+/// The fork times a profile-1 genesis must carry, all four equal and no later
+/// than `amsterdamTime`: `reth_chainspec::qmdb::first_execution_time`.
+pub const EQUAL_FORK_TIMES: &[&str] = &["shanghaiTime", "cancunTime", "pragueTime", "osakaTime"];
 
 /// Every key `config.hotstuff` carries on profile 1; all are mandatory
 /// (section 5 with AM12, AM16, AM22).
@@ -380,7 +380,17 @@ pub fn profile1(genesis: &Genesis) -> Result<Option<Profile1Config>, Profile1Err
             return Err(invalid(format!("config.{field}"), format!("must be 0, found {value}")));
         }
     }
-    u64_field(config, "config", "amsterdamTime")?;
+    let amsterdam = u64_field(config, "config", "amsterdamTime")?;
+    let first = u64_field(config, "config", EQUAL_FORK_TIMES[0])?;
+    for field in EQUAL_FORK_TIMES {
+        let value = u64_field(config, "config", field)?;
+        if value != first || value > amsterdam {
+            return Err(invalid(
+                format!("config.{field}"),
+                format!("must equal the other three of {EQUAL_FORK_TIMES:?} and be at most amsterdamTime {amsterdam}, found {value}"),
+            ));
+        }
+    }
     match genesis.config.terminal_total_difficulty {
         None => return Err(Profile1Error::Missing("config.terminalTotalDifficulty".into())),
         Some(ttd) if !ttd.is_zero() => {
@@ -1181,6 +1191,44 @@ mod tests {
         }
     }
 
+    /// The four fork times before Amsterdam are one number, at most
+    /// `amsterdamTime`; it is in the digest and moves no fork of the spec.
+    #[test]
+    fn the_four_fork_times_are_one_and_move_no_form() {
+        use reth_chainspec::EthereumHardforks as _;
+        let raw = std::fs::read_to_string(draft_path()).expect("the draft");
+        let with = |times: [Value; 4], amsterdam: u64| -> Result<Genesis, String> {
+            let mut json: Value = serde_json::from_str(&raw).expect("json");
+            for (field, time) in EQUAL_FORK_TIMES.iter().zip(times) {
+                json["config"][*field] = time;
+            }
+            json["config"]["amsterdamTime"] = amsterdam.into();
+            let genesis: Genesis = serde_json::from_value(json).map_err(|err| err.to_string())?;
+            profile1(&genesis).map_err(|err| err.to_string())?.expect("a profile-1 genesis");
+            Ok(genesis)
+        };
+        let all = |time: u64| std::array::from_fn(|_| time.into());
+        let digest = |g: &Genesis| crate::profile1_digest::genesis_config_digest(g).expect("a digest").0;
+        let (zero, later) = (with(all(0), 200).expect("0"), with(all(100), 200).expect("a time"));
+        assert_ne!(digest(&zero), digest(&later));
+        assert!(with(all(200), 200).is_ok());
+        assert!(with(all(201), 200).is_err(), "after Amsterdam");
+        for one in 0..4 {
+            for other in [Value::from(99), Value::Null, "soon".into(), (-1).into(), serde_json::json!(1.5)] {
+                let mut times: [Value; 4] = all(100);
+                times[one] = other.clone();
+                assert!(with(times, 200).is_err(), "{one} {other}");
+            }
+        }
+        assert_eq!([&zero, &later].map(qmdb::first_execution_time), [0, 100]);
+        assert!(qmdb::check_execution_time(&later, 99).is_err());
+        assert!(qmdb::check_execution_time(&later, 100).is_ok());
+        let [zero, later] = [zero, later].map(reth_chainspec::ChainSpec::from);
+        assert!(later.is_osaka_active_at_timestamp(0));
+        assert_eq!(later.genesis_header(), zero.genesis_header());
+        assert_eq!(later.hardforks, zero.hardforks);
+    }
+
     /// Profile 1 always signs H2-v4 (A14): its genesis does not carry
     /// `interopV4`, and one that does is refused when it is parsed, whatever
     /// the value and in either place. `h2_validator` parses it before it
@@ -1278,7 +1326,7 @@ mod tests {
             ("refused_max_timeout_below_base", "config.hotstuff.maxTimeoutMs 1000 is below baseTimeoutMs 24000"),
             ("refused_depth_not_implemented", "deferredExecutionDepth must be 1 or 2, found 3"),
             ("refused_gas_limit_mismatch", "differs from the genesis header's gasLimit 480000000"),
-            ("refused_nonzero_fork", "config.cancunTime must be 0, found 5"),
+            ("refused_nonzero_fork", "config.cancunTime must equal the other three"),
             ("refused_extra_data", "extraData must be the 32-byte configDigest"),
             ("refused_three_validators", "lists 3 validators"),
             ("refused_reward_not_whole_gwei", "1000000000000000001 wei is not a whole number of gwei"),

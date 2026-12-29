@@ -246,6 +246,23 @@ pub fn glamsterdam_execution_time(genesis: &Genesis) -> Option<u64> {
     is_n42_native(genesis).then(|| glamsterdam_time(genesis)).flatten()
 }
 
+/// The first timestamp a block may have here on a profile-1 chain: the time its
+/// genesis gives Shanghai, Cancun, Prague and Osaka alike. It moves no fork of
+/// the chain spec, which decide the form of headers and bodies; blocks before
+/// it belong to a history that other rules made. 0 on any other chain.
+pub fn first_execution_time(genesis: &Genesis) -> u64 {
+    genesis.config.osaka_time.filter(|_| is_profile1(genesis)).unwrap_or(0)
+}
+
+/// Refuses a block with `timestamp` before [`first_execution_time`].
+pub fn check_execution_time(genesis: &Genesis, timestamp: u64) -> Result<(), String> {
+    let first = first_execution_time(genesis);
+    if timestamp < first {
+        return Err(format!("block time {timestamp} is before osakaTime {first}: this program runs no block of that time"));
+    }
+    Ok(())
+}
+
 /// gov5's `mobileAnchorTime`, if the genesis declares one.
 pub fn mobile_anchor_time(genesis: &Genesis) -> Option<u64> {
     // Profile 1: MobileAnchor from block 0 (standard A20).

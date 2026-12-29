@@ -982,14 +982,18 @@ impl From<Genesis> for ChainSpec {
             .collect::<Vec<_>>();
 
         // Time-based hardforks
+        // N42: a profile-1 chain has one header and body form from block 0; the
+        // time its genesis gives these four is `qmdb::first_execution_time`.
+        let profile1 = crate::qmdb::is_profile1(&genesis);
+        let held = |time: Option<u64>| time.map(|at| if profile1 { 0 } else { at });
         let time_hardfork_opts = [
             (
                 EthereumHardfork::Shanghai.boxed(),
-                genesis.config.shanghai_time,
+                held(genesis.config.shanghai_time),
             ),
-            (EthereumHardfork::Cancun.boxed(), genesis.config.cancun_time),
-            (EthereumHardfork::Prague.boxed(), genesis.config.prague_time),
-            (EthereumHardfork::Osaka.boxed(), genesis.config.osaka_time),
+            (EthereumHardfork::Cancun.boxed(), held(genesis.config.cancun_time)),
+            (EthereumHardfork::Prague.boxed(), held(genesis.config.prague_time)),
+            (EthereumHardfork::Osaka.boxed(), held(genesis.config.osaka_time)),
             (EthereumHardfork::Bpo1.boxed(), genesis.config.bpo1_time),
             (EthereumHardfork::Bpo2.boxed(), genesis.config.bpo2_time),
             (EthereumHardfork::Bpo3.boxed(), genesis.config.bpo3_time),
@@ -1001,7 +1005,7 @@ impl From<Genesis> for ChainSpec {
             // every native chain that runs Glamsterdam today.
             (
                 EthereumHardfork::Amsterdam.boxed(),
-                genesis.config.amsterdam_time.filter(|_| !crate::qmdb::is_profile1(&genesis)),
+                genesis.config.amsterdam_time.filter(|_| !profile1),
             ),
             (EthereumHardfork::Bogota.boxed(), genesis.config.bogota_time),
         ];

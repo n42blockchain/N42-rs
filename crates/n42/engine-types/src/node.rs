@@ -23,7 +23,7 @@ use n42_tx_types::{N42Primitives, N42TxEnvelope};
 use reth_ethereum_engine_primitives::EthPayloadAttributes;
 use reth_evm::{ConfigureEvm, NextBlockEnvAttributes};
 use reth_network::{NetworkHandle, PeersInfo};
-use reth_node_api::{FullNodeComponents, NodeAddOns, NodePrimitives, PrimitivesTy, TxTy};
+use reth_node_api::{FullNodeComponents, NodeAddOns, PrimitivesTy, TxTy};
 use reth_node_builder::{
     components::{
         ComponentsBuilder, ExecutorBuilder,
@@ -354,18 +354,14 @@ pub struct EthereumPoolBuilder {
     // TODO add options for txpool args
 }
 
-impl<Types, Node, Evm> PoolBuilder<Node, Evm> for EthereumPoolBuilder
+impl<Types, Node> PoolBuilder<Node, N42EvmConfig<N42ChainSpec>> for EthereumPoolBuilder
 where
-    Types: NodeTypes<
-        ChainSpec: EthereumHardforks,
-        Primitives: NodePrimitives<SignedTx = N42TxEnvelope>,
-    >,
+    Types: NodeTypes<ChainSpec = N42ChainSpec, Primitives = N42Primitives>,
     Node: FullNodeTypes<Types = Types>,
-    Evm: ConfigureEvm<Primitives = reth_node_api::PrimitivesTy<Types>> + Clone + 'static,
 {
-    type Pool = N42TransactionPool<Node::Provider, DiskFileBlobStore, Evm>;
+    type Pool = N42TransactionPool<Node::Provider, DiskFileBlobStore, N42EvmConfig<N42ChainSpec>>;
 
-    async fn build_pool(self, ctx: &BuilderContext<Node>, evm_config: Evm) -> eyre::Result<Self::Pool> {
+    async fn build_pool(self, ctx: &BuilderContext<Node>, evm_config: N42EvmConfig<N42ChainSpec>) -> eyre::Result<Self::Pool> {
         let data_dir = ctx.config().datadir();
         let pool_config = ctx.pool_config();
 
@@ -409,6 +405,11 @@ where
         n42_tx_types::set_n42_native(native);
         let profile1 = reth_chainspec::qmdb::is_profile1(ctx.chain_spec().genesis());
         n42_tx_types::p1_admission::set_profile1(profile1);
+        // Profile 1's pool judges by the next block, one interval past the head.
+        let evm_config = match n42_qmdb_reth::profile1::profile1(ctx.chain_spec().genesis())? {
+            Some(config) => evm_config.ahead_by(config.block_interval_ms.div_ceil(1_000)),
+            None => evm_config,
+        };
         let mut validator = TransactionValidationTaskExecutor::eth_builder(ctx.provider().clone(), evm_config);
         if alt_sig {
             validator = validator.with_custom_tx_type(n42_tx_types::ALT_SIG_TX_TYPE_ID);

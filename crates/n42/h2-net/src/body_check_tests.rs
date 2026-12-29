@@ -596,22 +596,21 @@ async fn answers_take_none_of_a_peers_places_for_blocks() {
 #[tokio::test]
 async fn a_peers_first_block_is_taken_past_the_bytes_all_share() {
     let mut checks = BodyChecks::new(Arc::new(rules()), PROFILE).with_window(window(0, 5));
-    let room = checks.room;
-    let large = Bytes::from(vec![0u8; room.all.div_ceil(3)]);
-    for part in [large.len(), large.len(), room.all - 2 * large.len()] {
-        assert!(checks.take(PeerId::random(), push(), large.slice(..part)).is_ok());
+    let large = Bytes::from(vec![0u8; LEAST_ROOM.all / 3]);
+    for _ in 0..3 {
+        assert!(checks.take(PeerId::random(), push(), large.clone()).is_ok());
     }
-    assert_eq!(checks.bytes, room.all);
+    assert_eq!(checks.bytes, LEAST_ROOM.all);
     let leader = PeerId::random();
-    assert!(checks.take(leader, push(), large.slice(..room.first + 1)).is_err());
+    assert!(checks.take(leader, push(), large.slice(..LEAST_ROOM.first + 1)).is_err());
     let rlp = of_view(5).1;
     let data = gossiped(&rlp);
     assert!(checks.take(leader, topic(1), data.clone()).is_ok());
-    assert_eq!(checks.bytes, room.all + data.len() + rlp.len());
+    assert_eq!(checks.bytes, LEAST_ROOM.all + data.len() + rlp.len());
     assert!(checks.take(leader, push(), rlp).is_err(), "its second");
 }
 
-/// At 15M gas the room is the least there is; at 480M a peer's largest block,
+/// At 30M gas the room is the least there is; at 480M a peer's largest block,
 /// by the topic too, is taken with two others at their bound, and three pushes
 /// of 26 MB of one leader wait side by side.
 #[tokio::test]
@@ -621,15 +620,15 @@ async fn the_room_for_bodies_grows_with_the_chains_gas_limit() {
         BodyChecks::new(Arc::new(rules), PROFILE).with_window(window(0, 5))
     };
     let least = Room { all: 192 << 20, peer: 128 << 20, first: 8 << 20 };
-    assert_eq!(of(15_000_000).room, least);
-    for gas_limit in [30_000_000, 60_000_000, 480_000_000, 1_000_000_000] {
+    assert_eq!(of(30_000_000).room, least);
+    for gas_limit in [60_000_000, 480_000_000, 1_000_000_000] {
         let Room { all, peer, first } = of(gas_limit).room;
         assert!(first > least.first && peer >= least.peer.max(2 * first) && all > 2 * peer, "{gas_limit}");
     }
 
     let mut checks = of(480_000_000);
     let room = checks.room;
-    assert_eq!(room.first, 2 * (64 << 20));
+    assert_eq!(room.first, 2 * 48_131_072);
     let half = Bytes::from(vec![0u8; room.peer / 2]);
     for peer in [PeerId::random(), PeerId::random()] {
         for _ in 0..2 {
@@ -641,7 +640,7 @@ async fn the_room_for_bodies_grows_with_the_chains_gas_limit() {
     for n in 0..3 {
         assert!(checks.take(leader, push(), half.slice(..26_000_000)).is_ok(), "{n}");
     }
-    assert!(checks.take(PeerId::random(), push(), half.slice(..64 << 20)).is_ok(), "another's first");
+    assert!(checks.take(PeerId::random(), push(), half.slice(..48_131_072)).is_ok(), "another's first");
 }
 
 /// One peer's bodies have a bound in bytes below what all share.

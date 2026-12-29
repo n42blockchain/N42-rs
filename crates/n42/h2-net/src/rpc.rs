@@ -2218,21 +2218,25 @@ mod read_bound_tests {
     fn the_read_bounds_at_30m_gas_are_the_least() {
         let bounds = |gas| ReadBounds::bodies(crate::config::largest_body(gas, MAX_BLOCK_CHUNK));
         let least = ReadBounds { all: 128 << 20, peer: 64 << 20, first: 8 << 20 };
-        for gas in [0, 4_700_000, 30_000_000, 33_000_000] {
+        for gas in [0, 4_700_000, 30_000_000, 60_000_000, 82_000_000] {
             assert_eq!(bounds(gas), least, "{gas}");
         }
-        for gas in [34_000_000, 83_000_000, 150_000_000, 480_000_000] {
+        for gas in [83_000_000, 150_000_000, 480_000_000, 1_000_000_000] {
             let ReadBounds { all, peer, first } = bounds(gas);
             assert!(first > least.first && peer >= least.peer.max(4 * first) && all > 2 * peer, "{gas}");
         }
     }
 
-    /// A full block of zero calldata at 4 gas a byte is no longer than the
-    /// largest body, and at any limit none is longer than what is read at all.
+    /// At 480M gas the largest body there can be (47,933,690 bytes were
+    /// measured, of zero calldata) is no longer than a first one, and at any
+    /// limit none is longer than what is read at all.
     #[test]
     fn the_largest_body_covers_a_full_block() {
-        assert_eq!(crate::config::largest_body(30_000_000, MAX_BLOCK_CHUNK), 7_631_072);
-        assert_eq!(crate::config::largest_body(480_000_000, MAX_BLOCK_CHUNK), MAX_BLOCK_CHUNK as usize);
+        assert_eq!(crate::config::largest_body(30_000_000, MAX_BLOCK_CHUNK), 3_131_072);
+        let largest = crate::config::largest_body(480_000_000, MAX_BLOCK_CHUNK);
+        assert_eq!(largest, 48_131_072);
+        assert!(47_933_690 <= largest);
+        assert_eq!(crate::config::largest_body(3_400_000_000, MAX_BLOCK_CHUNK), MAX_BLOCK_CHUNK as usize);
         assert_eq!(crate::config::largest_body(u64::MAX, 1 << 20), 1 << 20);
     }
 

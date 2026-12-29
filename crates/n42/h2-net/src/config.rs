@@ -109,8 +109,10 @@ pub fn max_block_chunk() -> u64 {
 }
 
 /// What a byte of a block's transactions costs at the least: a zero byte of
-/// calldata without EIP-7623's floor.
-const GAS_PER_BYTE: u64 = 4;
+/// calldata since EIP-7623. Before it one cost 4; at the gas limits of the
+/// chains that ran that way such a block is shorter than the least figure that
+/// is derived from [`largest_body`].
+const GAS_PER_BYTE: u64 = 10;
 /// What a body has beside its transactions, at the most: the header, 1,024
 /// rewards of 56 bytes, the lists' own headers.
 const BESIDE_TRANSACTIONS: u64 = 128 << 10;

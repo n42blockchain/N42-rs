@@ -3439,7 +3439,7 @@ mod tests {
     async fn bodies_are_read_within_the_bounds_of_the_chains_gas_limit() {
         use super::*;
         let identity = H2V4ChainIdentity { chain_id: 1143, genesis_hash: B256::repeat_byte(7) };
-        for (gas_limit, largest) in [(None, 0), (Some(30_000_000), 7_631_072), (Some(480_000_000), 64 << 20)] {
+        for (gas_limit, largest) in [(None, 0), (Some(30_000_000), 3_131_072), (Some(480_000_000), 48_131_072)] {
             let mut config = TransportConfig::new(identity);
             config.block_gas_limit = gas_limit;
             let core = TransportCore::with_keypair(config, Keypair::generate_ed25519()).expect("a transport");
@@ -3484,7 +3484,7 @@ mod tests {
             crate::validate::Profile1Gossip::new(4, crate::block_gossip::HeaderProfile::Gov5H2).with_header_rules(rules);
         let mut config = TransportConfig::new(identity).with_profile1(profile1);
         config.block_gas_limit = Some(30_000_000);
-        assert_eq!(config.body_reads(), crate::rpc::ReadBounds::bodies(64 << 20));
+        assert_eq!(config.body_reads(), crate::rpc::ReadBounds::bodies(48_131_072));
     }
 
     /// A block whose message gossipsub has forgotten did not go on: it is

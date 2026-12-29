@@ -4369,11 +4369,24 @@ impl<T: PoolTransaction> TxQueue<T> {
     /// says which (sender, nonce) it does) go back to the lanes. Returns how
     /// many went back. Heights the chain has passed are dropped too.
     pub fn settle_own_block(&self, number: u64, hash: B256, carried: impl Fn(&Address, u64) -> bool) -> usize {
+        // The settled block, 300,000 `Arc`s, is freed here: after the lock.
+        self.settle_own_block_taking(number, hash, carried).0
+    }
+
+    /// [`Self::settle_own_block`], handing back the settled block's
+    /// transactions for the caller to free without the lock.
+    fn settle_own_block_taking(
+        &self,
+        number: u64,
+        hash: B256,
+        carried: impl Fn(&Address, u64) -> bool,
+    ) -> (usize, Vec<Arc<ValidPoolTransaction<T>>>) {
+        let mut settled = Vec::new();
         // Quiet: only a give-back below moves the lanes, and raises the
         // generation itself.
         let mut inner = self.lock_inner_quiet();
         if inner.held.is_empty() {
-            return 0;
+            return (0, settled);
         }
         let mut back = Vec::new();
         let mut kept = VecDeque::with_capacity(inner.held.len());
@@ -4388,8 +4401,10 @@ impl<T: PoolTransaction> TxQueue<T> {
                 // the pruner should have settled it at its own height, so
                 // this is a hole and not housekeeping.
                 behind.push((held_number, transactions));
+            } else {
+                // The same hash at this height: settled, and mined.
+                settled = transactions;
             }
-            // The same hash at this height: settled, and mined.
         }
         inner.held = kept;
         for (held_number, gone) in behind {
@@ -4405,7 +4420,7 @@ impl<T: PoolTransaction> TxQueue<T> {
             );
         }
         if back.is_empty() {
-            return 0;
+            return (0, settled);
         }
         inner.lanes_gen = inner.lanes_gen.wrapping_add(1);
         // Through the reverted door, which lowers the senders' watermarks
@@ -4424,7 +4439,7 @@ impl<T: PoolTransaction> TxQueue<T> {
         // committed block runs immediately after this and re-raises each
         // watermark from what the chain actually mined, so lowering it here
         // cannot re-admit anything the chain holds.
-        inner.give_back_unmined(back).offered
+        (inner.give_back_unmined(back).offered, settled)
     }
 
     /// A build is starting at height `number`: every own block held at that
@@ -9775,7 +9790,11 @@ mod tests {
         let dropped = queue.remove_mined_batch_collecting([(Address::repeat_byte(3), 0), (Address::repeat_byte(1), 3), (Address::repeat_byte(2), 0)]);
         assert_eq!(dropped.len(), taken.len());
         queue.hold_own_block(11, B256::repeat_byte(0xC), dropped);
-        assert_eq!(queue.settle_own_block(11, B256::repeat_byte(0xC), |_, _| false), 0);
+        // Its transactions come out whole, and the lock is free before they are.
+        let (back, settled) = queue.settle_own_block_taking(11, B256::repeat_byte(0xC), |_, _| false);
+        assert_eq!((back, settled.len()), (0, taken.len()));
+        assert!(queue.inner.try_lock().is_some(), "the lock is free while the settled block is still alive");
+        drop(settled);
         assert_eq!(queue.settle_own_block(12, B256::repeat_byte(0xD), |_, _| false), 0);
         assert!(queue.is_empty());
     }

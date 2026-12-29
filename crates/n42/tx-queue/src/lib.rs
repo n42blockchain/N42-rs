@@ -2287,8 +2287,6 @@ impl<T: PoolTransaction> HashIndex<T> {
     /// [`Self::insert`] for a whole frame: one hold of each shard the frame
     /// has hashes in, instead of one a transaction. What a shard holds
     /// afterwards, and in which order, is what single inserts leave.
-    // Measured only, so far: no caller outside the tests.
-    #[cfg(test)]
     fn insert_all(&self, transactions: &[Arc<ValidPoolTransaction<T>>]) {
         // Which shard each transaction goes to, sorted by counting, so a
         // shard's keep their order.
@@ -3187,9 +3185,7 @@ impl<T: PoolTransaction> TxQueue<T> {
         let ready = match (&frame, &txs) {
             (Some(frame), Some(txs)) if self.road.mode() == RoadMode::On && record_matches(frame, Some(txs)) => {
                 if let Some(index) = self.by_hash.as_ref() {
-                    for valid in txs.iter() {
-                        index.insert(valid);
-                    }
+                    index.insert_all(txs);
                 }
                 Some(ReadyFrame {
                     senders: road::SenderRuns::of(&frame.members),

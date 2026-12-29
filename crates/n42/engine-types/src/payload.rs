@@ -4242,7 +4242,7 @@ where
         // (none runs on profile 1; the whole-block check below is the
         // backstop and excludes an offender from the next build).
         for tx in &builder.transactions {
-            match rules.screen(tx.inner(), tx.signer(), chain_spec.chain().id(), || Ok::<_, std::convert::Infallible>(false)) {
+            match rules.screen(tx.inner(), tx.signer(), chain_spec.chain().id(), glamsterdam_execution, || Ok::<_, std::convert::Infallible>(false)) {
                 Ok(None) => {}
                 Ok(Some(check)) => {
                     warn!(target: "payload_builder", tx = ?tx.hash(), check, "profile 1: a transaction taken before the serial loop fails the includability screen; excluded from later builds");
@@ -4426,7 +4426,7 @@ where
         // a sender), screened before the transaction is taken.
         if let Some(rules) = p1_builder.as_mut() {
             let sender = pool_tx.sender();
-            let screened = rules.screen(tx.inner(), sender, chain_spec.chain().id(), || {
+            let screened = rules.screen(tx.inner(), sender, chain_spec.chain().id(), glamsterdam_execution, || {
                 let parent = parent_state_ref()
                     .map_err(|err| std::io::Error::other(format!("account {sender}: {err}")))
                     .and_then(|provider| {
@@ -4441,6 +4441,10 @@ where
                 Ok(None) => {}
                 Ok(Some(check)) => {
                     trace!(target: "payload_builder", tx = ?tx.hash(), check, "profile 1: skipping a transaction the includability rule refuses");
+                    // Admitted before Amsterdam, never includable from it on.
+                    if glamsterdam_execution && matches!(check, "intrinsic_gas" | "floor_gas" | "execution_gas_cap") {
+                        let _ = pool.remove_transactions(vec![*tx.hash()]);
+                    }
                     refuse!(
                         &pool_tx,
                         InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported)
@@ -4740,11 +4744,7 @@ where
     // (every sender's original state in the bundle).
     if p1_rules {
         let header = block.header();
-        let ctx = crate::p1_includability::BlockContext {
-            chain_id: chain_spec.chain().id(),
-            base_fee: header.base_fee_per_gas.unwrap_or_default(),
-            gas_limit: header.gas_limit,
-        };
+        let ctx = crate::p1_includability::BlockContext::of(&*chain_spec, header);
         if let Err(refusal) =
             crate::p1_includability::check_executed(ctx, &block.body().transactions, block.senders(), &execution_state)
         {
@@ -6427,6 +6427,56 @@ mod includability_tests {
         assert_eq!(ours.result.receipts, stock.result.receipts, "receipts");
         assert_eq!(ours.result.gas_used, stock.result.gas_used, "gas used");
         assert_eq!(ours.state.state, stock.state.state, "state");
+    }
+
+    /// The builder judges by the time of the block it builds: calldata paid at
+    /// its intrinsic gas goes into a block before `amsterdamTime`; in the first
+    /// one from it on the transaction is left out and the rest go in.
+    #[tokio::test]
+    async fn profile1_leaves_out_at_amsterdam_what_it_makes_invalid() {
+        use crate::p1_admission::tests::{key, test_pool_over, AdmitAll};
+        use alloy_consensus::SignableTransaction as _;
+        use alloy_signer::SignerSync as _;
+        use reth_transaction_pool::TransactionPool as _;
+
+        let (data, plain) = (key(0x63), key(0x64));
+        let signed = |from: &alloy_signer_local::PrivateKeySigner, gas_limit: u64, input: Vec<u8>| {
+            let tx = TxEip1559 {
+                chain_id: 1,
+                gas_limit,
+                max_fee_per_gas: 10_000_000_000,
+                max_priority_fee_per_gas: 1_000_000_000,
+                to: TxKind::Call(address(701)),
+                input: input.into(),
+                ..Default::default()
+            };
+            let signature = from.sign_hash_sync(&tx.signature_hash()).expect("signs");
+            let tx = n42_tx_types::N42TxEnvelope::Eth(alloy_consensus::TxEnvelope::from(tx.into_signed(signature)).into());
+            let len = alloy_eips::eip2718::Encodable2718::encode_2718_len(&tx);
+            crate::N42PooledTransaction::new(Recovered::new_unchecked(tx, from.address()), len)
+        };
+        let (floor, transfer) = (signed(&data, 37_000, vec![1; 1_000]), signed(&plain, 21_000, Vec::new()));
+        let accounts = [(data.address(), 0, RICH), (plain.address(), 0, RICH)];
+        for (at, want) in [
+            (TIMESTAMP + 1, vec![*floor.hash(), *transfer.hash()]),
+            (TIMESTAMP, vec![*transfer.hash()]),
+            (TIMESTAMP - 1, vec![*transfer.hash()]),
+        ] {
+            let mut genesis = alloy_genesis::Genesis::default();
+            genesis.config.extra_fields.insert(reth_chainspec::qmdb::N42_PROFILE_KEY.to_owned(), serde_json::json!(1));
+            genesis.config.amsterdam_time = Some(at);
+            let spec = Arc::new(ChainSpecBuilder::mainnet().genesis(genesis).osaka_activated().build());
+            let pool = test_pool_over(AdmitAll::default(), true);
+            for tx in [&floor, &transfer] {
+                pool.add_transaction(TransactionOrigin::External, tx.clone()).await.expect("admitted");
+            }
+            let block = build_from_with(spec, chain(false), Some(1_000_000_001), Some(B256::ZERO), &accounts, pool.best_transactions());
+            let mut mined: Vec<B256> = block.body().transactions.iter().map(|tx| *tx.tx_hash()).collect();
+            let mut want = want;
+            mined.sort();
+            want.sort();
+            assert_eq!(mined, want, "amsterdamTime {at}, block time {TIMESTAMP}");
+        }
     }
 
     /// Profile 1, the cross-transaction half of stage 3 (coordinator ruling

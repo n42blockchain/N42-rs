@@ -260,6 +260,7 @@ fn rs_verdict(vector: &Value, chain: &Value) -> Option<&'static str> {
         alloy_rlp::Decodable::decode(&mut hex_bytes(&header["rlp"]).as_ref()).expect("the header's RLP");
     let ctx = n42_engine_types::p1_includability::BlockContext {
         chain_id,
+        amsterdam: true,
         base_fee: header.base_fee_per_gas.unwrap_or_default(),
         gas_limit: header.gas_limit,
     };

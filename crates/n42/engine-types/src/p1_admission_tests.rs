@@ -174,7 +174,7 @@ fn the_builder_screen_and_the_pool_agree() {
     ];
     for (tx, sender) in cases {
         let mut rules = crate::p1_includability::BuilderRules::default();
-        let screened = rules.screen(&tx, sender, CHAIN, || Ok::<_, std::convert::Infallible>(false)).expect("infallible");
+        let screened = rules.screen(&tx, sender, CHAIN, true, || Ok::<_, std::convert::Infallible>(false)).expect("infallible");
         assert_eq!(screened == Some("authority_is_sender"), p1_admission::self_sponsored(&tx, sender));
     }
 }

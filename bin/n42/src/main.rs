@@ -589,7 +589,7 @@ fn main() {
                             // the engine executes, for the validator's Round-1
                             // gate (`n42Engine_includability`); before the
                             // engine launches.
-                            if !n42_engine_types::p1_includability::install_observer(chain_spec.chain().id()) {
+                            if !n42_engine_types::p1_includability::install_observer(chain_spec.clone()) {
                                 return Err(eyre::eyre!("the engine's executed-block observer was already installed"));
                             }
                             let stored = node
@@ -1019,7 +1019,7 @@ fn main() {
                         let chain_spec = ctx.provider().chain_spec();
                         reth_chainspec::qmdb::is_profile1(chain_spec.genesis()).then(|| {
                             let provider = ctx.provider().clone();
-                            let chain_id = chain_spec.chain().id();
+                            let chain_spec = chain_spec.clone();
                             let compute: n42::engine_ext::IncludabilityOnDemand = std::sync::Arc::new(move |hash| {
                                 use n42_engine_types::p1_includability as p1;
                                 let state = std::cell::RefCell::new(None);
@@ -1041,12 +1041,7 @@ fn main() {
                                         )
                                         .map_err(|err| err.to_string())?;
                                         *state.borrow_mut() = Some(parent);
-                                        let header = block.header();
-                                        let ctx = p1::BlockContext {
-                                            chain_id,
-                                            base_fee: header.base_fee_per_gas.unwrap_or_default(),
-                                            gas_limit: header.gas_limit,
-                                        };
+                                        let ctx = p1::BlockContext::of(&chain_spec, block.header());
                                         let senders = block.senders().to_vec();
                                         Ok(Some((ctx, block.body().transactions.clone(), senders)))
                                     },

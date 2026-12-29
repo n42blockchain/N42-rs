@@ -166,6 +166,7 @@ fn execute() -> Run {
     }
     let ctx = BlockContext {
         chain_id: 1144,
+        amsterdam: true,
         base_fee: u64_of(&header["baseFeePerGas"]),
         gas_limit: u64_of(&header["gasLimit"]),
     };

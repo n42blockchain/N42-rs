@@ -25,7 +25,8 @@ use n42_tx_types::N42TxEnvelope;
 const ALT_SIG_TX_TYPE: u8 = 0x50;
 
 /// EIP-8037's regular-gas cap, which binds the intrinsic and floor gas on
-/// Profile 1 (`execution_gas_cap`).
+/// Profile 1 from Amsterdam on (`execution_gas_cap`); before it only the
+/// block's gas limit bounds a transaction.
 pub const EXECUTION_GAS_CAP: u64 = 1 << 24;
 
 /// What the check reads of a sender in the parent's post-state. An absent
@@ -71,15 +72,38 @@ fn refuse(check: &'static str, index: Option<usize>, detail: impl Into<String>) 
 pub struct BlockContext {
     /// The chain's id.
     pub chain_id: u64,
+    /// Whether the block executes under Amsterdam, else under Osaka.
+    pub amsterdam: bool,
     /// The header's base fee.
     pub base_fee: u64,
     /// The header's gas limit.
     pub gas_limit: u64,
 }
 
+impl BlockContext {
+    /// The context of the block with `header` on `chain_spec`'s chain.
+    pub fn of(
+        chain_spec: &impl reth_chainspec::EthChainSpec,
+        header: &impl reth_primitives_traits::AlloyBlockHeader,
+    ) -> Self {
+        Self {
+            chain_id: chain_spec.chain().id(),
+            amsterdam: reth_chainspec::qmdb::glamsterdam_execution_active_at(chain_spec.genesis(), header.timestamp()),
+            base_fee: header.base_fee_per_gas().unwrap_or_default(),
+            gas_limit: header.gas_limit(),
+        }
+    }
+}
+
+/// The EVM version whose transaction rules a block is checked by.
+fn version_of(amsterdam: bool) -> evm2::Version {
+    let spec = if amsterdam { evm2::SpecId::AMSTERDAM } else { evm2::SpecId::OSAKA };
+    crate::frame_scan::TxGasRules { spec, profile1: true }.version()
+}
+
 /// `(intrinsic incl. EIP-7702 authorizations, floor)` of `tx` from `caller`,
-/// as evm2's Amsterdam version computes them (the vectors' generator does
-/// the same).
+/// as evm2 computes them for `version` (the vectors' generator does the
+/// same).
 pub fn intrinsic_and_floor<T: alloy_consensus::Transaction>(version: &evm2::Version, tx: &T, caller: Address) -> (u64, u64) {
     let (accounts, keys) = tx
         .access_list()
@@ -131,7 +155,7 @@ pub fn check<T: alloy_consensus::Transaction, E>(
     if txs.len() != senders.len() {
         return Ok(refuse("signature", None, format!("{} transactions, {} senders", txs.len(), senders.len())));
     }
-    let version = evm2::Version::new(evm2::SpecId::AMSTERDAM);
+    let version = version_of(ctx.amsterdam);
 
     // Stage 0: the type and the chain id (decode and signature: the caller).
     for (index, tx) in txs.iter().enumerate() {
@@ -179,7 +203,7 @@ pub fn check<T: alloy_consensus::Transaction, E>(
         if gas < floor {
             return Ok(refuse("floor_gas", Some(index), format!("gas limit {gas} under the calldata floor {floor}")));
         }
-        if intrinsic.max(floor) > EXECUTION_GAS_CAP {
+        if ctx.amsterdam && intrinsic.max(floor) > EXECUTION_GAS_CAP {
             return Ok(refuse(
                 "execution_gas_cap",
                 Some(index),
@@ -289,6 +313,7 @@ impl BuilderRules {
         tx: &T,
         sender: Address,
         chain_id: u64,
+        amsterdam: bool,
         has_code: impl FnOnce() -> Result<bool, E>,
     ) -> Result<Option<&'static str>, E> {
         if tx.chain_id() != Some(chain_id) {
@@ -297,7 +322,7 @@ impl BuilderRules {
         if tx.is_eip4844() || tx.ty() == ALT_SIG_TX_TYPE {
             return Ok(Some("tx_type"));
         }
-        let version = evm2::Version::new(evm2::SpecId::AMSTERDAM);
+        let version = version_of(amsterdam);
         if tx.kind().is_create() && tx.input().len() > version.max_initcode_size {
             return Ok(Some("initcode_size"));
         }
@@ -314,7 +339,7 @@ impl BuilderRules {
         if tx.gas_limit() < floor {
             return Ok(Some("floor_gas"));
         }
-        if intrinsic.max(floor) > EXECUTION_GAS_CAP {
+        if amsterdam && intrinsic.max(floor) > EXECUTION_GAS_CAP {
             return Ok(Some("execution_gas_cap"));
         }
         if self.authorities.contains(&sender) {
@@ -428,7 +453,7 @@ pub fn check_executed<T: alloy_consensus::Transaction>(
 /// executes and records the verdict (`n42Engine_includability`) and the
 /// execution itself ([`crate::executed_here`]). Profile 1
 /// only; called once at launch.
-pub fn install_observer(chain_id: u64) -> bool {
+pub fn install_observer(chain_spec: impl reth_chainspec::EthChainSpec + 'static) -> bool {
     reth_node_builder::invalid_latch::set_executed_observer(Box::new(move |executed, by_engine| {
         let Some(executed) = executed.downcast_ref::<reth_chain_state::ExecutedBlock<n42_tx_types::N42Primitives>>() else {
             tracing::error!(target: "n42::p1", "the includability observer saw an executed block of another type");
@@ -439,7 +464,7 @@ pub fn install_observer(chain_id: u64) -> bool {
             crate::executed_here::record(block.hash());
         }
         let header = block.header();
-        let ctx = BlockContext { chain_id, base_fee: header.base_fee_per_gas.unwrap_or_default(), gas_limit: header.gas_limit };
+        let ctx = BlockContext::of(&chain_spec, header);
         let verdict = check_executed(ctx, &block.body().transactions, block.senders(), &executed.execution_outcome().state);
         if let Err(refusal) = &verdict {
             tracing::warn!(target: "n42::p1", number = block.header().number, block = ?block.hash(), %refusal, "profile 1: an executed block fails the includability check");
@@ -541,7 +566,7 @@ mod tests {
 
     const CHAIN: u64 = 1144;
     const GWEI: u128 = 1_000_000_000;
-    const CTX: BlockContext = BlockContext { chain_id: CHAIN, base_fee: 1_000_000_000, gas_limit: 480_000_000 };
+    const CTX: BlockContext = BlockContext { chain_id: CHAIN, amsterdam: true, base_fee: 1_000_000_000, gas_limit: 480_000_000 };
 
     fn key(n: u8) -> PrivateKeySigner {
         PrivateKeySigner::from_bytes(&B256::repeat_byte(n)).expect("key")
@@ -692,6 +717,40 @@ mod tests {
         assert_eq!(run(&[with_data(30_000_000, len)], rich), Err("execution_gas_cap"));
     }
 
+    /// A block before Amsterdam is held to Osaka's rules without EIP-7825's
+    /// cap and EIP-7623's floor.
+    #[test]
+    fn a_block_before_amsterdam_is_checked_by_osakas_rules() {
+        let signer = key(1);
+        let data = |to: TxKind, gas_limit: u64, len: usize| {
+            let input = Bytes::from(vec![0x01; len]);
+            let tx = TxEip1559 { chain_id: CHAIN, gas_limit, max_fee_per_gas: 2 * GWEI, to, input, ..Default::default() };
+            let envelope = alloy_consensus::TxEnvelope::from(sign(&signer, tx));
+            (N42TxEnvelope::Eth(envelope.into()), signer.address())
+        };
+        let call = TxKind::Call(Address::repeat_byte(0x77));
+        let at = |amsterdam: bool, (tx, sender): (N42TxEnvelope, Address)| {
+            let ctx = BlockContext { amsterdam, ..CTX };
+            let screened = BuilderRules::default().screen(&tx, sender, CHAIN, amsterdam, || Ok::<_, ()>(false)).expect("reads");
+            let checked = check(ctx, &[tx], &[sender], rich).expect("state reads").map_err(|refusal| refusal.check);
+            assert_eq!(checked.err(), screened, "the builder's screen agrees");
+            screened
+        };
+        // 21,000 + 16 a non-zero byte before, EIP-7976's floor from it.
+        assert_eq!(at(false, data(call, 36_999, 1_000)), Some("intrinsic_gas"));
+        assert_eq!(at(false, data(call, 37_000, 1_000)), None);
+        assert_eq!(at(true, data(call, 61_000, 1_000)), Some("floor_gas"));
+        // No 2^24 bound on the declared nor on the required gas before.
+        assert_eq!(at(false, data(call, 29_000_000, 0)), None);
+        let len = (EXECUTION_GAS_CAP / 16) as usize + 1_000;
+        assert_eq!(at(false, data(call, 40_000_000, len)), None);
+        assert_eq!(at(true, data(call, 100_000_000, len)), Some("execution_gas_cap"));
+        // EIP-3860's initcode size before, EIP-7954's from it.
+        assert_eq!(at(false, data(TxKind::Create, 10_000_000, 49_152)), None);
+        assert_eq!(at(false, data(TxKind::Create, 10_000_000, 49_153)), Some("initcode_size"));
+        assert_eq!(at(true, data(TxKind::Create, 10_000_000, 49_153)), None);
+    }
+
     #[test]
     fn nonces_run_on_from_the_parent() {
         assert_eq!(run(&[transfer(1, 0, 21_000, 0), transfer(1, 1, 21_000, 0)], rich), Ok(()));
@@ -702,7 +761,7 @@ mod tests {
     fn the_builder_screens_what_execution_does_not() {
         let mut rules = BuilderRules::default();
         let screen = |rules: &mut BuilderRules, (tx, sender): &(N42TxEnvelope, Address), coded: bool| {
-            rules.screen(tx, *sender, CHAIN, || Ok::<_, ()>(coded)).expect("reads")
+            rules.screen(tx, *sender, CHAIN, true, || Ok::<_, ()>(coded)).expect("reads")
         };
         assert_eq!(screen(&mut rules, &legacy(1, None), false), Some("chain_id"));
         assert_eq!(screen(&mut rules, &transfer(5, 0, 21_000, 0), true), Some("sender_code"));

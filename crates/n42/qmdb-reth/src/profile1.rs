@@ -73,7 +73,8 @@ pub const CONFIG_KEYS: &[&str] = &[
 ];
 
 /// The Ethereum fork fields a profile-1 genesis must carry, each `0`: they
-/// name the EVM rule set and nothing else (P2, A4).
+/// name the EVM rule set and nothing else (P2, A4). `amsterdamTime` is
+/// mandatory too and may be any time.
 pub const ZERO_FORK_FIELDS: &[&str] = &[
     "homesteadBlock",
     "eip150Block",
@@ -90,7 +91,6 @@ pub const ZERO_FORK_FIELDS: &[&str] = &[
     "cancunTime",
     "pragueTime",
     "osakaTime",
-    "amsterdamTime",
 ];
 
 /// Every key `config.hotstuff` carries on profile 1; all are mandatory
@@ -123,7 +123,7 @@ pub const LEGACY_CONFIG_FIELDS: &[(&str, &str)] = &[
     ("deferredExecutionTime", "deferred execution is on from block 1 (A10)"),
     ("deferredExecutionDepth", "the depth is config.hotstuff.deferredExecutionDepth (A10, O4)"),
     ("mobileAnchorTime", "MobileAnchor holds from block 0 (A20)"),
-    ("glamsterdamTime", "Amsterdam is spelled amsterdamTime: 0 (A4, AM1)"),
+    ("glamsterdamTime", "Amsterdam is spelled amsterdamTime (A4, AM1)"),
     ("unchangedAccountNoOpTime", "the unchanged-account no-op rule holds from block 1 (A9)"),
     ("storageNetChangeTime", "the storage net-change rule holds from block 1 (D5)"),
     ("rotateOnTimeoutView", "rotate-on-timeout holds from view 0 (A22)"),
@@ -179,7 +179,7 @@ const GWEI: u64 = 1_000_000_000;
 /// themselves read the genesis (`reth_chainspec::qmdb`, `HotStuffGenesisConfig`).
 pub const ACTIVATIONS: &[(&str, bool, &str)] = &[
     ("deferred execution at hotstuff.deferredExecutionDepth", true, "reth_chainspec::qmdb::deferred_execution_time = Some(0), deferred_execution_depth"),
-    ("Amsterdam execution (gov5's Glamsterdam set)", true, "reth_chainspec::qmdb::glamsterdam_time = Some(0); reth's own Amsterdam unscheduled (spec.rs from_genesis)"),
+    ("Amsterdam execution (gov5's Glamsterdam set)", true, "reth_chainspec::qmdb::glamsterdam_execution_time = amsterdamTime; reth's own Amsterdam unscheduled (spec.rs from_genesis)"),
     ("slotNumber header field", true, "reth_chainspec::qmdb::glamsterdam_active_at"),
     ("mobileRegistryRoot header field", true, "reth_chainspec::qmdb::mobile_anchor_time = Some(0)"),
     ("N42-native transaction and EVM rules (no blobs)", true, "reth_chainspec::qmdb::is_n42_native"),
@@ -380,6 +380,7 @@ pub fn profile1(genesis: &Genesis) -> Result<Option<Profile1Config>, Profile1Err
             return Err(invalid(format!("config.{field}"), format!("must be 0, found {value}")));
         }
     }
+    u64_field(config, "config", "amsterdamTime")?;
     match genesis.config.terminal_total_difficulty {
         None => return Err(Profile1Error::Missing("config.terminalTotalDifficulty".into())),
         Some(ttd) if !ttd.is_zero() => {
@@ -1152,6 +1153,32 @@ mod tests {
         assert_eq!(hotstuff.dev_block_reward, U256::from(10u64).pow(U256::from(18)));
         assert_eq!(hotstuff.block_rewards(Address::repeat_byte(7)).len(), 2);
         assert_eq!(ACTIVATIONS.len(), 15);
+    }
+
+    /// `amsterdamTime` is mandatory and may be any whole second; the digest
+    /// binds it and the genesis header has the same shape.
+    #[test]
+    fn amsterdam_time_is_any_whole_second_and_bound_by_the_digest() {
+        let raw = std::fs::read_to_string(draft_path()).expect("the draft");
+        let with = |time: Value| -> Result<Genesis, String> {
+            let mut json: Value = serde_json::from_str(&raw).expect("json");
+            json["config"]["amsterdamTime"] = time;
+            let genesis: Genesis = serde_json::from_value(json).map_err(|err| err.to_string())?;
+            profile1(&genesis).map_err(|err| err.to_string())?.expect("a profile-1 genesis");
+            Ok(genesis)
+        };
+        let digest = |g: &Genesis| crate::profile1_digest::genesis_config_digest(g).expect("a digest");
+        let (zero, later) = (with(0.into()).expect("0"), with(1_800_974_423u64.into()).expect("a time"));
+        assert_eq!(digest(&zero), digest(&draft().genesis), "0 is the draft's");
+        let ((zero_hash, zero_bytes), (later_hash, later_bytes)) = (digest(&zero), digest(&later));
+        assert_ne!(zero_hash, later_hash);
+        assert_eq!(zero_bytes.len(), later_bytes.len());
+        assert_eq!(qmdb::glamsterdam_execution_time(&later), Some(1_800_974_423));
+        let spec = reth_chainspec::ChainSpec::from(later);
+        assert_eq!(spec.genesis_header(), draft().genesis_header(), "the header names no execution time");
+        for refused in [Value::Null, "soon".into(), (-1).into(), serde_json::json!(1.5)] {
+            assert!(with(refused.clone()).is_err(), "{refused}");
+        }
     }
 
     /// Profile 1 always signs H2-v4 (A14): its genesis does not carry

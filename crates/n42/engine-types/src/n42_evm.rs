@@ -816,17 +816,10 @@ fn spec_name(spec: SpecId) -> String {
     name.chars().enumerate().map(|(at, c)| if at == 0 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect()
 }
 
-/// From when a chain with `genesis` executes under gov5's Amsterdam rules:
-/// its `glamsterdamTime` on an N42-native chain, `None` otherwise (the time
-/// [`reth_chainspec::qmdb::glamsterdam_execution_active_at`] compares with).
+/// From when a chain with `genesis` executes under gov5's Amsterdam rules.
 /// A chain spec that schedules reth's own Amsterdam already selects
 /// [`SpecId::AMSTERDAM`] and is left as it is.
-pub fn glamsterdam_execution_time(genesis: &alloy_genesis::Genesis) -> Option<u64> {
-    if !reth_chainspec::qmdb::is_n42_native(genesis) {
-        return None;
-    }
-    reth_chainspec::qmdb::glamsterdam_time(genesis)
-}
+pub use reth_chainspec::qmdb::glamsterdam_execution_time;
 
 /// The evm2 version gov5's Amsterdam execution runs on a native chain:
 /// evm2's [`SpecId::AMSTERDAM`] defaults (its gas table, EIP-8037, EIP-2780,

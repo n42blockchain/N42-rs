@@ -169,8 +169,9 @@ pub const MOBILE_ANCHOR_TIME_KEY: &str = "mobileAnchorTime";
 /// fork the Ethereum way; the earlier of the two when both are set. `None`
 /// means never.
 pub fn glamsterdam_time(genesis: &Genesis) -> Option<u64> {
-    // Profile 1: `amsterdamTime: 0` names gov5's Glamsterdam rule set from
-    // block 0 (standard A4, AM1); `glamsterdamTime` itself is refused there.
+    // Profile 1: the header rules hold from block 0 whatever `amsterdamTime`
+    // says; that field schedules the execution rules alone
+    // ([`glamsterdam_execution_time`]).
     if is_profile1(genesis) {
         return Some(0);
     }
@@ -231,7 +232,18 @@ pub fn is_ethereum_network(spec: &crate::ChainSpec) -> bool {
 /// the header and payload validation hang off, stays off
 /// (`docs/GLAMSTERDAM_EXECUTION_PARITY.md`).
 pub fn glamsterdam_execution_active_at(genesis: &Genesis, timestamp: u64) -> bool {
-    is_n42_native(genesis) && glamsterdam_active_at(genesis, timestamp)
+    glamsterdam_execution_time(genesis).is_some_and(|at| timestamp >= at)
+}
+
+/// From when a chain with `genesis` executes under the Amsterdam rules of
+/// [`glamsterdam_execution_active_at`]: `amsterdamTime` on profile 1 (the
+/// genesis check requires it), [`glamsterdam_time`] on any other N42-native
+/// chain, `None` elsewhere.
+pub fn glamsterdam_execution_time(genesis: &Genesis) -> Option<u64> {
+    if is_profile1(genesis) {
+        return Some(genesis.config.amsterdam_time.unwrap_or(0));
+    }
+    is_n42_native(genesis).then(|| glamsterdam_time(genesis)).flatten()
 }
 
 /// gov5's `mobileAnchorTime`, if the genesis declares one.
@@ -546,6 +558,19 @@ mod header_field_gate_tests {
         assert!(!is_n42_native(&g));
         assert!(glamsterdam_active_at(&g, 0));
         assert!(!glamsterdam_execution_active_at(&g, 0));
+    }
+
+    /// Profile 1: `amsterdamTime` moves the execution rules and no header rule.
+    #[test]
+    fn profile1_executes_amsterdam_from_its_time_with_one_header_shape() {
+        for (at, before, from) in [(0, 0, 0), (100, 99, 100)] {
+            let g = genesis(&format!(r#","n42Profile":1,"amsterdamTime":{at}"#));
+            assert_eq!(glamsterdam_execution_time(&g), Some(at));
+            assert_eq!(glamsterdam_execution_active_at(&g, before), at == 0);
+            assert!(glamsterdam_execution_active_at(&g, from));
+            assert!(glamsterdam_active_at(&g, 0));
+            assert!(mobile_registry_root_in_header_at(&g, 0));
+        }
     }
 
     /// J1: `bin/n42` refuses `eth_config` (-32004, gov5's message) on a native

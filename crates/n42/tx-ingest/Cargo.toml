@@ -12,6 +12,7 @@ description = "Binary TCP transaction ingest for throughput rounds"
 workspace = true
 
 [dependencies]
+alloy-consensus = { workspace = true, features = ["std", "secp256k1"] }
 n42-env.workspace = true
 bytes.workspace = true
 reth-transaction-pool.workspace = true
@@ -21,6 +22,7 @@ n42-core-layout.workspace = true
 n42-tx-types.workspace = true
 n42-secp256k1-x8 = { path = "../secp256k1-x8" }
 n42-sharded-output.workspace = true
+reth-ethereum-primitives.workspace = true
 reth-primitives-traits.workspace = true
 reth-evm.workspace = true
 alloy-primitives.workspace = true
@@ -37,6 +39,4 @@ tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 n42-engine-types.workspace = true
 ed25519-dalek = { version = "3.0", default-features = false }
 # Signed Ethereum transactions for the recovery and wire tests.
-alloy-consensus = { workspace = true, features = ["std", "secp256k1"] }
 secp256k1.workspace = true
-reth-ethereum-primitives.workspace = true

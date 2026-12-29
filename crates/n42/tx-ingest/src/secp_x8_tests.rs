@@ -9,10 +9,9 @@
 
 use super::*;
 use crate::coverage_tests::{alt, counter_lock, eth_tx, secp_address, secp_key};
-use alloy_consensus::{SignableTransaction, Signed, TxEip1559, TxEip2930, TxLegacy};
+use alloy_consensus::{Signed, TxEip1559, TxEip2930, TxLegacy};
 use alloy_primitives::{Signature, TxKind, U256};
 use n42_engine_types::N42PooledTransaction;
-use reth_ethereum_primitives::PooledTransactionVariant;
 use reth_transaction_pool::noop::NoopTransactionPool;
 
 /// secp256k1 n, for the high-s twin of a signature.
@@ -145,7 +144,7 @@ fn run(
     claims: Vec<Address>,
     cache: Option<&reth_evm::SenderRecoveryCache>,
     shard: Option<(u64, u64)>,
-    secp_x8: bool,
+    secp_x8: Option<Lanes>,
 ) -> Outcome {
     recover_decoded_with::<NoopTransactionPool<N42PooledTransaction>>(pooled, claims, cache, shard, false, secp_x8)
         .iter()
@@ -155,6 +154,12 @@ fn run(
 
 #[test]
 fn the_same_frame_recovers_the_same_with_the_knob_on_and_off() {
+    for lanes in [Lanes::One, Lanes::Eight] {
+        the_same_with(lanes);
+    }
+}
+
+fn the_same_with(lanes: Lanes) {
     let _lock = counter_lock();
     n42_tx_types::set_alt_sig_enabled(true);
     let pooled = frame();
@@ -162,9 +167,9 @@ fn the_same_frame_recovers_the_same_with_the_knob_on_and_off() {
 
     let items_before = STATS.secp_x8_items.load(Ordering::Relaxed);
     let batches_before = STATS.secp_x8_batches.load(Ordering::Relaxed);
-    let off = run(pooled.clone(), Vec::new(), None, None, false);
+    let off = run(pooled.clone(), Vec::new(), None, None, None);
     assert_eq!(STATS.secp_x8_items.load(Ordering::Relaxed), items_before, "off sends nothing to the batch");
-    let on = run(pooled.clone(), Vec::new(), None, None, true);
+    let on = run(pooled.clone(), Vec::new(), None, None, Some(lanes));
     assert_eq!(on, off);
     let eth_count = pooled.iter().filter(|tx| !tx.is_alt_sig()).count() as u64;
     assert_eq!(STATS.secp_x8_items.load(Ordering::Relaxed) - items_before, eth_count);
@@ -193,11 +198,11 @@ fn the_same_frame_recovers_the_same_with_the_knob_on_and_off() {
         let cache_off = reth_evm::SenderRecoveryCache::new(1024);
         let cache_on = reth_evm::SenderRecoveryCache::new(1024);
         if warm {
-            run(pooled.clone(), Vec::new(), Some(&cache_off), None, false);
-            run(pooled.clone(), Vec::new(), Some(&cache_on), None, true);
+            run(pooled.clone(), Vec::new(), Some(&cache_off), None, None);
+            run(pooled.clone(), Vec::new(), Some(&cache_on), None, Some(lanes));
         }
-        let a = run(pooled.clone(), Vec::new(), Some(&cache_off), None, false);
-        let b = run(pooled.clone(), Vec::new(), Some(&cache_on), None, true);
+        let a = run(pooled.clone(), Vec::new(), Some(&cache_off), None, None);
+        let b = run(pooled.clone(), Vec::new(), Some(&cache_on), None, Some(lanes));
         assert_eq!(a, b, "warm {warm}");
         assert_eq!(a, off);
         // The cache is lossy (one entry per bucket, a per-instance hash
@@ -226,8 +231,8 @@ fn the_same_frame_recovers_the_same_with_the_knob_on_and_off() {
             N42PooledTxEnvelope::Eth(_) => bogus,
         })
         .collect();
-    let a = run(pooled.clone(), claims.clone(), None, Some((1, 3)), false);
-    let b = run(pooled, claims, None, Some((1, 3)), true);
+    let a = run(pooled.clone(), claims.clone(), None, Some((1, 3)), None);
+    let b = run(pooled, claims, None, Some((1, 3)), Some(lanes));
     assert_eq!(a, b);
     assert!(a.iter().any(|(_, s)| *s == bogus) && a.iter().any(|(_, s)| *s != bogus));
 }

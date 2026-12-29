@@ -149,15 +149,26 @@ fn empty_batches() {
 
 #[test]
 fn batch_stats_count_calls_items_and_fallbacks() {
-    use n42_secp256k1_x8::{BatchStats, recover_addresses_eip2, recover_addresses_eip2_with_stats};
+    use n42_secp256k1_x8::{BatchStats, RecoverError, keccak::Lanes, pubkey_to_address, recover_addresses_eip2, recover_addresses_eip2_with_stats};
     let mut rng = Rng(0x5EED_0009);
     let mut items: Vec<_> = (0..130).map(|_| common::sign(&common::random_key(&mut rng), rng.b32())).collect();
     // Two inputs the kernel never handles: recovery id 2, and s = 0.
     items[3].recid = 2;
     items[70].s = [0u8; 32];
+    // And one refused for its high s among those that recover.
+    items[9].s = [0xff; 32];
+    let want = recover_addresses_eip2(&items);
+    let one_by_one: Vec<_> = items
+        .iter()
+        .map(|item| if item.is_high_s() { Err(RecoverError::HighS) } else { recover_pubkey_reference(item).map(|key| pubkey_to_address(&key)) })
+        .collect();
+    assert_eq!(want, one_by_one);
+    for lanes in [Lanes::Four, Lanes::Eight] {
+        assert_eq!(recover_addresses_eip2_with_stats(&items, lanes, &mut BatchStats::default()), want, "{lanes:?}");
+    }
     let mut stats = BatchStats::default();
-    let got = recover_addresses_eip2_with_stats(&items, &mut stats);
-    assert_eq!(got, recover_addresses_eip2(&items));
+    let got = recover_addresses_eip2_with_stats(&items, Lanes::One, &mut stats);
+    assert_eq!(got, want);
     assert_eq!(stats.items, 130);
     if x8_supported() {
         assert_eq!(stats.kernel_calls, 3);

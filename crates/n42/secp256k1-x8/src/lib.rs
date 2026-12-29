@@ -322,22 +322,27 @@ pub fn recover_addresses(items: &[RecoverInput]) -> Vec<Result<Address, RecoverE
 /// is above `secp256k1n / 2` is [`RecoverError::HighS`], whether or not it
 /// would recover.
 pub fn recover_addresses_eip2(items: &[RecoverInput]) -> Vec<Result<Address, RecoverError>> {
-    recover_addresses_eip2_with_stats(items, &mut BatchStats::default())
+    recover_addresses_eip2_with_stats(items, keccak::Lanes::One, &mut BatchStats::default())
 }
 
-/// [`recover_addresses_eip2`], adding what it did to `stats`.
+/// [`recover_addresses_eip2`], adding what it did to `stats`, with the keys
+/// hashed `lanes` at a time.
 pub fn recover_addresses_eip2_with_stats(
     items: &[RecoverInput],
+    lanes: keccak::Lanes,
     stats: &mut BatchStats,
 ) -> Vec<Result<Address, RecoverError>> {
-    let mut out: Vec<_> = recover_pubkeys_with_stats(items, stats)
-        .into_iter()
-        .map(|r| r.map(|key| pubkey_to_address(&key)))
-        .collect();
-    for (res, item) in out.iter_mut().zip(items) {
-        if item.is_high_s() {
-            *res = Err(RecoverError::HighS);
-        }
-    }
-    out
+    let keys = recover_pubkeys_with_stats(items, stats);
+    // One hash an input, so that they stay in step; that of no key is unused.
+    let messages: Vec<&[u8]> = keys.iter().map(|key| key.as_ref().map_or(&[][..], <[u8; 64]>::as_slice)).collect();
+    let hashes = keccak::keccak256_each(&messages, lanes);
+    keys.iter()
+        .zip(hashes)
+        .zip(items)
+        .map(|((key, hash), item)| match key {
+            _ if item.is_high_s() => Err(RecoverError::HighS),
+            Ok(_) => Ok(Address::from_slice(&hash[12..])),
+            Err(error) => Err(*error),
+        })
+        .collect()
 }

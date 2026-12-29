@@ -124,9 +124,12 @@ pub mod runtime;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use alloy_consensus::SignableTransaction;
 use alloy_primitives::{Address, Bytes, B256};
+use n42_secp256k1_x8::keccak::Lanes;
 use n42_tx_queue::{NewFrame, TxQueue};
 use n42_tx_types::{ed25519_batch_size, AltSigSenderCache, AltSigTx, N42PooledTxEnvelope};
+use reth_ethereum_primitives::PooledTransactionVariant;
 use reth_primitives_traits::Recovered;
 use reth_transaction_pool::{PoolTransaction, TransactionOrigin, TransactionPool};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2330,7 +2333,9 @@ where
     P: TransactionPool,
     P::Transaction: PoolTransaction<Pooled = N42PooledTxEnvelope>,
 {
-    recover_decoded_with::<P>(pooled, claims, cache, shard, attested, secp_x8_enabled())
+    // `N42_INGEST_SHORT_ADMIT=1` also hashes eight at a time.
+    let lanes = if n42_tx_queue::short_admit() { Lanes::Eight } else { Lanes::One };
+    recover_decoded_with::<P>(pooled, claims, cache, shard, attested, secp_x8_enabled().then_some(lanes))
 }
 
 /// `N42_SECP_X8` (default off; refused on profile 1): recover the secp256k1
@@ -2346,14 +2351,17 @@ fn secp_x8_enabled() -> bool {
 /// The senders of the frame's Ethereum transactions that will be verified
 /// here (not claimed, not already in `cache`), recovered in one batch with
 /// `recover_signer`'s rule (EIP-2 low s); `None` for every other position.
+/// The signing hashes and the addresses are made `lanes` at a time.
 fn secp_x8_presenders(
     pooled: &[N42PooledTxEnvelope],
     claimed: bool,
     shard: Option<(u64, u64)>,
     cache: Option<&reth_evm::SenderRecoveryCache>,
+    lanes: Lanes,
 ) -> Vec<Option<Result<Address, reth_primitives_traits::transaction::signed::RecoveryError>>> {
     let mut at = Vec::with_capacity(pooled.len());
-    let mut inputs = Vec::with_capacity(pooled.len());
+    // What was signed, one after the other, and where each ends.
+    let (mut signed, mut ends) = (Vec::with_capacity(pooled.len() * 64), Vec::with_capacity(pooled.len()));
     for (i, tx) in pooled.iter().enumerate() {
         let N42PooledTxEnvelope::Eth(eth) = tx else { continue };
         // The loop below verifies an Ethereum transaction unless the frame
@@ -2365,22 +2373,37 @@ fn secp_x8_presenders(
         if cache.is_some_and(|cache| cache.get(tx.hash()).is_some()) {
             continue;
         }
-        let sig = eth.signature();
-        inputs.push(n42_secp256k1_x8::RecoverInput::new(
-            eth.signature_hash().0,
-            sig.r().to_be_bytes::<32>(),
-            sig.s().to_be_bytes::<32>(),
-            u8::from(sig.v()),
-        ));
-        at.push(i);
+        match eth {
+            PooledTransactionVariant::Legacy(tx) => tx.tx().encode_for_signing(&mut signed),
+            PooledTransactionVariant::Eip2930(tx) => tx.tx().encode_for_signing(&mut signed),
+            PooledTransactionVariant::Eip1559(tx) => tx.tx().encode_for_signing(&mut signed),
+            PooledTransactionVariant::Eip4844(tx) => tx.tx().encode_for_signing(&mut signed),
+            PooledTransactionVariant::Eip7702(tx) => tx.tx().encode_for_signing(&mut signed),
+        }
+        ends.push(signed.len());
+        at.push((i, eth.signature()));
     }
+    let mut from = 0;
+    let messages: Vec<&[u8]> = ends.iter().map(|end| &signed[std::mem::replace(&mut from, *end)..*end]).collect();
+    let inputs: Vec<_> = n42_secp256k1_x8::keccak::keccak256_each(&messages, lanes)
+        .into_iter()
+        .zip(&at)
+        .map(|(hash, (_, sig))| {
+            n42_secp256k1_x8::RecoverInput::new(
+                hash.0,
+                sig.r().to_be_bytes::<32>(),
+                sig.s().to_be_bytes::<32>(),
+                u8::from(sig.v()),
+            )
+        })
+        .collect();
     let mut out: Vec<Option<_>> = (0..pooled.len()).map(|_| None).collect();
     if inputs.is_empty() {
         return out;
     }
     let mut stats = n42_secp256k1_x8::BatchStats::default();
-    let senders = n42_secp256k1_x8::recover_addresses_eip2_with_stats(&inputs, &mut stats);
-    for (i, sender) in at.into_iter().zip(senders) {
+    let senders = n42_secp256k1_x8::recover_addresses_eip2_with_stats(&inputs, lanes, &mut stats);
+    for ((i, _), sender) in at.into_iter().zip(senders) {
         out[i] = Some(sender.map_err(|_| reth_primitives_traits::transaction::signed::RecoveryError::new()));
     }
     STATS.secp_x8_batches.fetch_add(stats.kernel_calls, Ordering::Relaxed);
@@ -2389,14 +2412,14 @@ fn secp_x8_presenders(
     out
 }
 
-/// [`recover_decoded_in`] with `N42_SECP_X8` given.
+/// [`recover_decoded_in`] with `N42_SECP_X8` given, on for `Some`.
 fn recover_decoded_with<P>(
     pooled: Vec<PooledOf<P>>,
     claims: Vec<Address>,
     cache: Option<&reth_evm::SenderRecoveryCache>,
     shard: Option<(u64, u64)>,
     attested: bool,
-    secp_x8: bool,
+    secp_x8: Option<Lanes>,
 ) -> Vec<P::Transaction>
 where
     P: TransactionPool,
@@ -2405,7 +2428,7 @@ where
     let claimed = claims.len() == pooled.len() && !claims.is_empty();
     let shard = if claimed { shard } else { None };
     let mut presenders =
-        if secp_x8 { secp_x8_presenders(&pooled, claimed, shard, cache) } else { Vec::new() };
+        secp_x8.map_or_else(Vec::new, |lanes| secp_x8_presenders(&pooled, claimed, shard, cache, lanes));
     let mut shard_claimed_here = 0u64;
     let mut shard_verified_here = 0u64;
     let mut recovered = Vec::with_capacity(pooled.len());

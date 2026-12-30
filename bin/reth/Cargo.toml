@@ -66,6 +66,7 @@ reth-tokio-util.workspace = true
 # reth-ress-provider.workspace = true  # TODO: Not available in v1.11.0
 
 # alloy
+alloy-json-rpc.workspace = true
 alloy-primitives.workspace = true
 alloy-rpc-types = { workspace = true, features = ["engine"] }
 
@@ -79,6 +80,7 @@ tokio = { workspace = true, features = ["sync", "macros", "time", "rt-multi-thre
 aquamarine.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 eyre.workspace = true
+jsonrpsee = { workspace = true, features = ["server"] }
 
 [dev-dependencies]
 alloy-node-bindings.workspace = true

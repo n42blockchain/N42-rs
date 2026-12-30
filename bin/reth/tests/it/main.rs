@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 
 use alloy_node_bindings::Reth;
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, Bytes, U256};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_types_eth::TransactionRequest;
 use reth_ethereum_cli::chainspec::chain_value_parser;
@@ -455,6 +455,30 @@ async fn dev_node_send_tx_and_mine() {
     // Verify the transfer actually mutated state.
     let balance = provider.get_balance(recipient).await.expect("eth_getBalance failed");
     assert_eq!(balance, U256::from(1_000_000));
+}
+
+/// `debug_getRawTransaction` takes a hash with the `0x` prefix only.
+#[tokio::test]
+async fn raw_transaction_needs_a_prefixed_hash() {
+    let (reth, _datadir) = spawn_dev();
+    let provider = ProviderBuilder::new().connect_http(reth.endpoint().parse().unwrap());
+
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+    let sender = provider.get_accounts().await.expect("eth_accounts failed")[0];
+    let tx = TransactionRequest::default().from(sender).to(Address::with_last_byte(0x42));
+    let sent = provider.send_transaction(tx).await.expect("eth_sendTransaction failed");
+    let hash = sent.get_receipt().await.expect("failed to get receipt").transaction_hash.to_string();
+
+    let raw = async |hash: &str| {
+        provider.raw_request::<_, Option<Bytes>>("debug_getRawTransaction".into(), [hash]).await
+    };
+    assert!(raw(&hash).await.expect("a known transaction").is_some());
+    assert!(raw(&format!("0x{:064x}", 1)).await.expect("an unknown transaction").is_none());
+    for refused in [&hash[2..], "0x01"] {
+        let err = raw(refused).await.expect_err("refused");
+        assert_eq!(err.as_error_resp().expect("an answer of the node").code, -32602, "{refused}");
+    }
 }
 
 const fn main() {}

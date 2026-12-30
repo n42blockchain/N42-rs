@@ -1,0 +1,33 @@
+# A workspace of its own: the versions Lighthouse needs never meet those of the node.
+[workspace]
+
+[package]
+name = "eth-cl"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+# Lighthouse v9.0.0, by the commit of the tag.
+[dependencies]
+beacon_node = { git = "https://github.com/sigp/lighthouse", rev = "b31bb4ede94963a33392ab1925f530650dd70ea0" }
+clap_utils = { git = "https://github.com/sigp/lighthouse", rev = "b31bb4ede94963a33392ab1925f530650dd70ea0" }
+environment = { git = "https://github.com/sigp/lighthouse", rev = "b31bb4ede94963a33392ab1925f530650dd70ea0" }
+task_executor = { git = "https://github.com/sigp/lighthouse", rev = "b31bb4ede94963a33392ab1925f530650dd70ea0" }
+types = { git = "https://github.com/sigp/lighthouse", rev = "b31bb4ede94963a33392ab1925f530650dd70ea0" }
+clap = "4.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# The same patches as in the Cargo.toml of Lighthouse v9.0.0: a workspace has to name them itself.
+[patch.crates-io]
+# FIXME(eip-7688): EIP-7688 development patches
+ssz_types = { git = "https://github.com/sigp/ssz_types", rev = "b721193399d065fd863e9e05c06d39a9b9a9b105" }
+milhouse = { git = "https://github.com/sigp/milhouse", rev = "d67aabd2a7c405b3c16f4aaff159b137dc5b5e38" }
+ethereum_ssz = { git = "https://github.com/sigp/ethereum_ssz", rev = "974f78f421fbf70cba4e8f84e0fa28c23ad54f34" }
+ethereum_ssz_derive = { git = "https://github.com/sigp/ethereum_ssz", rev = "974f78f421fbf70cba4e8f84e0fa28c23ad54f34" }
+tree_hash = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf12438506c3751cbb313f9c52d08" }
+tree_hash_derive = { git = "https://github.com/sigp/tree_hash", rev = "e5ea1875edddf12438506c3751cbb313f9c52d08" }
+# Temporary patch until the axum migration is complete
+warp = { git = "https://github.com/macladson/warp", rev = "6f5f21beab6a240e59470caaab56afd46d46b709" }

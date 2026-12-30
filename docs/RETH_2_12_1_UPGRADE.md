@@ -104,3 +104,13 @@ went on with four members of fedf83d69 and of this branch:
 | two members change to the new version on their databases, one after SIGTERM, one after SIGKILL; load; then the other two | all at one head after every step |
 | two members go back to fedf83d69 on the databases the new version wrote, one after SIGTERM, one after SIGKILL; load | all at one head |
 | an observer of fedf83d69, without data, imports the whole chain | blocks 1 to 566, 48,388 transactions: blocks, receipts and storage equal at all five nodes; no error line |
+
+## To take out at the next reth release
+
+| N42 part | Take out when |
+|---|---|
+| `crates/rpc/rpc-eth-api`, `crates/rpc/rpc-eth-types` (vendored for `use_ethereum_answers`) | reth itself gives these answers of the execution API; its main already refuses an `eth_getStorageValues` request without a slot |
+| `raw_transaction_by_prefixed_hash` in `bin/reth/src/main.rs` | reth's `debug_getRawTransaction` refuses a hash without the `0x` prefix |
+
+`crates/ethereum/node/tests/ethereum_answers.rs` and `bin/reth/tests/it` say whether an answer still
+differs: with the switch off the first asserts reth's own answers.

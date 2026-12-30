@@ -781,3 +781,11 @@ reth 2.7 把 `num_state_masking_blocks` 默认值改为 30，持久化会让哈�
 - `persist.rs` `finish_disk_reorg`：磁盘上高于新链头的块清完之后才应答。
 - `bin/reth` 是独立的以太坊程序：`--chain` 拒绝 N42 的链，`n42` 中会建数据目录的命令拒绝以太坊公网
   （`crates/chainspec/src/qmdb.rs` `is_n42_chain` / `is_ethereum_network`）。
+
+## rpc-eth-api / rpc-eth-types：执行层 API 的标准答复（vendored v2.12.1，只在以太坊程序打开）
+
+- `crates/rpc/{rpc-eth-api,rpc-eth-types}` 自 2026-12-30 起 vendored（只是 patch 目标，不是工作区成员）。改动都在
+  `reth_rpc_eth_types::simulate::use_ethereum_answers()` 打开后才生效；默认关闭，只有 `bin/reth` 的 `main` 调用。
+- `eth_getStorageValues` 拒绝不含任何槽位的请求；`eth_simulateV1` 拒绝未知的区块覆盖字段和合并后的 difficulty、
+  用覆盖的代码替换预编译合约、不校验时仍给出 blob 基础费。测试 `crates/ethereum/node/tests/ethereum_answers.rs`。
+- `bin/reth` 另外替换 `debug_getRawTransaction`：没有 `0x` 前缀的哈希答 -32602。

@@ -17,6 +17,7 @@ use reth_primitives_traits::{BlockTy, RecoveredBlock, SealedHeaderFor};
 use reth_rpc_convert::{RpcConvert, RpcTxReq};
 use reth_rpc_eth_types::{
     error::{FromEvmError, IntoEthApiError},
+    simulate::ethereum_answers,
     EthApiError, PendingBlockEnv, RpcInvalidTransactionError, SignError,
 };
 use reth_rpc_server_types::constants::{DEFAULT_MAX_PROOF_SLOTS, DEFAULT_MAX_STORAGE_VALUES_SLOTS};
@@ -116,12 +117,13 @@ pub trait EthState: LoadState + SpawnBlocking {
         block_id: Option<BlockId>,
     ) -> impl Future<Output = Result<HashMap<Address, Vec<B256>>, Self::Error>> + Send {
         async move {
-            if requests.is_empty() {
+            let total_slots: usize = requests.values().map(|slots| slots.len()).sum();
+            // N42: reth's main refuses every request without a slot, with or without the switch.
+            if total_slots == 0 && (requests.is_empty() || ethereum_answers()) {
                 return Err(Self::Error::from_eth_err(EthApiError::InvalidParams(
                     "empty request".to_string(),
                 )));
             }
-            let total_slots: usize = requests.values().map(|slots| slots.len()).sum();
             if total_slots > DEFAULT_MAX_STORAGE_VALUES_SLOTS {
                 return Err(Self::Error::from_eth_err(EthApiError::InvalidParams(
                     format!(

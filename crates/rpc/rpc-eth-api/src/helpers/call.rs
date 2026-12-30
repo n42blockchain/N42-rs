@@ -13,7 +13,7 @@ use alloy_primitives::{Bytes, B256, U256};
 use alloy_rpc_types_eth::{
     simulate::{SimBlock, SimulatePayload, SimulatedBlock},
     state::{EvmOverrides, StateOverride},
-    BlockId, Bundle, EthCallResponse, StateContext, TransactionInfo,
+    BlockId, Bundle, EthCallResponse, StateContext, TransactionInfo, TransactionRequest,
 };
 use evm2::evm::{CacheDB, DynDatabase};
 use evm2_inspectors::{access_list::AccessListInspector, transfer::TransferInspector};
@@ -170,7 +170,18 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                         evm_env.block_env_mut().basefee = U256::ZERO;
                         // The spec zeroes the blob base fee without validation, so a default
                         // `maxFeePerBlobGas` of 0 passes the cap check and no blob fee is charged.
-                        evm_env.block_env_mut().blob_basefee = U256::ZERO;
+                        // N42: by the execution API's rule the block keeps its fee and only a blob
+                        // call without a cap pays none. The fee is the block's here, so one such
+                        // call makes it zero for the block.
+                        let uncapped = |call: &TransactionRequest| {
+                            (call.blob_versioned_hashes.is_some() || call.sidecar.is_some()) &&
+                                call.max_fee_per_blob_gas.unwrap_or_default() == 0
+                        };
+                        if !simulate::ethereum_answers() ||
+                            calls.iter().any(|call| uncapped(call.as_ref()))
+                        {
+                            evm_env.block_env_mut().blob_basefee = U256::ZERO;
+                        }
                     }
 
                     // Set prevrandao to zero for simulated blocks by default,
@@ -1050,10 +1061,7 @@ pub trait Call:
     }
 }
 
-pub(super) fn request_gas_price(
-    request: &alloy_rpc_types_eth::TransactionRequest,
-    block_base_fee: u64,
-) -> u128 {
+pub(super) fn request_gas_price(request: &TransactionRequest, block_base_fee: u64) -> u128 {
     if let Some(gas_price) = request.gas_price {
         return gas_price
     }

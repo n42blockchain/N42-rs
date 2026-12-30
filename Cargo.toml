@@ -734,7 +734,8 @@ reth-chain-state = { path = "crates/chain-state" }
 # is announced as a reorg (`TreeConfig::unwind_canonical_header`, on in `bin/reth` only); a backfill
 # that ends below buffered blocks connects them.
 reth-engine-tree = { path = "crates/engine/tree" }
-# Unchanged from v2.12.1.
+# N42: the execution API's answers where reth differs, behind `simulate::use_ethereum_answers`, which
+# only `bin/reth` calls.
 reth-rpc-eth-api = { path = "crates/rpc/rpc-eth-api" }
 reth-rpc-eth-types = { path = "crates/rpc/rpc-eth-types" }
 

@@ -32,7 +32,13 @@ use reth_storage_api::{
 };
 use reth_tasks::cancel::is_cancelled;
 use reth_trie_common::{updates::TrieUpdates, HashedPostState, KeccakKeyHasher, TrieInputSorted};
-use std::{mem, sync::Arc};
+use std::{
+    mem,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 /// Fallback seconds added between simulated block timestamps when neither the user nor the chain
 /// hint provides a value.
@@ -52,6 +58,21 @@ pub const SIMULATE_REVERT_CODE: i32 = 3;
 ///
 /// <https://github.com/ethereum/execution-apis>
 pub const SIMULATE_VM_ERROR_CODE: i32 = -32015;
+
+static ETHEREUM_ANSWERS: AtomicBool = AtomicBool::new(false);
+
+/// N42: from here on this process answers by the execution API's rules where reth differs: an
+/// `eth_getStorageValues` request without a slot is refused, and `eth_simulateV1` refuses a block
+/// override it does not know and a difficulty after the merge, runs the code that replaces a
+/// precompile, and shows the blob base fee without validation.
+pub fn use_ethereum_answers() {
+    ETHEREUM_ANSWERS.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`use_ethereum_answers`] was called.
+pub fn ethereum_answers() -> bool {
+    ETHEREUM_ANSWERS.load(Ordering::Relaxed)
+}
 
 /// Errors which may occur during `eth_simulateV1` execution.
 #[derive(Debug, thiserror::Error)]
@@ -231,6 +252,13 @@ where
             }));
         }
 
+        // N42: a block after the merge has no difficulty to override.
+        if ethereum_answers() && parent.difficulty().is_zero() && overrides.difficulty.is_some() {
+            return Err(EthApiError::InvalidParams(format!(
+                "block {target_number}: difficulty override is not allowed after the merge"
+            )));
+        }
+
         if target_number.saturating_sub(base_number) > max_simulate_blocks {
             return Err(EthApiError::other(EthSimulateError::TooManyBlocks));
         }
@@ -306,6 +334,18 @@ pub fn apply_precompile_overrides(
     // `StateOverride` iterates in a randomly seeded order. Apply moves in ascending source order so
     // the result is deterministic and the higher source wins at a shared destination.
     moves.sort_unstable_by_key(|(source, _)| *source);
+    // N42: code set on a precompile replaces it. The set can only be moved, so the precompile goes
+    // to the hash of its address, which nothing else names.
+    if ethereum_answers() {
+        let replaced = state_overrides.iter().filter(|(address, account)| {
+            account.code.is_some() &&
+                account.move_precompile_to.is_none() &&
+                evm.has_precompile(address)
+        });
+        moves.extend(
+            replaced.map(|(address, _)| (*address, Address::from_word(keccak256(address)))),
+        );
+    }
     if moves.is_empty() {
         return Ok(())
     }

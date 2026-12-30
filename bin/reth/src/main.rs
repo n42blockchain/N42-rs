@@ -21,6 +21,7 @@ use reth_ethereum_cli::chainspec::EthereumChainSpecParser;
 use reth_node_core::args::DefaultEngineValues;
 use reth_node_ethereum::{snap::EthereumBackfill, EthereumNode};
 use reth_rpc_api::DebugApiServer;
+use reth_rpc_eth_types::simulate::use_ethereum_answers;
 use reth_rpc_server_types::{result::invalid_params_rpc_err, RethRpcModule};
 use std::sync::Arc;
 use tracing::info;
@@ -115,6 +116,9 @@ fn main() {
         .with_allow_unwind_canonical_header(true)
         .try_init()
         .expect("engine defaults are set once, before the arguments are read");
+
+    // N42: the execution API's answers where reth's differ.
+    use_ethereum_answers();
 
     if let Err(err) = Cli::<EthereumOnlyChainSpecParser>::parse().run(async move |builder, _| {
         info!(target: "reth::cli", "Launching node");

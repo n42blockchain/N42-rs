@@ -12214,6 +12214,7 @@ dependencies = [
  "reth-transaction-pool",
  "reth-trie-common",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]

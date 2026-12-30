@@ -3,8 +3,11 @@
 use alloy_rpc_types_eth::simulate::{
     RawSimulatePayload, RawSimulatePayloadError, SimulatePayload, SimulatePayloadLimitExceeded,
 };
-use reth_rpc_eth_types::{simulate::EthSimulateError, EthApiError};
-use serde::de::DeserializeOwned;
+use reth_rpc_eth_types::{
+    simulate::{ethereum_answers, EthSimulateError},
+    EthApiError,
+};
+use serde::{de::DeserializeOwned, Deserialize};
 
 /// Maximum number of calls accepted in one `eth_simulateV1` request.
 const MAX_SIMULATE_CALLS: usize = 4096;
@@ -18,12 +21,66 @@ pub(crate) fn parse_simulate_payload<TxReq: DeserializeOwned>(
     payload: RawSimulatePayload<TxReq>,
     max_blocks: usize,
 ) -> Result<SimulatePayload<TxReq>, EthApiError> {
-    payload.parse(max_blocks, MAX_SIMULATE_CALLS).map_err(|err| match err {
+    let raw = match &payload {
+        RawSimulatePayload::Raw(raw) if ethereum_answers() => Some(raw.clone()),
+        _ => None,
+    };
+    let payload = payload.parse(max_blocks, MAX_SIMULATE_CALLS).map_err(|err| match err {
         RawSimulatePayloadError::LimitExceeded(SimulatePayloadLimitExceeded::Blocks) => {
             EthApiError::other(EthSimulateError::TooManyBlocks)
         }
         err => EthApiError::InvalidParams(err.to_string()),
-    })
+    })?;
+    if let Some(raw) = raw {
+        refuse_unknown_block_override(raw.get())?;
+    }
+    Ok(payload)
+}
+
+/// N42: the names of `alloy_rpc_types_eth::BlockOverrides`, which passes over any other.
+const BLOCK_OVERRIDES: [&str; 17] = [
+    "number",
+    "blockNumber",
+    "difficulty",
+    "time",
+    "timestamp",
+    "gasLimit",
+    "coinbase",
+    "feeRecipient",
+    "random",
+    "prevRandao",
+    "baseFee",
+    "baseFeePerGas",
+    "blobBaseFee",
+    "beaconRoot",
+    "parentBeaconBlockRoot",
+    "withdrawals",
+    "blockHash",
+];
+
+/// N42: refuses a payload, decoded within its limits before, that names an unknown block override.
+fn refuse_unknown_block_override(payload: &str) -> Result<(), EthApiError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Payload {
+        #[serde(default)]
+        block_state_calls: Vec<Block>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Block {
+        block_overrides: Option<serde_json::Map<String, serde_json::Value>>,
+    }
+
+    let payload: Payload =
+        serde_json::from_str(payload).map_err(|err| EthApiError::InvalidParams(err.to_string()))?;
+    let mut names = payload.block_state_calls.iter().flat_map(|b| &b.block_overrides).flatten();
+    match names.find(|(name, _)| !BLOCK_OVERRIDES.contains(&name.as_str())) {
+        Some((name, _)) => {
+            Err(EthApiError::InvalidParams(format!("unknown field {name:?} in block override")))
+        }
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

@@ -247,8 +247,7 @@ pub fn frame_walk_refuse_indexed() -> bool {
 }
 
 /// `N42_PLAN_AHEAD_BODY=1` (`docs/SHARED_EXECUTION_SCOPE.md` 16.4 item 2):
-/// with `N42_PLAN_AHEAD=1`, `N42_PULL_BY_FRAMES=1` and
-/// `N42_SEAL_ON_COUNTERS=1`, the next block's start, prep and gap are made
+/// with `N42_PLAN_AHEAD=1` and `N42_PULL_BY_FRAMES=1`, the next block's start, prep and gap are made
 /// with its plan while the parent executes ([`PreparedBuild`]): the
 /// candidates cloned out of the frames, the body's transactions and senders,
 /// the transfer keys, the sender partition and the empty slot array, on a
@@ -263,11 +262,7 @@ pub fn plan_ahead_body() -> bool {
 /// Whether the build asks for the plan's prepared body: the switch and every
 /// switch it stands on.
 pub fn plan_ahead_body_wanted() -> bool {
-    // The revm-era step reads the prepared body only on its counted seal
-    // (`N42_SEAL_ON_COUNTERS`); the evm2 step takes it for its keys and
-    // partition and lays its seal over it (F5g items 4 and 7), with no
-    // counters to stand on. This gate used to be revm-only, so the evm2
-    // hook was never installed and no fleet block took the plan body (E12).
+    // The step takes the body for its keys and partition and lays its seal over it (F5g items 4, 7).
     plan_body_gate(
         plan_ahead_body(),
         n42_tx_queue::plan_ahead(),

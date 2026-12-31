@@ -143,7 +143,6 @@ pub const X22: &[Knob] = &[
     // X19 (round 10.193).
     k("N42_MERGE_ELIDE", "1"),
     // X20 (round 10.210).
-    k("N42_RECEIPTS_ON_BUILD_POOL", "1"),
     k("N42_RECEIPTS_FUSED", "1"),
     k("N42_PARALLEL_BUILD_THREADS", "32"),
     kf("N42_FRAME_ROAD", "1"),
@@ -187,7 +186,6 @@ pub const X22: &[Knob] = &[
     k("N42_PARALLEL_BUILD", "1"),
     k("N42_BUILDER_PULLER", "1024"),
     k("N42_BUILD_BATCHES", "128"),
-    k("N42_BUILD_COLLECT_IN_PLACE", "1"),
     // X22 base: the output shards and what runs behind the seal
     // (SHARED_EXECUTION_SCOPE.md 15, 16.2, 16.4 item 1).
     k("N42_OUTPUT_SHARDS", "16"),
@@ -196,16 +194,12 @@ pub const X22: &[Knob] = &[
     k("N42_LIVE_INDEX_DEFER", "1"),
     k("N42_FREEZE_AFTER_SEAL", "1"),
     k("N42_ROOT_OPS_AHEAD", "1"),
-    k("N42_SEAL_ON_COUNTERS", "1"),
     k("N42_FREEZE_POOL", "own"),
     // X22 base: the follower's import (exec/fields early:
     // BREAKTHROUGH_DESIGN.md section 5 step 5a).
     k("N42_FOLLOWER_PARALLEL", "1"),
-    k("N42_FOLLOWER_GRAFT", "1"),
-    k("N42_FOLLOWER_PARTITION_HASH", "1"),
     k("N42_FOLLOWER_PARTITION_AHEAD", "1"),
     k("N42_FOLLOWER_FREE_ASYNC", "1"),
-    k("N42_FOLLOWER_BUILD_PATH", "1"),
     k("N42_FOLLOWER_ROOT_ON_BUILD_POOL", "1"),
     kf("N42_FOLLOWER_FRAME_SCAN", "1"),
     k("N42_FOLLOWER_COPY_ASIDE", "1"),

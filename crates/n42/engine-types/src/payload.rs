@@ -4004,9 +4004,7 @@ where
                     start_prepare_ms,
                     commit_body_ms,
                     commit_body_ahead_used,
-                    // `N42_SEAL_ON_COUNTERS=1`: sealed on the batches'
-                    // counters (no pass over the slots before the seal), and
-                    // the batches' end to the seal's start, us.
+                    // The batches' end to the seal's start, us.
                     exec_end_to_seal_us,
                     // `N42_PLAN_AHEAD_BODY=1`: the plan's body (0 none, 1
                     // used, 2 not ready, 3 not this build's) and its making

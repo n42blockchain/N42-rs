@@ -438,8 +438,9 @@ async fn a_height_that_cannot_be_executed_here_is_pulled_after_growing_pauses() 
 
     // An import below the height is no way past it; the height itself is.
     rig.svc.note_imported(0);
-    assert_eq!(rig.svc.unexecuted, Some((1, 3)));
+    assert_eq!((rig.svc.unexecuted, rig.svc.catch_up_retry_after.is_some()), (Some((1, 3)), true));
     rig.svc.note_imported(1);
+    assert_eq!((rig.svc.unexecuted, rig.svc.catch_up_retry_after), (None, None));
     catching_up(&mut rig, peer, 1, 3);
     rig.svc.pending_imports.push((peer, request, chunks(&blocks)));
     import(&mut rig).await;

@@ -10911,7 +10911,9 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     fn note_imported(&mut self, number: u64) {
-        self.unexecuted = self.unexecuted.filter(|(height, _)| *height > number);
+        if self.unexecuted.take_if(|(height, _)| *height <= number).is_some() {
+            self.catch_up_retry_after = None;
+        }
         self.imported_height = Some(self.imported_height.map_or(number, |tip| tip.max(number)));
     }
 

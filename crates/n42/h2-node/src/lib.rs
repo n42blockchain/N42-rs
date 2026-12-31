@@ -44,6 +44,7 @@ pub mod view_reports;
 
 pub mod block_journal;
 pub mod body_channel;
+pub mod voter_bodies;
 #[cfg(test)]
 mod view1_restart_tests;
 pub use persistence::{ConsensusCheckpoint, ConsensusStore, FileVoteLog, FloorStart, StoreError, VoteFloorRecord, VoteRecord};

@@ -778,6 +778,9 @@ pub struct H2Service<E> {
     /// AM35: blocks the engine wants durable that could not be journalled
     /// yet (a body or an ancestor not here); tried again on every drain.
     durability_pending: Vec<B256>,
+    /// `N42_PERF_VOTER_BODIES`: a commit vote waits for the body this node
+    /// itself received, never for one the execution layer holds.
+    voter_bodies: Option<crate::voter_bodies::VoterBodies>,
     /// Whether the "no journal" warning was written.
     durability_warned: bool,
     /// Commits decided before this node held their block's header: checked
@@ -1625,6 +1628,8 @@ enum Served {
     Elided { hash: B256, body: Option<alloy_primitives::Bytes> },
     /// Named transactions of a block.
     Txns(ServedTxns),
+    /// A received body, checked and synced (`N42_PERF_VOTER_BODIES`).
+    BodyHeld { hash: B256, held: Result<(u64, usize), String>, us: u64 },
     /// A block by hash, from the execution layer.
     Block {
         peer: PeerId,
@@ -2459,6 +2464,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             safety_halt_logged: None,
             block_journal: None,
             durability_pending: Vec::new(),
+            voter_bodies: None,
             durability_warned: false,
             unchecked_commits: std::collections::HashMap::new(),
             committed_head_file: None,
@@ -2676,6 +2682,15 @@ impl<E: ExecutionLayer> H2Service<E> {
     pub fn with_block_journal(mut self, journal: crate::block_journal::BlockJournal) -> Self {
         self.block_journal = Some(journal);
         self
+    }
+
+    /// `N42_PERF_VOTER_BODIES`: the commit votes wait until this node has
+    /// checked and synced the body it received (see [`crate::voter_bodies`]).
+    #[must_use]
+    pub fn with_voter_bodies(mut self, journal: crate::block_journal::BlockJournal) -> Self {
+        self.voter_bodies = Some(crate::voter_bodies::VoterBodies::new(journal));
+        let rules = n42_h2_consensus::VoteRules { durable_commit_vote: true, ..self.vote_rules };
+        self.with_vote_rules(rules)
     }
 
     /// The block journal, if the node keeps one.
@@ -5046,6 +5061,13 @@ impl<E: ExecutionLayer> H2Service<E> {
         // seals carries it, whatever happens to the commit below.
         if matches!(output, EngineOutput::BlockCommitted { .. }) {
             self.refresh_header_qc();
+        }
+        if self.voter_bodies.is_some()
+            && let EngineOutput::BlockCommitted { view, block_hash, commit_qc, .. } = &output
+        {
+            // The evidence of who stands behind the block, against each member's "voter body" line.
+            let signers: Vec<usize> = commit_qc.signers.iter_ones().collect();
+            info!(target: "n42.h2.node", view, ?block_hash, ?signers, "voter body: committed");
         }
         if let EngineOutput::BlockCommitted { block_hash, .. } = &output {
             self.prune_block_journal(*block_hash);
@@ -8869,6 +8891,12 @@ impl<E: ExecutionLayer> H2Service<E> {
         /// The most blocks one request journals (the block and the
         /// ancestors above the persisted height that are not journalled).
         const MAX_WALK: usize = 64;
+        if self.voter_bodies.is_some() {
+            // Reported when this node's own copy is synced (`Served::BodyHeld`),
+            // and by nothing else: neither the body store nor the execution
+            // layer, which other members may share, is asked.
+            return;
+        }
         if self.block_journal.is_none() {
             if !self.durability_warned {
                 self.durability_warned = true;
@@ -8956,6 +8984,17 @@ impl<E: ExecutionLayer> H2Service<E> {
             "durable commit vote: block journalled"
         );
         self.report_durable(block_hash);
+    }
+
+    /// Runs a received body's check and synced write off the loop.
+    fn hold_body(&self, job: Option<crate::voter_bodies::Job>) {
+        let Some(job) = job else { return };
+        let (back, profile) = (self.served_txns.0.clone(), self.header_profile);
+        tokio::task::spawn_blocking(move || {
+            let (hash, started) = (job.hash, std::time::Instant::now());
+            let held = job.run(profile);
+            let _ = back.blocking_send(Served::BodyHeld { hash, held, us: started.elapsed().as_micros() as u64 });
+        });
     }
 
     fn durability_wait(&mut self, block_hash: B256, reason: &str) {
@@ -9449,6 +9488,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.note_block_refused(block_hash, &reason);
             return Err(n42_h2_consensus::BlockBodyError::HeaderProfile(self.header_profile, reason));
         }
+        let job = self.voter_bodies.as_mut().and_then(|held| held.body(block_hash, &rlp));
+        self.hold_body(job);
         if self.body_store.contains_key(&block_hash) {
             return Ok((block_hash, header, false));
         }
@@ -9505,6 +9546,13 @@ impl<E: ExecutionLayer> H2Service<E> {
         match served {
             Served::Txns(served) => self.respond_served_txns(served),
             Served::Elided { hash, body } => self.respond_elided(hash, body),
+            Served::BodyHeld { hash, held: Ok((number, txs)), us } => {
+                info!(target: "n42.h2.node", number, block_hash = ?hash, txs, us, "voter body: checked and synced");
+                self.report_durable(hash);
+            }
+            Served::BodyHeld { hash, held: Err(err), .. } => {
+                error!(target: "n42.h2.node", block_hash = ?hash, %err, "voter body: refused; no commit vote for this block");
+            }
             Served::Block { peer, hash, channel, body } => {
                 debug!(target: "n42.h2.node", %peer, ?hash, found = body.is_some(), "peer asked for a block; execution layer consulted");
                 self.respond_block_within_budget(peer, channel, body);
@@ -9813,6 +9861,8 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.note_block_refused(block_hash, &reason);
             return Err(n42_h2_consensus::BlockBodyError::HeaderProfile(self.header_profile, reason));
         }
+        let job = self.voter_bodies.as_mut().and_then(|held| held.layout(block_hash, &bytes));
+        self.hold_body(job);
         // A second copy must not replace the frame of record: that one may
         // carry fills this one does not (defect 18).
         if self.body_store.contains_key(&block_hash) || self.compact_bodies.contains_key(&block_hash) {
@@ -10287,6 +10337,11 @@ impl<E: ExecutionLayer> H2Service<E> {
         })
         .flatten();
         let compact_ms = compact_at.elapsed().as_millis() as u64;
+        if let (Some(held), Some(compact)) = (&mut self.voter_bodies, &compact) {
+            // The leader's own commit vote waits for its own synced copy too.
+            let job = held.layout(block_hash, compact).or(held.body(block_hash, &rlp));
+            self.hold_body(job);
+        }
         pushed_to_all = self.push_body(&rlp, compact.as_ref(), block_hash);
         let pushed = started.elapsed();
         // Compressed only for the topic: when the push reached every member
@@ -10374,10 +10429,14 @@ impl<E: ExecutionLayer> H2Service<E> {
             // Both shapes are offered; each peer's own task sends the one
             // that peer greeted for, so a member that does not read compact
             // bodies is sent exactly what it was always sent.
-            let taken = pushers.push(crate::body_channel::OfferedBody {
+            let mut taken = pushers.push(crate::body_channel::OfferedBody {
                 full: rlp.clone(),
                 compact: compact.cloned(),
             });
+            if self.voter_bodies.is_some() && compact.is_some() {
+                // The description first, for the first-round vote; then every byte.
+                taken = taken.min(pushers.push(crate::body_channel::OfferedBody { full: rlp.clone(), compact: None }));
+            }
             debug!(target: "n42.h2.node", ?block_hash, taken, peers = pushers.len(), "offered the body to the channel");
             if taken == pushers.len() {
                 return true;

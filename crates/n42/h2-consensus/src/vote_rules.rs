@@ -27,14 +27,17 @@
 pub struct VoteRules {
     /// The chain runs the mixed production standard's profile 1.
     pub profile1: bool,
+    /// AM35's commit-vote wait alone, off profile 1: a measurement whose
+    /// voters hold every block's body (`N42_PERF_VOTER_BODIES`).
+    pub durable_commit_vote: bool,
 }
 
 impl VoteRules {
     /// Today's behaviour.
-    pub const TODAY: Self = Self { profile1: false };
+    pub const TODAY: Self = Self { profile1: false, durable_commit_vote: false };
 
     /// Profile 1's rules.
-    pub const PROFILE1: Self = Self { profile1: true };
+    pub const PROFILE1: Self = Self { profile1: true, durable_commit_vote: false };
 
     /// Round 1 waits for the execution layer's check or the import, whatever
     /// the signing profile or the bench flags say; no header-only vote.
@@ -63,7 +66,7 @@ impl VoteRules {
     /// crash at any instant after the vote leaves the block readable on
     /// restart. The lock the vote carries is made durable by the vote log.
     pub const fn commit_vote_needs_durable_block(self) -> bool {
-        self.profile1
+        self.profile1 || self.durable_commit_vote
     }
 
     /// Progress votes may be sent and are read into the voters ledger.
@@ -139,5 +142,10 @@ mod tests {
         assert!(p1.finalized_needs_reported_persistence());
         assert!(p1.repeat_parent_registry_root());
         assert!(p1.genesis_justify_extends_genesis());
+        // The wait alone changes no other rule.
+        let wait = VoteRules { durable_commit_vote: true, ..today };
+        assert!(wait.commit_vote_needs_durable_block());
+        assert!(!wait.commit_vote_needs_own_import() && !wait.round1_needs_check());
+        assert!(wait.progress_votes_allowed() && wait.legacy_settlement_allowed());
     }
 }

@@ -114,7 +114,7 @@ impl Job {
         if block.block_hash != self.hash || described.block_hash != self.hash {
             return Err("a part names another block".to_owned());
         }
-        let hashes: Vec<B256> = block.transactions.par_iter().map(|tx| keccak256(tx)).collect();
+        let hashes: Vec<B256> = block.transactions.par_iter().map(keccak256).collect();
         // A body that is not made of frames is cut by the chain's rule.
         let layout = match &described.frames {
             Some(frames) => FrameLayout::from_sizes(frames.iter().map(|(_, count)| *count as usize)),

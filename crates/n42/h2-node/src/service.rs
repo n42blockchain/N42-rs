@@ -10339,7 +10339,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let compact_ms = compact_at.elapsed().as_millis() as u64;
         if let (Some(held), Some(compact)) = (&mut self.voter_bodies, &compact) {
             // The leader's own commit vote waits for its own synced copy too.
-            let job = held.layout(block_hash, compact).or(held.body(block_hash, &rlp));
+            let job = held.layout(block_hash, compact).or_else(|| held.body(block_hash, &rlp));
             self.hold_body(job);
         }
         pushed_to_all = self.push_body(&rlp, compact.as_ref(), block_hash);

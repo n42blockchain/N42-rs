@@ -45,7 +45,7 @@ async fn voter(name: &str) -> (Rig, std::path::PathBuf) {
     (rig, dir)
 }
 
-/// Delivers view 1's PrepareQC for `hash` and serves what the engine asks.
+/// Delivers view 1's `PrepareQC` for `hash` and serves what the engine asks.
 async fn certify(rig: &mut Rig, hash: B256) {
     let wire = net_tests::prepare_qc(&rig.svc, &rig.keys, &[0, 1, 2], 1, hash);
     let decoded = n42_h2_wire::h2_wire::decode_h2_qc(&wire).expect("a QC");
@@ -123,7 +123,7 @@ async fn a_body_with_a_wrong_root_or_a_missing_frame_gives_no_commit_vote() {
     }
 }
 
-/// The order of the parts and of the PrepareQC does not matter: a body held
+/// The order of the parts and of the `PrepareQC` does not matter: a body held
 /// before the certificate lets the commit vote go at once.
 #[tokio::test]
 async fn a_body_synced_before_the_certificate_does_not_hold_the_vote() {

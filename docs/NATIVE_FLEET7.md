@@ -30,6 +30,8 @@ The runners and outputs of the rounds (`scripts/fleet7-runs/`, 986 files) left t
 2026-12-31, all but `run-loop351.sh`, whose helper scripts are among them. They are in its history up to 6aa86e3cd and in the archive
 `n42-rs-fleet7-runs-6aa86e3cd.tar.gz`, sha256
 `e8a3249cd95d08a0244024fe0c2721c45e05d07bc89a0d370f57b55c1d17910b`.
+Ten small scripts this file or its neighbours name (`fleet7-quorum.py`, `chainmix.py`,
+`fleet3-env.sh`, ...) left with them and are in the history only.
 
 ## Four nodes
 

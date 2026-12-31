@@ -183,8 +183,6 @@ const NO_ROADS: &[(&str, &str)] = &[
     ("with_recovered_state", "the start's own record, looked at by the start"),
     ("with_recovered_state_and_vote_log", "the start's own record, looked at by the start"),
     ("authenticated_signer", "a signature only; the message goes through process_event's check"),
-    ("authenticate_vote_batch", "a signature only; the message goes through process_event's check"),
-    ("process_authenticated_message", "the same check as process_event"),
     ("queue_vote", "tested below"),
     ("refuses_message", "the check itself"),
 ];

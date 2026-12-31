@@ -14,7 +14,7 @@ use super::view_cert::CarriedQc;
 use super::pacemaker::Pacemaker;
 use super::quorum::{ConsensusSigningProfile, TimeoutCollector, VoteCollector};
 #[cfg(test)]
-use super::quorum::{commit_signing_message, signing_message, timeout_signing_message};
+use super::quorum::{commit_signing_message, timeout_signing_message};
 use super::round::{Phase, RoundState};
 use super::timeout::SenderSignature;
 use crate::error::{ConsensusError, ConsensusResult};
@@ -248,50 +248,6 @@ pub enum ConsensusEvent {
         /// Whether the execution layer called it VALID.
         valid: bool,
     },
-}
-
-/// A vote message whose single-validator BLS signature was verified by the
-/// engine's randomized batch verifier.
-///
-/// Fields are private so callers cannot detach the authentication result from
-/// the exact message that was verified. The orchestrator may inspect the signer
-/// for peer promotion, then must hand the token back to
-/// [`ConsensusEngine::process_authenticated_message`].
-#[derive(Debug)]
-pub struct AuthenticatedConsensusMessage {
-    message: ConsensusMessage,
-    proof: AuthenticatedVoteProof,
-}
-
-impl AuthenticatedConsensusMessage {
-    pub fn signer(&self) -> u32 {
-        self.proof.signer()
-    }
-}
-
-/// Exact signature domain authenticated by the batch verifier.
-///
-/// A CommitVote is bound to the validator-changes hash observed during batch
-/// verification. Processing may mutate the proposal cache before the token is
-/// consumed, so the engine must only skip individual verification while that
-/// domain is still canonical.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AuthenticatedVoteProof {
-    Vote {
-        signer: u32,
-    },
-    CommitVote {
-        signer: u32,
-        validator_changes_hash: B256,
-    },
-}
-
-impl AuthenticatedVoteProof {
-    fn signer(self) -> u32 {
-        match self {
-            Self::Vote { signer } | Self::CommitVote { signer, .. } => signer,
-        }
-    }
 }
 
 /// What the sync importer may make of a QC embedded in a pulled header
@@ -1230,98 +1186,6 @@ impl ConsensusEngine {
             }
             ConsensusMessage::PrepareQC(_) | ConsensusMessage::Decide(_) => None,
         }
-    }
-
-    /// Batch-authenticates Round 1 and Round 2 vote messages.
-    ///
-    /// The returned vector is position-aligned with `messages`. A `None` entry
-    /// means the message was not a Vote/CommitVote, names an unknown validator,
-    /// or has an invalid signature. Verification uses randomized coefficients
-    /// and falls back to individual checks only to identify invalid entries.
-    pub fn authenticate_vote_batch(
-        &self,
-        messages: Vec<ConsensusMessage>,
-    ) -> Vec<Option<AuthenticatedConsensusMessage>> {
-        let mut candidates = Vec::with_capacity(messages.len());
-        for (position, message) in messages.iter().enumerate() {
-            match message {
-                ConsensusMessage::Vote(vote) => {
-                    let Ok(public_key) = self
-                        .validator_set_for_view(vote.view)
-                        .get_public_key(vote.voter)
-                    else {
-                        continue;
-                    };
-                    candidates.push((
-                        position,
-                        AuthenticatedVoteProof::Vote { signer: vote.voter },
-                        self.signing_profile
-                            .vote_message(vote.view, vote.block_hash),
-                        &vote.signature,
-                        public_key,
-                    ));
-                }
-                ConsensusMessage::CommitVote(commit_vote) => {
-                    let Ok(public_key) = self
-                        .validator_set_for_view(commit_vote.view)
-                        .get_public_key(commit_vote.voter)
-                    else {
-                        continue;
-                    };
-                    let changes_hash = self.cached_changes_hash(&commit_vote.block_hash);
-                    candidates.push((
-                        position,
-                        AuthenticatedVoteProof::CommitVote {
-                            signer: commit_vote.voter,
-                            validator_changes_hash: changes_hash,
-                        },
-                        self.signing_profile.commit_message(
-                            commit_vote.view,
-                            commit_vote.block_hash,
-                            changes_hash,
-                        ),
-                        &commit_vote.signature,
-                        public_key,
-                    ));
-                }
-                _ => {}
-            }
-        }
-
-        let signing_messages = candidates
-            .iter()
-            .map(|(_, _, message, _, _)| message.as_slice())
-            .collect::<Vec<_>>();
-        let signatures = candidates
-            .iter()
-            .map(|(_, _, _, signature, _)| *signature)
-            .collect::<Vec<_>>();
-        let public_keys = candidates
-            .iter()
-            .map(|(_, _, _, _, public_key)| *public_key)
-            .collect::<Vec<_>>();
-        let bad = self
-            .signing_profile
-            .batch_verify(&signing_messages, &signatures, &public_keys)
-            .err()
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<HashSet<_>>();
-
-        let mut verified_proofs = vec![None; messages.len()];
-        for (candidate_position, (message_position, proof, ..)) in candidates.iter().enumerate() {
-            if !bad.contains(&candidate_position) {
-                verified_proofs[*message_position] = Some(*proof);
-            }
-        }
-
-        messages
-            .into_iter()
-            .zip(verified_proofs)
-            .map(|(message, proof)| {
-                proof.map(|proof| AuthenticatedConsensusMessage { message, proof })
-            })
-            .collect()
     }
 
     pub fn epoch_manager(&self) -> &EpochManager {
@@ -2586,48 +2450,20 @@ impl ConsensusEngine {
         }
     }
 
-    /// Processes an exact Vote/CommitVote message authenticated by
-    /// [`Self::authenticate_vote_batch`] without repeating its pairing.
-    pub fn process_authenticated_message(
-        &mut self,
-        authenticated: AuthenticatedConsensusMessage,
-    ) -> ConsensusResult<()> {
-        if self.offer_verified_commits() {
-            return Ok(());
-        }
-        if self.vote_log_retry.is_some() {
-            self.retry_vote_log_work()?;
-        }
-        self.recheck_committed_head_hold()?;
-        self.process_message_inner(authenticated.message, Some(authenticated.proof))
-    }
-
     // ── Message dispatch ──
 
     fn process_message(&mut self, msg: ConsensusMessage) -> ConsensusResult<()> {
-        self.process_message_inner(msg, None)
-    }
-
-    fn process_message_inner(
-        &mut self,
-        msg: ConsensusMessage,
-        authenticated_proof: Option<AuthenticatedVoteProof>,
-    ) -> ConsensusResult<()> {
         // The paths that drop a forged message keep doing so; the caller is
         // told afterwards, so it can count the sender (audit 2026-10 A-8).
         self.unauthenticated = None;
-        self.process_message_checked(msg, authenticated_proof)?;
+        self.process_message_checked(msg)?;
         match self.unauthenticated.take() {
             Some((view, what)) => Err(ConsensusError::Unauthenticated { view, what }),
             None => Ok(()),
         }
     }
 
-    fn process_message_checked(
-        &mut self,
-        msg: ConsensusMessage,
-        authenticated_proof: Option<AuthenticatedVoteProof>,
-    ) -> ConsensusResult<()> {
+    fn process_message_checked(&mut self, msg: ConsensusMessage) -> ConsensusResult<()> {
         // Before anything of it is used or kept for later.
         if self.refuses_message(&msg) {
             return Ok(());
@@ -2670,10 +2506,10 @@ impl ConsensusEngine {
                     if self.try_qc_view_jump(&msg, view)? {
                         let new_current = self.round_state.current_view();
                         if view == new_current {
-                            return self.dispatch_message(msg, authenticated_proof);
+                            return self.dispatch_message(msg);
                         }
                         if view > new_current && view <= new_current + FUTURE_VIEW_WINDOW {
-                            self.buffer_future_message(view, msg, authenticated_proof.is_some());
+                            self.buffer_future_message(view, msg);
                         }
                         return Ok(());
                     }
@@ -2683,7 +2519,7 @@ impl ConsensusEngine {
                         return Ok(());
                     }
                     let vote_key = Self::vote_drop_key(&msg);
-                    if self.buffer_future_message(view, msg, authenticated_proof.is_some()) {
+                    if self.buffer_future_message(view, msg) {
                         tracing::debug!(target: "n42::cl::engine",
                             current_view,
                             msg_view = view,
@@ -2701,9 +2537,9 @@ impl ConsensusEngine {
                 if self.try_qc_view_jump(&msg, view)? {
                     let new_current = self.round_state.current_view();
                     if view == new_current {
-                        return self.dispatch_message(msg, authenticated_proof);
+                        return self.dispatch_message(msg);
                     } else if view > new_current && view <= new_current + FUTURE_VIEW_WINDOW {
-                        self.buffer_future_message(view, msg, authenticated_proof.is_some());
+                        self.buffer_future_message(view, msg);
                     }
                 } else if let Some((kind, voter, block_hash)) = Self::vote_drop_key(&msg) {
                     tracing::debug!(target: "n42::cl::voting", view, current = current_view, voter, kind,
@@ -2783,38 +2619,14 @@ impl ConsensusEngine {
             return Ok(());
         }
 
-        self.dispatch_message(msg, authenticated_proof)
+        self.dispatch_message(msg)
     }
 
-    fn dispatch_message(
-        &mut self,
-        msg: ConsensusMessage,
-        authenticated_proof: Option<AuthenticatedVoteProof>,
-    ) -> ConsensusResult<()> {
+    fn dispatch_message(&mut self, msg: ConsensusMessage) -> ConsensusResult<()> {
         match msg {
             ConsensusMessage::Proposal(p) => self.process_proposal(p),
-            ConsensusMessage::Vote(v)
-                if authenticated_proof
-                    == Some(AuthenticatedVoteProof::Vote { signer: v.voter }) =>
-            {
-                self.process_verified_vote(v)
-            }
             ConsensusMessage::Vote(v) => self.process_vote(v),
-            ConsensusMessage::CommitVote(cv) => {
-                let domain_is_current = matches!(
-                    authenticated_proof,
-                    Some(AuthenticatedVoteProof::CommitVote {
-                        signer,
-                        validator_changes_hash,
-                    }) if signer == cv.voter
-                        && validator_changes_hash == self.cached_changes_hash(&cv.block_hash)
-                );
-                if domain_is_current {
-                    self.process_verified_commit_vote(cv)
-                } else {
-                    self.process_commit_vote(cv)
-                }
-            }
+            ConsensusMessage::CommitVote(cv) => self.process_commit_vote(cv),
             ConsensusMessage::PrepareQC(pqc) => self.process_prepare_qc(pqc),
             ConsensusMessage::Timeout(t) => self.process_timeout(t),
             ConsensusMessage::NewView(nv) => self.process_new_view(nv),
@@ -2943,12 +2755,7 @@ impl ConsensusEngine {
     ///   sender cap or the total (at least [`MAX_FUTURE_MESSAGES`]) is
     ///   reached the highest view goes: a lower
     ///   view replaces it, a message at or above it is dropped.
-    pub(super) fn buffer_future_message(
-        &mut self,
-        view: ViewNumber,
-        msg: ConsensusMessage,
-        authenticated: bool,
-    ) -> bool {
+    pub(super) fn buffer_future_message(&mut self, view: ViewNumber, msg: ConsensusMessage) -> bool {
         let (kind, sender, hash) = Self::future_message_key(&msg);
         // A copy is a duplicate only if it is the same message byte for
         // byte: an unchecked fake that names the right (kind, view, sender,
@@ -2970,7 +2777,6 @@ impl ConsensusEngine {
         // changes would be refused here. It is verified at replay.
         let single_signer = matches!(msg, ConsensusMessage::Vote(_) | ConsensusMessage::Proposal(_));
         if single_signer
-            && !authenticated
             && self.epoch_manager.known_validator_set_for_view(view).is_some()
             && self.authenticated_signer(&msg) != sender
         {
@@ -3111,7 +2917,6 @@ impl ConsensusEngine {
         // Kept, and its signature checked above: it names its block now, not
         // only when its view is entered.
         if let ConsensusMessage::Proposal(proposal) = &msg
-            && !authenticated
             && self.epoch_manager.known_validator_set_for_view(view).is_some()
             && proposal.proposer == self.leader_index_for_view(view)
         {
@@ -3560,7 +3365,7 @@ impl ConsensusEngine {
         // (audit 2026-10 R2-C8): what the replay flags is not reported.
         let triggering = self.unauthenticated.take();
         for msg in to_replay {
-            if let Err(e) = self.dispatch_message(msg, None) {
+            if let Err(e) = self.dispatch_message(msg) {
                 tracing::debug!(target: "n42::cl::engine", view = new_view, error = %e, "buffered message replay failed");
             }
         }
@@ -6362,146 +6167,24 @@ mod tests {
     }
 
     #[test]
-    fn test_vote_batch_authentication_locates_invalid_signature() {
-        let (engine, sks, _, _) = make_engine(4, 0);
-        let view = 1;
-        let block_hash = B256::repeat_byte(0xC3);
-        let signing_message = signing_message(view, &block_hash);
-        let messages = vec![
-            ConsensusMessage::Vote(Vote {
-                view,
-                block_hash,
-                voter: 0,
-                signature: sks[0].sign(&signing_message),
-            }),
-            ConsensusMessage::Vote(Vote {
-                view,
-                block_hash,
-                voter: 1,
-                signature: sks[2].sign(&signing_message),
-            }),
-            ConsensusMessage::Vote(Vote {
-                view,
-                block_hash,
-                voter: 2,
-                signature: sks[2].sign(&signing_message),
-            }),
-        ];
-
-        let authenticated = engine.authenticate_vote_batch(messages);
-        assert_eq!(
-            authenticated[0].as_ref().map(|message| message.signer()),
-            Some(0)
-        );
-        assert!(
-            authenticated[1].is_none(),
-            "wrong-key signature must be isolated"
-        );
-        assert_eq!(
-            authenticated[2].as_ref().map(|message| message.signer()),
-            Some(2)
-        );
-    }
-
-    #[test]
-    fn test_authenticated_vote_batch_forms_qc_without_second_verification() {
-        let (mut engine, sks, _, mut rx) = make_engine(4, 1);
-        let view = 1;
-        let block_hash = B256::repeat_byte(0xC4);
-        engine
-            .process_event(ConsensusEvent::BlockReady(block_hash, None))
-            .expect("leader should initialize its vote collector");
-        while rx.try_recv().is_ok() {}
-
-        let signing_message = signing_message(view, &block_hash);
-        let messages = [0u32, 2]
-            .into_iter()
-            .map(|voter| {
-                ConsensusMessage::Vote(Vote {
-                    view,
-                    block_hash,
-                    voter,
-                    signature: sks[voter as usize].sign(&signing_message),
-                })
-            })
-            .collect();
-        let authenticated = engine.authenticate_vote_batch(messages);
-        for message in authenticated.into_iter().flatten() {
-            engine
-                .process_authenticated_message(message)
-                .expect("batch-authenticated vote should process");
-        }
-
-        assert!(
-            std::iter::from_fn(|| rx.try_recv().ok()).any(|output| matches!(
-                output,
-                EngineOutput::BroadcastMessage(ConsensusMessage::PrepareQC(_))
-            ))
-        );
-    }
-
-    #[test]
-    fn test_authenticated_commit_vote_rechecks_changed_signature_domain() {
+    fn a_commit_vote_is_verified_with_the_changes_hash_of_its_proposal() {
         let (mut engine, sks, _, _) = make_engine(4, 1);
-        let view = 1;
-        let block_hash = B256::repeat_byte(0xC5);
-
-        // Batch authentication runs before the orchestrator processes earlier
-        // messages in the same drain. Without a cached proposal this token is
-        // authenticated in the canonical no-validator-changes domain.
-        let stale_message = commit_signing_message(view, &block_hash, &B256::ZERO);
-        let mut authenticated =
-            engine.authenticate_vote_batch(vec![ConsensusMessage::CommitVote(CommitVote {
+        let (view, block_hash, changes_hash) = (1, B256::repeat_byte(0xC5), B256::repeat_byte(0x5A));
+        engine.pending_changes_hashes.insert(block_hash, changes_hash);
+        let mut vote = |hash| {
+            let signature = sks[0].sign(&commit_signing_message(view, &block_hash, &hash));
+            engine.process_event(ConsensusEvent::Message(ConsensusMessage::CommitVote(CommitVote {
                 view,
                 block_hash,
                 voter: 0,
-                signature: sks[0].sign(&stale_message),
-            })]);
-        let authenticated = authenticated
-            .pop()
-            .flatten()
-            .expect("the stale-domain signature is valid at batch time");
-
-        // Simulate an earlier Proposal in the same drain establishing the
-        // actual validator-changes hash before this CommitVote is dispatched.
-        engine
-            .pending_changes_hashes
-            .insert(block_hash, B256::repeat_byte(0x5A));
-
+                signature,
+            })))
+        };
         assert!(matches!(
-            engine.process_authenticated_message(authenticated),
-            Err(crate::error::ConsensusError::InvalidSignature {
-                view: 1,
-                validator_index: 0,
-            })
+            vote(B256::ZERO),
+            Err(crate::error::ConsensusError::InvalidSignature { view: 1, validator_index: 0 })
         ));
-    }
-
-    #[test]
-    fn test_batch_rejected_commit_vote_can_pass_after_domain_is_established() {
-        let (mut engine, sks, _, _) = make_engine(4, 1);
-        let view = 1;
-        let block_hash = B256::repeat_byte(0xC6);
-        let changes_hash = B256::repeat_byte(0x6A);
-        let message = ConsensusMessage::CommitVote(CommitVote {
-            view,
-            block_hash,
-            voter: 0,
-            signature: sks[0].sign(&commit_signing_message(view, &block_hash, &changes_hash)),
-        });
-
-        let mut authenticated = engine.authenticate_vote_batch(vec![message.clone()]);
-        assert!(
-            authenticated.pop().flatten().is_none(),
-            "the non-zero-domain vote cannot authenticate before its Proposal"
-        );
-
-        engine
-            .pending_changes_hashes
-            .insert(block_hash, changes_hash);
-        engine
-            .process_event(ConsensusEvent::Message(message))
-            .expect("canonical fallback should accept the now-established signature domain");
+        vote(changes_hash).expect("the domain of the proposal");
     }
 
     #[test]

@@ -93,7 +93,7 @@ pub use protocol::quorum::{
     validator_changes_hash, verify_commit_qc, verify_commit_qc_with_profile, verify_qc, verify_tc,
 };
 pub use protocol::state_machine::{
-    AuthenticatedConsensusMessage, DEFAULT_VOTE_LOG_FATAL_AFTER, FUTURE_VIEW_WINDOW, MAX_RECOVERED_CONSECUTIVE_TIMEOUTS,
+    DEFAULT_VOTE_LOG_FATAL_AFTER, FUTURE_VIEW_WINDOW, MAX_RECOVERED_CONSECUTIVE_TIMEOUTS,
     SyncQcJob, SyncQcVerdict, VOTERS_SEEN_WINDOW,
 };
 pub use protocol::adoption::{QcAdoption, QcCarrier};

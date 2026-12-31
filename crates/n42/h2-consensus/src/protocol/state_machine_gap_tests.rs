@@ -179,51 +179,6 @@ fn a_message_is_attributed_to_its_signer_only_when_the_signature_verifies() {
     assert_eq!(engine.authenticated_signer(&pqc), None);
 }
 
-#[test]
-fn a_batch_of_votes_is_authenticated_per_message_with_the_proof_that_names_its_kind() {
-    let (engine, sks, _vs, _rx) = make(4, 0);
-    let profile = engine.signing_profile;
-    let hash = B256::repeat_byte(0x44);
-    let vote = |voter: u32, signer: &n42_h2_primitives::BlsSecretKey| {
-        ConsensusMessage::Vote(Vote { view: 1, block_hash: hash, voter, signature: profile.sign(signer, &profile.vote_message(1, hash)) })
-    };
-    let commit = |voter: u32, signer: &n42_h2_primitives::BlsSecretKey| {
-        ConsensusMessage::CommitVote(CommitVote {
-            view: 1,
-            block_hash: hash,
-            voter,
-            signature: profile.sign(signer, &profile.commit_message(1, hash, B256::ZERO)),
-        })
-    };
-    let timeout = ConsensusMessage::Timeout(TimeoutMessage {
-        view: 1,
-        high_qc: QuorumCertificate::genesis(),
-        sender: 1,
-        signature: profile.sign(&sks[1], &profile.timeout_message(1)),
-    });
-    let batch = vec![
-        vote(1, &sks[1]),   // valid
-        vote(2, &sks[0]),   // right voter index, wrong key
-        commit(3, &sks[3]), // valid
-        vote(9, &sks[1]),   // a voter outside the set
-        timeout,            // not a vote: never batch-authenticated
-        commit(2, &sks[1]), // wrong key
-    ];
-    let results = engine.authenticate_vote_batch(batch);
-    assert_eq!(results.len(), 6, "one answer per message, in order");
-    assert!(matches!(&results[0], Some(m) if m.proof == AuthenticatedVoteProof::Vote { signer: 1 } && m.signer() == 1));
-    assert!(results[1].is_none());
-    assert!(matches!(
-        &results[2],
-        Some(m) if m.proof == AuthenticatedVoteProof::CommitVote { signer: 3, validator_changes_hash: B256::ZERO }
-    ));
-    assert!(results[3].is_none());
-    assert!(results[4].is_none());
-    assert!(results[5].is_none());
-
-    assert!(engine.authenticate_vote_batch(Vec::new()).is_empty());
-}
-
 // ---------------------------------------------------------------------------
 // Certificates
 // ---------------------------------------------------------------------------

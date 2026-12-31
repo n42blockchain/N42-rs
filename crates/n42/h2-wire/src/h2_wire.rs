@@ -253,13 +253,6 @@ pub fn encode_message(message: &H2Message) -> Result<Vec<u8>, H2WireError> {
     encode_envelope(message.kind(), &payload)
 }
 
-pub fn decode_vote(data: &[u8]) -> Result<H2Vote, H2WireError> {
-    match decode_message(data)? {
-        H2Message::Vote(vote) => Ok(vote),
-        other => Err(H2WireError::WrongMessageKind(other.kind())),
-    }
-}
-
 pub fn encode_vote(vote: &H2Vote) -> Result<Vec<u8>, H2WireError> {
     encode_message(&H2Message::Vote(vote.clone()))
 }

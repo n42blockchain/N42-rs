@@ -156,6 +156,24 @@ pub struct ConsensusBeaconExt<Cons, Provider> {
     pub router_tx: mpsc::Sender<RouterMsg<UnverifiedBlock>>,
 }
 
+impl<Cons, Provider> ConsensusBeaconExt<Cons, Provider>
+where
+    Self: ConsensusBeaconExtApiServer,
+{
+    /// Offers the namespace on every configured transport, on a chain without a `HotStuff`
+    /// validator set only: the miner that serves it runs on no other.
+    pub fn install(
+        self,
+        modules: &mut reth_rpc_builder::TransportRpcModules,
+        genesis: &alloy_genesis::Genesis,
+    ) -> Result<(), jsonrpsee::core::RegisterMethodError> {
+        if !crate::rpc_forwarder::is_hotstuff_chain(genesis) {
+            modules.merge_configured(self.into_rpc())?;
+        }
+        Ok(())
+    }
+}
+
 impl<Cons, Provider> ConsensusBeaconExtApiServer for ConsensusBeaconExt<Cons, Provider>
 where
     Cons: FullConsensus<EthPrimitives> + Clone + Unpin + 'static,
@@ -508,6 +526,23 @@ mod tests {
             ConsensusBeaconExt { consensus: NoopConsensus::default(), provider, verification_tx, router_tx },
             verification_rx,
         )
+    }
+
+    #[test]
+    fn the_namespace_is_offered_without_a_hotstuff_validator_set_only() {
+        let offered = |genesis: serde_json::Value| {
+            let genesis = serde_json::from_value(genesis).expect("genesis");
+            let mut modules =
+                reth_rpc_builder::TransportRpcModules::default().with_http(jsonrpsee::RpcModule::new(()));
+            beacon_ext(provider()).0.install(&mut modules, &genesis).expect("installs");
+            let methods = modules.http_methods(|_| true).expect("http");
+            methods.method("consensusBeaconExt_submitVerification").is_some()
+        };
+        let mut genesis: serde_json::Value =
+            serde_json::from_str(include_str!("../../../crates/chainspec/res/genesis/n42_devnet.json")).expect("json");
+        assert!(!offered(genesis.clone()));
+        genesis["config"] = serde_json::json!({ "chainId": 1 });
+        assert!(offered(genesis));
     }
 
     /// Audit 2026-10 round 3 (R3-P8): a subscription to a key nothing is

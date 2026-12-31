@@ -9,7 +9,7 @@ use consensus_client::migrate::N42Migrate;
 use consensus_client::miner::N42Miner;
 use n42::engine_ext::{N42EngineApiServer, N42EngineExt};
 use n42::consensus_ext::{
-    ConsensusBeaconExt, ConsensusBeaconExtApiServer, ConsensusExt, ConsensusExtApiServer,
+    ConsensusBeaconExt, ConsensusExt, ConsensusExtApiServer,
 };
 use n42::cli::Cli;
 use n42_clique::UnverifiedBlock;
@@ -1304,7 +1304,8 @@ fn main() {
                     // now we merge our extension namespace into all configured transports
                     ctx.auth_module.merge_auth_methods(ext.into_rpc())?;
                     ctx.auth_module.merge_auth_methods(engine_ext.into_rpc())?;
-                    ctx.modules.merge_configured(beacon_ext.into_rpc())?;
+                    let chain = ctx.config().chain.clone();
+                    beacon_ext.install(ctx.modules, chain.genesis())?;
                     if n42_args.explorer_node {
                         n42::explorer_node::install(ctx.modules, ctx.auth_module)?;
                         info!(target: "reth::cli", debug = ?n42::explorer_node::DEBUG_METHODS, "explorer node: builds nothing, debug reads only");

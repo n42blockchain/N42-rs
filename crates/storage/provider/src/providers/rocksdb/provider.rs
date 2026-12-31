@@ -43,7 +43,8 @@ use tracing::instrument;
 ///
 /// `N42_ROCKSDB_NOSYNC=1` leaves the WAL write unsynced (the OS flushes it):
 /// a bench knob for measuring what the per-commit `fsync` costs on a disk
-/// seven execution layers share; not for a node whose durability matters.
+/// seven execution layers share; not for a node whose durability matters, so
+/// it only counts with `N42_BENCH_UNSAFE=1`.
 fn synced_write_options() -> WriteOptions {
     let mut opts = WriteOptions::default();
     opts.set_sync(!rocksdb_nosync());
@@ -53,7 +54,20 @@ fn synced_write_options() -> WriteOptions {
 /// `N42_ROCKSDB_NOSYNC`, read once.
 fn rocksdb_nosync() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("N42_ROCKSDB_NOSYNC").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| rocksdb_nosync_from(|name| std::env::var(name).ok()))
+}
+
+/// Whether the variables `lookup` reads turn the sync off: the switch and its acknowledgement.
+fn rocksdb_nosync_from(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    let on = |name| lookup(name).as_deref() == Some("1");
+    if !on("N42_ROCKSDB_NOSYNC") {
+        return false;
+    }
+    let acknowledged = on("N42_BENCH_UNSAFE");
+    if !acknowledged {
+        tracing::warn!(target: "providers::rocksdb", "N42_ROCKSDB_NOSYNC=1 needs N42_BENCH_UNSAFE=1; writes stay synced");
+    }
+    acknowledged
 }
 
 /// `N42_ROCKSDB_DIRECT_IO=1`: flushes and compactions bypass the page cache
@@ -3554,6 +3568,15 @@ mod tests {
     /// deleted history of every address after it. This happens when an unwind (or the startup
     /// heal) removes the history of a large state import: each address's shards are looked up
     /// in turn, so an unbounded scan makes the whole unwind quadratic in the number of accounts.
+    #[test]
+    fn unsynced_writes_need_the_acknowledgement() {
+        let nosync = |set: &[&str]| rocksdb_nosync_from(|name| set.contains(&name).then(|| "1".to_owned()));
+        assert!(!nosync(&[]));
+        assert!(!nosync(&["N42_ROCKSDB_NOSYNC"]));
+        assert!(!nosync(&["N42_BENCH_UNSAFE"]));
+        assert!(nosync(&["N42_ROCKSDB_NOSYNC", "N42_BENCH_UNSAFE"]));
+    }
+
     #[test]
     fn test_history_shards_lookup_skips_only_own_deleted_keys() {
         const ADDRESSES: u64 = 5_000;

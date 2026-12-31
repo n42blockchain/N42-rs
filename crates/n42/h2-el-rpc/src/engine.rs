@@ -953,13 +953,6 @@ impl<T: JsonRpcTransport> EngineApiClient<T> {
         }
     }
 
-    /// Sets the build-ahead gate for this client (see [`AheadGate`]); the
-    /// environment (`N42_BUILD_AHEAD_GATE`) sets it at construction.
-    pub fn set_build_ahead_gate(&self, gate: AheadGate) {
-        let mut state = self.chain.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.gate = gate;
-    }
-
     /// The chained build for `(parent, attrs)`, if the chain started exactly
     /// that one. Anything else in the slot is discarded, with the reason, and
     /// the caller asks the execution layer the ordinary way.

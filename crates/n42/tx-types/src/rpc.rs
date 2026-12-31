@@ -10,7 +10,7 @@ use alloy_consensus::{
     error::ValueError, Eip658Value, ReceiptEnvelope, ReceiptWithBloom, TxReceipt, Typed2718,
 };
 use alloy_network::TxSigner;
-use alloy_primitives::{Bloom, Log as PrimitiveLog, Signature};
+use alloy_primitives::{Bloom, Signature};
 use alloy_rpc_types_eth::{Log, TransactionRequest};
 use reth_ethereum_primitives::TransactionSigned;
 use reth_rpc_traits::{SignTxRequestError, SignableTxRequest, TryIntoSimTx};
@@ -135,7 +135,3 @@ impl TxReceipt for N42RpcReceipt {
         }
     }
 }
-
-// Keep the primitive log type in scope for the receipt conversions callers write.
-#[allow(dead_code)]
-type _PrimitiveLog = PrimitiveLog;

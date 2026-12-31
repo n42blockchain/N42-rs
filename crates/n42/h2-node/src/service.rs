@@ -10329,6 +10329,13 @@ impl<E: ExecutionLayer> H2Service<E> {
         tip_of(head, in_flight, self.imported_height)
     }
 
+    /// The tip without the blocks in flight: their imports may all end
+    /// without a verdict, so nothing is asked for on their account.
+    fn settled_tip(&self) -> Option<u64> {
+        let head = self.block_headers.get(&self.driver.head()).map(|header| header.number);
+        tip_of(head, None, self.imported_height)
+    }
+
 
     /// Starts importing a body the moment it arrives, proposal or no proposal.
     ///
@@ -10352,6 +10359,13 @@ impl<E: ExecutionLayer> H2Service<E> {
         for block_hash in overdue {
             self.body_wait.remove(&block_hash);
             if self.body_store.contains_key(&block_hash) || self.imported.contains(&block_hash) {
+                continue;
+            }
+            // The list of open blocks brings it when the tip comes near.
+            if self.gates_unnamed()
+                && let Some(number) = self.too_far_to_ask(&block_hash)
+            {
+                self.want_block(block_hash, Some(number));
                 continue;
             }
             if self.body_request_due(block_hash) {

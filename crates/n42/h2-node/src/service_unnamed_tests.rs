@@ -1652,6 +1652,37 @@ async fn a_parent_whose_body_is_here_is_started_at_a_pause_under_a_held_child() 
     assert!(stage.rig.svc.driver.has_payload(&block.0), "read from the store");
 }
 
+/// Blocks in flight may all end without a verdict: they don't move the window
+/// bodies are asked for in, and a body whose grace is over is asked for in it
+/// only.
+#[tokio::test]
+async fn blocks_in_flight_open_no_window_above_them() {
+    let mut stage = Box::pin(Stage::at_view_2(8)).await;
+    stage.rig.svc.driver.set_spawn_imports(true);
+    let chain = chain_of(&stage, 20, true);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    stage.rig.el.set_behaviour(MockBehaviour { new_payload_gate: Some(gate), ..Default::default() });
+    for (view, block) in (2..).zip(&chain[..4]) {
+        stage.certify(view, block.0).await;
+        stage.deliver(block).await;
+    }
+    let svc = &mut stage.rig.svc;
+    let tip = svc.settled_tip().expect("a tip");
+    assert!(svc.imported_tip() > Some(tip), "some are in flight");
+    let long_ago = std::time::Instant::now().checked_sub(Duration::from_secs(60)).expect("a clock");
+    let last = tip + remembered_bodies() as u64 / 2;
+    let at = |number| chain.iter().find(|block| block.1.number == number).expect("in the chain");
+    let (near, far) = (at(last), at(last + 1));
+    for (hash, header, _) in [near, far] {
+        svc.remember_block(*hash, header);
+        svc.body_wait.insert(*hash, long_ago);
+    }
+    assert_eq!((svc.too_far_to_ask(&near.0), svc.too_far_to_ask(&far.0)), (None, Some(far.1.number)));
+    let mut events = Vec::new();
+    svc.request_overdue_bodies(&mut events);
+    assert_eq!(events, [ServiceEvent::PayloadMissing { block_hash: near.0 }]);
+}
+
 /// A held child's parent far above the tip, its header known and its body gone:
 /// asked for by hash only on a chain without the rule, where no list of open
 /// blocks brings it back.

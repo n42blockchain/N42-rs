@@ -378,7 +378,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     ///
     /// One of known height is remembered besides, for when the tip comes near
     /// or its body is lost.
-    fn want_block(&mut self, hash: B256, number: Option<u64>) {
+    pub(super) fn want_block(&mut self, hash: B256, number: Option<u64>) {
         if self.imported.contains(&hash) || hash == self.identity.genesis_hash {
             return;
         }
@@ -387,7 +387,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         {
             self.unnamed.open(number, hash);
         }
-        let far = match (number, self.imported_tip()) {
+        let far = match (number, self.settled_tip()) {
             (Some(number), Some(tip)) => number > tip.saturating_add(want_above_tip()),
             _ => false,
         };
@@ -428,7 +428,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let mut moved = false;
         let (imported, committed) = (&self.imported, self.committed_height.unwrap_or(0));
         self.unnamed.close(|number, hash| number <= committed || imported.contains(hash));
-        if let Some(tip) = self.imported_tip() {
+        if let Some(tip) = self.settled_tip() {
             for (number, hash) in self.unnamed.open_up_to(tip.saturating_add(want_above_tip())) {
                 if self.body_is_here(&hash) {
                     // It may have come far above the tip and be held no more
@@ -527,7 +527,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// The height of `hash` if it is known and too far above the tip to be
     /// asked for now. Every block of that height is, on any branch.
     pub(super) fn too_far_to_ask(&self, hash: &B256) -> Option<u64> {
-        let (number, tip) = (*self.block_numbers.get(hash)?, self.imported_tip()?);
+        let (number, tip) = (*self.block_numbers.get(hash)?, self.settled_tip()?);
         (number > tip.saturating_add(want_above_tip())).then_some(number)
     }
 

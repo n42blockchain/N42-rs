@@ -661,8 +661,12 @@ impl ConsensusEngine {
 
     /// Commits with the votes at hand once that wait is over.
     pub fn end_commit_wait(&mut self) -> ConsensusResult<()> {
-        // An error starts no second timer: the next vote or the view timeout goes on.
-        self.try_form_commit_qc().inspect_err(|_| self.commit_quorum_at = None)
+        let formed = self.try_form_commit_qc();
+        // No certificate after all: the next vote or the view timeout goes on, not this timer.
+        if self.commit_wait_until().is_some_and(|until| until <= std::time::Instant::now()) {
+            self.commit_quorum_at = None;
+        }
+        formed
     }
 
     /// With the quorum there: whether to hold the certificate back for the

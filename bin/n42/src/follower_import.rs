@@ -2729,13 +2729,9 @@ where
     // The provider is `Send` but not `Sync`, so the hashed job takes it by
     // value; both jobs borrow the bundle, which is plain data.
     //
-    // `N42_HASHED_STATE=0` skips the pass entirely -- and stops the chain; see
-    // `hashed_state_enabled`. Besides reth's Merkle-Patricia trie methods
-    // (`MemoryOverlayStateProvider::trie_input`), `save_blocks` writes it to
-    // `HashedAccounts`/`HashedStorages`, which under storage v2 are the
-    // persisted latest state every account and storage read falls back to
-    // once a block leaves the in-memory overlay. It costs 26 ms of every
-    // import and holds ~15 MB a block until the block is persisted.
+    // Besides reth's Merkle-Patricia trie methods (`MemoryOverlayStateProvider::trie_input`),
+    // `save_blocks` writes it to `HashedAccounts`/`HashedStorages`; see `hashed_state_enabled`.
+    // It holds ~15 MB a block until the block is persisted.
     let hashed_job = move || {
         if hashed_state_enabled() {
             state.hashed_post_state(bundle).map_err(|err| format!("hashed state: {err}"))
@@ -2949,29 +2945,13 @@ fn fill_carry(
 /// Whether the follower computes the Merkle-Patricia hashed post-state
 /// (default).
 ///
-/// **`N42_HASHED_STATE=0` stops the chain.** It is kept as the one-line
-/// reproduction, not as an option: loop106 ran it twice and the fleet produced
-/// zero blocks both times, dying on the first full block with
-/// `block gas used mismatch: got 0, expected 3423000000; gas spent by each
-/// transaction: []` -- the engine validating an executed block that has no
-/// receipts at all -- while the same binary with the pass left in read 199,751
-/// and 249,924. The dependency: under storage v2 (the default) the
-/// `HashedAccounts`/`HashedStorages` tables are the persisted latest state --
-/// `LatestStateProviderRef` reads `basic_account` and `storage` from them, and
-/// `save_blocks` fills them only from each block's hashed post-state. Skipped,
-/// persisted blocks change no state table; once the in-memory overlay drops
-/// them, the senders they funded read as absent and the first full block
-/// executes to gas 0 (`docs/QMDB_UPGRADE_PLAN.md`, stage 6). Removing this
-/// pass -- 26 ms of every import and ~15 MB a block -- needs QMDB to serve
-/// those reads first, and the leader's own build handled too.
-///
-/// With `N42_HASHED_TABLES=off` (stage 6c) the QMDB reader serves them and
-/// nothing writes the tables, so the pass is skipped on that setting.
+/// Under storage v2 (the default) the `HashedAccounts`/`HashedStorages` tables are the persisted
+/// latest state: `LatestStateProviderRef` reads `basic_account` and `storage` from them, and
+/// `save_blocks` fills them only from each block's hashed post-state. With `N42_HASHED_TABLES=off`
+/// (`docs/QMDB_UPGRADE_PLAN.md`, stage 6c) the QMDB reader serves those reads and nothing writes
+/// the tables, so the pass is skipped.
 pub(crate) fn hashed_state_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        n42_env::flag("N42_HASHED_STATE", true) && !n42_qmdb_reth::n42_state::hashed_tables_off()
-    })
+    !n42_qmdb_reth::n42_state::hashed_tables_off()
 }
 
 /// The gate that keeps one block executing here at a time (see [`exec_gate`]).

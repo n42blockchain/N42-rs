@@ -34,10 +34,6 @@ use libp2p::gossipsub::IdentTopic;
 
 /// Fixed prefix gov5's H2 header-extra encoder writes.
 pub const GOV5_HEADER_EXTRA_MAGIC: &[u8; 4] = b"N42H";
-/// Magic plus the little-endian view number.
-pub const MIN_GOV5_HEADER_EXTRA_BYTES: usize = 12;
-/// Bound shared with gov5's high-TC envelope limit.
-pub const MAX_GOV5_HEADER_EXTRA_BYTES: usize = 4096;
 
 /// Which header shapes a block on the wire may have. The chain-wide
 /// definition lives with the consensus crate; this is the same type.

@@ -134,13 +134,6 @@ impl H2V4Observer {
         self.transport.dial(addr)
     }
 
-    /// Replaces the validator set — call this at an epoch boundary. The first
-    /// v4 profile mandates a static set, so on a v4 chain this should not be
-    /// needed until the dynamic-changes revision is specified on both sides.
-    pub fn set_validators(&mut self, validators: ValidatorSet) {
-        self.validators = validators;
-    }
-
     /// Sets the head height advertised to peers.
     pub fn set_advertised_height(&mut self, height: u64) {
         self.transport.set_advertised_height(height);

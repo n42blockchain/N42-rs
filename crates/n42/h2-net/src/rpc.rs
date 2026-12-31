@@ -778,8 +778,6 @@ pub fn block_by_hash_protocol() -> StreamProtocol {
     StreamProtocol::new(BLOCK_BY_HASH_PROTOCOL)
 }
 
-/// gov5 `responseCodeInvalidRequest`.
-pub const RESPONSE_CODE_INVALID_REQUEST: u8 = 1;
 /// gov5 `responseCodeServerError`.
 pub const RESPONSE_CODE_SERVER_ERROR: u8 = 2;
 /// `RESOURCE_UNAVAILABLE`: the answer to a `block_by_hash` request for a

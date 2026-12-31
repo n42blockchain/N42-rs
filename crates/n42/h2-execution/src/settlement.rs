@@ -271,11 +271,6 @@ impl Settlement {
         self.held_finalized = finalized;
     }
 
-    /// See [`Self::set_floor_at`].
-    pub(crate) const fn floor(&self) -> Option<Tag> {
-        self.floor
-    }
-
     pub(crate) const fn safe(&self) -> Option<Tag> {
         self.safe
     }
@@ -640,7 +635,7 @@ mod tests {
         let mut pivot = Settlement::new(SettlementTags::Split);
         pivot.set_floor_at(Tag { number: 2, hash: h(2) });
         pivot.set_floor(h(G));
-        assert_eq!(pivot.floor(), Some(Tag { number: 2, hash: h(2) }), "the first floor stays");
+        assert_eq!(pivot.floor, Some(Tag { number: 2, hash: h(2) }), "the first floor stays");
         on_genesis(&mut pivot);
         assert_eq!(pivot.tags_for(h(3)), (h(2), h(2)));
         assert_eq!(pivot.tags_for(h(0xee)), (B256::ZERO, B256::ZERO));

@@ -207,11 +207,6 @@ impl Chunk {
         self.code == CODE_SUCCESS
     }
 
-    /// The END trailer.
-    pub const fn is_end(&self) -> bool {
-        self.code == CODE_END
-    }
-
     /// The chunk as an error, for a code other than SUCCESS and END.
     pub fn as_error(&self) -> CodeError {
         CodeError { code: self.code, message: String::from_utf8_lossy(&self.payload).into_owned() }

@@ -2,7 +2,7 @@
 
 use super::{EthStateCacheConfig, MultiConsumerLruCache};
 use crate::block::CachedTransaction;
-use alloy_consensus::transaction::TxHashRef;
+use alloy_consensus::{transaction::TxHashRef, BlockHeader};
 use alloy_eip7928::{bal::DecodedBal, StorageChange};
 use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::{map::FbBuildHasher, Address, Bytes, TxHash, B256, U256};
@@ -707,6 +707,13 @@ where
                                 this.tx_hash_index.get(&tx_hash).and_then(|(block_hash, idx)| {
                                     let block =
                                         this.full_block_cache.get_at(block_hash, now).cloned()?;
+                                    // N42: the index hears of a reorg only after the forkchoice
+                                    // update is answered; until then a transaction it finds in a
+                                    // block that went is looked up in the provider.
+                                    let canonical = this.provider.block_hash(block.number());
+                                    if !matches!(canonical, Ok(Some(hash)) if hash == *block_hash) {
+                                        return None
+                                    }
                                     let receipts =
                                         this.receipts_cache.get_at(block_hash, now).cloned();
                                     Some(CachedTransaction::new(block, *idx, receipts))
@@ -1229,8 +1236,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cached_transaction_lookup_renews_idle_timeout() {
+        let mut provider = TestBalProvider::new(Default::default());
+        provider.block = Some(test_block());
         let (cache, mut service) = EthStateCache::<EthPrimitives>::create(
-            NoopProvider::default(),
+            provider,
             Runtime::test(),
             EthStateCacheConfig { idle_timeout: Duration::from_secs(10), ..Default::default() },
         );
@@ -1256,6 +1265,25 @@ mod tests {
                 assert!(result.is_none());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cached_transaction_of_a_block_that_went_is_not_found() {
+        let (cache, mut service) = EthStateCache::<EthPrimitives>::create(
+            NoopProvider::default(),
+            Runtime::test(),
+            EthStateCacheConfig::default(),
+        );
+        let block = Arc::new(test_block());
+        let tx_hash = *block.body().transactions().next().unwrap().tx_hash();
+        service.index_block_transactions(&block);
+        service.on_new_block(block.hash(), Ok(Some(block)), Instant::now());
+
+        let request = cache.get_transaction_by_hash(tx_hash);
+        futures::pin_mut!(request);
+        assert!(futures::poll!(&mut request).is_pending());
+        assert!(futures::poll!(&mut service).is_pending());
+        assert!(request.await.is_none());
     }
 
     #[test]
@@ -1655,8 +1683,9 @@ mod tests {
     }
 
     impl BlockHashReader for TestBalProvider {
-        fn block_hash(&self, _number: BlockNumber) -> ProviderResult<Option<B256>> {
-            Ok(None)
+        fn block_hash(&self, number: BlockNumber) -> ProviderResult<Option<B256>> {
+            let block = self.block.as_ref().filter(|block| block.number() == number);
+            Ok(block.map(|block| block.hash()))
         }
 
         fn canonical_hashes_range(

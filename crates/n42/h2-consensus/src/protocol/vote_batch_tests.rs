@@ -128,6 +128,42 @@ fn leader_ready(sks: &[BlsSecretKey], batched: bool, block_hash: B256) -> (Conse
     (engine, rx)
 }
 
+/// Where every voter syncs the body before its commit vote
+/// (`VoteRules::durable_commit_vote`), the quorum alone does not commit yet:
+/// the last vote does at once, or the end of the wait if one is missing.
+#[test]
+fn the_leader_waits_a_bounded_time_for_the_commit_votes_beyond_the_quorum() {
+    let sks = keys();
+    let block_hash = B256::repeat_byte(0xA2);
+    for missing in [0, 1] {
+        let (mut leader, _rx) = engine(&sks, LEADER, true);
+        leader.set_vote_rules(crate::VoteRules { durable_commit_vote: true, ..crate::VoteRules::TODAY });
+        leader.process_event(ConsensusEvent::BlockReady(block_hash, None)).expect("block ready");
+        others().for_each(|voter| feed(&mut leader, vote(&sks, voter, block_hash)));
+        leader.flush_votes().expect("prepare votes");
+        leader.process_event(ConsensusEvent::BlockDurable(block_hash)).expect("the leader's own copy");
+        assert!(leader.commit_wait_until().is_none(), "no quorum, no wait");
+        let voters: Vec<_> = others().collect();
+        let (last, first) = voters.split_last().expect("voters");
+        first.iter().for_each(|voter| feed(&mut leader, commit_vote(&sks, *voter, block_hash)));
+        leader.flush_votes().expect("commit votes");
+        assert_eq!(leader.current_view(), VIEW, "a quorum, one vote missing");
+        let until = leader.commit_wait_until().expect("the wait runs");
+        leader.end_commit_wait().expect("too early changes nothing");
+        assert_eq!(leader.current_view(), VIEW);
+        if missing == 0 {
+            feed(&mut leader, commit_vote(&sks, *last, block_hash));
+            leader.flush_votes().expect("the last vote");
+            assert!(std::time::Instant::now() < until, "committed without the rest of the wait");
+        } else {
+            std::thread::sleep(until - std::time::Instant::now());
+            leader.end_commit_wait().expect("the wait is over");
+        }
+        assert_eq!(leader.current_view(), VIEW + 1, "missing {missing}");
+        assert!(leader.commit_wait_until().is_none());
+    }
+}
+
 /// Batched and one-by-one verification accept the same votes and put the
 /// same PrepareQC and Decide on the wire, byte for byte.
 #[test]

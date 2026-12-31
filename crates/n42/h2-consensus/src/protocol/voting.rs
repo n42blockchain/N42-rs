@@ -6,6 +6,11 @@ use super::member_equivocation::{side_verification_budget, Arrival, CopyCheck};
 use super::state_machine::{ConsensusEngine, EngineOutput};
 use crate::error::{ConsensusError, ConsensusResult};
 
+/// How long a leader whose voters sync every body waits, from the quorum on,
+/// for the commit votes of the others: a sync slower than the fifth is still
+/// a full vote. Below every view timeout, so a missing voter costs a pause.
+const COMMIT_QUORUM_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 impl ConsensusEngine {
     /// Emits the evidence of two conflicting signed messages by `validator`
     /// in `view` (E15). Both were authenticated before they were tracked.
@@ -646,6 +651,34 @@ impl ConsensusEngine {
         self.try_form_commit_qc()
     }
 
+    /// When the wait for the commit votes beyond the quorum ends, if this
+    /// leader is in it (`VoteRules::durable_commit_vote`).
+    pub fn commit_wait_until(&self) -> Option<std::time::Instant> {
+        self.commit_quorum_at
+            .filter(|(view, _)| *view == self.round_state.current_view())
+            .map(|(_, reached)| reached + COMMIT_QUORUM_WAIT)
+    }
+
+    /// Commits with the votes at hand once that wait is over.
+    pub fn end_commit_wait(&mut self) -> ConsensusResult<()> {
+        // An error starts no second timer: the next vote or the view timeout goes on.
+        self.try_form_commit_qc().inspect_err(|_| self.commit_quorum_at = None)
+    }
+
+    /// With the quorum there: whether to hold the certificate back for the
+    /// votes still missing. The first call of a view starts the wait.
+    fn waits_for_more_commit_votes(&mut self, view: ViewNumber) -> bool {
+        let votes = self.commit_collector.as_ref().map_or(0, |c| c.vote_count());
+        if !self.vote_rules.durable_commit_vote || votes >= self.validator_set_for_view(view).len() as usize {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if self.commit_quorum_at.is_none_or(|(waiting, _)| waiting != view) {
+            self.commit_quorum_at = Some((view, now));
+        }
+        self.commit_wait_until().is_some_and(|until| now < until)
+    }
+
     /// Attempts to form a Commit QC from collected Round 2 votes.
     ///
     /// When quorum is reached, commits the block, broadcasts Decide,
@@ -659,9 +692,10 @@ impl ConsensusEngine {
             .as_ref()
             .is_some_and(|c| c.has_quorum(view_set.quorum_size()));
 
-        if !has_quorum {
+        if !has_quorum || self.waits_for_more_commit_votes(view) {
             return Ok(());
         }
+        let view_set = self.validator_set_for_view(view);
         let collector = match self.commit_collector.as_ref() {
             Some(c) => c,
             None => return Ok(()),

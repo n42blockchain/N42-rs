@@ -589,6 +589,9 @@ pub struct ConsensusEngine {
     pub(super) pacemaker: Pacemaker,
     pub(super) vote_collector: Option<VoteCollector>,
     pub(super) commit_collector: Option<VoteCollector>,
+    /// The view whose commit votes reached the quorum, and when: the start of
+    /// the wait for the other votes (`VoteRules::durable_commit_vote`).
+    pub(super) commit_quorum_at: Option<(u64, std::time::Instant)>,
     pub(super) timeout_collector: Option<TimeoutCollector>,
     /// Verified timeout votes for future views, keyed by their exact view.
     /// These may produce a TC only when the validator set for that view is
@@ -844,6 +847,7 @@ impl ConsensusEngine {
             pacemaker: Pacemaker::with_committee_size(base_timeout_ms, max_timeout_ms, committee_size),
             vote_collector: None,
             commit_collector: None,
+            commit_quorum_at: None,
             timeout_collector: None,
             future_timeout_collectors: HashMap::new(),
             future_timeout_views: HashMap::new(),
@@ -997,6 +1001,7 @@ impl ConsensusEngine {
             pacemaker: Pacemaker::with_committee_size(base_timeout_ms, max_timeout_ms, committee_size),
             vote_collector: None,
             commit_collector: None,
+            commit_quorum_at: None,
             timeout_collector: None,
             future_timeout_collectors: HashMap::new(),
             future_timeout_views: HashMap::new(),

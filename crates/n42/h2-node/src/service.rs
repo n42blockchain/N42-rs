@@ -3553,7 +3553,15 @@ impl<E: ExecutionLayer> H2Service<E> {
         // An unpersisted halt's next write: retried at the top of the step.
         let halt_retry_at = self.halt_unpersisted.as_ref().map(|pending| tokio::time::Instant::from_std(pending.next_try));
 
+        // The leader's wait for the commit votes beyond the quorum (`N42_PERF_VOTER_BODIES`).
+        let commit_wait_at = self.engine.commit_wait_until().map(tokio::time::Instant::from_std);
+
         tokio::select! {
+            () = tokio::time::sleep_until(commit_wait_at.unwrap_or_else(tokio::time::Instant::now)), if commit_wait_at.is_some() => {
+                if let Err(err) = self.engine.end_commit_wait() {
+                    report_engine_error(&err, "commit wait", &mut self.fatal);
+                }
+            }
             () = tokio::time::sleep_until(halt_retry_at.unwrap_or_else(tokio::time::Instant::now)), if halt_retry_at.is_some() => {
                 self.retry_halt_persist();
             }

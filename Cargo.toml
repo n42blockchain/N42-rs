@@ -235,7 +235,6 @@ n42-clique-utils = { path = "crates/n42/clique-utils" }
 n42-engine-types = {path="crates/n42/engine-types"}
 n42-engine-primitives = {path="crates/n42/engine-primitives"}
 consensus-client = {path="crates/n42/consensus-client"}
-mobile-sdk = {path="crates/n42/mobile-sdk"}
 pubsub-mem = {path="crates/n42/pubsub-mem"}
 n42-bmt-core = { path = "crates/n42/bmt-core" }
 n42-h2-primitives = { path = "crates/n42/h2-primitives" }
@@ -245,7 +244,6 @@ n42-header = { path = "crates/n42/header" }
 n42-h2-net = { path = "crates/n42/h2-net" }
 n42-h2-execution = { path = "crates/n42/h2-execution" }
 n42-h2-el-rpc = { path = "crates/n42/h2-el-rpc" }
-n42-mobile-service = { path = "crates/n42/mobile-service" }
 n42-qmdb-state = { path = "crates/n42/qmdb-state" }
 n42-qmdb-reth = { path = "crates/n42/qmdb-reth" }
 n42-deferred-reverts = { path = "crates/n42/deferred-reverts" }
@@ -255,14 +253,12 @@ n42-disk-room = { path = "crates/n42/disk-room" }
 n42-env = { path = "crates/n42/env" }
 n42-tx-ingest = { path = "crates/n42/tx-ingest" }
 n42-tx-queue = { path = "crates/n42/tx-queue" }
-n42-h2-node = { path = "crates/n42/h2-node" }
 n42-mobile-verify = { path = "crates/n42/mobile-verify" }
 n42-mobileverify = { path = "crates/n42/mobileverify" }
 n42-twig-core = { path = "crates/n42/twig-core" }
 merkle_db_rs = {path="crates/n42/merkle_db_rs"}
 n42-consensus-traits = {path="crates/n42/consensus-traits"}
 n42-tx-types = { path = "crates/n42/tx-types" }
-n42-ef-tests = {path="crates/n42/ef-tests"}
 
 blst = "0.3.17"
 
@@ -276,14 +272,12 @@ reth-chain-state = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.
 reth-chainspec = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 alloy-node-bindings = { version = "2.7.0", default-features = false }
 libc = "0.2"
-quanta = "0.12"
 reth-storage-overlay = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-cli = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-cli-commands = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-cli-runner = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-cli-util = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-codecs = { version = "0.9.0", default-features = false }
-reth-codecs-derive = "0.9.0"
 reth-concurrency = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1", default-features = false }
 reth-node-version-build = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-config = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
@@ -314,22 +308,17 @@ reth-ethereum-consensus = { git = "https://github.com/paradigmxyz/reth.git", tag
 reth-ethereum-engine-primitives = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-ethereum-forks = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-ethereum-payload-builder = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
-reth-etl = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-evm = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 evm2-eest = "1.0.0"
 ef-tests = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
-reth-execution-errors = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-execution-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-exex = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
-reth-exex-test-utils = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-exex-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-fs-util = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-lru = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-invalid-block-hooks = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
-reth-ipc = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-libmdbx = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
-reth-mdbx-sys = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-metrics = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-net-banlist = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 reth-net-nat = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
@@ -391,32 +380,18 @@ reth-trie-parallel = { git = "https://github.com/paradigmxyz/reth.git", tag = "v
 reth-trie-sparse = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 
 reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
-reth-ress-provider = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 
 # revm
 # evm2 replaces revm in reth v2.9.0 (crates.io 1.0.0 since v2.12.0).
 evm2 = { version = "1.0.0", default-features = false }
 evm2-inspectors = { version = "1.0.0", default-features = false }
-evm2-jit = { version = "1.0.0", default-features = false }
-# N42: the N42 EVM layer runs on evm2 since the reth v2.9.0 port (2026-11-06); Cargo.lock holds no revm or
-# alloy-evm package. These entries are unused leftovers, removed by docs/EVM2_PORT_PLAN.md S3.
-revm = { version = "43.0.3", default-features = false }
-revm-database = { version = "43.0.0", default-features = false }
-revm-state = { version = "43.0.0", default-features = false }
-revm-primitives = { version = "43.0.0", default-features = false }
-revm-interpreter = { version = "43.0.0", default-features = false }
-revm-database-interface = { version = "43.0.0", default-features = false }
-op-revm = { version = "15.0.0", default-features = false }
-revm-inspectors = "0.44.3"
 
 # eth
 alloy-chains = { version = "0.2.33", default-features = false }
 alloy-dyn-abi = "1.6.1"
 alloy-eip2124 = { version = "0.2.0", default-features = false }
-alloy-evm = { version = "0.39.0", default-features = false }
 alloy-primitives = { version = "1.6.1", default-features = false, features = ["map-foldhash"] }
 alloy-rlp = { version = "0.3.16", default-features = false, features = ["core-net", "derive"] }
-alloy-sol-macro = "1.6.1"
 alloy-sol-types = { version = "1.6.1", default-features = false }
 alloy-trie = { version = "0.9.9", default-features = false }
 
@@ -429,37 +404,22 @@ alloy-eips = { version = "2.7.0", default-features = false }
 alloy-genesis = { version = "2.7.0", default-features = false }
 alloy-json-rpc = { version = "2.7.0", default-features = false }
 alloy-network = { version = "2.7.0", default-features = false }
-alloy-network-primitives = { version = "2.3.0", default-features = false }
 alloy-provider = { version = "2.7.0", features = ["reqwest"], default-features = false }
-alloy-pubsub = { version = "2.3.0", default-features = false }
 alloy-rpc-client = { version = "2.7.0", default-features = false }
 alloy-rpc-types = { version = "2.7.0", features = ["eth"], default-features = false }
 alloy-rpc-types-admin = { version = "2.7.0", default-features = false }
-alloy-rpc-types-anvil = { version = "2.7.0", default-features = false }
 alloy-rpc-types-beacon = { version = "2.7.0", default-features = false }
-alloy-rpc-types-debug = { version = "2.7.0", default-features = false }
 alloy-rpc-types-engine = { version = "2.7.0", default-features = false }
 alloy-rpc-types-eth = { version = "2.7.0", default-features = false }
 alloy-rpc-types-mev = { version = "2.7.0", default-features = false }
 alloy-rpc-types-trace = { version = "2.7.0", default-features = false }
-alloy-rpc-types-txpool = { version = "2.7.0", default-features = false }
 alloy-serde = { version = "2.7.0", default-features = false }
 alloy-signer = { version = "2.7.0", default-features = false }
 alloy-signer-local = { version = "2.7.0", default-features = false }
 alloy-transport = { version = "2.7.0" }
-alloy-transport-http = { version = "2.3.0", features = ["reqwest-rustls-tls"], default-features = false }
-alloy-transport-ipc = { version = "2.3.0", default-features = false }
-alloy-transport-ws = { version = "2.3.0", default-features = false }
 
 # op
-# alloy-op-evm: optimism only, unused here
-alloy-op-hardforks = "0.4.4"
-op-alloy-rpc-types = { version = "2.0.0", default-features = false }
 op-alloy-rpc-types-engine = { version = "2.0.0", default-features = false }
-op-alloy-network = { version = "2.0.0", default-features = false }
-op-alloy-consensus = { version = "2.0.0", default-features = false }
-op-alloy-rpc-jsonrpsee = { version = "2.0.0", default-features = false }
-op-alloy-flz = { version = "0.13.1", default-features = false }
 
 # misc
 hex = "0.4"
@@ -472,11 +432,8 @@ arrayvec = { version = "0.7.6", default-features = false }
 auto_impl = "1"
 backon = { version = "1.2", default-features = false, features = ["std-blocking-sleep", "tokio-sleep"] }
 bincode = { package = "n42-legacy-codec", path = "crates/n42/legacy-codec" }
-bitflags = "2.4"
 blake3 = "1.8"
-boyer-moore-magiclen = "0.2.16"
 bytes = { version = "1.11.1", default-features = false }
-cfg-if = "1.0"
 clap = "4"
 dashmap = "6.2"
 derive_more = { version = "2", default-features = false, features = ["full"] }
@@ -485,17 +442,12 @@ dyn-clone = "1.0.17"
 eyre = "0.6"
 fixed-cache = { version = "0.1.10", default-features = false, features = ["alloc"] }
 fdlimit = "0.3.0"
-generic-array = "0.14"
 ipnet = "2.11"
 itertools = { version = "0.14", default-features = false }
-linked_hash_set = "0.1"
-lz4 = "1.28.1"
 modular-bitfield = "0.13.1"
 notify = { version = "8.0.0", default-features = false, features = ["macos_fsevent"] }
-nybbles = { version = "0.4.8", default-features = false }
 once_cell = { version = "1.19", default-features = false, features = ["critical-section"] }
 parking_lot = "0.12"
-paste = "1.0"
 rand = "0.9"
 rayon = "1.7"
 rustc-hash = { version = "2.0", default-features = false }
@@ -504,34 +456,20 @@ serde = { version = "1.0", default-features = false }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 serde_with = { version = "3", default-features = false, features = ["macros"] }
 sha2 = { version = "0.10", default-features = false }
-shellexpand = "3.0.0"
 smallvec = "1"
 strum = { version = "0.27", default-features = false }
-strum_macros = "0.27"
-syn = "2.0"
 thiserror = { version = "2.0.20", default-features = false }
 derive-where = { version = "1.6", default-features = false }
-smolgen = "0.1.2"
 tar = "0.4.46"
 tracing = { version = "0.1.0", default-features = false }
 tracing-appender = "0.2.5"
 url = { version = "2.5.9", default-features = false }
 zstd = "0.14.3"
-byteorder = "1"
-mini-moka = "0.10"
-tar-no-std = { version = "0.4.2", default-features = false }
-miniz_oxide = { version = "0.9.0", default-features = false }
 
 # metrics
 metrics = "0.24.0"
-metrics-derive = "0.1.1"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
-metrics-process = "2.1.0"
 metrics-util = { default-features = false, version = "0.20.3" }
-
-# proc-macros
-proc-macro2 = "1.0"
-quote = "1.0"
 
 # tokio
 tokio = { version = "1.53.3", default-features = false }
@@ -539,28 +477,21 @@ tokio-stream = "0.1.11"
 tokio-util = { version = "0.7.11", features = ["codec"] }
 
 # async
-async-stream = "0.3"
 async-trait = "0.1.68"
 futures = "0.3"
-futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false }
 hyper = "1.9"
 hyper-util = "0.1.5"
 pin-project = "1.1.12"
 reqwest = { version = "0.13", default-features = false }
-tracing-futures = "0.2"
 tower = "0.5"
-tower-http = "0.6"
 
 # p2p
 discv5 = { version = "0.12", default-features = false }
-if-addrs = "0.14"
 
 # rpc
 jsonrpsee = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 jsonrpsee-core = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
-jsonrpsee-server = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
-jsonrpsee-proc-macros = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 # reth v2.12.0 carries its own server-only jsonrpsee; clients come from the published crate.
 # (Not the `jsonrpsee` facade: the rpc macro finds its crate by package name.)
 jsonrpsee-client-core = { package = "jsonrpsee-core", version = "0.26.0", features = ["client"] }
@@ -569,8 +500,6 @@ jsonrpsee-ws-client = { version = "0.26.0" }
 jsonrpsee-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.12.1" }
 
 # http
-http = "1.0"
-http-body = "1.0"
 http-body-util = "0.1.2"
 
 # protobuf (gov5 wire messages, derive-only: no protoc/build step)
@@ -583,9 +512,6 @@ enr = { version = "0.14", default-features = false }
 k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 secp256k1 = { version = "0.33", default-features = false, features = ["global-context", "recovery"] }
 
-# for eip-4844
-c-kzg = "2.1.8"
-
 # config
 toml = "0.9"
 
@@ -594,11 +520,9 @@ arbitrary = "1.3"
 assert_matches = "1.5.0"
 criterion = { package = "codspeed-criterion-compat", version = "6.2" }
 proptest = "1.7"
-proptest-derive = "0.7"
 similar-asserts = { version = "2.0.0", features = ["serde"] }
 tempfile = "3.20"
 test-fuzz = "8.1.1"
-rstest = "0.26.1"
 test-case = "3"
 
 # ssz encoding
@@ -606,68 +530,21 @@ ethereum_ssz = "0.10.4"
 ethereum_ssz_derive = "0.10.4"
 
 # allocators
-tikv-jemalloc-ctl = "0.6"
 tikv-jemallocator = "0.6"
-tracy-client = "0.18.0"
-snmalloc-rs = { version = "0.3.7", features = ["build_cc"] }
 
-# TODO: When we build for a windows target on an ubuntu runner, crunchy tries to
-# get the wrong path, update this when the workflow has been updated
-#
-# See: https://github.com/eira-fransham/crunchy/issues/13
-crunchy = "0.2.4"
-aes = "0.8.1"
-ahash = "0.8"
-anyhow = "1.0"
-bindgen = { version = "0.72", default-features = false }
-block-padding = "0.3.2"
-cc = "1.2.62"
-cipher = "0.4.3"
-comfy-table = "7.0"
-concat-kdf = "0.1.0"
-convert_case = "0.7.0"
-crossbeam-channel = "0.5.13"
-crossterm = "0.29.0"
-csv = "1.3.0"
-ctr = "0.9.2"
-data-encoding = "2"
-delegate = "0.13"
-digest = "0.10.5"
-hickory-resolver = "0.26.3"
-hmac = "0.12.1"
-human_bytes = "0.4.1"
 indexmap = "2"
-interprocess = "2.4.8"
-lz4_flex = { version = "0.12", default-features = false }
 memmap2 = "0.9.11"
-mev-share-sse = { version = "0.5.0", default-features = false }
-num-traits = "0.2.15"
 page_size = "0.6.0"
-parity-scale-codec = "3.2.1"
-plain_hasher = "0.2"
-pretty_assertions = "1.4"
-ratatui = { version = "0.30", default-features = false }
-ringbuffer = "0.16.0"
-rmp-serde = "1.3"
 log = "0.4"
-jiff = { version = "0.2.37", default-features = false, features = ["std"] }
 rpds = "1.2"
 roaring = "0.11.4"
 rocksdb = { version = "0.24", default-features = false, features = ["lz4", "zstd", "bindgen-runtime"] }
-sha3 = "0.10.5"
 snap = "1.1.1"
 libp2p = { version = "0.57", default-features = false }
 socket2 = { version = "0.6", default-features = false }
 sysinfo = { version = "0.38", default-features = false }
-tracing-journald = "0.3"
-tracing-logfmt = "0.3.7"
 tracing-subscriber = { version = "0.3", default-features = false }
-triehash = "0.8"
 typenum = "1.15.0"
-vergen = "10.0.1"
-visibility = "0.1.1"
-walkdir = "2.3.3"
-vergen-git2 = "10.0.1"
 
 nix = { version = "0.32", features = ["signal"] }
 tree_hash = "0.12"

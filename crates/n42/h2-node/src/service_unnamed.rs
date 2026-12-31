@@ -30,9 +30,11 @@ use super::{H2Service, Header, PeerId, ServiceEvent, BODY_REQUEST_INTERVAL};
 use crate::unnamed_gate::{Parked, SealPair, WANTED_PAUSE_MAX};
 
 /// How far above the execution layer's tip a named block is asked for by
-/// hash: as many bodies as this node keeps. The others follow as the tip
-/// rises, or come by the range pull.
-const WANT_ABOVE_TIP: u64 = 16;
+/// hash: half as many as this node keeps bodies, so that those of two branches
+/// fit. The others follow as the tip rises, or come by the range pull.
+fn want_above_tip() -> u64 {
+    (super::remembered_bodies() as u64 / 2).max(1)
+}
 /// Parents one walk down from a certified block looks at.
 const LINEAGE_WALK: usize = 1024;
 
@@ -386,7 +388,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.unnamed.open(number, hash);
         }
         let far = match (number, self.imported_tip()) {
-            (Some(number), Some(tip)) => number > tip.saturating_add(WANT_ABOVE_TIP),
+            (Some(number), Some(tip)) => number > tip.saturating_add(want_above_tip()),
             _ => false,
         };
         if far || self.has_block(&hash) {
@@ -427,7 +429,7 @@ impl<E: ExecutionLayer> H2Service<E> {
         let (imported, committed) = (&self.imported, self.committed_height.unwrap_or(0));
         self.unnamed.close(|number, hash| number <= committed || imported.contains(hash));
         if let Some(tip) = self.imported_tip() {
-            for (number, hash) in self.unnamed.open_up_to(tip.saturating_add(WANT_ABOVE_TIP)) {
+            for (number, hash) in self.unnamed.open_up_to(tip.saturating_add(want_above_tip())) {
                 if self.body_is_here(&hash) {
                     // It may have come far above the tip and be held no more
                     // (a pull's bodies pushed it out of the store, the driver
@@ -522,6 +524,13 @@ impl<E: ExecutionLayer> H2Service<E> {
                 .is_some_and(|number| self.committed_height.is_some_and(|committed| committed >= *number))
     }
 
+    /// The height of `hash` if it is known and too far above the tip to be
+    /// asked for now. Every block of that height is, on any branch.
+    pub(super) fn too_far_to_ask(&self, hash: &B256) -> Option<u64> {
+        let (number, tip) = (*self.block_numbers.get(hash)?, self.imported_tip()?);
+        (number > tip.saturating_add(want_above_tip())).then_some(number)
+    }
+
     /// Asks every connected peer for the named blocks that are due. While a
     /// pull runs, which brings the certified chain itself, only for those long
     /// due.
@@ -530,6 +539,14 @@ impl<E: ExecutionLayer> H2Service<E> {
         let patience = self.pull_patience();
         for hash in self.unnamed.wanted() {
             if self.has_block(&hash) || self.want_is_over(&hash) {
+                self.unnamed.end_want(&hash);
+                continue;
+            }
+            // Wanted again when the tip comes near.
+            if let Some(number) = self.too_far_to_ask(&hash) {
+                if self.is_certified(&hash) {
+                    self.unnamed.open(number, hash);
+                }
                 self.unnamed.end_want(&hash);
                 continue;
             }

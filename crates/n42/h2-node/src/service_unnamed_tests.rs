@@ -968,12 +968,15 @@ fn chain_of(stage: &Stage, count: u64, committed: bool) -> Vec<Block> {
     chain
 }
 
-/// Forty blocks behind, one certificate for the last, no proposal after it:
-/// the member gets there. Of the forty the peer has committed all but the
-/// last (they come by range), twenty (the rest by hash) or none.
-async fn forty_behind(committed: u64) {
+/// `count` blocks behind, one certificate for the last, no proposal after it:
+/// the member gets there. Of the blocks the peer has committed all but the
+/// last (they come by range), some (the rest by hash) or none. With `stuck`
+/// the blocks come one by one, and the execution layer has no verdict on any
+/// for that long first.
+/// Returns how often the peer was asked by hash, until then and in all.
+async fn behind(count: u64, committed: u64, stuck: Duration) -> [usize; 2] {
     let mut stage = Box::pin(Stage::at_view_2(8)).await;
-    let chain = chain_of(&stage, 40, true);
+    let chain = chain_of(&stage, count, true);
     let mut peer = Box::pin(node(4, 0, None)).await;
     for block in std::iter::once(&stage.base).chain(&chain) {
         peer.el.hold_block(n42_h2_execution::ChainBlock {
@@ -985,31 +988,58 @@ async fn forty_behind(committed: u64) {
     peer.svc.committed_height = Some(1 + committed);
     peer.svc.transport.set_advertised_height(1 + committed);
     stage.rig.svc.transport.dial(peer.addr.clone()).expect("dial");
-    let tip = chain[39].0;
-    stage.certify(41, tip).await;
+    let tip = chain[count as usize - 1].0;
+    if stuck.is_zero() {
+        stage.certify(count + 1, tip).await;
+    } else {
+        stage.rig.el.set_behaviour(MockBehaviour { new_payload_error: Some("no verdict".into()), ..Default::default() });
+        for (view, block) in (2..).zip(&chain) {
+            stage.certify(view, block.0).await;
+            stage.deliver(block).await;
+        }
+    }
+    let while_stuck = Box::pin(drive(&mut stage, &mut [&mut peer], stuck, |_, _| false)).await[0];
+    stage.rig.el.set_behaviour(MockBehaviour::default());
     let asked = Box::pin(drive(&mut stage, &mut [&mut peer], Duration::from_secs(60), |stage, _| {
         stage.rig.svc.imported.contains(&tip)
     }))
     .await;
     let executed = stage.executed();
-    println!("committed {committed}: {} executed, {} asked for by hash", executed.len(), asked[0]);
+    println!("committed {committed}: {} executed, {while_stuck} + {} asked for by hash", executed.len(), asked[0]);
     assert!(stage.rig.svc.imported.contains(&tip), "committed {committed}: {} executed", executed.len());
     assert!(chain.iter().all(|block| executed.contains(&block.0)));
+    [while_stuck, while_stuck + asked[0]]
 }
 
 #[tokio::test]
 async fn a_gap_over_sixteen_closes_by_the_range_road() {
-    forty_behind(39).await;
+    behind(40, 39, Duration::ZERO).await;
 }
 
 #[tokio::test]
 async fn a_gap_half_committed_closes_by_both_roads() {
-    forty_behind(20).await;
+    behind(40, 20, Duration::ZERO).await;
 }
 
 #[tokio::test]
 async fn a_gap_nothing_of_which_is_committed_closes_by_hash() {
-    forty_behind(0).await;
+    behind(40, 0, Duration::ZERO).await;
+}
+
+/// No range is served: down to the tip by the parents' hashes, then up again
+/// with the bodies that did not stay, so each body is asked for twice at most.
+#[tokio::test]
+async fn a_hundred_blocks_nobody_serves_by_range_come_by_hash() {
+    let [_, asked] = behind(100, 0, Duration::ZERO).await;
+    assert!(asked <= 200, "{asked}");
+}
+
+/// The bodies above a block without a verdict do not push each other out and
+/// in again.
+#[tokio::test]
+async fn above_a_block_without_a_verdict_no_body_is_asked_for_again_and_again() {
+    let [stuck, _] = behind(40, 0, Duration::from_secs(12)).await;
+    assert!(stuck <= 16, "{stuck}");
 }
 
 /// The certified parent of a proposed block is asked for again after its
@@ -1620,6 +1650,32 @@ async fn a_parent_whose_body_is_here_is_started_at_a_pause_under_a_held_child() 
     }
     assert_eq!(starts, 1);
     assert!(stage.rig.svc.driver.has_payload(&block.0), "read from the store");
+}
+
+/// A held child's parent far above the tip, its header known and its body gone:
+/// asked for by hash only on a chain without the rule, where no list of open
+/// blocks brings it back.
+#[tokio::test]
+async fn a_known_parent_far_above_the_tip_is_asked_for_only_without_the_rule() {
+    for gated in [true, false] {
+        let mut stage = Box::pin(Stage::at_view_2(8)).await;
+        if !gated {
+            stage.rig.svc.header_rules = n42_h2_consensus::HeaderRules::default();
+        }
+        let chain = chain_of(&stage, 20, false);
+        let _peer = server(&mut stage, &[]).await;
+        for (hash, header, _) in &chain {
+            stage.rig.svc.remember_block(*hash, header);
+        }
+        let child = &chain[19];
+        stage.rig.svc.engine.name_certified(&qc_for(&stage, 21, child.0));
+        stage.rig.svc.engine.name_certified(&qc_for(&stage, 20, chain[18].0));
+        stage.rig.svc.remember_body(child.0, child.2.clone());
+        stage.rig.svc.held_bodies.push(child.0);
+        let mut events = Vec::new();
+        stage.rig.svc.request_missing_held_parent(&mut events);
+        assert_eq!(events.is_empty(), gated, "{gated}: {events:?}");
+    }
 }
 
 /// The body of an imported block that somebody still waits for is taken.

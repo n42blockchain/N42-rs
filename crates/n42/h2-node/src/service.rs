@@ -11073,6 +11073,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             self.start_at_a_pause(parent);
             return;
         }
+        // Its header is known, so the walk down has been past it: the bodies
+        // come from the tip up, where the list of open blocks brings them.
+        if self.gates_unnamed() && self.too_far_to_ask(&parent).is_some() {
+            return;
+        }
         let peers = self.transport.connected_peer_ids();
         // A parent refused with its own body is executed again with every
         // copy: at a growing pause, not never, for the refusal may have been

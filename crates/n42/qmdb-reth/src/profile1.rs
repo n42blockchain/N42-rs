@@ -1543,6 +1543,7 @@ mod tests {
             "N42_FT_ROOT_STEPS",
             "N42_HOLD_FREE_SPILL",
             "N42_INGEST_SHORT_ADMIT",
+            "N42_PERF_VOTER_BODIES",
             "N42_LATE_KEYS_PARALLEL",
             "N42_NIPPY_OFFSETS_BULK",
             "N42_PARALLEL_CONTRACTS_BYPASS",

@@ -1161,6 +1161,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
 
+        if n42_h2_node::voter_bodies::requested(|name| std::env::var(name).ok(), profile1, identity.chain_id)? {
+            let dir = datadir.as_ref().ok_or("N42_PERF_VOTER_BODIES needs --datadir, the bodies' home")?;
+            let path = std::path::Path::new(dir).join("voter-bodies");
+            println!("voter bodies : a commit vote waits for the received body, checked and synced in {}", path.display());
+            service = service.with_voter_bodies(n42_h2_node::block_journal::BlockJournal::open(&path)?);
+        }
+
         // AM35: on profile 1 a commit vote waits for its block's synced copy
         // in the journal, and a restart re-imports every journalled block the
         // execution layer lost before this node serves, votes or builds.

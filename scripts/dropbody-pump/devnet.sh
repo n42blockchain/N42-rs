@@ -3,7 +3,7 @@
 # (docs/OPEN_ISSUES.md "Committed block without a body: no standing re-fetch").
 # Every member runs its own execution layer; every member dials every other through the
 # netfault proxy (scripts/netfault), so a member's inbound bytes can be cut without code changes.
-# TEST CHAIN ONLY: the V1 profile-1 test genesis (chain 1144, public test keys) with
+# TEST CHAIN ONLY: the V1 profile-1 test genesis (as chain 1409, public test keys) with
 # baseTimeoutMs 12000 (chain 94's timer) and timestamp = now.
 #
 #   devnet.sh init | up | down | stop <i> | start <i> | status | heights
@@ -59,6 +59,8 @@ cmd_init() {
 import json, sys, time
 g = json.load(open(sys.argv[1]))
 h = g["config"]["hotstuff"]
+if g["config"]["chainId"] == 1144:  # nodes started for a test take a throwaway id
+    g["config"]["chainId"] = 1409
 if "baseTimeoutMs" in h:
     h["baseTimeoutMs"] = 12000
 else:  # the native devnet's field names

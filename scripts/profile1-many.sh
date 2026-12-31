@@ -94,6 +94,7 @@ cmd_genesis() {
 import hashlib, json, sys
 base, pubs, out = sys.argv[1:4]
 g = json.load(open(base))
+g["config"]["chainId"] = 1409  # nodes started for a test take a throwaway id
 keys = [l.strip() for l in open(pubs) if l.strip()]
 v1 = g["config"]["hotstuff"]["validators"]
 for i, entry in enumerate(v1):

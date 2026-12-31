@@ -74,6 +74,7 @@ cmd_genesis() {
 import json, sys, time
 src, out, senders, nrec, interval = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
 g = json.load(open(src))
+g["config"]["chainId"] = 1409  # nodes started for a test take a throwaway id
 g["timestamp"] = hex(int(time.time()))
 g["config"]["hotstuff"]["blockIntervalMs"] = interval
 have = {k.lower() for k in g["alloc"]}

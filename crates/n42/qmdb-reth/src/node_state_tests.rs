@@ -196,6 +196,10 @@ fn a_streamed_import_starts_the_node_the_decoded_import_starts() {
         let reopened = QmdbNodeState::new_with_entry_file(chain.clone(), &dir, true);
         reopened.initialize(at).expect("reopen");
         assert_eq!(reopened.state_root(), root, "{name}");
+        // The records of a relocated twig are freed on both roads.
+        for node in [&reopened, &decoded] {
+            assert_eq!(node.entry_stats().expect("entry file").punched_bytes > 0, name == "kind3", "{name}");
+        }
         let (_, streamed_next) = advance(&reopened, at.0 + 1, at.1);
         let (_, decoded_next) = advance(&decoded, at.0 + 1, at.1);
         assert_eq!(streamed_next, decoded_next, "{name}");

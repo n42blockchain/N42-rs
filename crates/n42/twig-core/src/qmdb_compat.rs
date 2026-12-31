@@ -3885,6 +3885,17 @@ impl QmdbCompatTree {
         }
     }
 
+    /// Frees the records of `entries.log` that an import wrote again as
+    /// relocated groups. For the caller to call once the checkpoint that names
+    /// the groups is durable, and before any read view is built. Nothing to do
+    /// in the heap. Returns the bytes punched.
+    pub fn punch_superseded(&mut self) -> std::io::Result<u64> {
+        match &mut self.entries {
+            Entries::File(file) => file.punch_superseded(),
+            Entries::Heap(_) => Ok(0),
+        }
+    }
+
     /// Bytes of `entries.relocated` in complete groups (0 in the heap): what
     /// a file-mode checkpoint records (`ForestCheckpoint::relocated_len`).
     pub fn relocated_len(&self) -> u64 {

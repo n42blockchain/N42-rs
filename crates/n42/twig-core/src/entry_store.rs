@@ -722,6 +722,8 @@ pub(crate) struct FileEntries {
     punched_bytes: u64,
     /// The append side of `entries.punched`; `None` on a read-only handle.
     punch_log: Option<crate::punched::PunchLog>,
+    /// The ranges [`Self::append_group`] left, for [`Self::punch_superseded`].
+    superseded: Vec<(usize, FileRange)>,
 }
 
 impl std::fmt::Debug for FileEntries {
@@ -756,6 +758,7 @@ impl FileEntries {
             punched: Vec::new(),
             punched_bytes: 0,
             punch_log: Some(crate::punched::PunchLog::new(punched, 0)),
+            superseded: Vec::new(),
         })
     }
 
@@ -881,6 +884,7 @@ impl FileEntries {
             punched: kept_holes,
             punched_bytes,
             punch_log: truncate.then_some(punch_log),
+            superseded: Vec::new(),
         };
         for (word, bits) in store.active.iter_mut().zip(active) {
             *word = *bits;
@@ -1436,6 +1440,7 @@ impl FileEntries {
             punched: self.punched.clone(),
             punched_bytes: self.punched_bytes,
             punch_log: None,
+            superseded: Vec::new(),
         })
     }
 
@@ -1567,7 +1572,17 @@ impl FileEntries {
     /// left complete in the file by one is applied by the next open, which
     /// is harmless, since it holds what the slots hold.
     pub(crate) fn append_group(&mut self, group: Group) -> io::Result<Relocation> {
-        self.append_group_durable(group, true)
+        let twig = group.twig;
+        let done = self.append_group_durable(group, true)?;
+        self.superseded.push((twig, done.old));
+        Ok(done)
+    }
+
+    /// Punches what an import's groups replaced ([`Self::append_group`]), once.
+    /// The checkpoint that names the groups must be durable.
+    pub(crate) fn punch_superseded(&mut self) -> io::Result<u64> {
+        let ranges = std::mem::take(&mut self.superseded);
+        self.punch(&ranges)
     }
 
     /// [`Self::append_group`], written to the file but with its `fsync` left

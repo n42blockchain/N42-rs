@@ -2219,6 +2219,12 @@ impl QmdbForest {
         self.tree.punch(ranges).map_err(|e| StateError::EntryFile(e.to_string()))
     }
 
+    /// [`QmdbCompatTree::punch_superseded`] on the forest's tree.
+    pub fn punch_superseded_entries(&mut self) -> Result<u64, StateError> {
+        self.refuse_leased()?;
+        self.tree.punch_superseded().map_err(|e| StateError::EntryFile(e.to_string()))
+    }
+
     /// The entry store's size (`docs/QMDB_COMPACTION_DESIGN.md` 3.7): a few
     /// counters and the key index's length, no entry reads and no scan.
     pub fn entry_stats(&self) -> n42_twig_core::entry_store::EntryStoreStats {

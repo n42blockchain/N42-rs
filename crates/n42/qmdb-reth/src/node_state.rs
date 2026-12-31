@@ -3584,9 +3584,15 @@ impl QmdbNodeState {
             compacting: false,
             sealed: None,
         };
+        // Last: the checkpoint above names the groups that replaced them. A
+        // failure costs the space only.
+        let freed = forest.punch_superseded_entries().unwrap_or_else(|error| {
+            warn!(target: "n42.qmdb", %error, "could not free the entry records the import replaced");
+            0
+        });
         info!(
             target: "n42.qmdb",
-            path = %entry_path.display(), slots = ckpt.next_slot,
+            path = %entry_path.display(), slots = ckpt.next_slot, freed,
             total_ms = started.elapsed().as_millis() as u64,
             "moved the QMDB entries into the entry file",
         );

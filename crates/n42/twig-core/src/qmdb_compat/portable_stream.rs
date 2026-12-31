@@ -452,6 +452,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A stop at each step of freeing the replaced records: before it, with the
+    /// ranges recorded and not freed, and after it. Every one opens to the same
+    /// root and the same live rows, and the partial twig is never freed.
+    #[test]
+    fn an_import_frees_what_its_groups_replaced_and_a_stop_at_any_step_loses_nothing() {
+        let portable = snapshot(30);
+        let bytes = portable.encode(PortableFormat::V2).unwrap();
+        let dir = dir("superseded");
+        let log = dir.join("entries.log");
+        let mut tree = import_portable_stream(bytes.as_slice(), CHAIN_ID, &GENESIS, Some(&log), |_, _| {}).unwrap().tree;
+        tree.sync_entries().unwrap();
+        let (bits, next_slot) = (tree.active_bits(), tree.next_slot());
+        let rows = |tree: &QmdbCompatTree| {
+            (0..next_slot)
+                .filter(|slot| tree.slot_active(*slot) == Some(true))
+                .map(|slot| tree.entry_at(slot).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let before = rows(&tree);
+        let copy = |name: &str, from: &Path| {
+            let to = dir.join(name);
+            std::fs::create_dir_all(&to).unwrap();
+            for (old, new) in entry_files(from).iter().zip(entry_files(&to.join("entries.log"))) {
+                if old.exists() {
+                    std::fs::copy(old, new).unwrap();
+                }
+            }
+            to.join("entries.log")
+        };
+        let untouched = copy("untouched", &log);
+        let freed = tree.punch_superseded().unwrap();
+        assert!(freed > 0);
+        assert_eq!(tree.punch_superseded().unwrap(), 0, "once");
+        assert_eq!(rows(&tree), before);
+        let recorded = copy("recorded", &untouched);
+        std::fs::copy(crate::punched::punched_path(&log), crate::punched::punched_path(&recorded)).unwrap();
+        drop(tree);
+        for path in [&untouched, &recorded, &log] {
+            let (opened, kept) = QmdbCompatTree::from_entry_file(path, next_slot, &bits).unwrap();
+            assert_eq!(kept, next_slot);
+            assert_eq!(opened.root(), portable.root, "{}", path.display());
+            assert_eq!(rows(&opened), before, "{}", path.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The heap mode builds what `verify_and_build` builds; v1 streams too.
     #[test]
     fn streaming_import_in_the_heap_and_from_v1() {

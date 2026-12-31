@@ -83,11 +83,6 @@ type PayloadAttributesBuilder =
 /// [`n42_h2_consensus::ConsensusError::is_local`]) since start.
 static LOCAL_ENGINE_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// How many local engine errors this process has logged.
-pub fn local_engine_errors() -> u64 {
-    LOCAL_ENGINE_ERRORS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Counter: vote-log write/fsync failures since start.
 pub const METRIC_VOTE_LOG_FAILURES_TOTAL: &str = "n42_h2_vote_log_failures_total";
 /// Counter: commits whose consensus checkpoint could not be written; the
@@ -3884,12 +3879,6 @@ impl<E: ExecutionLayer> H2Service<E> {
     /// `N42_SYNC_PIPELINE` (see [`crate::sync_pipeline`]).
     pub const fn with_sync_pipeline(mut self, on: bool) -> Self {
         self.sync_pipeline = on;
-        self
-    }
-
-    /// Sets the stall watchdog's period (see `N42_SYNC_STALL_SECS`).
-    pub const fn with_sync_stall(mut self, stall: Duration) -> Self {
-        self.sync_stall = stall;
         self
     }
 

@@ -400,6 +400,52 @@ async fn a_pull_stops_and_blames_the_peer_when_its_reply_is_unusable() {
     assert!(rig.svc.imported.is_empty());
 }
 
+/// While the execution layer cannot run the same block, each pull waits
+/// longer than the one before, up to 24 s. A peer's fault keeps the usual
+/// pause, and the block's import ends the long one.
+#[tokio::test]
+async fn a_height_that_cannot_be_executed_here_is_pulled_after_growing_pauses() {
+    let mut rig = node(1, 0, None).await;
+    let (peer, blocks) = (PeerId::random(), anchored_chain(&rig, 3));
+    let request = RangeRequest { start: 1, count: 3, step: 1 };
+    // Whole seconds, rounded up: the clock runs on since the pause was set.
+    let pause = |rig: &Rig| {
+        let after = rig.svc.catch_up_retry_after.expect("a pull ended");
+        after.saturating_duration_since(std::time::Instant::now()).as_secs() + 1
+    };
+    rig.el.set_behaviour(MockBehaviour { new_payload_error: Some("db closed".to_owned()), ..Default::default() });
+    for seconds in [3, 6, 12, 24, 24] {
+        catching_up(&mut rig, peer, 1, 3);
+        rig.svc.pending_imports.push((peer, request, chunks(&blocks)));
+        import(&mut rig).await;
+        assert!(rig.svc.catch_up.is_none());
+        assert_eq!(pause(&rig), seconds);
+    }
+    // The peer's fault: a block out of order.
+    catching_up(&mut rig, peer, 1, 3);
+    rig.svc.pending_imports.push((peer, request, vec![chunk(&blocks[1].2)]));
+    import(&mut rig).await;
+    assert_eq!(pause(&rig), 3);
+
+    // A verdict on the block.
+    let status = alloy_rpc_types_engine::PayloadStatusEnum::Invalid { validation_error: "bad root".to_owned() };
+    rig.el.set_behaviour(MockBehaviour { new_payload_status: status, ..Default::default() });
+    catching_up(&mut rig, peer, 1, 3);
+    rig.svc.pending_imports.push((peer, request, chunks(&blocks)));
+    import(&mut rig).await;
+    assert_eq!(pause(&rig), 3);
+    rig.el.set_behaviour(MockBehaviour { new_payload_error: Some("db closed".to_owned()), ..Default::default() });
+
+    // An import below the height is no way past it; the height itself is.
+    rig.svc.note_imported(0);
+    assert_eq!(rig.svc.unexecuted, Some((1, 3)));
+    rig.svc.note_imported(1);
+    catching_up(&mut rig, peer, 1, 3);
+    rig.svc.pending_imports.push((peer, request, chunks(&blocks)));
+    import(&mut rig).await;
+    assert_eq!((pause(&rig), rig.svc.unexecuted), (3, Some((1, 0))));
+}
+
 /// The committed QC a gov5 leader embeds in a header: `signers` of `keys`
 /// sign `signed` under the rig engine's profile, and the certificate names
 /// `(view, named)`. A `signed` other than `named` is a forged certificate.

@@ -717,6 +717,9 @@ pub struct H2Service<E> {
     peer_heights: std::collections::HashMap<PeerId, u64>,
     /// No new catch-up before this; set when one ends.
     catch_up_retry_after: Option<std::time::Instant>,
+    /// The height the last pull could not execute here, and how often the
+    /// pause after it has doubled.
+    unexecuted: Option<(u64, u32)>,
     /// The peer whose catch-up failed last; another is preferred.
     failed_peer: Option<PeerId>,
     /// Peers that served a pulled block whose certificate or parent link did
@@ -1614,6 +1617,8 @@ const HELD_TOO_LONG: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_IMPORTED: usize = 8192;
 /// Between the end of one catch-up and the start of the next.
 const CATCH_UP_RETRY: Duration = Duration::from_secs(3);
+/// How often that pause doubles while the same height cannot be executed here.
+const CATCH_UP_RETRY_DOUBLINGS: u32 = 3;
 
 /// How often a serial pull asks a peer again that says it is busy, after 1, 2
 /// and 4 s, before it ends.
@@ -2755,6 +2760,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             last_held_warn: None,
             peer_heights: std::collections::HashMap::new(),
             catch_up_retry_after: None,
+            unexecuted: None,
             failed_peer: None,
             refused_range_peers: std::collections::HashMap::new(),
             sync_faults: std::collections::HashMap::new(),
@@ -8472,7 +8478,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                         if n42_h2_execution::is_block_rejection(&err.0) {
                             self.note_refused_body(&block, &err.0, false);
                         }
-                        self.finish_catch_up(events, false);
+                        self.finish_unexecuted(events, block.header.number, &err.0);
                         return;
                     }
                 }
@@ -8806,7 +8812,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     if n42_h2_execution::is_block_rejection(&err.0) {
                         self.note_refused_body(&block, &err.0, true);
                     }
-                    self.finish_catch_up(events, false);
+                    self.finish_unexecuted(events, ready.number, &err.0);
                     return false;
                 }
                 self.remember_imported(ready.hash);
@@ -9187,7 +9193,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                     self.note_refused_body(&block, &err, certified);
                 }
                 self.abandon_pulled_imports();
-                self.finish_catch_up(events, false);
+                self.finish_unexecuted(events, number, &err);
                 break;
             }
         }
@@ -10071,6 +10077,22 @@ impl<E: ExecutionLayer> H2Service<E> {
         Ok(None)
     }
 
+    /// Ends a pull at a block the execution layer did not take. Without a
+    /// verdict on the block the fault is this node's own: the next pull would
+    /// stop at the same height, so the pause doubles until it is imported.
+    fn finish_unexecuted(&mut self, events: &mut Vec<ServiceEvent>, number: u64, err: &str) {
+        self.finish_catch_up(events, false);
+        if n42_h2_execution::is_block_rejection(err) {
+            return;
+        }
+        let doublings = match self.unexecuted {
+            Some((height, doublings)) if height == number => (doublings + 1).min(CATCH_UP_RETRY_DOUBLINGS),
+            _ => 0,
+        };
+        self.unexecuted = Some((number, doublings));
+        self.catch_up_retry_after = Some(std::time::Instant::now() + CATCH_UP_RETRY * 2u32.pow(doublings));
+    }
+
     fn finish_catch_up(&mut self, events: &mut Vec<ServiceEvent>, complete: bool) {
         if complete && self.ask_commit_qc_before_finishing() {
             return;
@@ -10875,6 +10897,7 @@ impl<E: ExecutionLayer> H2Service<E> {
     }
 
     fn note_imported(&mut self, number: u64) {
+        self.unexecuted = self.unexecuted.filter(|(height, _)| *height > number);
         self.imported_height = Some(self.imported_height.map_or(number, |tip| tip.max(number)));
     }
 

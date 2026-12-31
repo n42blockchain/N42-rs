@@ -31,5 +31,7 @@ ed25519-dalek 3.0.0, blake3 1.8.9, libp2p 0.57.1, gossipsub 0.50.1.
   registries or linked C libraries.
 - `jsonwebtoken` with alloy-rpc-types-engine; `secp256k1` 0.30 in `n42-h2-node` with alloy-consensus.
 - `jni` 0.21 in `mobile-sdk`: the new API needs a test on a device.
+- `opentelemetry_sdk` 0.30 and `rpassword` 5.0 in `eth-cl`: Lighthouse v9.0.0, still the newest
+  release, asks for them; they move with it.
 - `docs/sigbench`: its lock file belongs to the figures measured with it.
 - `vendor/dependency-repairs`: all 17 stay. No upstream release has the repairs.

@@ -283,9 +283,8 @@ Key N42 crates:
 | `crates/n42/consensus-client` | Miner, beacon state machine, chain-data migration, validator networking, storage. |
 | `crates/n42/engine-types` | `N42Node` and the consensus/network/payload component builders. |
 | `crates/n42/engine-primitives` | Payload attribute builders (`N42PayloadAttributesBuilder`). |
-| `crates/n42/consensus-traits`, `consensus-core`, `storage` | Extraction layer pulling N42 logic back out of the forked reth crates (see `docs/ARCHITECTURE.md`). |
+| `crates/n42/consensus-traits` | Extraction layer pulling N42 logic back out of the forked reth crates (see `docs/ARCHITECTURE.md`). |
 | `crates/n42/mobile-sdk` | Validator key/deposit/exit tooling; `examples/mobile-sdk-test.rs` drives the e2e script; `build-aar.sh` + `ios/` for mobile builds. |
-| `crates/n42/fusaka` | Fusaka (Prague EL + Osaka CL) hardfork constants, BLS12-381 and PeerDAS checks. |
 | `crates/n42/{bmt-core,twig-core}` | QMDB state commitment: sparse binary Merkle tree and twig engine (Blake3). Ported from `../N42-26`; zero reth/mdbx coupling. `twig_core::qmdb_compat` carries gov5's key derivation, account encoding, proof codec, and portable-snapshot verifier. |
 | `crates/n42/{h2-primitives,h2-wire,h2-consensus}` | HotStuff-2 interop: BLS + message types, the Go↔Rust v4 wire codec, and validator-set + finality verification. Ported from `../N42-26`; tested against gov5's byte-exact fixtures. |
 | `crates/n42/mobile-verify` | Mobile verification formats: receipts, BLS attestations, twig/SBMT state proofs. Distinct from `mobile-sdk`, which is validator key/deposit tooling. |
@@ -380,11 +379,10 @@ shared crates.io versions with upstream's `[workspace.dependencies]`, run
 renamed feature (`reqwest` 0.13: `rustls-tls` → `rustls`).
 
 
-`docs/RETH_UPGRADE_GUIDE.md` and `patches/` describe the process (note: the guide's "current version"
+`docs/RETH_UPGRADE_GUIDE.md` describes the process (note: the guide's "current version"
 section lags the actual pinned tag). The workflow is: bump every `tag = "vX.Y.Z"` in `[workspace.dependencies]`,
 re-sync each vendored crate against the new upstream while re-applying the N42 deltas above, then fix the
-cascade. `update.sh` generates/applies diffs between a sibling `../reth` checkout and the vendored crates.
-`patches/v1.4.3-base/` holds the historical baseline diffs.
+cascade.
 
 Commit convention in this repo is Conventional Commits (`fix:`, `chore:`, `test:`), and upgrade work happens
 on `upgrade/reth-vX.Y.Z` branches merged into `main`.
@@ -397,6 +395,5 @@ on `upgrade/reth-vX.Y.Z` branches merged into `main`.
 - N42-authored files start with the `// Copyright (c) 2017-2025 N42 Contributors` / SPDX header.
 - Recent commits have deliberately removed `unwrap`/`panic` from consensus and SDK paths; keep new code in
   `crates/n42/clique`, `consensus-client`, and `mobile-sdk` on `Result`-based error handling.
-- Several top-level `*.md`/`*.txt` reports (`EF_TESTS_*`, `UPGRADE_STATUS.md`, `TEST_SUMMARY.txt`,
-  `SECURITY_*`) are point-in-time snapshots from past upgrades — treat them as history, not current state.
+- Several top-level `*.md`/`*.txt` reports (`EF_TESTS_*`, `SECURITY_*`) are point-in-time snapshots from past upgrades — treat them as history, not current state.
 - Much of `docs/` and `N42_CUSTOMIZATIONS.md` is written in Chinese.

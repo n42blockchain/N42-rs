@@ -26,6 +26,11 @@ scripts/fleet7.sh down           # SIGTERM, and wait
 Data lives under `/data/blockchain/rust-fleet7` — deliberately not `/tmp`, which
 on this host is a 69 GB tmpfs, where a datadir *is* resident memory.
 
+The runners and outputs of the rounds (`scripts/fleet7-runs/`, 986 files) left the repository on
+2026-12-31, all but `run-loop351.sh`, whose helper scripts are among them. They are in its history up to 6aa86e3cd and in the archive
+`n42-rs-fleet7-runs-6aa86e3cd.tar.gz`, sha256
+`e8a3249cd95d08a0244024fe0c2721c45e05d07bc89a0d370f57b55c1d17910b`.
+
 ## Four nodes
 
 The fleet's size is `F7_NODES`, and everything that follows from it — the

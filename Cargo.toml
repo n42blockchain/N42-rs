@@ -21,9 +21,7 @@ members = [
     "crates/n42/pubsub-mem",
     "crates/n42/alloy-rpc-types-beacon",
     "crates/n42/alloy-rpc-types-engine",
-    "crates/n42/consensus-core",
     "crates/n42/consensus-traits",
-    "crates/n42/fusaka",
     "crates/n42/merkle_db_rs",
     "crates/n42/bmt-core",
     "crates/n42/disk-room",
@@ -48,7 +46,6 @@ members = [
     "crates/n42/mobile-verify",
     "crates/n42/mobileverify",
     "crates/n42/twig-core",
-    "crates/n42/storage",
     "crates/n42/ef-tests",
     #"crates/n42/mobile",
     #"crates/engine/invalid-block-hooks/",
@@ -264,9 +261,6 @@ n42-mobileverify = { path = "crates/n42/mobileverify" }
 n42-twig-core = { path = "crates/n42/twig-core" }
 merkle_db_rs = {path="crates/n42/merkle_db_rs"}
 n42-consensus-traits = {path="crates/n42/consensus-traits"}
-n42-consensus-core = {path="crates/n42/consensus-core"}
-n42-storage = {path="crates/n42/storage"}
-n42-fusaka = {path="crates/n42/fusaka"}
 n42-tx-types = { path = "crates/n42/tx-types" }
 n42-ef-tests = {path="crates/n42/ef-tests"}
 

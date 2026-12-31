@@ -67,7 +67,7 @@ step h2-crates  $C cargo test --release -p n42-bmt-core -p n42-twig-core -p n42-
 step h2-node    $C cargo test --release -p n42-h2-node --lib
 # 2026-12-14 (coordinator): the workspace crates the steps above skip -- Profile-1 / cross-client vectors live here
 # (engine-types, qmdb-*, tx-types, mobileverify, header, bin/n42, ...). Only packages present at this sha are passed.
-WANT="n42 n42-engine-types n42-tx-types n42-tx-ingest n42-tx-queue n42-qmdb-state n42-qmdb-reth n42-header n42-h2-el-rpc n42-mobileverify n42-mobile-service n42-clique n42-clique-utils n42-primitives n42-env n42-consensus-core n42-deferred-reverts n42-sharded-output n42-core-layout n42-storage n42-engine-primitives consensus-client n42-fusaka reth-chainspec"
+WANT="n42 n42-engine-types n42-tx-types n42-tx-ingest n42-tx-queue n42-qmdb-state n42-qmdb-reth n42-header n42-h2-el-rpc n42-mobileverify n42-mobile-service n42-clique n42-clique-utils n42-primitives n42-env n42-deferred-reverts n42-sharded-output n42-core-layout n42-engine-primitives consensus-client reth-chainspec"
 HAVE=$(cargo metadata --no-deps --format-version 1 2>/dev/null | python3 -c 'import json,sys; print(" ".join(p["name"] for p in json.load(sys.stdin)["packages"]))')
 PK=(); for p in $WANT; do case " $HAVE " in *" $p "*) PK+=(-p "$p");; *) echo "(not in workspace at this sha: $p)";; esac; done
 step n42-crates $C cargo test --no-fail-fast "${PK[@]}" --lib --tests

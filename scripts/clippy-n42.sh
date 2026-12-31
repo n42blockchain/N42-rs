@@ -9,7 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PACKAGES=(
-  n42 consensus-client mobile-sdk merkle_db_rs pubsub-mem reth-rpc
+  n42 consensus-client mobile-sdk merkle_db_rs pubsub-mem
   n42-bmt-core n42-clique n42-clique-utils n42-consensus-core n42-consensus-traits
   n42-core-layout n42-deferred-reverts n42-dependency-compat-tests n42-ef-tests
   n42-engine-primitives n42-engine-types n42-env n42-fusaka n42-h2-consensus

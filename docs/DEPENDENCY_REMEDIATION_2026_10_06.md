@@ -2,6 +2,8 @@
 
 分支：`feat/native-fleet7`。起点：`ee802849da6fe888a8cf3da8008d6e6436f3af2d`。开始时工作区干净，本次未修改线上服务或合并默认分支。
 
+**2026-12-31：** aquamarine、ark-ff、netlink-packet-core、syn-solidity、test-fuzz-internal、tikv-jemalloc-ctl、pprof_util 和 reth-transaction-pool 的本地副本已撤回，改用官方发布版：它们与官方版的差别只在替换停维护的编译期宏或测试依赖，不值得长期维护副本。RUSTSEC-2023-0089、RUSTSEC-2024-0436、RUSTSEC-2026-0173 三条停维护提示因此重新出现。
+
 ## 扫描结果
 
 原有 7 条停维护提示和 1 条 lru 健全性警告均已关闭。最终 `cargo audit --json` 退出码为 0：**0 条漏洞、0 条停维护提示、0 条健全性警告**。没有添加忽略规则、排除包或缩小扫描范围。日志：`/tmp/n42-maintained-dependencies-audit-final2.json`。

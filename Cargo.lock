@@ -1092,10 +1092,12 @@ dependencies = [
 [[package]]
 name = "aquamarine"
 version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f50776554130342de4836ba542aa85a4ddb361690d7e8df13774d7284c3d5c2"
 dependencies = [
  "include_dir",
  "itertools 0.10.5",
- "proc-macro-error3",
+ "proc-macro-error2",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -1176,15 +1178,17 @@ dependencies = [
 [[package]]
 name = "ark-ff"
 version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b3235cc41ee7a12aaaf2c575a2ad7b46713a8a50bda2fc3b003a04845c05dd6"
 dependencies = [
  "ark-ff-asm 0.3.0",
  "ark-ff-macros 0.3.0",
  "ark-serialize 0.3.0",
  "ark-std 0.3.0",
- "educe 0.8.2",
+ "derivative",
  "num-bigint 0.4.8",
  "num-traits",
- "pastey",
+ "paste",
  "rustc_version 0.3.3",
  "zeroize",
 ]
@@ -1192,17 +1196,19 @@ dependencies = [
 [[package]]
 name = "ark-ff"
 version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec847af850f44ad29048935519032c33da8aa03340876d351dfab5660d2966ba"
 dependencies = [
  "ark-ff-asm 0.4.2",
  "ark-ff-macros 0.4.2",
  "ark-serialize 0.4.2",
  "ark-std 0.4.0",
+ "derivative",
  "digest 0.10.7",
- "educe 0.8.2",
  "itertools 0.10.5",
  "num-bigint 0.4.8",
  "num-traits",
- "pastey",
+ "paste",
  "rustc_version 0.4.1",
  "zeroize",
 ]
@@ -1210,6 +1216,8 @@ dependencies = [
 [[package]]
 name = "ark-ff"
 version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a177aba0ed1e0fbb62aa9f6d0502e9b46dad8c2eab04c14258a1212d2557ea70"
 dependencies = [
  "ark-ff-asm 0.5.0",
  "ark-ff-macros 0.5.0",
@@ -1221,7 +1229,7 @@ dependencies = [
  "itertools 0.13.0",
  "num-bigint 0.4.8",
  "num-traits",
- "pastey",
+ "paste",
  "zeroize",
 ]
 
@@ -1656,6 +1664,15 @@ dependencies = [
  "futures-util",
  "memchr",
  "pin-project-lite",
+]
+
+[[package]]
+name = "atomic-polyfill"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cf2bce30dfe09ef0bfaef228b9d414faaf7e563035494d7fe092dba54b300f4"
+dependencies = [
+ "critical-section",
 ]
 
 [[package]]
@@ -3301,6 +3318,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "derivative"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fcc3dd5e9e9c0b295d6e1e4d811fb6f157d5ffd784b8d202fc62eac8035a770b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 1.0.109",
+]
+
+[[package]]
 name = "derive-where"
 version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4713,6 +4741,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d23bd4e7b5eda0d0f3a307e8b381fdc8ba9000f26fbe912250c0a4cc3956364a"
 
 [[package]]
+name = "hash32"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0c35f58762feb77d74ebe43bdbc3210f09be9fe6742234d573bacc26ed92b67"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
 name = "hashbag"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4765,6 +4802,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
 dependencies = [
  "hashbrown 0.17.2",
+]
+
+[[package]]
+name = "heapless"
+version = "0.7.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdc6457c0eb62c71aac4bc17216026d8410337c4126773b9c5daba343f17964f"
+dependencies = [
+ "atomic-polyfill",
+ "hash32",
+ "rustc_version 0.4.1",
+ "serde",
+ "spin",
+ "stable_deref_trait",
 ]
 
 [[package]]
@@ -7208,8 +7259,6 @@ dependencies = [
 name = "n42-dependency-compat-tests"
 version = "0.1.0"
 dependencies = [
- "ark-ff 0.4.2",
- "ruint",
  "sled",
 ]
 
@@ -7944,8 +7993,10 @@ checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 [[package]]
 name = "netlink-packet-core"
 version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b897d7bd4f0af82e68d40d0344cf37e97f9c97ddf74a098de3e4da05e96ca395"
 dependencies = [
- "pastey",
+ "paste",
 ]
 
 [[package]]
@@ -8884,6 +8935,7 @@ dependencies = [
  "cobs",
  "embedded-io 0.4.0",
  "embedded-io 0.6.1",
+ "heapless",
  "serde",
 ]
 
@@ -8905,12 +8957,14 @@ checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 [[package]]
 name = "pprof_util"
 version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "993a046bf1185ca9d883de83e61ae91576ffe3ffffe4cce7edc97b73246ead1d"
 dependencies = [
  "anyhow",
  "backtrace",
  "flate2",
  "num-traits",
- "pastey",
+ "paste",
  "prost",
 ]
 
@@ -9028,11 +9082,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "proc-macro-error-attr2"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96de42df36bb9bba5542fe9f1a054b8cc87e172759a1868aa05c1f3acc89dfc5"
+dependencies = [
+ "proc-macro2",
+ "quote",
+]
+
+[[package]]
 name = "proc-macro-error-attr3"
 version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e564d14133360e1ae169ffde5da25881b5fa47261665b8e5713c212c27799da"
 dependencies = [
+ "proc-macro2",
+ "quote",
+]
+
+[[package]]
+name = "proc-macro-error2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11ec05c52be0a07b08061f7dd003e7d7092e0472bc731b4af7bb1ef876109802"
+dependencies = [
+ "proc-macro-error-attr2",
  "proc-macro2",
  "quote",
 ]
@@ -12517,6 +12592,7 @@ dependencies = [
 [[package]]
 name = "reth-transaction-pool"
 version = "2.12.1"
+source = "git+https://github.com/paradigmxyz/reth.git?tag=v2.12.1#749867fecaafa39bdc1b176976df0cee2c8f8f37"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -12529,7 +12605,7 @@ dependencies = [
  "imbl",
  "metrics",
  "parking_lot 0.12.5",
- "pastey",
+ "paste",
  "pin-project",
  "rand 0.9.5",
  "reth-chain-state",
@@ -13914,6 +13990,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "spin"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
+dependencies = [
+ "lock_api",
+]
+
+[[package]]
 name = "spki"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14095,8 +14180,10 @@ dependencies = [
 [[package]]
 name = "syn-solidity"
 version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cce80c16442b5b4203baafbebb00906eb21ddfa69d52ead08556478deed43951"
 dependencies = [
- "pastey",
+ "paste",
  "proc-macro2",
  "quote",
  "syn 3.0.14",
@@ -14237,6 +14324,8 @@ dependencies = [
 [[package]]
 name = "test-fuzz-internal"
 version = "8.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aadbd1468b7adb366f94341fc6bacebf9ac252f56f3c0aca0529da1b43c5954"
 dependencies = [
  "cargo_metadata",
  "postcard",
@@ -14352,9 +14441,11 @@ dependencies = [
 [[package]]
 name = "tikv-jemalloc-ctl"
 version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "661f1f6a57b3a36dc9174a2c10f19513b4866816e13425d3e418b11cc37bc24c"
 dependencies = [
  "libc",
- "pastey",
+ "paste",
  "tikv-jemalloc-sys",
 ]
 

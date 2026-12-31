@@ -1,63 +1,5 @@
 [
   {
-    "package": "aquamarine",
-    "version": "0.6.0",
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "upstream_manifest_sha256": "4958733357465675c7decd3c511347133085472cee390ae3cd19ba2386bc29b2",
-    "path": "vendor/dependency-repairs/aquamarine-0.6.0",
-    "modified_files": [
-      "Cargo.toml",
-      "src/attrs.rs",
-      "src/lib.rs"
-    ]
-  },
-  {
-    "package": "ark-ff",
-    "version": "0.3.0",
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "upstream_manifest_sha256": "15bdc5004e80ae7e00d896f2370a89c96ab1b1a95ffa72e38aa779d6128d7413",
-    "path": "vendor/dependency-repairs/ark-ff-0.3.0",
-    "modified_files": [
-      "Cargo.toml",
-      "src/fields/macros.rs",
-      "src/fields/models/cubic_extension.rs",
-      "src/fields/models/quadratic_extension.rs"
-    ]
-  },
-  {
-    "package": "ark-ff",
-    "version": "0.4.2",
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "upstream_manifest_sha256": "541e04535d018a95405109e6e24b7c755d629761f3ecf2d3e1161b5931676a28",
-    "path": "vendor/dependency-repairs/ark-ff-0.4.2",
-    "modified_files": [
-      "Cargo.toml",
-      "src/fields/models/cubic_extension.rs",
-      "src/fields/models/fp/mod.rs",
-      "src/fields/models/quadratic_extension.rs"
-    ]
-  },
-  {
-    "package": "ark-ff",
-    "version": "0.5.0",
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "upstream_manifest_sha256": "9bdcbbbc524008af18e9a6c603fd05b32ed824b0166c8b055bf8d6431d719aa4",
-    "path": "vendor/dependency-repairs/ark-ff-0.5.0",
-    "modified_files": [
-      "Cargo.toml"
-    ]
-  },
-  {
-    "package": "netlink-packet-core",
-    "version": "0.8.2",
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "upstream_manifest_sha256": "ec995249e01585a420d74a6c0dee84c4c1d4b28d041573ec1a790b38831004f2",
-    "path": "vendor/dependency-repairs/netlink-packet-core-0.8.2",
-    "modified_files": [
-      "Cargo.toml"
-    ]
-  },
-  {
     "package": "parking_lot",
     "version": "0.11.2",
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -90,16 +32,6 @@
     ]
   },
   {
-    "package": "reth-transaction-pool",
-    "version": "2.12.1",
-    "source": "git+https://github.com/paradigmxyz/reth.git?tag=v2.12.1#749867fecaafa39bdc1b176976df0cee2c8f8f37",
-    "upstream_manifest_sha256": "48f4e784d61112d0028586075db000dd3414983dccc5ce57d1bab9598bfb0c0e",
-    "path": "vendor/dependency-repairs/reth-transaction-pool-2.12.1",
-    "modified_files": [
-      "Cargo.toml"
-    ]
-  },
-  {
     "package": "sled",
     "version": "0.34.7",
     "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -109,46 +41,6 @@
       "Cargo.toml",
       "src/fail.rs",
       "src/lib.rs"
-    ]
-  },
-  {
-    "package": "syn-solidity",
-    "version": "1.8.1",
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "upstream_manifest_sha256": "56d597541067c498606dd2f4ea6563663cf7e6d646cb69ad121766bf6dc7ed8c",
-    "path": "vendor/dependency-repairs/syn-solidity-1.8.1",
-    "modified_files": [
-      "Cargo.toml"
-    ]
-  },
-  {
-    "package": "test-fuzz-internal",
-    "version": "8.1.1",
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "upstream_manifest_sha256": "ff22ebd56dde1a610685b82318198e7cefdef016ca518d744246c152d35f0124",
-    "path": "vendor/dependency-repairs/test-fuzz-internal-8.1.1",
-    "modified_files": [
-      "Cargo.toml"
-    ]
-  },
-  {
-    "package": "tikv-jemalloc-ctl",
-    "version": "0.6.1",
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "upstream_manifest_sha256": "3efe020b1c1eb1742dcc99ccbf74f11196381a999bd643a8ccae712065fd9efa",
-    "path": "vendor/dependency-repairs/tikv-jemalloc-ctl-0.6.1",
-    "modified_files": [
-      "Cargo.toml"
-    ]
-  },
-  {
-    "package": "pprof_util",
-    "version": "0.8.3",
-    "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "path": "vendor/dependency-repairs/pprof_util-0.8.3",
-    "upstream_manifest_sha256": "d833837e039a810909e301764e9101bdeac6a819fea14cb9fc702f09c62c889a",
-    "modified_files": [
-      "Cargo.toml"
     ]
   }
 ]

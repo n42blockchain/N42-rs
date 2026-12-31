@@ -1003,6 +1003,59 @@ async fn an_import_without_a_verdict_is_executed_again_from_what_is_held() {
     assert!(actions.iter().all(|a| a.missing_block().is_none()), "the compact body is not given up: {actions:?}");
 }
 
+/// Blocks above one that has no verdict yet wait for it: neither executed again nor asked for, and
+/// every one of them goes on when it lands, is refused, goes away or runs out of retries.
+#[tokio::test]
+async fn blocks_above_one_without_a_verdict_wait_for_it() {
+    // With their parent, what the driver keeps the payloads of.
+    const CHILDREN: usize = 15;
+    for end in ["lands", "is refused", "is forgotten", "runs out"] {
+        let mut chain = vec![MockExecutionLayer::built_block(1)];
+        for number in 2..=CHILDREN as u64 + 1 {
+            chain.push(MockExecutionLayer::built_block_on(number, chain.last().expect("a parent").hash));
+        }
+        let el = MockExecutionLayer::with_behaviour(MockBehaviour {
+            new_payload_error: Some("timed out".into()),
+            ..Default::default()
+        });
+        let mut driver = ExecutionDriver::new(el.clone(), GENESIS);
+        driver.set_import_retry_backoff(vec![Duration::ZERO; 10]);
+        for block in &chain {
+            driver.cache_payload(block.hash, block.execution_data.clone());
+            driver.handle_output(&execute(block.hash)).await;
+        }
+        for _ in 0..9 {
+            assert!(driver.retry_failed_imports().await.iter().all(|a| a.missing_block().is_none()), "{end}");
+        }
+        let sent = |hash: B256| count(&el, |c| matches!(c, ElCall::NewPayload(sent) if *sent == hash));
+        assert_eq!(sent(chain[0].hash), 10, "{end}: the lowest is tried again");
+        assert!(chain[1..].iter().all(|child| sent(child.hash) == 1), "{end}: the others wait");
+
+        match end {
+            "lands" => el.set_behaviour(MockBehaviour { needs_parent_result: true, ..Default::default() }),
+            "is refused" => {
+                el.set_behaviour(MockBehaviour { new_payload_status: invalid("bad"), ..Default::default() });
+            }
+            "is forgotten" => driver.forget_payload(chain[0].hash),
+            _ => {}
+        }
+        let mut ended = Vec::new();
+        for _ in 0..CHILDREN * 12 {
+            for action in driver.retry_failed_imports().await {
+                ended.extend(match &action {
+                    DriverAction::Rejected { block_hash, .. } => Some(*block_hash),
+                    other => other.imported_block().or(other.missing_block()),
+                });
+            }
+        }
+        assert!(chain.iter().all(|block| ended.contains(&block.hash)), "{end}: {} of {} ended", ended.len(), chain.len());
+        assert_eq!(driver.import_retries_held(), 0, "{end}");
+        if end == "lands" {
+            assert_eq!(ended, chain.iter().map(|block| block.hash).collect::<Vec<_>>(), "in their order");
+        }
+    }
+}
+
 /// A block the execution layer cannot execute is tried again for as long as
 /// that lasts, also past the end of the pauses; the log names it once, with
 /// the layer's reason, and once more when the reason changes.

@@ -2676,6 +2676,11 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         {
             warn!(target: "n42.h2.el", block = ?block_hash, error = %why, "the import ended without a verdict; executing it again (said once for this block and reason)");
         }
+        if self.parent_waits_for_a_verdict(&block_hash) {
+            self.import_retries.entry(block_hash).or_insert(0);
+            self.wait_for_the_parent(block_hash);
+            return DriverAction::Ignored;
+        }
         let attempt = self.import_retries.entry(block_hash).or_insert(0);
         match self.import_retry_backoff.get(*attempt) {
             Some(pause) => {
@@ -2688,6 +2693,22 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
                 self.import_retries.remove(&block_hash);
                 DriverAction::PayloadMissing { block_hash }
             }
+        }
+    }
+
+    /// Whether the parent of `block_hash` is itself executed again until it has a verdict: before
+    /// that this block can have none. An unknown parent is not one that waits.
+    fn parent_waits_for_a_verdict(&self, block_hash: &B256) -> bool {
+        self.parent_of(block_hash).is_some_and(|parent| {
+            self.import_retry_pending(&parent) || (self.import_retries.contains_key(&parent) && self.executing.contains(&parent))
+        })
+    }
+
+    /// Looks at `block_hash` again after the first pause, without counting an attempt.
+    fn wait_for_the_parent(&mut self, block_hash: B256) {
+        if !self.import_retry_pending(&block_hash) {
+            let pause = self.import_retry_backoff.first().copied().unwrap_or_default();
+            self.import_retry_due.push((std::time::Instant::now() + pause, block_hash));
         }
     }
 
@@ -2726,6 +2747,10 @@ impl<E: ExecutionLayer> ExecutionDriver<E> {
         for (_, block_hash) in due {
             if self.imported.contains(&block_hash) {
                 self.import_retries.remove(&block_hash);
+                continue;
+            }
+            if self.parent_waits_for_a_verdict(&block_hash) {
+                self.wait_for_the_parent(block_hash);
                 continue;
             }
             let action = self.execute(block_hash).await;

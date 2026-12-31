@@ -967,6 +967,25 @@ Exit 3 with `void_views_wrong`: the block or a commit certificate on it arrived
 later and shows that `<L>` is not the view of its certificate. A node that began
 without the block compares the first such certificate it sees, by whatever road.
 
+## 13. The execution layer lacks the bytecode of an account
+
+A block runs or reads an account whose code hash is in the state but whose bytecode is
+not in this node's database. The execution ends with an error, never with empty code,
+and the block gets no verdict.
+
+- The member casts no vote that needs this block's execution. It can't execute the
+  blocks above it either, so its head stays below the block while the others go on. It
+  executes the block again after a pause, and goes on by itself once the bytecode is there.
+- A build leaves out a transaction that needs such code, and its sender's later ones.
+- `n42`, `error`, at most once a minute per code hash: `this node does not hold the
+  bytecode of an account the block runs or reads`, with block, parent, account, code hash
+  and transaction. The validator, `warn`, once per block: `the import ended without a
+  verdict`. There is no metric and no exit code; a head that stands still is the other sign.
+- `eth_getCode` of the account answers an error.
+
+Operator: don't restart in a loop, it doesn't bring the code back. Stop the member, keep
+its directories, and give it a new execution layer from a checked bundle.
+
 ## Exit codes
 
 | Code | Meaning | Restart |

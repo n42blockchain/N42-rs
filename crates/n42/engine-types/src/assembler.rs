@@ -95,33 +95,6 @@ impl<ChainSpec> N42BlockAssembler<ChainSpec> {
     }
 }
 
-/// The transactions root, with the encodings produced in parallel and the
-/// trie built in parallel.
-///
-/// Identical to `alloy_consensus::proofs::calculate_transaction_root`: the
-/// trie is over each transaction's EIP-2718 encoding, keyed by index.
-/// [`parallel_transaction_root`] over recovered transactions.
-pub fn parallel_transaction_root_recovered<T: Encodable2718 + Sync>(transactions: &[reth_primitives_traits::Recovered<T>]) -> B256 {
-    use rayon::prelude::*;
-    with_transaction_root_pool(|| {
-        let encoded: Vec<Vec<u8>> = transactions.par_iter().map(|tx| tx.inner().encoded_2718()).collect();
-        parallel_ordered_trie_root_inner(&encoded)
-    })
-}
-
-/// [`parallel_transaction_root`] over `len` transactions that are not laid
-/// out as a slice: `encode(i)` is the EIP-2718 encoding of the `i`-th. The
-/// seal at the execution's end (`N42_SEAL_AT_EXEC=1`) computes the root this
-/// way over the pulled candidates, beside the parallel step, before the
-/// block's body exists.
-pub fn parallel_transaction_root_by(len: usize, encode: impl Fn(usize) -> Vec<u8> + Sync) -> B256 {
-    use rayon::prelude::*;
-    with_transaction_root_pool(|| {
-        let encoded: Vec<Vec<u8>> = (0..len).into_par_iter().map(&encode).collect();
-        parallel_ordered_trie_root_inner(&encoded)
-    })
-}
-
 /// The block's transactions root by the chain's rule -- the one place that
 /// decides between the two constructions (`docs/BREAKTHROUGH_DESIGN.md`
 /// step 1).

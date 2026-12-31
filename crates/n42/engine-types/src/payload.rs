@@ -122,13 +122,6 @@ impl EthereumBuilderConfig {
         self.desired_gas_limit = desired_gas_limit;
         self
     }
-
-    /// Configures whether the initial payload should be awaited when the payload job is being
-    /// resolved and no payload has been built yet.
-    pub const fn with_await_payload_on_missing(mut self, await_payload_on_missing: bool) -> Self {
-        self.await_payload_on_missing = await_payload_on_missing;
-        self
-    }
 }
 
 impl EthereumBuilderConfig {

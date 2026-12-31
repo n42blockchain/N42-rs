@@ -343,7 +343,7 @@ recorder and replayer must share one revm version.
 
 ## Upgrading reth
 
-The repo is on reth **v2.12.1** (upstream tag, since 2026-12-27; Rust 1.100; evm2 1.0.0 from
+The repo is on reth **v2.12.1** (upstream tag, since 2026-12-27; Rust 1.101; evm2 1.0.0 from
 crates.io in place of revm / alloy-evm since v2.9.0, alloy 2.7, reth-core crates 0.9.0, edition 2024).
 `docs/RETH_2_4_1_UPGRADE.md` records the 1.11.0 → 2.4.1 move (22 of 121 reth
 crates deleted or relocated; `reth-primitives-traits` now comes from crates.io);

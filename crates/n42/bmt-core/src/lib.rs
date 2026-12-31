@@ -123,26 +123,6 @@ enum Node {
     },
 }
 
-/// Live-tree node accounting, for benchmarking footprint against other
-/// content-addressed binary merkle trees (e.g. gov5's Go BMT).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NodeStats {
-    pub internal_nodes: usize,
-    pub leaf_nodes: usize,
-    /// Sum of per-node serialized bytes under a content-addressed store keyed by
-    /// a 32-byte hash: internal = 32 + 64 (key + `left||right`), leaf = 32 + 32
-    /// (key + value_hash). Mirrors gov5's `32 + len(value)` accounting so
-    /// `avg_node_size` is comparable. This counts the *live* tree only — unlike
-    /// an archival copy-on-write store, superseded node versions are not retained.
-    pub serialized_bytes: u64,
-}
-
-impl NodeStats {
-    pub fn total_nodes(&self) -> usize {
-        self.internal_nodes + self.leaf_nodes
-    }
-}
-
 /// A Sparse Binary Merkle Tree (blake3, 256-bit keys).
 ///
 /// `base_depth` is the bit index the tree starts branching at: keys are assumed
@@ -245,33 +225,6 @@ impl Sbmt {
                 h
             }
         }
-    }
-
-    fn collect_stats(&self, idx: NodeIdx, s: &mut NodeStats) {
-        if idx == NIL {
-            return;
-        }
-        match &self.nodes[idx as usize] {
-            Node::Leaf { .. } => {
-                s.leaf_nodes += 1;
-                s.serialized_bytes += 32 + 32;
-            }
-            Node::Internal { left, right, .. } => {
-                s.internal_nodes += 1;
-                s.serialized_bytes += 32 + 64;
-                let (l, r) = (*left, *right);
-                self.collect_stats(l, s);
-                self.collect_stats(r, s);
-            }
-        }
-    }
-
-    /// Walk the live tree and tally internal/leaf node counts + serialized bytes.
-    /// O(nodes); intended for diagnostics/benchmarks, not the hot path.
-    pub fn node_stats(&self) -> NodeStats {
-        let mut s = NodeStats::default();
-        self.collect_stats(self.root, &mut s);
-        s
     }
 
     /// Root hash (`EMPTY_HASH` for an empty tree).
@@ -517,11 +470,6 @@ pub struct BmtProof {
 }
 
 impl BmtProof {
-    /// Whether this is an inclusion proof.
-    pub fn is_inclusion(&self) -> bool {
-        self.value_hash.is_some()
-    }
-
     /// Number of sibling hashes on the authentication path (= proof depth).
     pub fn path_len(&self) -> usize {
         self.siblings.len()
@@ -742,20 +690,6 @@ impl ShardedBmtProof {
             });
         }
         self.verify(combined_root)
-    }
-
-    /// Estimated serialized size in bytes.
-    pub fn estimated_size(&self) -> usize {
-        1 + 32
-            + 4
-            + self.shard_path.len() * 32
-            + self.inner.encoded_len()
-            + self.value.as_ref().map_or(0, |v| v.len())
-    }
-
-    /// Bytes of the in-shard merkle authentication path.
-    pub fn path_bytes(&self) -> usize {
-        self.inner.path_len() * 32
     }
 }
 

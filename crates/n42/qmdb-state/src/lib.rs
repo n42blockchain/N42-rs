@@ -411,13 +411,6 @@ impl QmdbState {
         }
     }
 
-    /// Sets how many blocks can be rolled back. Zero disables checkpointing.
-    pub fn with_checkpoint_depth(mut self, depth: usize) -> Self {
-        self.max_checkpoints = depth;
-        self.checkpoints.truncate(depth);
-        self
-    }
-
     /// The current state root — the value that belongs in a block header.
     pub fn root(&self) -> B256 {
         B256::from(self.tree.root())

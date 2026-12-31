@@ -29,7 +29,6 @@ pub mod header_profile;
 pub mod header_rules;
 pub mod light_client;
 pub mod protocol;
-pub mod rotor;
 pub mod validator;
 mod validator_info;
 pub mod vote_log;

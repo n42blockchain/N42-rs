@@ -384,8 +384,7 @@ renamed feature (`reqwest` 0.13: `rustls-tls` → `rustls`).
 section lags the actual pinned tag). The workflow is: bump every `tag = "vX.Y.Z"` in `[workspace.dependencies]`,
 re-sync each vendored crate against the new upstream while re-applying the N42 deltas above, then fix the
 cascade. `update.sh` generates/applies diffs between a sibling `../reth` checkout and the vendored crates.
-`patches/v1.4.3-base/` holds the historical baseline diffs. `.upgrade-backup/n42-custom-files/` keeps copies
-of the N42-only files so they can be restored after an upstream overwrite.
+`patches/v1.4.3-base/` holds the historical baseline diffs.
 
 Commit convention in this repo is Conventional Commits (`fix:`, `chore:`, `test:`), and upgrade work happens
 on `upgrade/reth-vX.Y.Z` branches merged into `main`.

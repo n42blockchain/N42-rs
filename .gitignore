@@ -58,3 +58,4 @@ rustc-ice-*
 **/.*.swp
 **/.*.swo
 ethereum-tests/
+.claude/mind.mv2*

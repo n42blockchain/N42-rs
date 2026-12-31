@@ -374,7 +374,7 @@ impl ConsensusEngine {
     /// signatures and is accepted as is; any other view-0 QC is refused. It
     /// never lowers the lock: `update_locked_qc` only moves to a higher view.
     ///
-    /// The R2 commit-domain fallback in `verify_qc_any_domain` reads the
+    /// The R2 commit-domain fallback in `verify_qc_any_domain_with_profile` reads the
     /// cached `changes_hash` for this QC's block; on cache miss it falls back
     /// to zero (acceptable: a TC's high_qc usually points at an already
     /// committed block whose proposal is no longer in the pending cache).

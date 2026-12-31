@@ -337,14 +337,6 @@ impl EpochManager {
         Ok(())
     }
 
-    /// Returns the staged epoch transition info for persistence.
-    /// Returns `(next_epoch_number, validators, fault_tolerance)`.
-    pub fn staged_epoch_info(&self) -> Option<(u64, &[ValidatorInfo], u32)> {
-        self.staged_info
-            .as_ref()
-            .map(|(validators, f)| (self.current_epoch + 1, validators.as_slice(), *f))
-    }
-
     /// Advances to the next epoch, activating the staged validator set.
     /// The current set moves to historical storage.
     /// Returns true if an epoch transition occurred, false if no staged set was available.
@@ -529,11 +521,6 @@ impl EpochManager {
     /// Returns whether there are any pending validator changes.
     pub fn has_pending_changes(&self) -> bool {
         !self.pending_adds.is_empty() || !self.pending_removes.is_empty()
-    }
-
-    /// Returns the total number of pending add + remove changes (zero-alloc).
-    pub fn pending_change_count(&self) -> usize {
-        self.pending_adds.len() + self.pending_removes.len()
     }
 
     /// Validates and commits pending changes by staging the new validator set.

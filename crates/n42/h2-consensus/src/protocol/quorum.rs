@@ -765,19 +765,6 @@ pub fn verify_commit_qc_with_profile(
 /// the prepare or the commit domain. The function tries the prepare format
 /// first (most common) and falls back to the commit format with the supplied
 /// `changes_hash` (or zero, when the caller doesn't have it cached).
-pub fn verify_qc_any_domain(
-    qc: &QuorumCertificate,
-    validator_set: &ValidatorSet,
-    changes_hash: &B256,
-) -> ConsensusResult<()> {
-    verify_qc_any_domain_with_profile(
-        qc,
-        validator_set,
-        changes_hash,
-        ConsensusSigningProfile::Native,
-    )
-}
-
 pub fn verify_qc_any_domain_with_profile(
     qc: &QuorumCertificate,
     validator_set: &ValidatorSet,

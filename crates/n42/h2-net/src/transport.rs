@@ -2178,7 +2178,7 @@ impl TransportCore {
                 self.end_line(peer, "silent");
             } else if line.silent > 1 || line.connections > 1 {
                 for _ in 0..line.connections {
-                    self.swarm.behaviour_mut().status.send_request(&peer, status.clone());
+                    self.swarm.behaviour_mut().status.send_request(&peer, status);
                 }
             }
         }

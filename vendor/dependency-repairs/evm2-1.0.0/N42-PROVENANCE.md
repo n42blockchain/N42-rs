@@ -100,9 +100,10 @@ Fifth repair, order of two checks (text of a refusal only):
   as the execution specs do (`check_transaction`), not before it.
 
 Why: a type-4 transaction with both faults is invalid either way, but the reason named differs
-from the standard's (EEST `test_invalid_chain_id`, tx_type_4). Test: n42-26
-`crates/n42-execution/tests/evm2_upfront_overflow.rs`,
-`a_wrong_chain_id_is_named_before_an_empty_authorization_list`.
+from the standard's (EEST `test_invalid_chain_id`, tx_type_4). Tests, both named
+`a_wrong_chain_id_is_named_before_an_empty_authorization_list`: n42-rs
+`crates/n42/engine-types/src/upfront_overflow.rs`; n42-26
+`crates/n42-execution/tests/evm2_upfront_overflow.rs`.
 
 Re-applying on an evm2 upgrade (new version R):
 

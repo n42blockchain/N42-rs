@@ -907,6 +907,15 @@ pub const MAX_CONNECTIONS_PER_PEER: u32 = 4;
 /// It is libp2p's default as well; set explicitly so the two cannot drift apart.
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How often the peers are looked at, and the silent ones asked for their status.
+const ASK_EVERY: Duration = Duration::from_secs(5);
+
+/// A peer that sent nothing for this many [`ASK_EVERY`] has lost its line.
+const LINE_GONE: u32 = 5;
+
+/// The connections of one peer are ended at most once in this time.
+const ENDED_ONCE_IN: Duration = Duration::from_secs(20);
+
 /// Inbound connections this node accepts at most: `N42_H2_MAX_INBOUND`,
 /// default 128 (a seven-member fleet holds six, gov5 caps its peers near 50).
 pub fn max_inbound_connections() -> u32 {
@@ -980,6 +989,16 @@ fn identify_config(config: libp2p::identify::Config, private: bool) -> libp2p::i
     }
 }
 
+/// A connected peer: its connections, and how often in a row it was found to
+/// have sent nothing. Counted and not timed, so a stall of this node's own is
+/// one.
+#[derive(Default)]
+struct Line {
+    connections: u32,
+    silent: u32,
+    ended: Option<tokio::time::Instant>,
+}
+
 /// The swarm and its bookkeeping: what [`H2V4Transport`] polls on the
 /// caller's loop, or hands to its own task (`with_keypair_off_loop`).
 pub(crate) struct TransportCore {
@@ -996,6 +1015,10 @@ pub(crate) struct TransportCore {
     mobile_topics: Option<(IdentTopic, IdentTopic)>,
     identity: H2V4ChainIdentity,
     mesh_peers: HashSet<PeerId>,
+    /// The connected peers.
+    lines: HashMap<PeerId, Line>,
+    /// Made on the first poll, like `redial`.
+    ask_tick: Option<tokio::time::Interval>,
     /// The configured fleet members, dialled again while not connected.
     fleet: Vec<(PeerId, Multiaddr)>,
     redial_interval: Duration,
@@ -1249,6 +1272,8 @@ impl TransportCore {
             mobile_topics,
             identity: config.identity,
             mesh_peers: HashSet::new(),
+            lines: HashMap::new(),
+            ask_tick: None,
             fleet: fleet_of(&config.bootstrap_peers),
             redial_interval: config.redial_interval,
             redial: None,
@@ -2112,6 +2137,63 @@ impl TransportCore {
         }
     }
 
+    /// Keeps [`Self::lines`].
+    fn note_line(&mut self, event: &SwarmEvent<H2BehaviourEvent>) {
+        use request_response::Event::Message as Direct;
+        use H2BehaviourEvent as E;
+        let (peer, connections) = match event {
+            SwarmEvent::ConnectionEstablished { peer_id, num_established, .. } => (peer_id, Some(num_established.get())),
+            SwarmEvent::ConnectionClosed { peer_id, num_established, .. } => (peer_id, Some(*num_established)),
+            SwarmEvent::Behaviour(
+                E::Gossipsub(gossipsub::Event::Message { propagation_source: peer, .. })
+                | E::Status(Direct { peer, .. })
+                | E::Blocks(Direct { peer, .. })
+                | E::Pushes(Direct { peer, .. })
+                | E::Ranges(Direct { peer, .. })
+                | E::RangesV2(Direct { peer, .. })
+                | E::BlockTxns(Direct { peer, .. })
+                | E::Votes(Direct { peer, .. })
+                | E::ConsensusMsgs(Direct { peer, .. }),
+            ) => (peer, None),
+            _ => return,
+        };
+        let line = self.lines.entry(*peer).or_default();
+        if line.connections == 0 || connections.is_none() {
+            line.silent = 0;
+        }
+        line.connections = connections.unwrap_or(line.connections);
+    }
+
+    /// Asks a peer that sent nothing since the last time for its status, and
+    /// one with several connections always, once on each: requests go round them.
+    fn ask_silent(&mut self) {
+        self.lines.retain(|_, line| line.connections > 0 || line.ended.is_some_and(|at| at.elapsed() < ENDED_ONCE_IN));
+        let status = self.our_status();
+        for peer in self.lines.keys().copied().collect::<Vec<_>>() {
+            let line = self.lines.entry(peer).or_default();
+            line.silent += 1;
+            if line.silent >= LINE_GONE {
+                self.end_line(peer, "silent");
+            } else if line.silent > 1 || line.connections > 1 {
+                for _ in 0..line.connections {
+                    self.swarm.behaviour_mut().status.send_request(&peer, status.clone());
+                }
+            }
+        }
+    }
+
+    /// Ends all connections of `peer`, not only the dead one: GossipSub says
+    /// its topics on a peer's first connection only, so one made beside a dead
+    /// one is never told them. The peer, or the redial, makes a new first one.
+    fn end_line(&mut self, peer: PeerId, reason: &str) {
+        let line = self.lines.entry(peer).or_default();
+        if line.ended.is_none_or(|at| at.elapsed() >= ENDED_ONCE_IN) {
+            line.ended = Some(tokio::time::Instant::now());
+            tracing::info!(target: "n42.h2.net", %peer, reason, "the line to a peer is gone: its connections are closed");
+            self.disconnect(peer);
+        }
+    }
+
     /// Drives the swarm until something worth reporting happens.
     ///
     /// Returns `None` only if the swarm stream ends, which it does not do in
@@ -2129,6 +2211,9 @@ impl TransportCore {
             );
             redial.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             self.redial = Some(redial);
+            let mut ask = tokio::time::interval(ASK_EVERY);
+            ask.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            self.ask_tick = Some(ask);
         }
         if self.allowlist_tick.is_none()
             && let Some(watch) = &self.allowlist
@@ -2151,6 +2236,10 @@ impl TransportCore {
                         None => continue,
                     }
                 }
+                () = tick_or_never(&mut self.ask_tick) => {
+                    self.ask_silent();
+                    continue;
+                }
                 () = tick_or_never(&mut self.allowlist_tick) => {
                     if let Some(watch) = &mut self.allowlist {
                         let connected = &self.mesh_peers;
@@ -2159,7 +2248,14 @@ impl TransportCore {
                     continue;
                 }
             };
+            self.note_line(&event);
             match event {
+                // One of its connections answers, another does not.
+                SwarmEvent::Behaviour(H2BehaviourEvent::Status(
+                    request_response::Event::OutboundFailure { peer, error: request_response::OutboundFailure::Timeout, .. },
+                )) if self.lines.get(&peer).is_some_and(|line| line.connections > 1) => {
+                    self.end_line(peer, "one of its connections doesn't answer");
+                }
                 SwarmEvent::Behaviour(H2BehaviourEvent::Gossipsub(gossipsub::Event::Message {
                     propagation_source,
                     message_id,
@@ -2479,6 +2575,13 @@ impl TransportCore {
                     if let Some(event) = self.handle_status_message(peer, message) {
                         return Some(event);
                     }
+                }
+                // It dials again and left a question unanswered: its old
+                // connection is dead.
+                SwarmEvent::ConnectionEstablished { peer_id, .. }
+                    if self.lines.get(&peer_id).is_some_and(|line| line.connections > 1 && line.silent > 2) =>
+                {
+                    self.end_line(peer_id, "dialled again after a silence");
                 }
                 SwarmEvent::ConnectionEstablished { peer_id, .. } => {
                     // GossipSub says no hello on a connection made while the

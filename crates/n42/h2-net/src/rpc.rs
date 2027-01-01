@@ -883,17 +883,20 @@ impl request_response::Codec for BlockByHashCodec {
     }
 }
 
-/// A `block_by_hash` reply: a block as [`encode_block_reply`]; the only error
-/// a by-hash reply carries is a miss, which the standard answers with
-/// [`RESPONSE_CODE_RESOURCE_UNAVAILABLE`].
+/// The message of a `block_by_hash` request refused for want of room.
+pub(crate) const SERVER_BUSY: &str = "server busy";
+
+/// A `block_by_hash` reply: a block as [`encode_block_reply`]; a miss, which
+/// the standard answers with [`RESPONSE_CODE_RESOURCE_UNAVAILABLE`]; or
+/// [`SERVER_BUSY`], [`RESPONSE_CODE_SERVER_ERROR`].
 pub fn encode_block_by_hash_reply(reply: &BlockReply) -> Result<Vec<u8>, crate::status::StatusError> {
     match reply {
-        Ok(_) => encode_block_reply(reply),
-        Err(message) => {
+        Err(message) if message != SERVER_BUSY => {
             let mut out = vec![RESPONSE_CODE_RESOURCE_UNAVAILABLE];
             out.extend_from_slice(&frame_payload(message.as_bytes())?);
             Ok(out)
         }
+        _ => encode_block_reply(reply),
     }
 }
 
@@ -1435,6 +1438,8 @@ mod block_by_hash_tests {
         let mut wire = Vec::new();
         block_on(codec.write_response(&proto, &mut wire, Counted { message: Err("block not found".into()), room: None })).unwrap();
         assert_eq!(wire[0], RESPONSE_CODE_RESOURCE_UNAVAILABLE);
+        // No room now is not a miss.
+        assert_eq!(encode_block_by_hash_reply(&Err("server busy".into())).unwrap()[0], RESPONSE_CODE_SERVER_ERROR);
     }
 
     #[test]

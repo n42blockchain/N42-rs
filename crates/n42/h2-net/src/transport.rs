@@ -1693,6 +1693,12 @@ impl TransportCore {
         let _ = self.swarm.behaviour_mut().blocks.send_response(channel.0, reply.into());
     }
 
+    /// Refuses a [`TransportEvent::BlockRequest`] for want of room: not a miss.
+    pub fn respond_block_busy(&mut self, channel: BlockRequestChannel) {
+        let reply: crate::rpc::BlockReply = Err(crate::rpc::SERVER_BUSY.to_owned());
+        let _ = self.swarm.behaviour_mut().blocks.send_response(channel.0, reply.into());
+    }
+
     /// [`Self::respond_block`], holding `guard` until libp2p has sent the
     /// reply (audit 2026-10 R2-I6).
     pub fn respond_block_holding(
@@ -3292,6 +3298,14 @@ impl H2V4Transport {
         match &mut self.inner {
             Inner::Inline(core) => core.respond_block(channel, rlp),
             Inner::OffLoop(off) => off.command(crate::pump::Command::RespondBlock(channel, rlp)),
+        }
+    }
+
+    /// Refuses a block request for want of room: not a miss.
+    pub fn respond_block_busy(&mut self, channel: BlockRequestChannel) {
+        match &mut self.inner {
+            Inner::Inline(core) => core.respond_block_busy(channel),
+            Inner::OffLoop(off) => off.command(crate::pump::Command::RefuseBlock(channel)),
         }
     }
 

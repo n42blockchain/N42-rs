@@ -394,8 +394,8 @@ async fn nothing_below_the_snapshot_is_served_to_peers() {
     assert!(block_from_execution_layer(&el, hashes[3]).await.is_none());
     assert!(block_from_execution_layer(&el, hashes[4]).await.is_some());
     let txns = |hash| n42_h2_net::BlockTxnsRequest { hash, indices: Vec::new() };
-    assert!(txns_from_execution_layer(&el, &txns(hashes[2])).await.is_err());
-    assert!(txns_from_execution_layer(&el, &txns(hashes[5])).await.is_ok());
+    assert!(txns_from_execution_layer(&el, &txns(hashes[2])).await.0.is_err());
+    assert!(txns_from_execution_layer(&el, &txns(hashes[5])).await.0.is_ok());
     // A layer synced from genesis serves everything, as before.
     el.set_behaviour(n42_h2_execution::MockBehaviour::default());
     let served = within(serve_range(&el, n42_h2_net::RangeRequest { start: 1, count: 10, step: 1 }, &budget, ServeCeiling::Height(6))).await;

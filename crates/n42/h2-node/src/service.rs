@@ -5061,7 +5061,13 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // Every road below but the elided one is work off the loop
                 // held to a per-peer and a total share.
                 let elided = held.is_none() && self.elided_own.contains_key(&request.hash);
-                let slot = if elided { None } else { ServeSlot::take(&self.fill_slots, peer) };
+                let (slot, bucket) = if elided {
+                    (None, None)
+                } else if held.is_some() {
+                    (ServeSlot::take(&self.fill_slots, peer), None)
+                } else {
+                    self.admit_block_read(peer).unzip()
+                };
                 if !elided && slot.is_none() {
                     debug!(target: "n42.h2.node", %peer, hash = ?request.hash, "too many requests in flight; fill refused");
                     self.transport.respond_block_txns(channel, Err("server busy".to_owned()));
@@ -5097,8 +5103,12 @@ impl<E: ExecutionLayer> H2Service<E> {
                         let el = self.driver.execution_layer_arc();
                         let back = self.served_txns.0.clone();
                         let asked_at = std::time::Instant::now();
+                        let rate = self.range_rate;
                         tokio::spawn(async move {
-                            let reply = txns_from_execution_layer(&*el, &request).await;
+                            let (reply, read) = txns_from_execution_layer(&*el, &request).await;
+                            if let Some(bucket) = bucket {
+                                ByteBucket::spend(&bucket, rate, read);
+                            }
                             // Room first, then the slot back; a closed
                             // channel (shutdown) just ends the task.
                             let _ = back
@@ -5233,7 +5243,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                             // the execution layer answers; better a prompt
                             // refusal than a stall for everyone behind it.
                             debug!(target: "n42.h2.node", %peer, ?hash, "block request queue full; refused");
-                            self.transport.respond_block(channel, None);
+                            self.transport.respond_block_busy(channel);
                         } else {
                             self.pending_block_requests.push((peer, hash, channel));
                         }
@@ -5241,15 +5251,17 @@ impl<E: ExecutionLayer> H2Service<E> {
                     // Any other is looked up off the loop, within the
                     // peer's share of requests in flight.
                     None => {
-                        let Some(slot) = ServeSlot::take(&self.fill_slots, peer) else {
+                        let Some((slot, bucket)) = self.admit_block_read(peer) else {
                             debug!(target: "n42.h2.node", %peer, ?hash, "too many requests in flight; block request refused");
-                            self.transport.respond_block(channel, None);
+                            self.transport.respond_block_busy(channel);
                             return Ok(());
                         };
+                        let rate = self.range_rate;
                         let el = self.driver.execution_layer_arc();
                         let back = self.served_txns.0.clone();
                         tokio::spawn(async move {
                             let body = block_from_execution_layer(&*el, hash).await;
+                            ByteBucket::spend(&bucket, rate, body.as_ref().map_or(0, |body| body.len()));
                             let _ = back.send(Served::Block { peer, hash, channel, body }).await;
                             drop(slot);
                         });
@@ -11354,6 +11366,17 @@ impl<E: ExecutionLayer> H2Service<E> {
         Ok((block_hash, header, true))
     }
 
+    /// The place for reading a whole block for `peer`, and the bucket its
+    /// bytes come from: the one of the peer's ranges, whatever part is asked for.
+    fn admit_block_read(&mut self, peer: PeerId) -> Option<(ServeSlot, SharedBucket)> {
+        if !self.range_bucket_allows(peer) {
+            self.range_rate_limited += 1;
+            return None;
+        }
+        let bucket = self.range_buckets.get(&peer).map(Arc::clone)?;
+        Some((ServeSlot::take(&self.fill_slots, peer)?, bucket))
+    }
+
     /// Whether `peer`'s range byte bucket holds anything (refilled first).
     /// The serving task takes each block's bytes from it as it reads them
     /// ([`serve_range_metered`]).
@@ -11626,7 +11649,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             }
             None => {
                 debug!(target: "n42.h2.node", %peer, bytes = body.len(), "fill byte budget spent; block request refused");
-                self.transport.respond_block(channel, None);
+                self.transport.respond_block_busy(channel);
             }
         }
     }
@@ -12773,16 +12796,21 @@ async fn block_from_execution_layer<E: ExecutionLayer>(el: &E, hash: B256) -> Op
     }
 }
 
-/// Named transactions of a block, from the execution layer.
+/// Named transactions of a block, from the execution layer, and the bytes of
+/// all the transactions read for them.
 async fn txns_from_execution_layer<E: ExecutionLayer>(
     el: &E,
     request: &n42_h2_net::BlockTxnsRequest,
-) -> n42_h2_net::BlockTxnsReply {
+) -> (n42_h2_net::BlockTxnsReply, usize) {
+    let mut read = 0;
     let reply = match el.block_by_hash(request.hash).await {
         Ok(Some(block)) if below_serve_floor(block.header.number, serve_floor(el).await) => {
             Err(format!("block {} is not here", request.hash))
         }
-        Ok(Some(block)) => named_txns(&block.transactions, request),
+        Ok(Some(block)) => {
+            read = block.transactions.iter().map(|tx| tx.len()).sum();
+            named_txns(&block.transactions, request)
+        }
         Ok(None) => Err(format!("block {} is not here", request.hash)),
         Err(err) => Err(err.to_string()),
     };
@@ -12793,7 +12821,7 @@ async fn txns_from_execution_layer<E: ExecutionLayer>(
         served = reply.as_ref().map(Vec::len).unwrap_or(0),
         "peer asked for named transactions; execution layer consulted"
     );
-    reply
+    (reply, read)
 }
 
 /// `N42_H2_TRACE_MSGS=1`: one info line per consensus message sent or

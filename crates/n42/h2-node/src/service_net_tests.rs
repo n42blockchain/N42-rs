@@ -1879,6 +1879,51 @@ async fn a_block_asked_for_by_hash_is_served_from_the_store_or_the_execution_lay
     assert_eq!(a.svc.block_numbers[&from_el], 1);
 }
 
+/// Whole blocks read for a peer, by hash or for named transactions of them,
+/// draw on the byte bucket its ranges draw on; one from the store does not.
+#[tokio::test]
+async fn whole_block_reads_for_a_peer_share_its_range_bucket() {
+    use n42_h2_execution::ExecutionLayer;
+    let (mut a, mut b) = pair(0).await;
+    let (stored, _, rlp) = block(6, B256::repeat_byte(4));
+    b.svc.remember_body(stored, rlp);
+    let first = MockExecutionLayer::built_block(1);
+    let second = MockExecutionLayer::built_block_on(2, first.hash);
+    for built in [&first, &second] {
+        within(b.el.new_payload(built.execution_data.clone())).await.expect("accepted");
+    }
+    b.svc.committed_height = Some(2);
+    // A full bucket serves one block of any size; here it is then in debt.
+    b.svc.range_rate = (0.0, 1.0);
+    let target = peer_of(&b);
+    let mut a_events = Vec::new();
+    a.svc.transport.request_block(target, first.hash);
+    pump(&mut a, &mut b, (false, true), &mut a_events, |a, _, _| a.svc.received_bodies.contains(&first.hash)).await;
+    assert_eq!(b.svc.range_rate_limited, 0);
+
+    a.svc.transport.request_block(target, second.hash);
+    pump(&mut a, &mut b, (false, true), &mut a_events, |_, b, _| b.svc.range_rate_limited == 1).await;
+    a.svc.transport.request_block_txns(target, n42_h2_net::BlockTxnsRequest { hash: second.hash, indices: vec![0] });
+    pump(&mut a, &mut b, (false, true), &mut a_events, |_, b, _| b.svc.range_rate_limited == 2).await;
+    a.svc.transport.request_range(target, RangeRequest { start: 1, count: 1, step: 1 });
+    pump(&mut a, &mut b, (false, true), &mut a_events, |_, b, _| b.svc.range_rate_limited == 3).await;
+    a.svc.transport.request_block(target, stored);
+    pump(&mut a, &mut b, (false, true), &mut a_events, |a, _, _| a.svc.received_bodies.contains(&stored)).await;
+    assert!(!a.svc.received_bodies.contains(&second.hash), "refused");
+
+    // Named transactions count the block they are read from: with a bucket
+    // that is full again, the next read after them is refused.
+    b.svc.range_buckets.clear();
+    let mut full = within(b.el.block_by_hash(second.hash)).await.expect("read").expect("held");
+    full.transactions = vec![vec![7u8; 100].into()];
+    b.el.hold_block(full);
+    a.svc.transport.request_block_txns(target, n42_h2_net::BlockTxnsRequest { hash: second.hash, indices: vec![0] });
+    pump(&mut a, &mut b, (false, true), &mut a_events, |_, b, _| {
+        b.svc.range_buckets.values().any(|bucket| bucket.lock().expect("bucket").tokens == -99.0)
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_range_is_served_off_the_loop_and_its_slots_are_held_until_the_answer_is_sent() {
     let (mut a, mut b) = pair(0).await;

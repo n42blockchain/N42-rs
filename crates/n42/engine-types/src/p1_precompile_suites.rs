@@ -800,7 +800,8 @@ fn eest_state_tests_through_the_p1_executor() {
     lines.sort();
     by_rule.sort();
     let all = lines.concat();
-    println!("EEST state tests | lines {} | by rule {} | differ {} | sha256 {}", lines.len(), by_rule.len(), differ.len(), alloy_primitives::hex::encode(sha2::Sha256::digest(&all)));
+    let sha256 = alloy_primitives::hex::encode(sha2::Sha256::digest(&all));
+    println!("EEST state tests | lines {} | by rule {} | differ {} | sha256 {sha256}", lines.len(), by_rule.len(), differ.len());
     if let Some(path) = std::env::var_os("P1_EEST_LINES") {
         std::fs::write(path, all).expect("the lines");
     }
@@ -812,6 +813,7 @@ fn eest_state_tests_through_the_p1_executor() {
     }
     assert_eq!((lines.len(), by_rule.len()), (30_027, 49), "the cases of v21.0.3 without type 3, and those a profile-1 header changes");
     assert!(differ.is_empty(), "{} state tests differ", differ.len());
+    assert_eq!(sha256, "3443d328f9a7576e9c75ec49fe22ff97f5c4a461ec713ec5bd5ed96dfc27849c", "the clients' common lines");
     assert!(crate::fast_handler::hits() > hits, "the fast transfer took its cases");
 }
 

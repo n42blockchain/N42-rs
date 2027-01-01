@@ -86,7 +86,6 @@ fn p1_chain_from(chain_id: u64, amsterdam_time: u64) -> Arc<reth_chainspec::Chai
 /// of `pre`.
 pub(crate) struct Outcome {
     pub(crate) receipt: n42_tx_types::Receipt,
-    pub(crate) coinbase: Address,
     /// The block's gas used as the executor computes it for the header
     /// (`final_block_gas_used`: under EIP-8037 the larger of the regular and
     /// the state dimension), and the two dimensions.
@@ -109,7 +108,6 @@ pub(crate) fn run_tx(
     tx: N42TxEnvelope,
     sender: Address,
 ) -> Result<Outcome, String> {
-    let coinbase = header.beneficiary;
     let body = n42_tx_types::BlockBody { transactions: Vec::new(), ommers: Vec::new(), withdrawals: Some(Vec::new().into()) };
     let block = SealedBlock::seal_slow(n42_tx_types::Block::new(header, body));
     let amsterdam = c.glamsterdam_execution_active_at(block.header().timestamp);
@@ -135,7 +133,7 @@ pub(crate) fn run_tx(
     );
     let bundle = ex.into_state();
     crate::profile1_vectors::apply(&mut post, &bundle);
-    Ok(Outcome { receipt, coinbase, block_gas_used, block_regular_gas_used, block_state_gas_used, post, bundle })
+    Ok(Outcome { receipt, block_gas_used, block_regular_gas_used, block_state_gas_used, post, bundle })
 }
 
 /// The block header the vector harness and the 7702 vector use.

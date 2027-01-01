@@ -94,6 +94,16 @@ upstream's call to such an address succeeds without output. Found by the executi
 run these forks without the contracts. The executor is made inside upstream's `reth-evm-ethereum`,
 so the switch is no parameter of it.
 
+Fifth repair, order of two checks (text of a refusal only):
+
+- `ethereum/eip7702.rs`: the empty authorization list is refused after the chain id is checked,
+  as the execution specs do (`check_transaction`), not before it.
+
+Why: a type-4 transaction with both faults is invalid either way, but the reason named differs
+from the standard's (EEST `test_invalid_chain_id`, tx_type_4). Test: n42-26
+`crates/n42-execution/tests/evm2_upfront_overflow.rs`,
+`a_wrong_chain_id_is_named_before_an_empty_authorization_list`.
+
 Re-applying on an evm2 upgrade (new version R):
 
 1. If upstream evm2 has gained its own embedder switch for the EIP-8282 calls (or gates

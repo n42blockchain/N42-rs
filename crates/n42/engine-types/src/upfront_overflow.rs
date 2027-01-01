@@ -225,6 +225,20 @@ fn eip7702_upfront_overflow_is_invalid() {
     assert_overflow("cost = balance + 1", run(&c, eip7702(max_value(gas_cost()) + U256::from(1))));
 }
 
+/// The reason named for a type 4 transaction with two faults, a wrong chain id and no
+/// authorization, is the chain id, as in the execution specs. It is refused either way.
+#[test]
+fn a_wrong_chain_id_is_named_before_an_empty_authorization_list() {
+    for (chain_id, reason) in [(2, "chain"), (1143, "authorization list")] {
+        let mut tx = eip7702(U256::ZERO).into_parts().0;
+        (tx.chain_id, tx.authorization_list) = (chain_id, vec![]);
+        for c in [ethereum(), native()] {
+            let err = run(&c, signed(tx.clone())).expect_err("refused");
+            assert!(err.contains(reason), "{chain_id}: {err}");
+        }
+    }
+}
+
 #[test]
 fn eip4844_upfront_overflow_is_invalid() {
     // Type 3 on an Ethereum chain (a native chain refuses the type itself).

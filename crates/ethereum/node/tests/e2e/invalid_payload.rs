@@ -4,8 +4,13 @@
 //! state roots) before receiving valid ones, ensuring the node can recover and continue.
 
 use alloy_consensus::proofs::calculate_transaction_root;
-use alloy_eips::{eip2718::Decodable2718, eip7685::RequestsOrHash};
+use alloy_eips::{
+    eip2718::Decodable2718,
+    eip7685::RequestsOrHash,
+    eip7928::{BlockAccessIndex, BlockAccessList, NonceChange},
+};
 use alloy_primitives::{bytes, keccak256, Bytes, B256};
+use alloy_rlp::Decodable;
 use alloy_rpc_types_engine::{
     ExecutionPayloadV1, ExecutionPayloadV3, PayloadStatus, PayloadStatusEnum,
 };
@@ -387,6 +392,58 @@ async fn invalid_transaction_is_invalid_payload() -> eyre::Result<()> {
         engine.request::<_, PayloadStatus>("engine_newPayloadV1", (valid_payload,)).await?;
     assert_eq!(status.status, PayloadStatusEnum::Valid);
     assert_eq!(status.latest_valid_hash, Some(block.hash()));
+
+    Ok(())
+}
+
+/// An access list that breaks its own rules on order is the reason of the refusal, not what the
+/// execution on top of it runs into. Accounts out of order differ in the hash, and are named so.
+#[tokio::test]
+async fn bal_out_of_order_is_named() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut node, wallet) =
+        EthereumNode::test_setup_for(EthereumHardfork::Amsterdam).build_single().await?;
+    let sender = wallet.inner.address();
+    let raw_tx = TransactionTestContext::transfer_tx_bytes(1, wallet.inner).await;
+    node.rpc.inject_tx(raw_tx).await?;
+    let payload = node.new_payload().await?;
+    let block = payload.block().clone();
+    let envelope = payload.try_into_v6()?;
+    let list = BlockAccessList::decode(&mut envelope.execution_payload.block_access_list.as_ref())?;
+
+    let mut indexes = list.clone();
+    let changes =
+        &mut indexes.iter_mut().find(|account| account.address == sender).unwrap().nonce_changes;
+    changes.push(NonceChange { block_access_index: BlockAccessIndex::new(0), ..changes[0] });
+    let mut accounts = list.clone();
+    accounts.swap(0, 1);
+
+    let engine = node.auth_server_handle().http_client();
+    for (list, reason) in [
+        (indexes, Some("failed to decode block access list")),
+        (accounts, Some("block access list hash mismatch")),
+        (list, None),
+    ] {
+        let mut altered = envelope.execution_payload.clone();
+        altered.block_access_list = alloy_rlp::encode(&list).into();
+        let mut header = block.header().clone();
+        header.block_access_list_hash = Some(keccak256(&altered.block_access_list));
+        altered.payload_inner.payload_inner.payload_inner.block_hash = header.hash_slow();
+        let status = engine
+            .request::<_, PayloadStatus>(
+                "engine_newPayloadV5",
+                (
+                    altered,
+                    Vec::<B256>::new(),
+                    block.header().parent_beacon_block_root.unwrap(),
+                    RequestsOrHash::Requests(envelope.execution_requests.clone()),
+                ),
+            )
+            .await?;
+        assert_eq!(status.is_valid(), reason.is_none(), "{status}");
+        assert!(status.to_string().contains(reason.unwrap_or_default()), "{status}");
+    }
 
     Ok(())
 }

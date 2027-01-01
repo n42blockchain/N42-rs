@@ -113,7 +113,7 @@ use crate::tree::{
 use alloy_consensus::{transaction::Either, Transaction as _};
 use alloy_eip7928::{
     bal::{Bal, DecodedBal},
-    BlockAccessList,
+    BlockAccessList, BlockAccessListValidationError,
 };
 use alloy_eips::{eip1898::BlockWithParent, eip4895::Withdrawal, NumHash};
 use alloy_primitives::{map::B256Set, B256};
@@ -583,6 +583,19 @@ where
                 .as_bal()
                 .validate_gas_limit(input.gas_limit())
                 .map_err(ConsensusError::from));
+            // N42: a list whose slots or indexes break the rules on order and uniqueness is named
+            // as the reason, not what the execution on top of it runs into. Accounts out of order
+            // stay with the comparison of the hash, the reason that the specification names.
+            ensure_ok!(alloy_eip7928::validate_block_access_list(
+                decoded_bal.as_bal(),
+                input.transaction_count(),
+            )
+            .or_else(|error| match error {
+                BlockAccessListValidationError::DuplicateAccount { .. } |
+                BlockAccessListValidationError::AccountsOutOfOrder { .. } => Ok(()),
+                error =>
+                    Err(ConsensusError::Other(Arc::new(BlockAccessListDecodeError::new(error)))),
+            }));
         }
 
         let env = ExecutionEnv {

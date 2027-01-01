@@ -476,13 +476,16 @@ pub struct RangeV2Codec {
     /// How long a reply is read for, from when its request was written.
     read_deadline: Option<std::time::Duration>,
     sent_at: Option<tokio::time::Instant>,
+    /// The most decoded bytes read of this stream's reply, before its last
+    /// payload: the budget it was asked for with.
+    max_bytes: u64,
 }
 
 impl RangeV2Codec {
     /// A codec writing `context` on data chunks, reading a reply for at most
     /// `read_deadline` (the prefix read by then is kept).
     pub const fn new(context: [u8; 4], read_deadline: Option<std::time::Duration>) -> Self {
-        Self { context, read_deadline, sent_at: None }
+        Self { context, read_deadline, sent_at: None, max_bytes: MAX_RANGE_V2_REPLY_BYTES }
     }
 }
 
@@ -506,7 +509,7 @@ impl request_response::Codec for RangeV2Codec {
         T: AsyncRead + Unpin + Send,
     {
         let max_item = crate::config::max_block_chunk();
-        let read = read_range_v2_reply(io, max_item, MAX_RANGE_V2_REPLY_BYTES);
+        let read = read_range_v2_reply(io, max_item, self.max_bytes);
         match self.read_deadline {
             None => read.await,
             Some(after) => {
@@ -526,6 +529,7 @@ impl request_response::Codec for RangeV2Codec {
         if self.read_deadline.is_some() {
             self.sent_at = Some(tokio::time::Instant::now());
         }
+        self.max_bytes = request.budget();
         io.write_all(&frame::framed(&request.encode())).await?;
         io.close().await
     }
@@ -798,6 +802,25 @@ mod tests {
         let read = read_range_v2_reply(&mut &wire[..], 64 << 20, MAX_RANGE_V2_REPLY_BYTES).now_or_never().unwrap().unwrap();
         let RangeV2Reply::Refused(err) = read else { panic!() };
         assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_reply_is_read_up_to_the_bytes_asked_for() {
+        use libp2p::request_response::Codec as _;
+        let chain = vector_chain();
+        let reply = serve(&chain, RangeV2Request::bodies(7, 2));
+        let wire = encode_range_v2_reply(&reply, &chain.context);
+        let RangeV2Reply::Served { payloads, .. } = &reply else { panic!() };
+        let all: u64 = payloads.iter().map(|payload| payload.len() as u64).sum();
+        for (max_bytes, read) in [(0, (2, true)), (all, (2, true)), (1, (1, false))] {
+            let mut codec = RangeV2Codec::new(chain.context, None);
+            let protocol = bodies_by_range_v2_protocol();
+            let request = RangeV2Request { max_bytes, ..RangeV2Request::bodies(7, 2) };
+            futures::executor::block_on(codec.write_request(&protocol, &mut futures::io::sink(), Ok(request))).unwrap();
+            let reply = futures::executor::block_on(codec.read_response(&protocol, &mut &wire[..])).unwrap();
+            let RangeV2Reply::Served { payloads, end } = reply else { panic!() };
+            assert_eq!((payloads.len(), end.is_some()), read, "{max_bytes}");
+        }
     }
 
     #[test]

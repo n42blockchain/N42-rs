@@ -1491,8 +1491,9 @@ impl TransportCore {
     }
 
     /// [`Self::request_range`] with a decoded-byte budget for the reply
-    /// (`0`: the server's default). Only `bodies_by_range/2` carries it; a
-    /// v1 server caps its replies by its own bound.
+    /// (`0`: the server's default), past which it is not read. Only
+    /// `bodies_by_range/2` carries it; a v1 server caps its replies by its
+    /// own bound.
     pub fn request_range_bounded(&mut self, peer: PeerId, request: RangeRequest, max_bytes: u64) {
         // Sync v1.1 when the peer lists `bodies_by_range/2` (§3.4.2); the
         // reply comes back as the same event, checked and converted.
@@ -1503,7 +1504,7 @@ impl TransportCore {
             self.v11.ranges.insert(id, (request, v2));
             return;
         }
-        self.request_range_v1(peer, request);
+        self.request_range_v1(peer, request, max_bytes);
     }
 
     /// The sync v1.1 bookkeeping, for tests that stage what identify said.
@@ -1512,8 +1513,8 @@ impl TransportCore {
         &mut self.v11
     }
 
-    fn request_range_v1(&mut self, peer: PeerId, request: RangeRequest) {
-        let id = self.swarm.behaviour_mut().ranges.send_request(&peer, request);
+    fn request_range_v1(&mut self, peer: PeerId, request: RangeRequest, max_bytes: u64) {
+        let id = self.swarm.behaviour_mut().ranges.send_request(&peer, (request, max_bytes));
         self.range_requests.insert(id, request);
     }
 
@@ -2328,7 +2329,7 @@ impl TransportCore {
                     request_response::Event::Message { peer, message, .. },
                 )) => match message {
                     request_response::Message::Request {
-                        request_id, request, channel,
+                        request_id, request: (request, _), channel,
                     } => {
                         // gov5 syncs only from peers in its status store; a
                         // peer that never completed the handshake for this
@@ -2580,11 +2581,11 @@ impl TransportCore {
                 }
             },
             request_response::Event::OutboundFailure { peer, request_id, error, .. } => {
-                let (request, _) = self.v11.ranges.remove(&request_id)?;
+                let (request, v2) = self.v11.ranges.remove(&request_id)?;
                 if matches!(error, request_response::OutboundFailure::UnsupportedProtocols) {
                     tracing::debug!(target: "n42.h2.net", %peer, "peer does not speak bodies_by_range/2: v1-only for an hour, asking over /1");
                     self.v11.mark_refused(peer, BODIES_BY_RANGE_V2_PROTOCOL);
-                    self.request_range_v1(peer, request);
+                    self.request_range_v1(peer, request, v2.max_bytes);
                     return None;
                 }
                 Some(TransportEvent::RangeFetched { peer, request, reply: Err(error.to_string()) })

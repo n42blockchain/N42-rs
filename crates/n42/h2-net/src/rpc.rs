@@ -1470,7 +1470,7 @@ pub const MAX_RANGE_BLOCKS: u64 = 1024;
 /// Reading stops there and the blocks so far are the reply: a range pull
 /// asks again from where it got to, so a reply cut short is a shorter
 /// window, not an error. A server holding to [`MAX_RANGE_REPLY_BYTES`]
-/// stays under it.
+/// stays under it. A request with a byte budget of its own is read up to that.
 pub const MAX_RANGE_READ_BYTES: usize = 128 << 20;
 
 /// The most bytes of block RLP this node serves in one range reply (at
@@ -1560,13 +1560,15 @@ pub struct BodiesByRangeCodec {
     read_deadline: Option<std::time::Duration>,
     /// When this stream's request was written.
     sent_at: Option<tokio::time::Instant>,
+    /// The bytes its reply was asked for with (`0`: no budget was named).
+    max_bytes: u64,
 }
 
 impl BodiesByRangeCodec {
     /// A codec that stops reading a reply `deadline` after writing its
     /// request, keeping the blocks received by then.
     pub const fn with_read_deadline(deadline: std::time::Duration) -> Self {
-        Self { read_deadline: Some(deadline), sent_at: None }
+        Self { read_deadline: Some(deadline), sent_at: None, max_bytes: 0 }
     }
 }
 
@@ -1602,7 +1604,9 @@ where
 
 impl request_response::Codec for BodiesByRangeCodec {
     type Protocol = StreamProtocol;
-    type Request = RangeRequest;
+    /// The range, and the asker's byte budget, which this version's wire does
+    /// not carry (`0`: none).
+    type Request = (RangeRequest, u64);
     type Response = RangeReply;
 
     async fn read_request<T>(&mut self, _: &Self::Protocol, io: &mut T) -> io::Result<Self::Request>
@@ -1610,7 +1614,8 @@ impl request_response::Codec for BodiesByRangeCodec {
         T: AsyncRead + Unpin + Send,
     {
         let ssz = read_framed(io).await?;
-        RangeRequest::from_ssz(&ssz).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        let request = RangeRequest::from_ssz(&ssz).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok((request, 0))
     }
 
     async fn read_response<T>(&mut self, _: &Self::Protocol, io: &mut T) -> io::Result<Self::Response>
@@ -1620,8 +1625,12 @@ impl request_response::Codec for BodiesByRangeCodec {
         let deadline = self.read_deadline.map(|after| self.sent_at.unwrap_or_else(tokio::time::Instant::now) + after);
         let mut chunks: Vec<BlockChunk> = Vec::new();
         let mut buffered = 0usize;
+        let most = match self.max_bytes {
+            0 => MAX_RANGE_READ_BYTES,
+            asked => MAX_RANGE_READ_BYTES.min(asked as usize),
+        };
         loop {
-            if buffered >= MAX_RANGE_READ_BYTES {
+            if buffered >= most {
                 // Enough held for one reply; the rest is asked for again.
                 return Ok(Ok(chunks));
             }
@@ -1666,7 +1675,7 @@ impl request_response::Codec for BodiesByRangeCodec {
         &mut self,
         _: &Self::Protocol,
         io: &mut T,
-        request: Self::Request,
+        (request, max_bytes): Self::Request,
     ) -> io::Result<()>
     where
         T: AsyncWrite + Unpin + Send,
@@ -1674,6 +1683,7 @@ impl request_response::Codec for BodiesByRangeCodec {
         if self.read_deadline.is_some() {
             self.sent_at = Some(tokio::time::Instant::now());
         }
+        self.max_bytes = max_bytes;
         let framed = frame_payload(&request.to_ssz()).map_err(to_io)?;
         io.write_all(&framed).await?;
         io.close().await
@@ -1769,9 +1779,22 @@ mod bodies_by_range_tests {
         let proto = bodies_by_range_protocol();
         let request = RangeRequest { start: 100, count: 3, step: 1 };
         let mut wire = Vec::new();
-        block_on(codec.write_request(&proto, &mut wire, request)).unwrap();
+        block_on(codec.write_request(&proto, &mut wire, (request, 9))).unwrap();
         let back = block_on(codec.read_request(&proto, &mut futures::io::Cursor::new(wire))).unwrap();
-        assert_eq!(back, request);
+        assert_eq!(back, (request, 0), "the wire has no byte budget");
+    }
+
+    #[test]
+    fn a_range_reply_is_read_up_to_the_bytes_asked_for() {
+        let proto = bodies_by_range_protocol();
+        let wire = blocks_wire(&two_blocks());
+        for (max_bytes, blocks) in [(0, 2), (1, 1), (5, 1), (6, 2), (u64::MAX, 2)] {
+            let mut codec = BodiesByRangeCodec::default();
+            let request = RangeRequest { start: 1, count: 2, step: 1 };
+            block_on(codec.write_request(&proto, &mut Vec::new(), (request, max_bytes))).unwrap();
+            let reply = block_on(codec.read_response(&proto, &mut &wire[..])).unwrap().unwrap();
+            assert_eq!(reply.len(), blocks, "{max_bytes}");
+        }
     }
 
     fn two_blocks() -> Vec<BlockChunk> {
@@ -1831,7 +1854,7 @@ mod bodies_by_range_tests {
         let blocks = two_blocks();
         let proto = bodies_by_range_protocol();
         let mut codec = BodiesByRangeCodec::with_read_deadline(std::time::Duration::from_millis(50));
-        block_on(codec.write_request(&proto, &mut Vec::new(), RangeRequest { start: 1, count: 5, step: 1 })).unwrap();
+        block_on(codec.write_request(&proto, &mut Vec::new(), (RangeRequest { start: 1, count: 5, step: 1 }, 0))).unwrap();
         let mut io = futures::io::Cursor::new(blocks_wire(&blocks)).chain(Stalled);
         let back = codec.read_response(&proto, &mut io).await;
         assert_eq!(back.unwrap(), Ok(blocks));

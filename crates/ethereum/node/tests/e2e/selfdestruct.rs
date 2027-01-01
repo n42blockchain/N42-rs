@@ -269,6 +269,37 @@ async fn test_selfdestruct_pre_dencun() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A contract with storage is destroyed and its address paid in the next transaction of the block.
+/// Another node takes the blocks with the synchronous state root.
+#[tokio::test]
+async fn synchronous_root_clears_destroyed_storage() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut nodes, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Shanghai)
+        .with_num_nodes(2)
+        .with_tree_config_modifier(|config| config.with_state_root_fallback(true))
+        .build()
+        .await?;
+    let (importer, mut producer) = (nodes.pop().unwrap(), nodes.pop().unwrap());
+    let mut account = wallet.account(0);
+
+    let deploy = account.deploy(selfdestruct_contract_init_code()).await;
+    let mined = producer.mine([deploy]).await?.ensure_success()?;
+    let contract = mined.receipts[0].contract_address.expect("a contract");
+    importer.import_payload(mined.payload).await?;
+
+    let destroy = account.tx().to(contract).await;
+    let pay = account.transfer(contract, U256::from(1000)).await;
+    let mined = producer.mine([destroy, pay]).await?.ensure_success()?;
+    importer.import_payload(mined.payload).await?;
+
+    let provider = importer.rpc_provider();
+    assert_eq!(provider.get_storage_at(contract, U256::ZERO).await?, U256::ZERO);
+    assert_eq!(provider.get_balance(contract).await?, U256::from(1000));
+
+    Ok(())
+}
+
 /// Tests SELFDESTRUCT in same transaction as creation, where account previously had ETH
 /// (post-Dencun).
 ///

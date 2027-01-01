@@ -1059,13 +1059,16 @@ where
     fn finish(
         &mut self,
         _block: &RecoveredBlock<N::Block>,
-        _output: Arc<BlockExecutionOutput<N::Receipt>>,
-        hashed_state: &LazyHashedPostState,
+        output: Arc<BlockExecutionOutput<N::Receipt>>,
+        _hashed_state: &LazyHashedPostState,
     ) -> ProviderResult<StateRootJobOutcome> {
         let provider = self.state_provider_factory.database_provider_ro()?;
+        // The provider also clears the storage that a destroyed account had in the parent state.
+        let hashed_state = Arc::new(provider.hashed_post_state(&output.state)?);
         let (state_root, trie_updates) =
-            provider.state_root_with_updates(hashed_state.get().as_ref().clone())?;
-        Ok(StateRootJobOutcome::new(state_root, Arc::new(trie_updates)))
+            provider.state_root_with_updates(hashed_state.as_ref().clone())?;
+        Ok(StateRootJobOutcome::new(state_root, Arc::new(trie_updates))
+            .with_hashed_state(Some(hashed_state)))
     }
 }
 

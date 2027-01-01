@@ -634,6 +634,36 @@ async fn a_late_refusal_has_the_bytes_of_one_at_once() {
     }
 }
 
+/// A peer has one search for a commit QC or one range of headers served at a
+/// time; its bodies, its question for the highest commit QC and the other
+/// peers are not held up by it.
+#[tokio::test]
+async fn one_request_that_reads_many_headers_is_served_at_a_time() {
+    use n42_h2_net::sync_v11::{bodies, commit_qc::{CommitQcRequest, COMMIT_QC_PROTOCOL}};
+    let (mut rig, _) = server(4_096, LARGEST, 1 << 20).await;
+    let target = *rig.svc.transport.local_peer_id();
+    let headers = RangeV2Request { start: 1, count: 4, max_bytes: 0, flags: bodies::FLAG_HEADERS_ONLY };
+    let search = CommitQcRequest { number: 1, hash: B256::ZERO };
+    let busy = [&[0x04][..], &framed(b"1000")].concat();
+    for (protocol, request, held_up) in [
+        (bodies::BODIES_BY_RANGE_V2_PROTOCOL, framed(&headers.encode()), true),
+        (bodies::BODIES_BY_RANGE_V2_PROTOCOL, v2_request(), false),
+        (COMMIT_QC_PROTOCOL, framed(&search.encode()), true),
+        (COMMIT_QC_PROTOCOL, framed(&CommitQcRequest::HIGHEST.encode()), false),
+    ] {
+        for its_own in [true, false] {
+            let mut asker = asker(protocol);
+            let peer = if its_own { *asker.local_peer_id() } else { PeerId::random() };
+            let _one = ServeSlot::take(&rig.svc.header_slots, peer).expect("free");
+            connect(&mut rig, &mut asker).await;
+            asker.behaviour_mut().send_request(&target, request.clone());
+            let reply = run(&mut rig, &mut asker, |_, reply| reply.is_some()).await;
+            assert_eq!(reply == Some(busy.clone()), held_up && its_own, "{protocol} {held_up} {its_own}");
+        }
+    }
+    assert_eq!(slots_taken(&rig.svc.header_slots), 0);
+}
+
 /// An asker whose connection ends while its request waits gives its share of
 /// the waiting back at once, and takes no place.
 #[tokio::test]

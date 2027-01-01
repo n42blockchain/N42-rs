@@ -776,6 +776,9 @@ pub struct H2Service<E> {
     pending_block_requests: Vec<(PeerId, B256, n42_h2_net::BlockRequestChannel)>,
     /// Range requests being served off the loop; see [`ServeSlots`].
     serve_slots: SharedServeSlots,
+    /// Requests that read many headers: a commit QC above a block, a range of
+    /// headers. One a peer.
+    header_slots: SharedServeSlots,
     /// The bytes range replies may hold at once, in KiB, for every peer
     /// together ([`MAX_SERVE_BYTES`]).
     serve_bytes: Arc<tokio::sync::Semaphore>,
@@ -2778,6 +2781,7 @@ impl<E: ExecutionLayer> H2Service<E> {
             pending_imports: Vec::new(),
             pending_block_requests: Vec::new(),
             serve_slots: ServeSlots::shared(MAX_SERVES_PER_PEER, MAX_SERVES_IN_FLIGHT),
+            header_slots: ServeSlots::shared(1, MAX_SERVES_IN_FLIGHT),
             serve_bytes: Arc::new(tokio::sync::Semaphore::new(MAX_SERVE_BYTES >> 10)),
             range_room: range_room::RangeRoom::new(largest_block),
             fill_slots: ServeSlots::shared(MAX_FILL_SERVES_PER_PEER, MAX_FILL_SERVES_IN_FLIGHT),
@@ -5416,6 +5420,11 @@ impl<E: ExecutionLayer> H2Service<E> {
             TransportEvent::RangeV2Request { peer, request, channel } => {
                 // Sync v1.1 §5.1, under the same rate, slots, byte budget
                 // and committed ceiling as `/1`.
+                let one = request.headers_only().then(|| ServeSlot::take(&self.header_slots, peer));
+                if matches!(one, Some(None)) {
+                    self.refuse_range(peer, Unserved::V2(channel), false);
+                    return Ok(());
+                }
                 match self.admit_range(peer, true) {
                     Err(rated) => self.refuse_range(peer, Unserved::V2(channel), rated),
                     Ok(admitted) => {
@@ -5432,6 +5441,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                                     Served::RangeV2 { peer, channel, reply, range, slot }
                                 }
                             };
+                            drop(one);
                             let _ = back.send(served).await;
                         });
                     }
@@ -5441,6 +5451,11 @@ impl<E: ExecutionLayer> H2Service<E> {
                 // Sync v1.1 §5.2: a commit QC reaching a committed block,
                 // from the execution layer's canonical headers and the
                 // engine's persisted commit QC. Shares the range slots.
+                let one = (!request.is_highest()).then(|| ServeSlot::take(&self.header_slots, peer));
+                if matches!(one, Some(None)) {
+                    self.refuse_range(peer, Unserved::CommitQc(channel), false);
+                    return Ok(());
+                }
                 match self.admit_range(peer, false) {
                     Err(rated) => self.refuse_range(peer, Unserved::CommitQc(channel), rated),
                     Ok(admitted) => {
@@ -5459,6 +5474,7 @@ impl<E: ExecutionLayer> H2Service<E> {
                                     Served::CommitQc { peer, channel, reply, restored, slot }
                                 }
                             };
+                            drop(one);
                             let _ = back.send(served).await;
                         });
                     }

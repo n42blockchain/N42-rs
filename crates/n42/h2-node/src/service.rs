@@ -11432,7 +11432,8 @@ impl<E: ExecutionLayer> H2Service<E> {
                 self.transport.respond_range_holding(channel, rlps, n42_h2_net::ServeGuard::new((range, slot)));
             }
             Served::RangeV2 { peer, channel, reply, range, slot } => {
-                debug!(target: "n42.h2.node", %peer, ?reply, ceiling = range.ceiling, "peer asked for a range over bodies_by_range/2");
+                let served = if let n42_h2_net::sync_v11::bodies::RangeV2Reply::Served { payloads, .. } = &reply { payloads.len() } else { 0 };
+                debug!(target: "n42.h2.node", %peer, served, ceiling = range.ceiling, "peer asked for a range over bodies_by_range/2");
                 if let Some(restored) = range.restored {
                     self.learn_restored_commit(restored);
                 }

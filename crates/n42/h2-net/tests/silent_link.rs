@@ -157,6 +157,40 @@ async fn a_chain_that_stands_still_keeps_its_connections() {
     .await;
 }
 
+/// A peer that knows no status says so, and that is heard as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_without_a_status_keeps_its_connection() {
+    let mut node = H2V4Transport::new(TransportConfig::new(IDENTITY).with_listen_addr("/ip4/127.0.0.1/tcp/0".parse().unwrap())).unwrap();
+    let address = loop {
+        if let Some(TransportEvent::Listening(address)) = node.next_event().await {
+            break address;
+        }
+    };
+    let mut peer = libp2p::SwarmBuilder::with_new_identity()
+        .with_tokio()
+        .with_tcp(Default::default(), libp2p::noise::Config::new, libp2p::yamux::Config::default)
+        .unwrap()
+        .with_behaviour(|key| libp2p::identify::Behaviour::new(libp2p::identify::Config::new("/a/1".into(), key.public())))
+        .unwrap()
+        .with_swarm_config(|config| config.with_idle_connection_timeout(Duration::from_secs(300)))
+        .build();
+    peer.dial(address).unwrap();
+    let mut connected = false;
+    let _ = tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            tokio::select! {
+                _ = futures::StreamExt::next(&mut peer) => {}
+                event = node.next_event() => {
+                    connected |= matches!(event, Some(TransportEvent::PeerConnected(_)));
+                    assert!(!matches!(event, Some(TransportEvent::PeerDisconnected(_))), "closed");
+                }
+            }
+        }
+    })
+    .await;
+    assert!(connected);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_line_that_stalls_for_15_s_keeps_its_connection() {
     let (mut node, _, _, mut peer, state) = pair().await;

@@ -2139,7 +2139,7 @@ impl TransportCore {
 
     /// Keeps [`Self::lines`].
     fn note_line(&mut self, event: &SwarmEvent<H2BehaviourEvent>) {
-        use request_response::Event::Message as Direct;
+        use request_response::{Event::{Message as Direct, OutboundFailure}, OutboundFailure::{Io, UnsupportedProtocols}};
         use H2BehaviourEvent as E;
         let (peer, connections) = match event {
             SwarmEvent::ConnectionEstablished { peer_id, num_established, .. } => (peer_id, Some(num_established.get())),
@@ -2147,6 +2147,8 @@ impl TransportCore {
             SwarmEvent::Behaviour(
                 E::Gossipsub(gossipsub::Event::Message { propagation_source: peer, .. })
                 | E::Status(Direct { peer, .. })
+                // A peer without this protocol, or that refuses, is there.
+                | E::Status(OutboundFailure { peer, error: UnsupportedProtocols | Io(_), .. })
                 | E::Blocks(Direct { peer, .. })
                 | E::Pushes(Direct { peer, .. })
                 | E::Ranges(Direct { peer, .. })

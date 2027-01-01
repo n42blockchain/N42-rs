@@ -25,20 +25,18 @@
 //!   the warm access cost. A succeeding vector runs again with exactly its
 //!   price (same output) and with one gas less (fails, consuming all).
 //! - `P1_EEST_FIXTURES`: an execution-spec-tests release (the directory
-//!   holding `fixtures/state_tests`). Every `state_tests/for_amsterdam` case
-//!   of the precompile EIPs runs whole: the fixture's `pre`, its `env` as the
+//!   holding `fixtures/`), v21.0.3. Every `state_tests` case of Osaka and of
+//!   Amsterdam without blobs runs whole: the fixture's `pre`, its `env` as the
 //!   block header, its signed `txbytes` (decoded and sender-recovered), and
-//!   its `post.Amsterdam` entry compared on status, gas used, logs and the
-//!   full post-state (every account's balance, nonce, code and storage). The
-//!   chain is the same profile-1 spec with the fixture's chain id (1), so the
-//!   fixtures' signatures and EIP-7702 authorizations verify unchanged.
-//!   The fixtures' Amsterdam is execution-specs `tests-bal@v7.1.1`, whose gas
-//!   schedule is not evm2 66687c18's (EIP-2780, EIP-8037/8038 prices), so a
-//!   case is classed: agrees; gas-only (gas used and the sender's and
-//!   coinbase's balances differ, every other field of the post-state, the
-//!   status and the logs agree); P1 blob refusal (a type-3 transaction,
-//!   invalid on Profile 1); budget flip ([`BUDGET_FLIPS`]); or semantic. Only
-//!   semantic differences fail the test.
+//!   its `post` entry compared on status, gas used, logs and the full
+//!   post-state (every account's balance, nonce, code and storage). The chain
+//!   is the same profile-1 spec with the fixture's chain id (1) and with
+//!   `amsterdamTime` past every block for the Osaka cases; what a profile-1
+//!   header fixes (slot number, PREVRANDAO, no blob gas) is as there. Each
+//!   case runs on the stock handlers and on the batches' fast transfer. The
+//!   QMDB root after each case goes into one line a case, which the clients
+//!   compare (`P1_EEST_LINES=<file>` writes them). The `transaction_tests`
+//!   of both forks go the same road with a funded sender.
 //!
 //! Run:
 //!
@@ -48,7 +46,7 @@
 //! ```
 
 use crate::profile1_vectors::{config, hex, Config};
-use alloy_consensus::{Signed, TxEip1559};
+use alloy_consensus::{transaction::TxHashRef as _, Signed, Transaction as _, TxEip1559};
 use alloy_primitives::{keccak256, Address, Bytes, Signature, TxKind, B256, U256};
 use evm2::{
     bytecode::Bytecode,
@@ -57,6 +55,7 @@ use evm2::{
 use n42_tx_types::N42TxEnvelope;
 use reth_evm::{execute::BlockExecutor as _, ConfigureEvm as _};
 use reth_primitives_traits::{SealedBlock, SignedTransaction as _};
+use reth_trie::bundle_state::BundleState;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -68,9 +67,15 @@ use std::{
 /// fork through Amsterdam at 0, `n42Profile` 1) loaded through the node's
 /// profile-1 genesis checks.
 pub(crate) fn p1_chain(chain_id: u64) -> Arc<reth_chainspec::ChainSpec> {
+    p1_chain_from(chain_id, 0)
+}
+
+/// [`p1_chain`] with Amsterdam from `amsterdam_time` on, Osaka before it.
+fn p1_chain_from(chain_id: u64, amsterdam_time: u64) -> Arc<reth_chainspec::ChainSpec> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../qmdb-reth/testdata/profile1/gov5/V1/genesis_8s.json");
     let mut genesis: Value = serde_json::from_slice(&std::fs::read(path).expect("genesis_8s.json")).expect("json");
     genesis["config"]["chainId"] = Value::from(chain_id);
+    genesis["config"]["amsterdamTime"] = Value::from(amsterdam_time);
     let genesis: alloy_genesis::Genesis = serde_json::from_value(genesis).expect("a genesis");
     n42_qmdb_reth::chainspec::check_genesis(&genesis).expect("a valid profile-1 genesis");
     assert!(n42_qmdb_reth::profile1::profile1(&genesis).expect("valid").is_some(), "a profile-1 genesis");
@@ -89,6 +94,8 @@ pub(crate) struct Outcome {
     pub(crate) block_regular_gas_used: u64,
     pub(crate) block_state_gas_used: u64,
     pub(crate) post: CacheDB<EmptyDB>,
+    /// The transaction's changes, as the block's root phase gets them.
+    bundle: BundleState,
 }
 
 /// Runs `tx` from `sender` as the only transaction of a block with `header`
@@ -105,10 +112,11 @@ pub(crate) fn run_tx(
     let coinbase = header.beneficiary;
     let body = n42_tx_types::BlockBody { transactions: Vec::new(), ommers: Vec::new(), withdrawals: Some(Vec::new().into()) };
     let block = SealedBlock::seal_slow(n42_tx_types::Block::new(header, body));
-    assert!(c.glamsterdam_execution_active_at(block.header().timestamp), "Amsterdam rules");
+    let amsterdam = c.glamsterdam_execution_active_at(block.header().timestamp);
     let mut post = pre.clone();
     let evm = c.evm_for_block(pre, block.header()).expect("the block env");
-    assert_eq!(c.spec_at(block.header().timestamp, block.header().number), evm2::SpecId::AMSTERDAM);
+    let spec = if amsterdam { evm2::SpecId::AMSTERDAM } else { evm2::SpecId::OSAKA };
+    assert_eq!(c.spec_at(block.header().timestamp, block.header().number), spec);
     let ctx = c.context_for_block(&block).expect("the block context");
     let mut ex = reth_evm::execute::BlockExecutorFactory::create_executor(c.block_executor_factory(), evm, ctx);
     let recovered = alloy_consensus::transaction::Recovered::new_unchecked(tx, sender);
@@ -118,16 +126,16 @@ pub(crate) fn run_tx(
         let meters = &std::ops::DerefMut::deref_mut(&mut ex).inner;
         (meters.block_regular_gas_used, meters.block_state_gas_used)
     };
-    // Amsterdam (asserted above) separates the block's two gas dimensions.
+    // Amsterdam separates the block's two gas dimensions.
     let block_gas_used = evm2::block::ethereum::final_block_gas_used(
-        true,
+        amsterdam,
         receipt.cumulative_gas_used,
         block_regular_gas_used,
         block_state_gas_used,
     );
     let bundle = ex.into_state();
     crate::profile1_vectors::apply(&mut post, &bundle);
-    Ok(Outcome { receipt, coinbase, block_gas_used, block_regular_gas_used, block_state_gas_used, post })
+    Ok(Outcome { receipt, coinbase, block_gas_used, block_regular_gas_used, block_state_gas_used, post, bundle })
 }
 
 /// The block header the vector harness and the 7702 vector use.
@@ -533,22 +541,8 @@ fn precompile_vectors_through_the_p1_executor() {
 
 
 // ---------------------------------------------------------------------------
-// execution-spec-tests state tests, Amsterdam entries, run whole.
+// execution-spec-tests state and transaction tests, Osaka and Amsterdam.
 // ---------------------------------------------------------------------------
-
-/// The suites run: `state_tests/for_amsterdam/<suite>`.
-const EEST_SUITES: &[&str] = &[
-    "prague/eip2537_bls_12_381_precompiles",
-    "cancun/eip4844_blobs",
-    "osaka/eip7951_p256verify_precompiles",
-    "osaka/eip7883_modexp_gas_increase",
-    "osaka/eip7823_modexp_upper_bounds",
-    "byzantium/eip196_ec_add_mul",
-    "byzantium/eip197_ec_pairing",
-    "byzantium/eip198_modexp_precompile",
-    "istanbul/eip152_blake2",
-    "frontier/precompiles",
-];
 
 fn quantity(value: &Value) -> U256 {
     value.as_str().expect("a hex quantity").parse().expect("a U256")
@@ -575,6 +569,8 @@ fn eest_pre(pre: &Value) -> CacheDB<EmptyDB> {
     db
 }
 
+/// `env` as a profile-1 header: the slot is the block's number, PREVRANDAO is
+/// zero and there is no blob gas.
 fn eest_header(env: &Value) -> n42_header::N42Header {
     let q = |k: &str| quantity(&env[k]);
     n42_header::N42Header::from(alloy_consensus::Header {
@@ -583,13 +579,11 @@ fn eest_header(env: &Value) -> n42_header::N42Header {
         beneficiary: env["currentCoinbase"].as_str().expect("coinbase").parse().expect("address"),
         gas_limit: q("currentGasLimit").to::<u64>(),
         base_fee_per_gas: Some(q("currentBaseFee").to::<u64>()),
-        difficulty: q("currentDifficulty"),
-        mix_hash: env["currentRandom"].as_str().map(|r| r.parse().expect("random")).unwrap_or_default(),
         parent_beacon_block_root: Some(B256::ZERO),
-        slot_number: env.get("slotNumber").map(|s| quantity(s).to::<u64>()),
+        slot_number: Some(q("currentNumber").to::<u64>()),
         withdrawals_root: Some(alloy_consensus::EMPTY_ROOT_HASH),
         blob_gas_used: Some(0),
-        excess_blob_gas: Some(env.get("currentExcessBlobGas").map(|e| quantity(e).to::<u64>()).unwrap_or_default()),
+        excess_blob_gas: Some(0),
         requests_hash: Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH),
         ..Default::default()
     })
@@ -651,41 +645,48 @@ fn post_differences(ours: &CacheDB<EmptyDB>, want: &Value) -> Vec<String> {
     out
 }
 
-/// One state-test post entry; `Ok` when it agrees, `Err((class, why))`
-/// otherwise.
-fn run_eest_case(c: &Config, test: &Value, entry: &Value) -> Result<(), (Class, String)> {
-    let raw = hex(&entry["txbytes"]);
-    let expect_exception = entry.get("expectException").and_then(Value::as_str);
-    let tx = match crate::profile1_vectors::decode(&raw) {
-        Ok(tx) => tx,
-        Err(e) => {
-            return if expect_exception.is_some() {
-                Ok(())
-            } else {
-                Err((Class::Semantic, format!("txbytes do not decode: {e}")))
-            };
-        }
+/// One state-test post entry: `<ok|revert|refused> <gas used> <QMDB root>` and
+/// what differs from the fixture.
+fn run_eest_case(c: &Config, test: &Value, entry: &Value, header: &n42_header::N42Header) -> (String, Vec<String>) {
+    let alloc: BTreeMap<Address, alloy_genesis::GenesisAccount> =
+        serde_json::from_value(test["pre"].clone()).expect("an alloc");
+    let genesis = B256::with_last_byte(1);
+    let mut forest = n42_qmdb_state::QmdbForest::genesis(genesis, &n42_qmdb_reth::changes_from_alloc(&alloc)).expect("a tree");
+    let leaf = n42_qmdb_reth::system_caller_leaf_at(&**c.chain_spec(), header.timestamp);
+    let run = || {
+        let tx = crate::profile1_vectors::decode(&hex(&entry["txbytes"]))?;
+        let sender = tx.try_recover().map_err(|e| e.to_string())?;
+        run_tx(c, eest_pre(&test["pre"]), header.clone(), tx, sender)
     };
-    let sender = match tx.try_recover() {
-        Ok(sender) => sender,
-        Err(e) => {
-            return if expect_exception.is_some() { Ok(()) } else { Err((Class::Semantic, format!("sender: {e}"))) }
-        }
-    };
-    let tx_type = alloy_eips::Typed2718::ty(&tx);
-    let result = run_tx(c, eest_pre(&test["pre"]), eest_header(&test["env"]), tx, sender);
-    let out = match (result, expect_exception) {
-        (Err(_), Some(_)) => return Ok(()),
-        (Ok(_), Some(exception)) => return Err((Class::Semantic, format!("accepted; the fixture expects {exception}"))),
-        (Err(e), None) if tx_type == 3 && e.contains("type 3") => return Err((Class::P1Blob, format!("refused: {e}"))),
-        (Err(e), None) => return Err((Class::Semantic, format!("refused: {e}"))),
-        (Ok(out), None) => out,
-    };
+    let (stock, fast) = (run(), crate::fast_handler::as_batch(run));
     let mut why = Vec::new();
-    let receipt = &entry["receipt"];
-    let status = receipt["status"].as_bool().expect("status");
-    if out.receipt.success != status {
-        why.push(format!("status {} fixture {}", out.receipt.success, status));
+    let same = match (&stock, &fast) {
+        (Ok(a), Ok(b)) => a.receipt == b.receipt && a.bundle.state == b.bundle.state,
+        (a, b) => a.is_err() && b.is_err(),
+    };
+    if !same {
+        why.push("the fast transfer differs from the stock handler".to_owned());
+    }
+    let expected = entry.get("expectException").and_then(Value::as_str);
+    let out = match stock {
+        Ok(out) => out,
+        Err(e) => {
+            if expected.is_none() {
+                why.push(format!("refused: {e}"));
+            }
+            return (format!("refused 0 {}", forest.root()), why);
+        }
+    };
+    if let Some(exception) = expected {
+        why.push(format!("accepted; the fixture expects {exception}"));
+    }
+    let ops = n42_qmdb_reth::sorted_operations_from_execution(&out.bundle, leaf);
+    let root = forest.compute_operations(genesis, ops).expect("the block applies").root;
+    let status = if out.receipt.success { "ok" } else { "revert" };
+    let line = format!("{status} {} {root}", out.receipt.cumulative_gas_used);
+    let Some(receipt) = entry.get("receipt") else { return (line, why) };
+    if out.receipt.success != receipt["status"].as_bool().expect("status") {
+        why.push(format!("status {status}"));
     }
     let gas = quantity(&receipt["cumulativeGasUsed"]).to::<u64>();
     if out.receipt.cumulative_gas_used != gas {
@@ -708,144 +709,145 @@ fn run_eest_case(c: &Config, test: &Value, entry: &Value) -> Result<(), (Class, 
     if ours != theirs {
         why.push(format!("logs {ours:?} fixture {theirs:?}"));
     }
-    let gas_only = why.iter().all(|w| w.starts_with("gasUsed "));
-    let post = post_differences(&out.post, &entry["state"]);
-    // The sender pays for its gas and the coinbase earns the tip on it: a
-    // gas difference moves both balances and nothing else.
-    let payers = [format!("{sender}: balance "), format!("{}: balance ", out.coinbase)];
-    let post_gas_only = post.iter().all(|w| payers.iter().any(|p| w.starts_with(p.as_str())));
-    why.extend(post);
-    if why.is_empty() {
-        Ok(())
-    } else {
-        Err((if gas_only && post_gas_only { Class::Gas } else { Class::Semantic }, why.join("; ")))
+    why.extend(post_differences(&out.post, &entry["state"]));
+    (line, why)
+}
+
+/// The JSON files under `dir`, sorted.
+fn json_files(dir: PathBuf) -> Vec<PathBuf> {
+    let (mut files, mut stack) = (Vec::new(), vec![dir]);
+    while let Some(path) = stack.pop() {
+        if path.is_dir() {
+            stack.extend(std::fs::read_dir(&path).expect("a directory").map(|e| e.expect("entry").path()));
+        } else if path.extension().is_some_and(|e| e == "json") {
+            files.push(path);
+        }
     }
+    files.sort();
+    files
 }
 
-/// How a state-test case differs from the fixture.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Class {
-    /// Only the gas used and the two balances it moves (sender, coinbase):
-    /// status, return effects, logs, storage, code, nonces and every other
-    /// balance agree.
-    Gas,
-    /// A type-3 transaction the P1 executor refuses (blobs are off on
-    /// Profile 1); the fixture executes it.
-    P1Blob,
-    /// Status flips because the fixture's transaction gas limit sits within
-    /// the gas difference of the fixture's own usage ([`BUDGET_FLIPS`]).
-    Budget,
-    /// Anything else.
-    Semantic,
+/// The one field that a profile-1 header fixes and that alone makes `entry`
+/// differ: with the fixture's value in it, and in it only, all agrees.
+fn eest_rule(c: &Config, test: &Value, entry: &Value) -> Option<&'static str> {
+    let env = |k: &str| test["env"].get(k).map(quantity).unwrap_or_default();
+    let header = || eest_header(&test["env"]);
+    let (mut slot, mut random, mut blobs) = (header(), header(), header());
+    slot.slot_number = Some(env("slotNumber").to::<u64>());
+    random.mix_hash = env("currentRandom").into();
+    blobs.excess_blob_gas = Some(env("currentExcessBlobGas").to::<u64>());
+    [("slot", slot), ("PREVRANDAO", random), ("excess blob gas", blobs)]
+        .into_iter()
+        .find(|(_, header)| run_eest_case(c, test, entry, header).1.is_empty())
+        .map(|(rule, _)| rule)
 }
 
-/// Cases whose transaction gas limit is set exactly around the fixture's
-/// own gas use, so the gas schedule difference between the fixture's
-/// Amsterdam (bal@v7.1.1) and evm2 66687c18's flips the status: the
-/// blake2 cases send 1,000,000 gas where the fixture uses 989,328-989,355
-/// and P1 charges more (out of gas); the point-evaluation
-/// `insufficient_gas` case gives the fixture's exact gas less one, and P1's
-/// intrinsic is 1,500 lower (it succeeds). The precompile's result is not
-/// reached (blake2) or is the correct one (point evaluation).
-const BUDGET_FLIPS: &[&str] = &[
-    "test_point_evaluation_precompile.py::test_tx_entry_point[fork_Amsterdam-state_test-correct_proof-insufficient_gas]",
-    "test_blake2.py::test_blake2b[fork_Amsterdam-state_test-EIP-152-RFC-7693-zero-input-call_opcode_CALL]",
-    "test_blake2.py::test_blake2b[fork_Amsterdam-state_test-empty-input-call_opcode_CALL]",
-    "test_blake2.py::test_blake2b[fork_Amsterdam-state_test-invalid-final-block-flag-value-0x02-call_opcode_CALL]",
-    "test_blake2.py::test_blake2b[fork_Amsterdam-state_test-invalid-rounds-length-long-call_opcode_CALL]",
-    "test_blake2.py::test_blake2b[fork_Amsterdam-state_test-invalid-rounds-length-short-call_opcode_CALL]",
-    "test_blake2.py::test_blake2b[fork_Amsterdam-state_test-oog-rounds-4294967295-call_opcode_CALL]",
-];
+fn eest_file(path: &Path) -> BTreeMap<String, Value> {
+    serde_json::from_slice(&std::fs::read(path).expect("read")).expect("a fixture file")
+}
 
-/// The execution-spec-tests Amsterdam state tests of the precompile EIPs,
-/// run whole through the P1 executor.
+/// Osaka (Amsterdam past every block) and Amsterdam: the fixtures' names.
+fn eest_forks() -> [(&'static str, &'static str, Config); 2] {
+    [
+        ("Osaka", "for_osaka", config(&p1_chain_from(1, u64::from(u32::MAX)))),
+        ("Amsterdam", "for_amsterdam", config(&p1_chain(1))),
+    ]
+}
+
+/// Every Osaka and Amsterdam state test without blobs of execution-spec-tests
+/// v21.0.3, run whole through the P1 executor.
 #[test]
-#[ignore = "needs P1_EEST_FIXTURES (an execution-spec-tests release with for_amsterdam state tests)"]
-fn eest_amsterdam_precompile_state_tests_through_the_p1_executor() {
-    let root = external_dir("P1_EEST_FIXTURES").join("fixtures/state_tests/for_amsterdam");
-    let c = config(&p1_chain(1));
-    let only = std::env::var("P1_EEST_ONLY").ok();
-    let (mut total_failures, mut total_gas_only, mut total_blob, mut total_budget) = (0, 0, 0, 0);
-    let (mut total_cases, mut total_pass) = (0, 0);
-    for suite in EEST_SUITES {
-        if only.as_deref().is_some_and(|o| !suite.contains(o)) {
-            continue;
-        }
-        let mut files = Vec::new();
-        let mut stack = vec![root.join(suite)];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
-                let path = entry.expect("entry").path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.extension().is_some_and(|e| e == "json") {
-                    files.push(path);
-                }
-            }
-        }
-        files.sort();
-        let mut tally = Tally::default();
-        let (mut gas_only, mut blob, mut budget) = (Vec::new(), Vec::new(), Vec::new());
-        for path in &files {
-            let tests: BTreeMap<String, Value> =
-                serde_json::from_slice(&std::fs::read(path).expect("read")).expect("a state test file");
-            for (name, test) in &tests {
-                assert_eq!(test["config"]["chainid"], "0x01", "{name}: chain id");
-                for (index, entry) in test["post"]["Amsterdam"].as_array().into_iter().flatten().enumerate() {
-                    tally.cases += 1;
-                    match run_eest_case(&c, test, entry) {
-                        Ok(()) => tally.pass += 1,
-                        Err((mut class, why)) => {
-                            if class == Class::Semantic && BUDGET_FLIPS.iter().any(|b| name.ends_with(b)) {
-                                class = Class::Budget;
-                            }
-                            let line = format!(
-                                "{name} [{index}] {}: {why}; txbytes {}",
-                                entry["indexes"],
-                                entry["txbytes"].as_str().unwrap_or("?")
-                            );
-                            match class {
-                                Class::Gas => gas_only.push(line),
-                                Class::P1Blob => blob.push(line),
-                                Class::Budget => budget.push(line),
-                                Class::Semantic => tally.failures.push(line),
+#[ignore = "needs P1_EEST_FIXTURES (execution-spec-tests v21.0.3)"]
+fn eest_state_tests_through_the_p1_executor() {
+    use sha2::Digest as _;
+    let root = external_dir("P1_EEST_FIXTURES").join("fixtures/state_tests");
+    let hits = crate::fast_handler::hits();
+    let (mut lines, mut by_rule, mut differ) = (Vec::new(), Vec::new(), Vec::new());
+    for (fork, dir, c) in &eest_forks() {
+        let files = json_files(root.join(dir));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            let (mut lines, mut by_rule, mut differ) = (Vec::new(), Vec::new(), Vec::new());
+            while let Some(path) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                for (name, test) in eest_file(path) {
+                    for (index, entry) in test["post"][fork].as_array().expect("the fork's post").iter().enumerate() {
+                        if entry["txbytes"].as_str().expect("txbytes").starts_with("0x03") {
+                            continue;
+                        }
+                        let (line, why) = run_eest_case(c, &test, entry, &eest_header(&test["env"]));
+                        lines.push(format!("{name} {index} {line}\n"));
+                        if !why.is_empty() {
+                            match eest_rule(c, &test, entry) {
+                                Some(rule) => by_rule.push(format!("{name} {index} {rule}")),
+                                None => differ.push(format!("{name} {index}: {}", why.join("; "))),
                             }
                         }
                     }
                 }
             }
-        }
-        println!(
-            "EEST {suite} | files {} | cases {} | pass {} | gas-only {} | P1 blob refusal {} | budget flip {} | semantic failures {}",
-            files.len(),
-            tally.cases,
-            tally.pass,
-            gas_only.len(),
-            blob.len(),
-            budget.len(),
-            tally.failures.len()
-        );
-        for line in &gas_only {
-            println!("GAS {suite}: {line}");
-        }
-        for line in &blob {
-            println!("BLOB {suite}: {line}");
-        }
-        for line in &budget {
-            println!("BUDGET {suite}: {line}");
-        }
-        total_blob += blob.len();
-        total_budget += budget.len();
-        for failure in &tally.failures {
-            println!("FAIL {suite}: {failure}");
-        }
-        total_gas_only += gas_only.len();
-        total_cases += tally.cases;
-        total_pass += tally.pass;
-        total_failures += tally.failures.len();
+            (lines, by_rule, differ)
+        };
+        std::thread::scope(|scope| {
+            let spawn = || std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(scope, work).expect("a thread");
+            for thread in [spawn(), spawn(), spawn(), spawn()] {
+                let (l, r, d) = thread.join().expect("the cases ran");
+                lines.extend(l);
+                by_rule.extend(r);
+                differ.extend(d);
+            }
+        });
     }
-    println!(
-        "EEST total | cases {total_cases} | pass {total_pass} | gas-only {total_gas_only} | P1 blob refusal {total_blob} | budget flip {total_budget} | semantic failures {total_failures}"
-    );
-    assert_eq!(total_failures, 0, "{total_failures} state-test failures");
+    lines.sort();
+    by_rule.sort();
+    let all = lines.concat();
+    println!("EEST state tests | lines {} | by rule {} | differ {} | sha256 {}", lines.len(), by_rule.len(), differ.len(), alloy_primitives::hex::encode(sha2::Sha256::digest(&all)));
+    if let Some(path) = std::env::var_os("P1_EEST_LINES") {
+        std::fs::write(path, all).expect("the lines");
+    }
+    for line in &by_rule {
+        println!("RULE {line}");
+    }
+    for line in &differ {
+        println!("DIFFERS {line}");
+    }
+    assert_eq!((lines.len(), by_rule.len()), (30_027, 49), "the cases of v21.0.3 without type 3, and those a profile-1 header changes");
+    assert!(differ.is_empty(), "{} state tests differ", differ.len());
+    assert!(crate::fast_handler::hits() > hits, "the fast transfer took its cases");
+}
+
+/// The transaction tests of both forks: the decoder, the sender recovery and
+/// the executor's checks (the chain id and an empty authorization list are
+/// judged there), with a sender that can pay, take or refuse what the fixture
+/// does.
+#[test]
+#[ignore = "needs P1_EEST_FIXTURES (execution-spec-tests v21.0.3)"]
+fn eest_transaction_tests_through_the_p1_executor() {
+    let root = external_dir("P1_EEST_FIXTURES").join("fixtures/transaction_tests");
+    let (mut cases, mut differ) = (0, Vec::new());
+    for (fork, dir, c) in &eest_forks() {
+        for (name, test) in json_files(root.join(dir)).iter().flat_map(|path| eest_file(path)) {
+            cases += 1;
+            let want = &test["result"][fork];
+            let ours = crate::profile1_vectors::decode(&hex(&test["txbytes"])).and_then(|tx| {
+                let (sender, hash) = (tx.try_recover().map_err(|e| e.to_string())?, *tx.tx_hash());
+                let mut pre = CacheDB::new(EmptyDB::default());
+                let funded = AccountInfo { balance: U256::MAX >> 1, nonce: tx.nonce(), ..Default::default() };
+                pre.insert_account_info(&sender, funded);
+                run_tx(c, pre, plain_header(COINBASE), tx, sender)?;
+                Ok((sender, hash))
+            });
+            match (&ours, want.get("exception")) {
+                (Err(_), Some(_)) => {}
+                (Ok((sender, hash)), None)
+                    if want["sender"].as_str().expect("sender").parse() == Ok(*sender)
+                        && crate::profile1_vectors::b256(&want["hash"]) == *hash => {}
+                _ => differ.push(format!("{name}: {ours:?}, fixture {want}")),
+            }
+        }
+    }
+    for line in &differ {
+        println!("DIFFERS {line}");
+    }
+    assert_eq!(cases, 188, "the cases of v21.0.3");
+    assert!(differ.is_empty(), "{} transaction tests differ", differ.len());
 }

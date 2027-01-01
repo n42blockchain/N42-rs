@@ -15,8 +15,9 @@
 //! a block waits, nothing else that was read for the reply is kept.
 //! The asker's `max_bytes` is its own bound and is kept as it is.
 //!
-//! These bounds are for replies. What one read of the execution layer returns,
-//! at most [`BULK_RANGE_READ_BYTES`] a request, is not counted in them.
+//! These bounds are for replies. What one read of the execution layer returns
+//! ([`Allowance::most_read`]) is not counted in them, but in the peer's byte
+//! bucket, sent or not.
 
 use super::*;
 use std::time::Instant;
@@ -114,6 +115,16 @@ impl Allowance {
             *ahead = None;
             tokio::time::sleep(LOOK_AGAIN).await;
         }
+    }
+
+    /// The bytes one read of the execution layer may return for an asker that
+    /// takes `wanted`: no more than the peer's bucket holds. It ends after the
+    /// block that reaches them, so one is always read.
+    pub(super) fn most_read(&self, wanted: usize) -> usize {
+        let holds = self.meter.as_ref().map_or(usize::MAX, |(bucket, _)| {
+            bucket.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tokens.max(1.0) as usize
+        });
+        BULK_RANGE_READ_BYTES.min(wanted).min(holds)
     }
 
     /// Takes `len` from the peer's bucket: whether the reply, now of `blocks`

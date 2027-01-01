@@ -1398,8 +1398,9 @@ const MAX_SERVE_BYTES: usize = 512 << 20;
 /// Fills and block-by-hash requests one peer may have being served at once.
 /// Their own share, larger than the ranges': a follower asks for them on
 /// its vote path (fills for pipelined blocks, their retry rounds, the
-/// whole-body fallback), and a rejoiner's range pulls must never make that
-/// answer "server busy".
+/// whole-body fallback). A block read from the execution layer for one draws
+/// on the peer's byte bucket, as its ranges do, and is refused as "server
+/// busy" while that is empty; one from the body store never is.
 const MAX_FILL_SERVES_PER_PEER: usize = 16;
 
 /// The same for all peers together.
@@ -1408,8 +1409,7 @@ const MAX_FILL_SERVES_IN_FLIGHT: usize = 64;
 /// The bytes fill and block-by-hash replies may hold at once, from the reply
 /// until libp2p has sent it. A store hit took no slot and counted no bytes,
 /// so a peer asking for a 26 MB body over and over queued copies nothing
-/// bounded (audit 2026-10 R2-I6). Their own budget, so range pulls never
-/// spend what the vote path needs.
+/// bounded (audit 2026-10 R2-I6). Their own budget, apart from the ranges'.
 const MAX_FILL_SERVE_BYTES: usize = 512 << 20;
 
 /// The most blocks one range reply carries: gov5's 1,024, so a gov5 member
@@ -12435,8 +12435,15 @@ async fn serve_range_v2_metered<E: ExecutionLayer>(
     // The range in one read when the execution layer offers it, as the /1
     // path does; a block the read did not carry is read on its own.
     let count = request.count.min(MAX_SERVED_RANGE_BLOCKS).min(ceiling.saturating_add(1).saturating_sub(request.start));
-    let mut bulk = match el.blocks_by_range(request.start, count, BULK_RANGE_READ_BYTES).await {
-        Ok(Some(blocks)) => Some(blocks.into_iter().peekable()),
+    let headers_only = request.headers_only();
+    let most = allowance.most_read(usize::try_from(request.budget()).unwrap_or(usize::MAX));
+    let read = if headers_only { Ok(None) } else { el.blocks_by_range(request.start, count, most).await };
+    let mut unpaid = 0;
+    let mut bulk = match read {
+        Ok(Some(blocks)) => {
+            unpaid = blocks.iter().map(transaction_bytes).sum();
+            Some(blocks.into_iter().peekable())
+        }
         Ok(None) => None,
         Err(err) => {
             debug!(target: "n42.h2.node", %err, "execution layer could not read the range in one call; block by block");
@@ -12453,8 +12460,12 @@ async fn serve_range_v2_metered<E: ExecutionLayer>(
             break;
         }
         let pre = bulk.as_mut().and_then(|blocks| blocks.next_if(|block| block.header.number == number));
+        let alone = pre.is_none();
         let read = match pre {
             Some(block) => Ok(Some(block)),
+            None if headers_only => el.header_by_number(number).await.map(|header| {
+                header.map(|header| n42_h2_execution::ChainBlock { header, transactions: Vec::new(), withdrawals: None })
+            }),
             None => el.block_by_number(number).await,
         };
         let block = match read {
@@ -12468,7 +12479,9 @@ async fn serve_range_v2_metered<E: ExecutionLayer>(
             builder.offer(None);
             break;
         };
-        let payload = if request.headers_only() {
+        let whole = transaction_bytes(&block);
+        unpaid += if alone { whole } else { 0 };
+        let payload = if headers_only {
             alloy_rlp::encode(&block.header)
         } else {
             n42_h2_net::encode_block_rlp_raw(
@@ -12502,11 +12515,13 @@ async fn serve_range_v2_metered<E: ExecutionLayer>(
         }
         served += 1;
         bytes += len;
+        unpaid = unpaid.saturating_sub(whole);
         if allowance.spent(served as usize, len) {
             builder.stop(EndReason::RateLimited);
             break;
         }
     }
+    allowance.spent(0, unpaid);
     (builder.into_reply(), ServedRange { rlps: Vec::new(), held, short_of_budget, ceiling, restored })
 }
 
@@ -12524,11 +12539,11 @@ impl<E: ExecutionLayer> n42_h2_net::sync_v11::commit_qc::CommitQcSource for ElCo
     }
 
     async fn canonical_header(&self, number: u64) -> Option<Header> {
-        self.el.block_by_number(number).await.ok().flatten().map(|block| block.header)
+        self.el.header_by_number(number).await.ok().flatten()
     }
 
     async fn header_by_hash(&self, hash: B256) -> Option<Header> {
-        self.el.block_by_hash(hash).await.ok().flatten().map(|block| block.header)
+        self.el.header_by_hash(hash).await.ok().flatten()
     }
 
     fn last_committed_qc(&self) -> Option<n42_h2_wire::h2_wire::H2QuorumCertificate> {
@@ -12562,9 +12577,13 @@ async fn serve_range_metered<E: ExecutionLayer>(
     // One read is held to BULK_RANGE_READ_BYTES (its answer is hex inside
     // JSON); a reply it leaves short is asked on from where it ended.
     let floor = serve_floor(el).await;
-    let bulk_bytes = n42_h2_net::MAX_RANGE_REPLY_BYTES.min(BULK_RANGE_READ_BYTES);
-    let mut bulk = match el.blocks_by_range(request.start, count, bulk_bytes).await {
-        Ok(Some(blocks)) => Some(blocks.into_iter()),
+    let most = allowance.most_read(n42_h2_net::MAX_RANGE_REPLY_BYTES);
+    let mut unpaid = 0;
+    let mut bulk = match el.blocks_by_range(request.start, count, most).await {
+        Ok(Some(blocks)) => {
+            unpaid = blocks.iter().map(transaction_bytes).sum();
+            Some(blocks.into_iter())
+        }
         Ok(None) => None,
         Err(err) => {
             debug!(target: "n42.h2.node", %err, "execution layer could not read the range in one call; block by block");
@@ -12579,10 +12598,10 @@ async fn serve_range_metered<E: ExecutionLayer>(
             Some(blocks) => match blocks.next().filter(|block| block.header.number == number) {
                 // The read ended after its first block, for its bytes: the
                 // second is read on its own.
-                None if rlps.len() == 1 => el.block_by_number(number).await,
+                None if rlps.len() == 1 => el.block_by_number(number).await.inspect(|block| unpaid += block.as_ref().map_or(0, transaction_bytes)),
                 block => Ok(block),
             },
-            None => el.block_by_number(number).await,
+            None => el.block_by_number(number).await.inspect(|block| unpaid += block.as_ref().map_or(0, transaction_bytes)),
         };
         match read {
             Ok(Some(block)) => {
@@ -12592,6 +12611,7 @@ async fn serve_range_metered<E: ExecutionLayer>(
                     &withdrawals_to_rewards(block.withdrawals.as_deref().unwrap_or(&[])),
                     None,
                 );
+                let whole = transaction_bytes(&block);
                 drop(block);
                 if !range_reply_takes(rlps.len(), bytes, rlp.len()) {
                     break;
@@ -12610,6 +12630,7 @@ async fn serve_range_metered<E: ExecutionLayer>(
                     }
                 }
                 bytes = bytes.saturating_add(rlp.len());
+                unpaid = unpaid.saturating_sub(whole);
                 let spent = allowance.spent(rlps.len() + 1, rlp.len());
                 rlps.push(rlp);
                 if spent {
@@ -12623,7 +12644,13 @@ async fn serve_range_metered<E: ExecutionLayer>(
             }
         }
     }
+    allowance.spent(0, unpaid);
     ServedRange { rlps, held, short_of_budget, ceiling, restored }
+}
+
+/// What a block read and not sent counts in a peer's byte bucket.
+fn transaction_bytes(block: &n42_h2_execution::ChainBlock) -> usize {
+    block.transactions.iter().map(|tx| tx.len()).sum()
 }
 
 /// The highest block a range reply may carry: the committed height (v1
@@ -12809,7 +12836,7 @@ async fn txns_from_execution_layer<E: ExecutionLayer>(
             Err(format!("block {} is not here", request.hash))
         }
         Ok(Some(block)) => {
-            read = block.transactions.iter().map(|tx| tx.len()).sum();
+            read = transaction_bytes(&block);
             named_txns(&block.transactions, request)
         }
         Ok(None) => Err(format!("block {} is not here", request.hash)),

@@ -194,6 +194,10 @@ struct MockState {
     /// How long a read of a block takes, and how many were asked for.
     read_delay: std::time::Duration,
     block_reads: usize,
+    /// How many of those were asked for the header alone.
+    header_reads: usize,
+    /// The byte bounds `blocks_by_range` was asked with.
+    bulk_asked: Vec<usize>,
     /// The head the last build was asked to extend, so the block built for it
     /// says so: the driver refuses a build on another parent.
     next_parent: B256,
@@ -376,6 +380,16 @@ impl MockExecutionLayer {
     /// The blocks asked for by hash or number, answered or not.
     pub fn block_reads(&self) -> usize {
         self.state.lock().expect("mock state lock").block_reads
+    }
+
+    /// How many of [`Self::block_reads`] were asked for the header alone.
+    pub fn header_reads(&self) -> usize {
+        self.state.lock().expect("mock state lock").header_reads
+    }
+
+    /// The byte bounds `blocks_by_range` was asked with.
+    pub fn bulk_asked(&self) -> Vec<usize> {
+        self.state.lock().expect("mock state lock").bulk_asked.clone()
     }
 
     async fn read(&self) {
@@ -771,6 +785,16 @@ impl ExecutionLayer for MockExecutionLayer {
         Ok(self.state.lock().expect("mock state lock").blocks.get(&number).cloned())
     }
 
+    async fn header_by_hash(&self, hash: B256) -> Result<Option<n42_h2_consensus::N42Header>, ElError> {
+        self.state.lock().expect("mock state lock").header_reads += 1;
+        Ok(self.block_by_hash(hash).await?.map(|block| block.header))
+    }
+
+    async fn header_by_number(&self, number: u64) -> Result<Option<n42_h2_consensus::N42Header>, ElError> {
+        self.state.lock().expect("mock state lock").header_reads += 1;
+        Ok(self.block_by_number(number).await?.map(|block| block.header))
+    }
+
     async fn import_range(&self, payloads: Vec<ExecutionData>) -> Result<Option<crate::RangeImport>, ElError> {
         if !self.behaviour.lock().expect("mock behaviour lock").range_imports {
             return Ok(None);
@@ -807,8 +831,9 @@ impl ExecutionLayer for MockExecutionLayer {
         if !behaviour.bulk_ranges {
             return Ok(None);
         }
+        let mut state = self.state.lock().expect("mock state lock");
+        state.bulk_asked.push(max_bytes);
         let max_bytes = behaviour.bulk_range_bytes.map_or(max_bytes, |most| most.min(max_bytes));
-        let state = self.state.lock().expect("mock state lock");
         let mut out = Vec::new();
         let mut bytes = 0usize;
         for number in start..start.saturating_add(count) {

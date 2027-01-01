@@ -291,6 +291,54 @@ async fn a_listed_member_waits_for_its_byte_rate() {
     assert_eq!(within(ask(&mut rig, member, Wire::V1, ServeCeiling::Height(4))).await.err(), Some(true));
 }
 
+/// Where only headers are wanted no block is read whole: a range of headers,
+/// and the search for a commit QC.
+#[tokio::test]
+async fn headers_are_read_without_their_blocks() {
+    use n42_h2_net::sync_v11::{bodies::FLAG_HEADERS_ONLY, commit_qc};
+    let (rig, _) = server(4_096, LARGEST, 1 << 20).await;
+    rig.el.set_behaviour(MockBehaviour { bulk_ranges: true, ..Default::default() });
+    let (blocks, headers) = (rig.el.block_reads(), rig.el.header_reads());
+    let request = RangeV2Request { start: 1, count: 4, max_bytes: 0, flags: FLAG_HEADERS_ONLY };
+    let served = serve_range_v2_metered(&rig.el, request, &rig.svc.serve_bytes, ServeCeiling::Height(4), Allowance::default());
+    let (RangeV2Reply::Served { payloads, .. }, _) = within(served).await else { panic!("served") };
+    assert_eq!(payloads.len(), 4);
+    assert!(rig.el.bulk_asked().is_empty());
+
+    let source = ElCommitQcSource { el: &rig.el, head: 4, last: None };
+    let request = commit_qc::CommitQcRequest { number: 1, hash: B256::ZERO };
+    assert!(within(commit_qc::serve_commit_qc(&source, request)).await.is_err(), "no block carries one");
+    let asked = rig.el.header_reads() - headers;
+    assert!(asked > 4, "{asked}");
+    assert_eq!(rig.el.block_reads() - blocks, asked, "nothing but headers");
+}
+
+/// One read of the execution layer takes no more than the asker wants and the
+/// peer's bucket holds, and is paid for, sent or not.
+#[tokio::test]
+async fn a_bulk_read_is_bounded_by_the_asker_and_the_bucket_and_paid_for() {
+    let (rig, _) = server(4_096, LARGEST, 1 << 20).await;
+    rig.el.set_behaviour(MockBehaviour { bulk_ranges: true, ..Default::default() });
+    // (the asker's bound, what the bucket holds), then (the read's bound, blocks sent, blocks paid for)
+    for ((max_bytes, holds), (bound, sent, paid)) in [
+        ((5_000, 100_000), (5_000, 1, 2)),
+        ((1, 100_000), (1, 1, 2)),
+        ((0, 10), (10, 2, 2)),
+        ((0, 100_000), (100_000, 4, 4)),
+    ] {
+        let bucket = Arc::new(std::sync::Mutex::new(ByteBucket { tokens: f64::from(holds), at: Instant::now() }));
+        let allowance = Allowance { meter: Some((Arc::clone(&bucket), (0.0, 1e9))), ..Default::default() };
+        let request = RangeV2Request { start: 1, count: 4, max_bytes, flags: 0 };
+        let served = serve_range_v2_metered(&rig.el, request, &rig.svc.serve_bytes, ServeCeiling::Height(4), allowance);
+        let (RangeV2Reply::Served { payloads, .. }, _) = within(served).await else { panic!("served") };
+        assert_eq!(rig.el.bulk_asked().last(), Some(&bound), "{max_bytes} {holds}");
+        assert_eq!(payloads.len(), sent, "{max_bytes} {holds}");
+        let spent = f64::from(holds) - bucket.lock().expect("bucket").tokens;
+        // An unsent block counts with its transactions, a sent one with all its bytes.
+        assert!(spent > f64::from(paid) * 4_096.0 - 1_500.0 && spent <= f64::from(paid) * 4_096.0, "{max_bytes} {holds}: {spent}");
+    }
+}
+
 /// Without anything allowed beside the shared bytes nothing is waited for.
 #[tokio::test]
 async fn a_reply_without_an_allowance_waits_for_nothing() {

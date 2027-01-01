@@ -40,7 +40,8 @@ fn spawn_dev() -> (alloy_node_bindings::RethInstance, tempfile::TempDir) {
         .dev()
         .disable_discovery()
         .data_dir(datadir.path())
-        .args(["--max-outbound-peers", "0", "--max-inbound-peers", "0"])
+        .instance(0)
+        .args(["--with-unused-ports", "--max-outbound-peers", "0", "--max-inbound-peers", "0"])
         .spawn();
 
     // Return the TempDir alongside the instance so it lives as long as the node.

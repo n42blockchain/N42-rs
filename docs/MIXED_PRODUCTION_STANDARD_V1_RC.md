@@ -119,8 +119,8 @@ carry full transactions; the key `frameBlocks` refuses the genesis.
   predecessor is and its value "meets application-level validity conditions and is consistent with its chain
   of ancestors".
 - **Round 2 (CommitVote):** a follower votes only after its own independent execution of the block (not a diff
-  or result received from the leader). The leader's build of the block counts as the leader's own execution;
-  the leader MAY cast its CommitVote when the PrepareQC forms.
+  or result received from the leader). The leader casts its own only after its own import of the sealed block as
+  valid (AM53), which MAY take the result of its own build; the PrepareQC alone does not release it.
 
 **A14. Signing profile.** H2-v4 only (E10). Legacy domains and the `interopV4` key are not in profile 1.
 
@@ -638,6 +638,7 @@ that settled them).
 | AM30 | v1 range sync = bodies_by_range/1, committed-only (proven by gates 3, 4c); bodies_by_range/2 and commit_qc/1 -> v1.1 with gate 4b | §3, §6 gate 3 |
 | AM31 | owner 2026-11-26: v1.1 = bodies_by_range/2 + commit_qc/1 in every client; gate 4b = join by full block sync + execution from genesis (mixed) + scale leg; p2p state sync -> v1.2 | §3, §6 gate 4 |
 | AM52 | 2027-01-02: Round 1 also needs the node's own execution of the block (`vote_gate_executed`, `docs/P1_INCLUDABILITY_DRAFT.md` 3.1); the leader's build counts as its own; the sentence on importable blocks is dropped; Round 2 unchanged | A13 |
+| AM53 | 2027-01-02: a leader's CommitVote waits for its own import of the sealed block as valid, which may take the result of its build; no second execution is asked | A13 |
 | gov5 02:55 readings (accepted in v0.2.1) | D3 caller only if changed; D5 gap; C6 no exemption; ommers zero in genesis; B15 gossip; J4 extra entries | D3, D5, C6, B3, B15, J4 |
 | gov5 02:55 | type `0x05` refused | C4 |
 | PN gov5 03:46 (V1 readings, unobjected; V1 equal both ways 04:09/04:28) | QC ancestry checked when known; "QC absent only while none" not enforced; stamp cache local | B1, B4 |

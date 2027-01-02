@@ -179,7 +179,8 @@ execution counts:
 3. A build that did not cover the whole block (an aborted, partial or replaced build; an execution result with
    fewer receipts than the block has transactions) is not an execution, and the leader MUST NOT self-vote on it.
 4. The CommitVote stays gated on the leader's own import of the sealed block (A13), as for every member: it
-   re-executes the sealed block and casts the CommitVote only on a VALID import.
+   casts the CommitVote only on a VALID import. That import MAY take the result of the build (item 2); a second
+   execution is not asked (AM53).
 
 rs today: the leader builds through `getPayload` (the build executes every transaction it includes), seals, and
 emits `ConsensusEvent::BlockReady` (`crates/n42/h2-node/src/service.rs:5112`); `on_block_ready` casts the

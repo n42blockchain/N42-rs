@@ -112,9 +112,12 @@ carry full transactions; the key `frameBlocks` refuses the genesis.
 - **Round 1 (prepare vote):** a node votes only after (1) the static header checks of §2(b) including the seal
   (B2) and the vote-time clock bound (B4), (2) the deferred-execution proposal check — the header's carried
   execution fields equal this node's own execution of the ancestor they describe, and every transaction of the
-  block passes the includability check against the state it will run on — and (3) the parent's import. Never
-  on a header alone, never on an import alone. A block that passes the check MUST be importable; a case where it
-  is not is a bug, never a rule.
+  block passes the includability check against the state it will run on — (3) the parent's import, and (4) its
+  own successful execution of the block (AM52), not a result received from another node. The leader's build of
+  the whole block counts as the leader's own execution. Never on a header, a check or an import alone. This is
+  HotStuff-2's vote on a "valid proposal" (ePrint 2023/397, Figure 1 (3)), where a block is valid if its
+  predecessor is and its value "meets application-level validity conditions and is consistent with its chain
+  of ancestors".
 - **Round 2 (CommitVote):** a follower votes only after its own independent execution of the block (not a diff
   or result received from the leader). The leader's build of the block counts as the leader's own execution;
   the leader MAY cast its CommitVote when the PrepareQC forms.
@@ -634,6 +637,7 @@ that settled them).
 | AM29 | owner 2026-11-25: v1 gate 4 = >=1 h absence rejoined by range pull (4c) + snapshot files (4a); p2p state sync -> v1.1 gate 4b | §6 gate 4 |
 | AM30 | v1 range sync = bodies_by_range/1, committed-only (proven by gates 3, 4c); bodies_by_range/2 and commit_qc/1 -> v1.1 with gate 4b | §3, §6 gate 3 |
 | AM31 | owner 2026-11-26: v1.1 = bodies_by_range/2 + commit_qc/1 in every client; gate 4b = join by full block sync + execution from genesis (mixed) + scale leg; p2p state sync -> v1.2 | §3, §6 gate 4 |
+| AM52 | 2027-01-02: Round 1 also needs the node's own execution of the block (`vote_gate_executed`, `docs/P1_INCLUDABILITY_DRAFT.md` 3.1); the leader's build counts as its own; the sentence on importable blocks is dropped; Round 2 unchanged | A13 |
 | gov5 02:55 readings (accepted in v0.2.1) | D3 caller only if changed; D5 gap; C6 no exemption; ommers zero in genesis; B15 gossip; J4 extra entries | D3, D5, C6, B3, B15, J4 |
 | gov5 02:55 | type `0x05` refused | C4 |
 | PN gov5 03:46 (V1 readings, unobjected; V1 equal both ways 04:09/04:28) | QC ancestry checked when known; "QC absent only while none" not enforced; stamp cache local | B1, B4 |

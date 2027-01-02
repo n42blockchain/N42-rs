@@ -37,6 +37,10 @@
 //!   QMDB root after each case goes into one line a case, which the clients
 //!   compare (`P1_EEST_LINES=<file>` writes them). The `transaction_tests`
 //!   of both forks go the same road with a funded sender.
+//!   The `blockchain_tests` with a block of several transactions, and nothing
+//!   that profile 1 lacks, run as an import runs their blocks, one
+//!   transaction after the other and with the leading transfers side by side;
+//!   one line a block (`P1_EEST_BLOCK_LINES=<file>` writes them).
 //!
 //! Run:
 //!
@@ -850,4 +854,124 @@ fn eest_transaction_tests_through_the_p1_executor() {
     }
     assert_eq!(cases, 188, "the cases of v21.0.3");
     assert!(differ.is_empty(), "{} transaction tests differ", differ.len());
+}
+
+// ---------------------------------------------------------------------------
+// execution-spec-tests blocks of several transactions, Osaka and Amsterdam.
+// ---------------------------------------------------------------------------
+
+/// What blocks gave: their lines, what differs (from the fixture, or between
+/// the two roads), and how many went side by side or why not.
+#[derive(Default)]
+struct EestBlocks {
+    lines: Vec<String>,
+    differ: Vec<String>,
+    roads: BTreeMap<String, u64>,
+}
+
+/// A case's blocks in order as an import runs them: one transaction after
+/// the other, and with the leading transfers side by side.
+fn run_eest_blocks(c: &Config, name: &str, test: &Value, out: &mut EestBlocks) {
+    use alloy_rlp::Decodable as _;
+    use reth_evm::execute::Executor as _;
+    let alloc: BTreeMap<Address, alloy_genesis::GenesisAccount> = serde_json::from_value(test["pre"].clone()).expect("an alloc");
+    let mut parent = crate::profile1_vectors::b256(&test["genesisBlockHeader"]["hash"]);
+    let mut forest = n42_qmdb_state::QmdbForest::genesis(parent, &n42_qmdb_reth::changes_from_alloc(&alloc)).expect("a tree");
+    let mut db = eest_pre(&test["pre"]);
+    for (place, fixture) in test["blocks"].as_array().expect("blocks").iter().enumerate() {
+        let fields = &fixture["blockHeader"];
+        let mut header = eest_header(&serde_json::json!({
+            "currentNumber": fields["number"], "currentTimestamp": fields["timestamp"], "currentCoinbase": fields["coinbase"],
+            "currentGasLimit": fields["gasLimit"], "currentBaseFee": fields["baseFeePerGas"],
+        }));
+        header.parent_hash = parent;
+        let number = header.number;
+        db.cache.block_hashes.insert(U256::from(number - 1), parent);
+        let rlp = hex(&fixture["rlp"]);
+        let mut rest = rlp.as_slice();
+        alloy_rlp::Header::decode(&mut rest).expect("a block");
+        let skip = alloy_rlp::Header::decode(&mut rest).expect("a header").payload_length;
+        rest = &rest[skip..];
+        let transactions = Vec::<N42TxEnvelope>::decode(&mut rest).expect("transactions");
+        let senders = transactions.iter().map(|tx| tx.try_recover().expect("a sender")).collect();
+        let body = n42_tx_types::BlockBody { transactions, ommers: Vec::new(), withdrawals: Some(Vec::new().into()) };
+        let block = reth_primitives_traits::RecoveredBlock::new_unhashed(n42_tx_types::Block::new(header, body), senders);
+        let leaf = n42_qmdb_reth::system_caller_leaf_at(&**c.chain_spec(), block.header().timestamp);
+        let mut line = |output: &reth_evm::BlockExecutionOutput<n42_tx_types::Receipt>| {
+            let receipts = crate::hotstuff_consensus::gov5_receipt_root_bloom(&output.result.receipts).0;
+            let ops = n42_qmdb_reth::sorted_operations_from_execution(&output.state, leaf);
+            let prepared = forest.compute_operations(parent, ops).expect("the block applies");
+            (format!("{name} {place} ok {} {receipts} {}\n", output.result.gas_used, prepared.root), prepared)
+        };
+        let stock = c.executor(db.clone()).execute(&block);
+        let dispatch = crate::parallel_transfer::Dispatch::LargestFirst(4);
+        let fast = match crate::parallel_build::import_block(c, &block, db.clone(), &|| Some(db.clone()), dispatch, None) {
+            Ok((output, _)) => Ok((line(&output).0, output.result)),
+            Err(why) => Err(why.to_string().replace(|c: char| c.is_ascii_digit(), "")),
+        };
+        *out.roads.entry(fast.as_ref().map_or_else(Clone::clone, |_| "side by side".to_owned())).or_default() += 1;
+        let stock = match stock {
+            Ok(stock) => stock,
+            Err(why) => {
+                out.differ.push(format!("{name} {place} refused: {why}"));
+                out.lines.push(format!("{name} {place} refused 0 {} {}\n", B256::ZERO, forest.root()));
+                break;
+            }
+        };
+        let (text, prepared) = line(&stock);
+        if fast.is_ok_and(|fast| fast != (text.clone(), stock.result.clone())) {
+            out.differ.push(format!("{name} {place}: the two roads differ"));
+        }
+        out.lines.push(text);
+        let ours: Vec<_> = stock.result.receipts.iter().map(|r| (r.success, r.cumulative_gas_used)).collect();
+        let theirs = fixture["receipts"].as_array().map(|receipts| {
+            let receipt = |r: &Value| (r["status"] == true, quantity(&r["cumulativeGasUsed"]).to::<u64>());
+            receipts.iter().map(receipt).collect::<Vec<_>>()
+        });
+        if theirs.is_some_and(|theirs| theirs != ours) || quantity(&fields["gasUsed"]) != U256::from(stock.result.gas_used) {
+            out.differ.push(format!("{name} {place}: gas {} {ours:?}", stock.result.gas_used));
+        }
+        parent = crate::profile1_vectors::b256(&fields["hash"]);
+        forest.insert(parent, number, prepared).expect("filed");
+        crate::profile1_vectors::apply(&mut db, &stock.state);
+    }
+}
+
+/// Every Osaka and Amsterdam block test of execution-spec-tests v21.0.3 that
+/// has a block of several transactions and nothing that profile 1 lacks.
+#[test]
+#[ignore = "needs P1_EEST_FIXTURES (execution-spec-tests v21.0.3)"]
+fn eest_blocks_through_the_p1_import() {
+    use sha2::Digest as _;
+    let root = external_dir("P1_EEST_FIXTURES").join("fixtures/blockchain_tests");
+    let (mut cases, mut all) = (0, EestBlocks::default());
+    for (_, dir, c) in &eest_forks() {
+        for (name, test) in json_files(root.join(dir)).iter().flat_map(|path| eest_file(path)) {
+            let blocks = test["blocks"].as_array().expect("blocks");
+            let transactions = |b: &Value| b["transactions"].as_array().cloned().unwrap_or_default();
+            let left_out = |b: &Value| {
+                b.get("expectException").is_some()
+                    || b["withdrawals"].as_array().is_some_and(|w| !w.is_empty())
+                    || transactions(b).iter().any(|tx| tx["type"] == "0x03")
+            };
+            if name.contains("state_test") || !blocks.iter().any(|b| transactions(b).len() > 1) || blocks.iter().any(left_out) {
+                continue;
+            }
+            cases += 1;
+            run_eest_blocks(c, &name, &test, &mut all);
+        }
+    }
+    all.lines.sort();
+    let text = all.lines.concat();
+    let sha256 = alloy_primitives::hex::encode(sha2::Sha256::digest(&text));
+    println!("EEST blocks | cases {cases} | lines {} | {:?} | sha256 {sha256}", all.lines.len(), all.roads);
+    if let Some(path) = std::env::var_os("P1_EEST_BLOCK_LINES") {
+        std::fs::write(path, text).expect("the lines");
+    }
+    for line in &all.differ {
+        println!("DIFFERS {line}");
+    }
+    assert_eq!((cases, all.lines.len()), (1_364, 1_783), "the cases of v21.0.3");
+    assert!(all.differ.is_empty(), "{} blocks differ", all.differ.len());
+    assert_eq!(sha256, "3da321bbcde872030e87bccaa277d7055edeba74a6b15eca66f7e03987ecc56b", "the clients' common lines");
 }

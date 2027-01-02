@@ -20,6 +20,13 @@ clap = "4.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[dev-dependencies]
+bls = { git = "https://github.com/sigp/lighthouse", rev = "b31bb4ede94963a33392ab1925f530650dd70ea0" }
+ethereum_ssz = "0.10"
+snap = "1"
+ssz_types = "0.14"
+tree_hash = "0.12"
+
 # The same patches as in the Cargo.toml of Lighthouse v9.0.0: a workspace has to name them itself.
 [patch.crates-io]
 # FIXME(eip-7688): EIP-7688 development patches

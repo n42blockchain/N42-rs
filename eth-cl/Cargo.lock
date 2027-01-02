@@ -2816,12 +2816,17 @@ name = "eth-cl"
 version = "0.1.0"
 dependencies = [
  "beacon_node",
+ "bls",
  "clap",
  "clap_utils",
  "environment",
+ "ethereum_ssz",
+ "snap",
+ "ssz_types",
  "task_executor",
  "tracing",
  "tracing-subscriber",
+ "tree_hash",
  "types",
 ]
 
